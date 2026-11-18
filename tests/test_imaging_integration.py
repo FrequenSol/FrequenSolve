@@ -102,7 +102,7 @@ def _simulation(project: Project, name: str, vp_lower: float, *, robust=False):
     simulation += acquisition
     simulation += Discretization()
     # Single-precision FS_MG stalls near 1e-5; the e2e acoustic fixture uses 1e-4.
-    simulation += SolverConfig(solve_on="final", max_iter=300, tolerance=1.0e-4)
+    simulation += SolverConfig(max_iter=300, tolerance=1.0e-4)
     simulation.save()
     return simulation
 
@@ -330,7 +330,6 @@ def _extension_simulation(project: Project, name: str, vp_lower: float):
     simulation = _simulation(project, name, vp_lower)
     simulation += Discretization(form_execution="compiled")
     simulation += SolverConfig(
-        solve_on="final",
         max_iter=600,
         tolerance=1.0e-4,
         relaxed_assembly=False,

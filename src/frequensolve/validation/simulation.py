@@ -129,9 +129,9 @@ def _validate_formulation(
             hint="Use acoustic, elastic, coupled, or their axisymmetric variants.",
         )
 
-    # The backend selects MUMPS and a single grid for frequency-domain
-    # Galerkin, unless its explicit galerkin_multigrid option is enabled.
-    # Authoring a Galerkin job therefore needs no grid-count override.
+    # With the default Solver/solver "auto" the backend selects MUMPS and a
+    # single grid for frequency-domain Galerkin. Authoring a Galerkin job
+    # therefore needs no grid-count override.
 
 
 def _validate_helmholtz_projection(simulation: Any, report: ValidationReport) -> None:

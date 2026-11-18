@@ -105,7 +105,6 @@ def _simulation(project: Project, name: str, vp_lower: float):
     # adjoint comparison is not limited by the local factors.
     simulation += Discretization(method="DPG", form_execution="compiled")
     simulation += SolverConfig(
-        solve_on="final",
         max_iter=600,
         tolerance=1.0e-4,
         relaxed_assembly=False,
@@ -245,7 +244,6 @@ def recovery_case(tmp_path_factory):
         sim += acquisition
         sim += Discretization(method="DPG", form_execution="compiled")
         sim += SolverConfig(
-            solve_on="final",
             max_iter=600,
             tolerance=1.0e-4,
             relaxed_assembly=False,

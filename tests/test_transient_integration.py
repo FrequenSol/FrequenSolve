@@ -79,7 +79,6 @@ def simulation(root, physics):
                 "grids": 1,
                 "tolerance": 1e-4,
                 "max_iter": 200,
-                "galerkin_multigrid": True,
                 "block_schur": {
                     "enabled": physics == "coupled",
                     "maximum_iterations": 32,

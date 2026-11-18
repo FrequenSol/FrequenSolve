@@ -224,7 +224,7 @@ def _simulation(
     simulation += acquisition
     simulation += Discretization()
     # Single-precision FS_MG stalls near 1e-5; the Sauce e2e fixtures use 1e-4.
-    simulation += SolverConfig(solve_on="final", max_iter=400, tolerance=1.0e-4)
+    simulation += SolverConfig(max_iter=400, tolerance=1.0e-4)
     simulation.save()
     return simulation
 

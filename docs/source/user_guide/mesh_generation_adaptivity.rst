@@ -206,25 +206,24 @@ Initial meshes do not need to resolve the final wavefield. A coarse generated
 mesh plus :term:`mesh adaptivity` is the preferred starting point for most
 tutorials.
 
-Multigrid Cycles
-------------------
+Solver Settings
+---------------
 
-Traversal and smoothing are independent solver settings:
+``SolverConfig`` names only the settings FrequenSolve validates:
 
 .. code-block:: python
 
-   sim += fs.SolverConfig(mode="fast", cycle="auto")
-   sim.solver.cycle = "V"
-   sim.solver.pre_smooth = 0      # Post-smoothing only
-   sim.solver.post_smooth = 1
+   sim += fs.SolverConfig()                           # backend chooses
+   sim += fs.SolverConfig(solver="gmres(10)", mode="fast", tolerance=1e-4)
 
-``cycle="auto"`` is the default and leaves the backend's preset policy intact:
-2D fast mode with MUMPS uses V cycles, while 3D fast mode uses log-growth visits.
-Explicit choices are ``"V"``, ``"W"`` and ``"log"``. Log-growth chooses
-intermediate-level visits from DOF growth, retaining one fine-level visit.
-Both smoothing counts default to one; zero skips that leg.
+``solver`` selects the linear solver: ``"auto"`` (default), ``"mumps"``,
+``"pcg"``, ``"gmres"`` (restart 5), ``"gmres(N)"`` with restart ``N >= 1``,
+``"shifted_laplace"`` (pass backend options such as ``laplace_shift`` as
+extras) and ``"mr"`` for transient solves. ``mode`` is ``None``, ``"fast"``,
+``"robust"`` or ``"memory"``. Unset ``solver``, ``mode``, ``tolerance`` and
+``max_iter`` are omitted from solver JSON so the backend defaults apply;
+``precision`` (``"single"`` or ``"double"``) is always written.
 
-For a custom traversal, use ``cycle={"visits": [1, 2, 2]}``. Entries run from
-finest toward coarsest by default; missing entries mean one visit.
-``anchor="coarse"`` reverses the indexing origin, and ``coarse`` selects the
-coarse-solve grid. Coarse-solver iteration controls remain separate.
+Any other keyword, for example ``grids``, ``relaxed_assembly`` or multigrid
+cycle and smoothing controls, is passed to the solver unchanged and is
+available in ``sim.solver.extra``. The solver contract defines those options.

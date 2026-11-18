@@ -30,7 +30,6 @@ def create_job(project_path: Path) -> fs.TransientJob:
         grids=2,
         tolerance=1e-4,
         max_iter=300,
-        galerkin_multigrid=True,
         gpu_backend="none",
         forms_backend="cpu",
     )

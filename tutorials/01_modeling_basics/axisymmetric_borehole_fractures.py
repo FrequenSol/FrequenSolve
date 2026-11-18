@@ -58,7 +58,6 @@ def create_job(
     sim += fs.SolverConfig(
         grids=1,
         tolerance=1e-4,
-        galerkin_multigrid=False,
         gpu_backend="none",
         forms_backend="cpu",
         mode=solver_mode,

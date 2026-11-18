@@ -80,7 +80,7 @@ def test_compact_pml_soft_axisymmetric_borehole_decays(tmp_path):
         pml_wavelengths=0.05,
     )
     sim += fs.SolverConfig(
-        solver="direct", grids=1, coarse_solver="mumps", precision="double"
+        solver="mumps", grids=1, coarse_solver="mumps", precision="double"
     )
     source = fs.SourceGeometry.inline(
         kind="vector",

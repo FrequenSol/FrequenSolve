@@ -274,13 +274,14 @@ def test_authoring_rules_match_public_boundaries_and_numerics():
     solver_rules = catalog.lookup_authoring_rule("solver")
     assert isinstance(solver_rules, fs.SolverAuthoringRules)
     assert fs.SolverConfig().to_fs() == {
-        "solve_on": solver_rules.default_solve_on,
-        "max_iter": solver_rules.default_max_iter,
         "precision": solver_rules.default_precision,
     }
+    assert fs.SolverConfig().solver == solver_rules.default_solver == "auto"
+    assert fs.SolverConfig().max_iter is solver_rules.default_max_iter is None
     assert fs.SolverConfig().tolerance is solver_rules.default_tolerance is None
-    for solve_on in solver_rules.solve_on_values:
-        assert fs.SolverConfig(solve_on=solve_on).to_fs()["solve_on"] == solve_on
+    for selector in solver_rules.solver_values:
+        payload = fs.SolverConfig(solver=selector).to_fs()
+        assert payload.get("solver", "auto") == selector
     for precision in solver_rules.precision_values:
         assert fs.SolverConfig(precision=precision).to_fs()["precision"] == precision
 
@@ -577,6 +578,18 @@ def test_vetted_example_sources_and_tests_exist():
             "default solver settings are invalid",
         ),
         (
+            lambda payload: payload["authoring_rules"]["solver"]["defaults"].update(
+                {"max_iter": 300}
+            ),
+            "default solver settings are invalid",
+        ),
+        (
+            lambda payload: payload["authoring_rules"]["solver"][
+                "solver_values"
+            ].append("fgmres"),
+            "solver selector values are invalid",
+        ),
+        (
             lambda payload: payload["physics"][0].update(
                 {"required_properties": ["vp"]}
             ),
@@ -735,7 +748,7 @@ def test_starter_constructor_mappings_keep_named_optional_fields(tmp_path):
     setup["acquisition"]["receiver_group"]["component"]["direction"] = [1.0, 0.0]
     setup["solver"].update(
         {
-            "solve_on": "final",
+            "solver": "gmres(10)",
             "max_iter": 300,
             "precision": "single",
         }
@@ -791,7 +804,8 @@ def test_runtime_starter_rejects_nonpositive_or_nonfinite_frequencies(
             {"direction": [1.0]}
         ),
         lambda setup: setup["solver"].update({"tolerance": 0}),
-        lambda setup: setup["solver"].update({"solve_on": "sometimes"}),
+        lambda setup: setup["solver"].update({"solver": "fgmres"}),
+        lambda setup: setup["solver"].update({"solver": "gmres(0)"}),
         lambda setup: setup["job"]["outputs"]["vtk"][0].update({"upscale": 3}),
         lambda setup: setup["job"]["outputs"]["vtk"][0].update({"format": "unknown"}),
         lambda setup: setup["job"]["outputs"]["vtk"][0].update(

@@ -5,6 +5,31 @@ prepared.
 
 ## Unreleased
 
+- `SolverConfig` follows the solver's single `Solver/solver` selector:
+  `SolverConfig(solver="auto", *, mode=None, tolerance=None, max_iter=None,
+  precision="single", **extra)`. `solver` accepts `"auto"`, `"mumps"`,
+  `"pcg"`, `"gmres"` (restart 5), `"gmres(N)"` with `N >= 1`,
+  `"shifted_laplace"` and `"mr"` (transient); `mode` accepts `"fast"`,
+  `"robust"` or `"memory"`. Only settings you set are written: `solver` is
+  omitted when `"auto"`, and `mode`, `tolerance` and `max_iter` when `None`, so
+  the backend defaults apply (`max_iter` no longer defaults to 300);
+  `precision` is always written. Every other keyword, including the
+  `shifted_laplace` options such as `laplace_shift`, passes through
+  unchanged in `extra`. `cycle`, `pre_smooth` and `post_smooth` are no longer
+  named or validated by the SDK: keyword use still works and round-trips
+  through `extra`, but set them later with `config.extra["pre_smooth"] = 0`
+  rather than as attributes. `solve_on`, which the solver never read, is
+  deprecated: passing it, or `"final"`/`"all"` as the first positional
+  argument, emits a `DeprecationWarning` and it is not serialized;
+  `SolverConfig.from_fs` drops a saved `solve_on` silently. The positional
+  `SolverConfig(solve_on, max_iter, tolerance, precision)` form raises
+  `TypeError`; pass those settings as keywords. The solver now rejects the
+  retired `galerkin_multigrid`, `fgmres_restart`, `fgmres`,
+  `preconditioner_damping` and `preconditioner_fine_operator` options and the
+  `"fgmres"` and `"direct"` selectors (use `"mumps"`). The knowledge catalog
+  lists `solver_values` and `defaults.solver` in place of `solve_on_values`
+  and `defaults.solve_on`, with `defaults.max_iter` now `null`.
+
 - Local and SLURM sites read the solver backend's `--capabilities-json`
   operation catalog before using features older builds would silently ignore
   or reject. A job with an `extrapolate="hold"` control map fails with
