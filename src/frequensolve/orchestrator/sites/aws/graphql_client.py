@@ -10,6 +10,7 @@ import logging
 import re
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 from frequensolve._optional import optional_dependency_error
@@ -29,6 +30,18 @@ except ModuleNotFoundError as exc:
 from .cognito import CognitoAuth
 
 logger = logging.getLogger(__name__)
+_SAFE_ADMISSION_REASONS = frozenset(
+    {
+        "account_concurrent_limit",
+        "user_concurrent_limit",
+        "site_concurrent_limit",
+        "funding_unavailable",
+        "legacy_active",
+        "admission_busy",
+        "failure_review",
+        "commercial_scope",
+    }
+)
 
 
 def _string_values(value: object) -> set[str]:
@@ -67,8 +80,62 @@ class CloudTransportError(RuntimeError):
         self.retryable = retryable
 
 
+@dataclass(frozen=True)
+class CloudGraphQLError:
+    """A sanitized error entry from a Cloud GraphQL response."""
+
+    message: str
+    code: str | None = None
+    window_minutes: int | None = None
+    reason: str | None = None
+    retry_after_seconds: int | None = None
+
+
 class CloudAPIError(RuntimeError):
-    """Cloud rejected the request at the HTTP, GraphQL, or resolver level."""
+    """The Cloud API returned a rejected response."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        errors: tuple[CloudGraphQLError, ...] = (),
+        retry_after_seconds: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.errors = errors
+        self.retry_after_seconds = retry_after_seconds
+
+
+def _error_token(value: object) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_:.-]{0,99}", value):
+        return value
+    return None
+
+
+def _error_number(value: object) -> int | None:
+    return value if type(value) is int and 0 < value <= 2**53 - 1 else None
+
+
+def _graphql_error_entry(value: object, secrets: set[str]) -> CloudGraphQLError:
+    if not isinstance(value, Mapping):
+        return CloudGraphQLError("Malformed Cloud GraphQL error")
+    safe = _redact_provider_message(
+        value.get("message", "Cloud GraphQL request rejected"), secrets
+    )
+    metadata = value.get("errorInfo")
+    info = metadata if isinstance(metadata, Mapping) else {}
+    reason = _error_token(info.get("reason"))
+    extensions = value.get("extensions")
+    extension = extensions if isinstance(extensions, Mapping) else {}
+    return CloudGraphQLError(
+        safe[:500],
+        _error_token(value.get("errorType")) or _error_token(extension.get("code")),
+        _error_number(info.get("windowMinutes")),
+        reason if reason in _SAFE_ADMISSION_REASONS else None,
+        _error_number(info.get("retryAfterSeconds")),
+    )
 
 
 class GraphQLClient:
@@ -158,8 +225,22 @@ class GraphQLClient:
             raise CloudTransportError(
                 "Cloud API request timed out after 30 seconds", retryable=True
             ) from None
-        except requests.exceptions.HTTPError:
-            raise CloudAPIError("Cloud API rejected the HTTP request") from None
+        except requests.exceptions.HTTPError as error:
+            status = error.response.status_code if error.response is not None else None
+            retry_after = (
+                error.response.headers.get("Retry-After", "")
+                if error.response is not None
+                else ""
+            )
+            raise CloudAPIError(
+                "Cloud API rejected the HTTP request",
+                status_code=status,
+                retry_after_seconds=(
+                    _error_number(int(retry_after))
+                    if re.fullmatch(r"[0-9]{1,16}", retry_after)
+                    else None
+                ),
+            ) from None
         except requests.exceptions.RequestException as exc:
             raise CloudTransportError(
                 f"Cloud API request failed ({type(exc).__name__})",
@@ -176,9 +257,9 @@ class GraphQLClient:
 
         # Check for GraphQL errors without echoing tokens or request identifiers.
         errors = result.get("errors")
+        if errors is not None and not isinstance(errors, list):
+            raise CloudAPIError("GraphQL errors: malformed error envelope")
         if errors:
-            if not isinstance(errors, list):
-                raise RuntimeError("GraphQL errors: malformed error envelope")
             secrets = _string_values(variables)
             secrets.add(str(headers.get("Authorization", "")))
             account_getter = getattr(self.auth, "get_account_id", None)
@@ -189,14 +270,14 @@ class GraphQLClient:
                     account_id = None
                 if isinstance(account_id, str) and account_id:
                     secrets.add(account_id)
-            error_messages = [
-                _redact_provider_message(
-                    err.get("message", str(err)) if isinstance(err, Mapping) else err,
-                    secrets,
-                )
-                for err in errors[:10]
-            ]
-            raise CloudAPIError(f"GraphQL errors: {'; '.join(error_messages)}")
+            entries = tuple(
+                _graphql_error_entry(entry, secrets) for entry in errors[:10]
+            )
+            raise CloudAPIError(
+                f"GraphQL errors: {'; '.join(entry.message for entry in entries)}",
+                status_code=getattr(response, "status_code", None),
+                errors=entries,
+            )
 
         data = result.get("data")
         if not isinstance(data, Mapping):
