@@ -56,6 +56,8 @@ CAPABILITIES_SCHEMA = "fs-solver-capabilities-2"
 #: B-spline and tensor-hat control maps; older builds ignore the key and use
 #: zero extrapolation.
 CONTROL_EXTRAPOLATE_HOLD = "physics.control_map.extrapolate_hold"
+BOREHOLE_RADIAL_CRACKS = "physics.borehole.radial_cracks"
+BOREHOLE_MATERIAL_SECTORS = "physics.borehole.material_sectors"
 #: Catalog operation of a backend that accepts several directions in one
 #: ``kernel_derivative`` ``normal`` job; older builds reject such a job.
 KERNEL_DERIVATIVE_NORMAL_DIRECTIONS = "imaging.normal.kernel_derivative_directions"

@@ -1749,6 +1749,14 @@
         },
         "tangential_epw_mult": {
           "$ref": "#/$defs/legacyGuidedTangentialEpw"
+        },
+        "sectors": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/boreholeSector"
+          },
+          "description": "Optional conforming 3D annular material overrides. Unselected quadrants retain the layer material. Sector materials may use different physics, including acoustic water within elastic cement; scalar angles are degrees. Requires physics.borehole.material_sectors capability."
         }
       },
       "additionalProperties": true
@@ -1898,6 +1906,14 @@
         },
         "tangential_epw_mult": {
           "$ref": "#/$defs/legacyGuidedTangentialEpw"
+        },
+        "radial_cracks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/boreholeRadialCrack"
+          },
+          "description": "Reduced planar cracks through an elastic annular layer, spanning the borehole extent. 3D transient Galerkin; inviscid acoustic fluid and purely axial PML."
         }
       },
       "additionalProperties": true
@@ -2583,6 +2599,94 @@
           }
         }
       ]
+    },
+    "boreholeFluidInterface": {
+      "type": "object",
+      "description": "Thin fluid layer on a constant-radius elastic borehole wall, collapsed onto that wall without opening mesh cells. Uses the two-sided reduced fracture law with SI parameters. Transient Galerkin: Newmark, Radau-3 and Gauss-4. Axisymmetric axial PML retains the rational storage, flow and wall histories on CPU and resident CUDA/SYCL paths.",
+      "required": [
+        "model",
+        "aperture"
+      ],
+      "properties": {
+        "model": {
+          "enum": [
+            "lower_dimensional_fluid",
+            "lower_dimensional_viscous_fluid"
+          ]
+        },
+        "aperture": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Physical fluid-layer thickness, in SI metres, independent of model coordinate units."
+        },
+        "constitutive": {
+          "$ref": "#/$defs/fractureConstitutive"
+        }
+      },
+      "additionalProperties": false
+    },
+    "boreholeSector": {
+      "type": "object",
+      "description": "Material replacement over whole 3D annular quadrants, spanning the borehole axial extent. Angles are counterclockwise degrees from +x. Boundaries must be 45+90*n degrees, with positive span no greater than 360; overlaps and central-disk sectors are rejected.",
+      "required": [
+        "start_angle",
+        "end_angle",
+        "mesh_block_id"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "start_angle": {
+          "type": "number"
+        },
+        "end_angle": {
+          "type": "number"
+        },
+        "mesh_block_id": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "boreholeRadialCrack": {
+      "type": "object",
+      "required": [
+        "name",
+        "layer",
+        "angle",
+        "interface"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "layer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "angle": {
+          "type": "number",
+          "description": "Counterclockwise degrees from +x; conforming seed requires 45+90*n. Opposite cracks use angles 180 degrees apart."
+        },
+        "interface": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/boreholeFluidInterface"
+            },
+            {
+              "properties": {
+                "model": {
+                  "const": "lower_dimensional_fluid"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     }
   },
   "type": "object",

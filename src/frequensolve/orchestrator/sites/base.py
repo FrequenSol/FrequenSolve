@@ -27,7 +27,10 @@ from typing import (
 
 from frequensolve.simulation.jobs.run_state import SkipPolicy
 from frequensolve.solver import (
+    BOREHOLE_MATERIAL_SECTORS,
+    BOREHOLE_RADIAL_CRACKS,
     SolverCapabilities,
+    SolverFeatureError,
     require_held_control_support,
     solver_backend_selection,
 )
@@ -1298,6 +1301,22 @@ class BaseSite:
             [Path(path) for path in files if path is not None],
             lambda: self.solver_capabilities(**solver_backend_selection(simulation)),
         )
+        model = getattr(simulation, "model", None)
+        if any(well.extra.get("radial_cracks") for well in getattr(model, "boreholes", [])):
+            report = self.solver_capabilities(**solver_backend_selection(simulation))
+            if report is not None and not report.supports(BOREHOLE_RADIAL_CRACKS):
+                raise SolverFeatureError("Borehole radial cracks require a newer backend; older backends ignore these interfaces")
+        if any(
+            part.extra.get("sectors")
+            for well in getattr(model, "boreholes", [])
+            for part in well.parts
+        ):
+            report = self.solver_capabilities(**solver_backend_selection(simulation))
+            if report is not None and not report.supports(BOREHOLE_MATERIAL_SECTORS):
+                raise SolverFeatureError(
+                    "The configured solver does not support borehole material sectors; "
+                    "update it before running this model. Older backends ignore the sectors."
+                )
 
     def _job_validation_options(self, job: Any) -> Dict[str, Any]:
         """Return execution-site-specific preflight options for one job."""
