@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+
 import frequensolve as fs
 
 
@@ -18,9 +19,7 @@ def moving_job(tmp_path, *, kind="dipole", physics="acoustic", **kwargs):
                 direction=(
                     [1, 0]
                     if kind in {"dipole", "vector"}
-                    else [1, -0.3, 0.2]
-                    if kind == "tensor"
-                    else [1]
+                    else [1, -0.3, 0.2] if kind == "tensor" else [1]
                 ),
             )
         ],
@@ -111,6 +110,7 @@ def test_static_payload_unchanged(tmp_path):
 def test_motion_contract(tmp_path):
     import json
     from pathlib import Path
+
     from jsonschema import Draft202012Validator
 
     path = (

@@ -702,7 +702,9 @@ class MeshAdaptor(ExtraFieldsMixin):
                 else {}
             ),
             **{
-                name: _scalar_in_units(value, "Hz", name) if is_quantity(value) else value
+                name: (
+                    _scalar_in_units(value, "Hz", name) if is_quantity(value) else value
+                )
                 for name in ("f_low", "f_high", "f_adapt")
                 if (value := getattr(self, name)) is not None
             },

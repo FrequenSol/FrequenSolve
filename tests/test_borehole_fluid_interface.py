@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 from pint.errors import DimensionalityError
+
 import frequensolve as fs
 
 

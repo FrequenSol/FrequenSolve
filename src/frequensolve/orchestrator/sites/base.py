@@ -1302,10 +1302,14 @@ class BaseSite:
             lambda: self.solver_capabilities(**solver_backend_selection(simulation)),
         )
         model = getattr(simulation, "model", None)
-        if any(well.extra.get("radial_cracks") for well in getattr(model, "boreholes", [])):
+        if any(
+            well.extra.get("radial_cracks") for well in getattr(model, "boreholes", [])
+        ):
             report = self.solver_capabilities(**solver_backend_selection(simulation))
             if report is not None and not report.supports(BOREHOLE_RADIAL_CRACKS):
-                raise SolverFeatureError("Borehole radial cracks require a newer backend; older backends ignore these interfaces")
+                raise SolverFeatureError(
+                    "Borehole radial cracks require a newer backend; older backends ignore these interfaces"
+                )
         if any(
             part.extra.get("sectors")
             for well in getattr(model, "boreholes", [])

@@ -14,12 +14,12 @@ from frequensolve.simulation.artifact_contract import (
 from frequensolve.simulation.jobs.artifacts import RunMetadata, TraceManifest
 
 
-def _write_segment(path, *, value, frequency, dataset_number):
+def _write_segment(path, *, value, frequency, dataset_number, laplace=0.0):
     path.parent.mkdir(parents=True, exist_ok=True)
     string = h5py.string_dtype("utf-8")
     with h5py.File(path, "w") as h5:
         h5.create_dataset("frequency", data=np.asarray([frequency]))
-        h5.create_dataset("laplace", data=np.asarray([0.0]))
+        h5.create_dataset("laplace", data=np.asarray([laplace]))
         index = h5.require_group("trace_index")
         index.create_dataset(
             "layout_kind", data=np.asarray(["indexed_frequency_trace_v1"], dtype=string)
@@ -28,7 +28,7 @@ def _write_segment(path, *, value, frequency, dataset_number):
             "dataset_number", data=np.asarray([dataset_number], dtype=np.int64)
         )
         index.create_dataset("frequency", data=np.asarray([frequency]))
-        index.create_dataset("laplace", data=np.asarray([0.0]))
+        index.create_dataset("laplace", data=np.asarray([laplace]))
         datasets = index.require_group("datasets")
         datasets.create_dataset(
             "dataset_number", data=np.asarray([dataset_number], dtype=np.int64)
@@ -62,6 +62,73 @@ def _write_segment(path, *, value, frequency, dataset_number):
         dset.attrs["dims"] = np.asarray(
             ["receiver", "component", "shot", "complex"], dtype=string
         )
+
+
+def test_moving_receiver_synthesis_aligns_packed_damping_and_job_weights(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("dask.array")
+    import frequensolve as fs
+    from frequensolve.seismic.trace_store import TraceStore
+    from frequensolve.simulation.jobs.artifacts import TraceOutputHandle
+
+    project = fs.Project(name="p", path=tmp_path / "project")
+    sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
+    sim.acquisition = fs.Acquisition(
+        source_geometry=fs.SourceGeometry(
+            kind="pressure_monopole", sources=[fs.PointSource([0, 0])]
+        ),
+        receivers=[
+            fs.ReceiverGroup(
+                "surface",
+                fs.ReceiverNode(
+                    components=[fs.ReceiverComponent(name="p", field="pressure")]
+                ),
+                [[0, 0]],
+                motion=fs.Motion([0, 1], [[0, 0], [1, 0]]),
+            )
+        ],
+    )
+    job = fs.FrequencyDomainJob(
+        "moving", sim, [2 - 0.1j, 1 - 0.2j], receiver_times=[0, 1]
+    )
+    paths = [tmp_path / "two.h5", tmp_path / "one.h5"]
+    entries = []
+    for task, (path, frequency) in enumerate(zip(paths, job.f_list), 1):
+        _write_segment(
+            path,
+            value=frequency.real,
+            frequency=frequency.real,
+            dataset_number=task,
+            laplace=frequency.imag,
+        )
+        entries.append(
+            dict(
+                task=task,
+                family="traces",
+                path=str(path),
+                dataset_number=task,
+                frequency=frequency.real,
+                laplace=frequency.imag,
+            )
+        )
+    manifest = TraceManifest(
+        files=paths,
+        frequencies={1: 2.0, 2: 1.0},
+        laplace={1: -0.1, 2: -0.2},
+        groups=["surface"],
+        simulation=tmp_path / "sim.json",
+        result_path=tmp_path,
+        output_path=tmp_path,
+        project_path=project.path,
+    )
+    traces = TraceDataset(manifest)
+    traces._store = TraceStore(
+        {**traces.metadata, "packed_entries": entries}, files=paths
+    )
+    monkeypatch.setattr(TraceOutputHandle, "open", lambda self: traces)
+    trace = job.moving_receiver_trace("surface", "p", weights=[1, 0])
+    np.testing.assert_allclose(trace.values[:, 0], [2, 2 * np.exp(0.2 * np.pi)])
 
 
 def _pack_catalog(tmp_path, *, dataset_numbers=(1, 2)):

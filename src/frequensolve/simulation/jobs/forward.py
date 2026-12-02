@@ -97,7 +97,7 @@ class FrequencyDomainJob(BaseJob):
         source_motion: SourceMotion | None = None,
         receiver_times=None,
     ):
-        from frequensolve.simulation.source_motion import SourceMotion
+        from frequensolve.simulation.source_motion import SourceMotion, _motion_array
         from frequensolve.simulation.time import TimeFunction
 
         if (source is None) != (source_motion is None):
@@ -113,9 +113,7 @@ class FrequencyDomainJob(BaseJob):
         self._motion_compilation = None
         self._acquisition_motion_compilation = None
         self.receiver_times = (
-            None
-            if receiver_times is None
-            else np.array(receiver_times, dtype=float, copy=True)
+            None if receiver_times is None else _motion_array(receiver_times, "s")
         )
         if source_derivative not in {"total", "frozen"}:
             raise ValueError("source_derivative must be total or frozen")
@@ -152,10 +150,10 @@ class FrequencyDomainJob(BaseJob):
 
     def _simulation_overrides_payload(self) -> dict:
         from frequensolve.simulation._acquisition_motion import (
-            has_source_motion,
-            has_receiver_motion,
-            frequency_sources,
             compile_receivers,
+            frequency_sources,
+            has_receiver_motion,
+            has_source_motion,
         )
 
         if self.source_motion is not None and has_source_motion(
@@ -193,9 +191,13 @@ class FrequencyDomainJob(BaseJob):
             dict(
                 acquisition=a.to_fs(),
                 physics=sim.physics,
-                receiver_times=None
-                if self.receiver_times is None
-                else self.receiver_times.tolist(),
+                dimension=sim.dimension,
+                length_units=sim.units.defaults.get("length"),
+                receiver_times=(
+                    None
+                    if self.receiver_times is None
+                    else self.receiver_times.tolist()
+                ),
             )
         )
         if (
@@ -206,7 +208,11 @@ class FrequencyDomainJob(BaseJob):
                 a = frequency_sources(a, sim.physics, sim.dimension)
             if receivers:
                 a = compile_receivers(
-                    a, self.receiver_times, transient=False, dimension=sim.dimension
+                    a,
+                    self.receiver_times,
+                    transient=False,
+                    dimension=sim.dimension,
+                    length_units=sim.units.defaults.get("length"),
                 )
             self._acquisition_motion_compilation = (
                 key,
@@ -218,8 +224,9 @@ class FrequencyDomainJob(BaseJob):
         }
 
     def moving_receiver_trace(self, group, component, *, source=1, weights=None):
-        """Stream frequency slices into the moving receiver trace, without a path-by-time IFFT."""
+        """Stream frequency slices into a trace. Weights follow the job's frequency order."""
         import xarray as xr
+
         from frequensolve.simulation._acquisition_motion import synthesize_samples
 
         if self.receiver_times is None:
@@ -234,16 +241,25 @@ class FrequencyDomainJob(BaseJob):
                 group, component, source, fill_missing=False, frequency_chunk_size=1
             )
             frequencies = np.asarray(fd.frequency) + 1j * np.asarray(
-                traces.laplace(group)
+                fd.coords["laplace"]
             )
 
             expected = np.asarray(self.f_list, dtype=complex)
+            stored_order = np.argsort(frequencies, kind="stable")
+            expected_order = np.argsort(expected, kind="stable")
             if len(frequencies) != len(expected) or not np.allclose(
-                np.sort_complex(frequencies), np.sort_complex(expected)
+                frequencies[stored_order], expected[expected_order]
             ):
                 raise ValueError(
                     "Moving receiver synthesis requires every requested frequency"
                 )
+            if weights is not None:
+                weights = np.asarray(weights, dtype=float)
+                if weights.shape != expected.shape:
+                    raise ValueError("Synthesis weights must match the job frequencies")
+                ordered_weights = np.empty_like(weights)
+                ordered_weights[stored_order] = weights[expected_order]
+                weights = ordered_weights
 
             def samples():
                 for k in range(len(frequencies)):
@@ -336,9 +352,11 @@ class FrequencyDomainJob(BaseJob):
         if self._acquisition_motion_compilation is not None:
             payload["acquisition_motion"] = {
                 "base_overrides": super()._simulation_overrides_payload(),
-                "receiver_times": None
-                if self.receiver_times is None
-                else self.receiver_times.tolist(),
+                "receiver_times": (
+                    None
+                    if self.receiver_times is None
+                    else self.receiver_times.tolist()
+                ),
             }
         return payload
 
@@ -432,9 +450,9 @@ class FrequencyDomainJob(BaseJob):
             source_derivative=d.get("source_derivative", "total"),
             receiver_times=acquisition_motion.get("receiver_times"),
             source=None if moving is None else TimeFunction.from_fs(moving["source"]),
-            source_motion=None
-            if moving is None
-            else SourceMotion.from_fs(moving["motion"]),
+            source_motion=(
+                None if moving is None else SourceMotion.from_fs(moving["motion"])
+            ),
             patches=(
                 None if d.get("patches") is None else cls._restore_patches(d["patches"])
             ),

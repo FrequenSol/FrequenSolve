@@ -80,7 +80,7 @@ class RadialModel(ModelBase):
         if not name or name in {s.name for s in self.subdomains}:
             raise ValueError("Material region names must be nonempty and unique")
         domain = ModelSubdomain(
-            mesh_block_id=len(self.subdomains) + 1,
+            mesh_block_id=self._next_available_mesh_block_id(),
             name=name,
             properties=properties,
             physics=physics,
@@ -172,9 +172,9 @@ class RadialModel(ModelBase):
                 center=c.tolist(),
                 radius=r,
                 host=host,
-                mesh_block_id=material.mesh_block_id
-                if fitted
-                else host_material.mesh_block_id,
+                mesh_block_id=(
+                    material.mesh_block_id if fitted else host_material.mesh_block_id
+                ),
                 fitted=fitted,
             )
         )

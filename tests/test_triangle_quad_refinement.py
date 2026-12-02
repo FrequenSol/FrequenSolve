@@ -1,6 +1,7 @@
 """Opt-in native triangle refinement controls survive SDK serialization."""
 
 import pytest
+
 from frequensolve.mesh.mesh_manager import MeshAdaptor, MeshManager
 
 

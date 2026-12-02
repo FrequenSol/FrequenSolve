@@ -18,7 +18,7 @@ def recording(**kwargs):
 def test_interpolation_matches_independent_spline(derivative):
     w = recording()
     f = fs.TimeFunction.sampled(w, amplitude=2.3, delay=0.117)
-    clamp = [(1, 0.), (2, 0.)]
+    clamp = [(1, 0.0), (2, 0.0)]
     ref = make_interp_spline(w.times, w.samples, k=5, bc_type=(clamp, clamp))
     # Both knots and off-grid times, including the negative original clock.
     t = np.r_[w.times, np.linspace(w.times[0], w.times[-1], 201)]

@@ -33,7 +33,8 @@ Boolean volumes and curved blocks
 ---------------------------------
 
 Construct finite volumes with ``fs.geometry`` and assign each material with
-one ``ModelBuilder.append`` call. Here a plane sets the inlet at −30 mm.
+one ``ModelBuilder.add_region`` call. It returns the registered region with
+its assigned ``mesh_block_id``. Here a plane sets the inlet at −30 mm.
 The outlet is a sampled axial position ``x(y, z)`` near +30 mm. Water and
 steel share these end surfaces. A separate graph ``z(x, y)`` defines the waterline.
 
@@ -60,9 +61,9 @@ steel share these end surfaces. A separate graph ``z(x, y)`` defines the waterli
    water.section(g.Plane(normal="x", units="mm")).plot()
 
    model = fs.ModelBuilder(name="pipe", dimension=3)
-   model.append(fs.Region("water", volume=water, physics="acoustic",
+   water_region = model.add_region(fs.Region("water", volume=water, physics="acoustic",
        properties={"Vp": 1500*u.m/u.s, "Rho": 1000*u.kg/u.m**3}))
-   model.append(fs.Region("steel", volume=steel, physics="elastic",
+   steel_region = model.add_region(fs.Region("steel", volume=steel, physics="elastic",
        properties={"Vp": 5800*u.m/u.s, "Vs": 3100*u.m/u.s, "Rho": 7800*u.kg/u.m**3}))
 
    sim += model
@@ -90,7 +91,7 @@ surfaces used by the volume and assigns the next unused block ID. An explicit
 ``mesh_block_id`` can be supplied when matching existing materials. In an overlap
 the higher ``priority`` owns the material. Exposed faces take their surface name.
 Here ``bore.boundary`` selects exposed steel, and
-``model.interface("water", "steel")`` selects the wetted interface.
+``model.interface(water_region, steel_region)`` selects the wetted interface.
 Place the named inlet and outlet inside the generator box as shown.
 Faces coincident with the box receive its side names, such as ``left`` and ``right``.
 

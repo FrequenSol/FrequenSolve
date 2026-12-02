@@ -650,7 +650,7 @@ class BaseJob(
             This job, allowing fluent configuration.
         """
 
-        self.outputs.traces = TraceOutput(path=path, **kwargs)
+        self.outputs.add(TraceOutput(path=path, **kwargs))
         return self
 
     def vtk(self, *args, **kwargs) -> "BaseJob":

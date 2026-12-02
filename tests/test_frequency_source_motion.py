@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+
 import frequensolve as fs
 from frequensolve.util.mixins import ExportContext
 from frequensolve.util.store import SimulationStore
@@ -57,9 +58,11 @@ def test_moving_spatial_moment_and_one_rhs():
     )
     x = np.array(
         [
-            p.coordinates["value"]
-            if isinstance(p.coordinates, dict)
-            else p.coordinates.value
+            (
+                p.coordinates["value"]
+                if isinstance(p.coordinates, dict)
+                else p.coordinates.value
+            )
             for p in result.source_geometry.sources
         ]
     )

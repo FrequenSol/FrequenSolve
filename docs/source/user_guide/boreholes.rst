@@ -601,7 +601,7 @@ material definitions in
 surfaces.
 
 Annular material sectors in 3D
------------------------------
+------------------------------
 
 Replace a quadrant of an existing annulus with another material::
 
@@ -627,7 +627,7 @@ predict the extra modes of a fluid sector. Choose sufficient axial refinement
 for the slowest mode being studied and verify its resolution.
 
 Radial cement cracks in 3D
--------------------------
+--------------------------
 
 A thin fluid-filled crack can run through an elastic annular layer while
 leaving the neighbouring casing and formation intact::

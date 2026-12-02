@@ -5,7 +5,8 @@ from frequensolve.model.attenuation import *  # noqa: F403
 from frequensolve.model.attenuation import __all__ as _attenuation_all
 from frequensolve.model.blend import *  # noqa: F403
 from frequensolve.model.blend import __all__ as _blend_all
-from frequensolve.model.builder import ModelBuilder, Region
+from frequensolve.model.builder import ModelBuilder as ModelBuilder
+from frequensolve.model.builder import Region as Region
 from frequensolve.model.dispersion import *  # noqa: F403
 from frequensolve.model.dispersion import __all__ as _dispersion_all
 from frequensolve.model.implicit_geometry import *  # noqa: F403

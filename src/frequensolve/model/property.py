@@ -2260,9 +2260,18 @@ class Property:
             payload = self._file_payload(ctx)
         elif self.darr is not None and "time" in self.darr.dims:
             # The solver's temporal provider consumes inline, first-axis-fastest frames.
+            max_inline_samples = 1_000_000
+            if self.darr.size > max_inline_samples:
+                raise ValueError(
+                    f"Temporal property has {self.darr.size:,} samples. Inline temporal "
+                    f"properties support at most {max_inline_samples:,} samples per field. "
+                    "Reduce the spatial grid or select fewer time frames before export."
+                )
             times = self.darr.coords.get("time")
             if times is None:
-                raise ValueError("Temporal properties require explicit time coordinates")
+                raise ValueError(
+                    "Temporal properties require explicit time coordinates"
+                )
             samples = np.asarray(times.values, dtype=float)
             if (
                 samples.size == 0

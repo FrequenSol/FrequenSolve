@@ -6,10 +6,18 @@ from typing import Any
 
 import numpy as np
 
+from frequensolve.units import _scalar_in_units, is_quantity
+
 __all__ = ["Motion", "SourceMotion"]
 
 
-class SourceMotion:
+def _motion_array(value, units):
+    if is_quantity(value):
+        value = value.to(units).magnitude
+    return np.array(value, dtype=float, copy=True)
+
+
+class Motion:
     """Piecewise linear Cartesian path, in metres, at times in seconds.
 
     ``directions`` gives normalized, linearly interpolated absolute directions
@@ -18,6 +26,8 @@ class SourceMotion:
     with shortest-arc spherical interpolation. Rotations act on the authored
     vector or moment tensor; tensors transform as R M R.T. Positions interpolate
     linearly. Transient paths cover the integration interval.
+    Times, positions and planar angles accept Pint arrays and use seconds,
+    metres and radians respectively for bare values.
 
     ``quadrature_dt`` is the maximum Fourier source quadrature interval in
     seconds, required for frequency compilation. Transient jobs ignore it and
@@ -36,8 +46,8 @@ class SourceMotion:
         rotations: Any = None,
         quadrature_dt: float | None = None,
     ) -> None:
-        t = np.array(times, dtype=float, copy=True)
-        x = np.array(positions, dtype=float, copy=True)
+        t = _motion_array(times, "s")
+        x = _motion_array(positions, "m")
         if t.ndim != 1 or len(t) < 2 or not np.isfinite(t).all():
             raise ValueError("SourceMotion times require at least two finite samples")
         if not np.all(np.diff(t) > 0):
@@ -50,15 +60,13 @@ class SourceMotion:
             raise ValueError(
                 "Use directions, rotation_angles or rotations, not together"
             )
-        if quadrature_dt is not None and (
-            isinstance(quadrature_dt, (bool, np.bool_))
-            or not np.isfinite(quadrature_dt)
-            or quadrature_dt <= 0
-        ):
-            raise ValueError("quadrature_dt must be finite positive seconds")
+        if quadrature_dt is not None:
+            quadrature_dt = _scalar_in_units(quadrature_dt, "s", "quadrature_dt")
+            if quadrature_dt <= 0:
+                raise ValueError("quadrature_dt must be finite positive seconds")
         angles = None
         if rotation_angles is not None:
-            angles = np.array(rotation_angles, dtype=float, copy=True)
+            angles = _motion_array(rotation_angles, "rad")
             if (
                 x.shape[1] != 2
                 or angles.shape != t.shape
@@ -70,7 +78,7 @@ class SourceMotion:
             angles.flags.writeable = False
         q = None
         if rotations is not None:
-            q = np.array(rotations, dtype=float, copy=True)
+            q = _motion_array(rotations, "dimensionless")
             if x.shape[1] != 3 or q.shape != (len(t), 4) or not np.isfinite(q).all():
                 raise ValueError(
                     "rotations require one finite (w,x,y,z) quaternion per 3D knot"
@@ -87,7 +95,7 @@ class SourceMotion:
             q.flags.writeable = False
         d = None
         if directions is not None:
-            d = np.array(directions, dtype=float, copy=True)
+            d = _motion_array(directions, "dimensionless")
             if d.shape != x.shape or not np.isfinite(d).all():
                 raise ValueError(
                     "SourceMotion directions must match positions and be finite"
@@ -110,7 +118,7 @@ class SourceMotion:
 
     def rotation_matrices(self, times):
         """Evaluate active Cartesian rotations: planar angles or shortest-arc SLERP."""
-        times = np.asarray(times, dtype=float)
+        times = _motion_array(times, "s")
         if self.rotation_angles is not None:
             angle = np.interp(times, self.times, self.rotation_angles)
             c, s = np.cos(angle), np.sin(angle)
@@ -149,7 +157,11 @@ class SourceMotion:
             acquisition,
             source=source,
             frequencies=frequencies,
-            dt=self.quadrature_dt if dt is None else dt,
+            dt=(
+                self.quadrature_dt
+                if dt is None
+                else _scalar_in_units(dt, "s", "quadrature dt")
+            ),
             physics=physics,
         )
 
@@ -166,7 +178,7 @@ class SourceMotion:
         return payload
 
     @classmethod
-    def from_fs(cls, data: dict) -> SourceMotion:
+    def from_fs(cls, data: dict) -> Motion:
         unknown = set(data) - {
             "times",
             "positions",
@@ -181,4 +193,4 @@ class SourceMotion:
 
 
 # The original source-only name remains a backward-compatible alias.
-Motion = SourceMotion
+SourceMotion = Motion

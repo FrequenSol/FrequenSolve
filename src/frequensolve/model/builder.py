@@ -27,10 +27,14 @@ class Region:
 class ModelBuilder(ModelBase):
     """Build a simulation model by appending named material regions."""
 
-    def append(self, region: Region) -> Region:
-        """Register a volume's boundaries, geometry and material together."""
-        if not isinstance(region, Region) or not isinstance(region.volume, Volume):
-            raise TypeError("append requires a Region with a geometry volume")
+    def add_region(
+        self, region: Region | ModelRegion | Mapping[str, Any]
+    ) -> ModelRegion:
+        """Register a material region and return it with its assigned mesh block ID."""
+        if not isinstance(region, Region):
+            return super().add_region(region)
+        if not isinstance(region.volume, Volume):
+            raise TypeError("A Region requires a geometry volume")
         if not isinstance(region.name, str) or not region.name.strip():
             raise ValueError("A region requires a name")
         if any(
@@ -39,11 +43,12 @@ class ModelBuilder(ModelBase):
         ):
             raise ValueError(f"Region name {region.name!r} is already used")
 
-        used = {s.mesh_block_id for s in self.subdomains}
         block = region.mesh_block_id
         if block is None:
-            block = next(i for i in range(1, len(used) + 2) if i not in used)
-        elif block in used:
+            block = self._next_available_mesh_block_id()
+        elif any(
+            item.mesh_block_id == block for item in (*self.regions, *self.subdomains)
+        ):
             raise ValueError(f"Mesh block ID {block} is already used")
 
         surfaces = {s.name.casefold(): s for s in self.implicit_surfaces}
@@ -70,11 +75,18 @@ class ModelBuilder(ModelBase):
         self.implicit_surfaces.extend(pending)
         self.regions.append(native)
         self.subdomains.append(material)
-        return region
+        return native
+
+    def append(self, region: Region) -> ModelRegion:
+        """Register a material region through the original builder entry point."""
+        return self.add_region(region)
 
     def interface(self, a, b) -> str:
         """Name of the Sauce face set between two touching material regions."""
-        names = [item.name if isinstance(item, Region) else item for item in (a, b)]
+        names = [
+            item.name if isinstance(item, (Region, ModelRegion)) else item
+            for item in (a, b)
+        ]
         if names[0] == names[1]:
             raise ValueError("An interface requires two distinct regions")
         # Sauce orders materials by decreasing priority, then by declaration order.

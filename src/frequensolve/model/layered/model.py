@@ -405,7 +405,9 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):
 
         self._validate_bounds_for_meshing()
         l_bound, u_bound, units = self._mesh_bounds()
-        return HexMeshGenerator(l_bound=l_bound, u_bound=u_bound, n=n, units=units, core_type=core_type)
+        return HexMeshGenerator(
+            l_bound=l_bound, u_bound=u_bound, n=n, units=units, core_type=core_type
+        )
 
     def tet_mesh_generator(self, n: Optional[List[int]] = None) -> TetMeshGenerator:
         """Create a tetrahedral mesh generator covering the model bounds.

@@ -121,7 +121,11 @@ class BlockMeshGenerator(BaseMeshGenerator):
 
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict[str, Any]:
         """Write the generator into the current simulation's export directory."""
-        if ctx is not None and ctx.dimension is not None and model_dimension(ctx.dimension) != 3:
+        if (
+            ctx is not None
+            and ctx.dimension is not None
+            and model_dimension(ctx.dimension) != 3
+        ):
             raise ValueError("BlockMeshGenerator requires a 3D simulation")
         units = unit_expression(self.units or "km")
         if not ureg.Quantity(1, units).check("[length]"):

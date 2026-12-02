@@ -18,11 +18,11 @@ from frequensolve.seismic.receivers import (
 )
 from frequensolve.seismic.source_signature import SourceSignature
 from frequensolve.seismic.sources import (
+    _SOURCE_KINDS,
     EncodedSource,
     PointSource,
     SourceEncoding,
     SourceGeometry,
-    _SOURCE_KINDS,
 )
 from frequensolve.seismic.sparse_survey import ReceiverSampling, SparseSurvey
 from frequensolve.util.mixins import (

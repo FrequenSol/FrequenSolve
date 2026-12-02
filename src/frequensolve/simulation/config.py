@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from frequensolve.util.physics import (
+    _AXISYMMETRIC_DEFAULTS,
     canonical_dimension,
     canonical_physics,
     normalize_simulation_physics,
@@ -34,10 +35,7 @@ class SimulationConfig:
     _file: Optional[Path] = None
 
     _AXISYMMETRIC_BASE_PHYSICS = {
-        "acoustic_axisym": "acoustic",
-        "elastic_axisym": "elastic",
-        "poroelastic_axisym": "poroelastic",
-        "coupled_axisym": "coupled",
+        axisymmetric: base for base, axisymmetric in _AXISYMMETRIC_DEFAULTS.items()
     }
 
     def __post_init__(self, axisymmetric: bool) -> None:

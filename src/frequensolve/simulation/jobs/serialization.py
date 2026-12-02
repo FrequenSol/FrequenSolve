@@ -208,7 +208,7 @@ class JobSerializationMixin:
             "simulation": self._simulation_reference(project_relative=project_relative),
             "workflow": self.workflow,
             **({"f_list": f_list} if f_list is not None else {}),
-            "Outputs": self.outputs.to_fs(),
+            "Outputs": self.outputs.to_fs(workflow=self.workflow),
         }
         payload.update(self._wavenumber_payload())
         if self._job_id is not None:

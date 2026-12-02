@@ -498,9 +498,7 @@ class TraceStore:
         path = (
             self._trace_file_for_group(group)
             if group is not None
-            else self._trace_file_for_group(self.groups[0])
-            if self.groups
-            else None
+            else self._trace_file_for_group(self.groups[0]) if self.groups else None
         )
         if path is None:
             return self._metadata_laplace_values(self._expected_frequencies())

@@ -122,7 +122,12 @@ def _validate_formulation(
         "coupled_axisym",
     }
     if workflow in {None, "mesh", "transient"}:
-        supported |= {"poroelastic", "poroelastic_axisym", "coupled_aep", "coupled_aep_axisym"}
+        supported |= {
+            "poroelastic",
+            "poroelastic_axisym",
+            "coupled_aep",
+            "coupled_aep_axisym",
+        }
     if physics not in supported:
         report.error(
             "discretization.method.incompatible",

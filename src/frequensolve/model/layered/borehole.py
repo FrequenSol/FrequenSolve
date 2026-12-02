@@ -1295,9 +1295,10 @@ class Borehole:
         """Check known radial neighbours before exporting a reduced fluid wall."""
         if self._model is None:
             return
-        if (self.extra.get("radial_cracks") or any(part.extra.get("sectors") for part in self.parts)) and any(
-            surface.interface is not None for surface in self.surfaces
-        ):
+        if (
+            self.extra.get("radial_cracks")
+            or any(part.extra.get("sectors") for part in self.parts)
+        ) and any(surface.interface is not None for surface in self.surfaces):
             raise ValueError("Borehole sectors cannot be combined with interface laws")
         domains = {domain.mesh_block_id: domain for domain in self._model.subdomains}
         outer_indices = self._resolve_part_outer_surface_indices()
@@ -1815,26 +1816,39 @@ class Borehole:
         if "elastic" not in (domains[parts[0].mesh_block_id].physics or ""):
             raise ValueError("Radial cracks require an elastic layer")
         if not isinstance(fluid, BoreholeFluidInterface) or fluid.viscosity != 0:
-            raise ValueError("3D radial cracks currently require inviscid BoreholeFluidInterface")
+            raise ValueError(
+                "3D radial cracks currently require inviscid BoreholeFluidInterface"
+            )
         if any(part.extra.get("sectors") for part in self.parts) or any(
             surface.interface is not None for surface in self.surfaces
         ):
-            raise ValueError("Radial cracks cannot be combined with material sectors or wall interface laws")
-        theta = float(angle.to("degree").magnitude) if is_quantity(angle) else float(angle)
-        if not np.isfinite(theta) or not np.isclose((theta - 45) / 90, round((theta - 45) / 90), rtol=0, atol=1e-9):
+            raise ValueError(
+                "Radial cracks cannot be combined with material sectors or wall interface laws"
+            )
+        theta = (
+            float(angle.to("degree").magnitude) if is_quantity(angle) else float(angle)
+        )
+        if not np.isfinite(theta) or not np.isclose(
+            (theta - 45) / 90, round((theta - 45) / 90), rtol=0, atol=1e-9
+        ):
             raise ValueError("Radial crack angles must be at 45 + 90*n degrees")
         theta %= 360
         cracks = self.extra.get("radial_cracks", [])
         if not name.strip() or any(crack["name"] == name for crack in cracks):
             raise ValueError("Radial crack names must be nonempty and unique")
-        if any(crack["layer"] == layer and np.isclose(crack["angle"], theta) for crack in cracks):
+        if any(
+            crack["layer"] == layer and np.isclose(crack["angle"], theta)
+            for crack in cracks
+        ):
             raise ValueError("Radial cracks must not overlap")
-        self.extra.setdefault("radial_cracks", []).append({
-            "name": name,
-            "layer": layer,
-            "angle": theta,
-            "interface": fluid.to_fs(),
-        })
+        self.extra.setdefault("radial_cracks", []).append(
+            {
+                "name": name,
+                "layer": layer,
+                "angle": theta,
+                "interface": fluid.to_fs(),
+            }
+        )
         return f"{self.name}_crack_{name}"
 
     def add_sector(
@@ -1865,14 +1879,20 @@ class Borehole:
         index = matches[0]
         if index == 0:
             raise ValueError("Borehole sectors require an annular layer")
-        if self.extra.get("radial_cracks") or any(surface.interface is not None for surface in self.surfaces):
-            raise ValueError("Borehole sectors cannot be combined with interface laws or radial cracks")
+        if self.extra.get("radial_cracks") or any(
+            surface.interface is not None for surface in self.surfaces
+        ):
+            raise ValueError(
+                "Borehole sectors cannot be combined with interface laws or radial cracks"
+            )
         start, end = [
             float(value.to("degree").magnitude) if is_quantity(value) else float(value)
             for value in (start_angle, end_angle)
         ]
         if not np.isfinite([start, end]).all() or not 0 < end - start <= 360:
-            raise ValueError("Sector angles require a positive span of at most 360 degrees")
+            raise ValueError(
+                "Sector angles require a positive span of at most 360 degrees"
+            )
         boundaries = (np.array([start, end]) - 45) / 90
         if not np.allclose(boundaries, np.rint(boundaries), rtol=0, atol=1e-9):
             raise ValueError("Sector boundaries must be at 45 + 90*n degrees")
@@ -1881,22 +1901,26 @@ class Borehole:
         centers = np.arange(4) * 90.0
         occupied = (centers - start) % 360 < end - start
         for sector in sectors:
-            previous = (centers - sector["start_angle"]) % 360 < sector["end_angle"] - sector["start_angle"]
+            previous = (centers - sector["start_angle"]) % 360 < sector[
+                "end_angle"
+            ] - sector["start_angle"]
             if np.any(occupied & previous):
                 raise ValueError("Borehole material sectors must not overlap")
         domain = ModelSubdomain(
-            name          = f"{self.name}_{name}",
-            mesh_block_id = self._model._next_mesh_block_id(),
-            physics       = physics,
-            properties    = dict(properties),
+            name=f"{self.name}_{name}",
+            mesh_block_id=self._model._next_mesh_block_id(),
+            physics=physics,
+            properties=dict(properties),
         )
         self._model._add_unique_subdomain(domain)
-        part.extra.setdefault("sectors", []).append({
-            "name": name,
-            "start_angle": start,
-            "end_angle": end,
-            "mesh_block_id": domain.mesh_block_id,
-        })
+        part.extra.setdefault("sectors", []).append(
+            {
+                "name": name,
+                "start_angle": start,
+                "end_angle": end,
+                "mesh_block_id": domain.mesh_block_id,
+            }
+        )
         return domain
 
     def add_plug(

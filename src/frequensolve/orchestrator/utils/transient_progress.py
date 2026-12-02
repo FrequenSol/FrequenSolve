@@ -92,10 +92,17 @@ def update_progress(run: Any, status: Any) -> Any:
         if total_per_task is None and not status.is_queued and callable(reader):
             payloads = reader(run)
             payload = payloads.get(1)
-            candidate = payload.get("total_steps") if isinstance(payload, dict) else None
-            if type(candidate) is int and 0 < candidate < 10**12 and _completed_steps(
-                payload, candidate, run.backend.get("progress_not_before")
-            ) is not None:
+            candidate = (
+                payload.get("total_steps") if isinstance(payload, dict) else None
+            )
+            if (
+                type(candidate) is int
+                and 0 < candidate < 10**12
+                and _completed_steps(
+                    payload, candidate, run.backend.get("progress_not_before")
+                )
+                is not None
+            ):
                 total_per_task = candidate
                 run.backend["transient_resolved_steps"] = candidate
     total = total_per_task * job.n_tasks if total_per_task is not None else None

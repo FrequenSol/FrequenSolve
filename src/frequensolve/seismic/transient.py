@@ -163,7 +163,9 @@ class TransientDataset:
                         raise ValueError(f"Ambiguous time-output group: {name}")
                     self._groups[name] = (family, path)
         for name, schedule in requests.items():
-            if name not in self._groups and np.any(schedule.steps(self._time) >= first_step):
+            if name not in self._groups and np.any(
+                schedule.steps(self._time) >= first_step
+            ):
                 raise ValueError(f"Missing committed time output for {name!r}")
         if not self._groups:
             raise ValueError("No committed time outputs for this family")

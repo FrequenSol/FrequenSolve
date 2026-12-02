@@ -33,6 +33,7 @@ from frequensolve.geometry.frame import (
 )
 from frequensolve.seismic.convolution import ConvolutionFilters
 from frequensolve.units import (
+    _scalar_in_units,
     is_quantity,
     unit_expression,
     ureg,
@@ -623,6 +624,9 @@ class PointSource(ExtraFieldsMixin):
 
     ``motion`` is a Cartesian metre/second ``Motion``. ``time_function`` sets this
     emitter's waveform; authored source programs sum into one coherent RHS.
+    For stationary frequency emission, set ``emission_window=(start, end)``
+    and ``quadrature_dt`` in seconds or as Pint quantities. Sampled waveforms
+    can use their recording interval for quadrature.
     """
 
     coordinates: Any
@@ -635,6 +639,8 @@ class PointSource(ExtraFieldsMixin):
     support: Optional[GaussianSupport] = None
     motion: Any = None
     time_function: Any = None
+    emission_window: tuple[float, float] | None = None
+    quadrature_dt: Optional[float] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
@@ -652,6 +658,8 @@ class PointSource(ExtraFieldsMixin):
         support: Optional[GaussianSupport] = None,
         motion: Any = None,
         time_function: Any = None,
+        emission_window: Optional[Sequence[Any]] = None,
+        quadrature_dt: Any = None,
         extra: Optional[Mapping[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
@@ -702,6 +710,8 @@ class PointSource(ExtraFieldsMixin):
 
         motion = extra_fields.pop("motion", motion)
         time_function = extra_fields.pop("time_function", time_function)
+        emission_window = extra_fields.pop("emission_window", emission_window)
+        quadrature_dt = extra_fields.pop("quadrature_dt", quadrature_dt)
         self.motion = Motion.from_fs(motion) if isinstance(motion, Mapping) else motion
         self.time_function = (
             TimeFunction.from_fs(time_function)
@@ -714,6 +724,28 @@ class PointSource(ExtraFieldsMixin):
             self.time_function, TimeFunction
         ):
             raise TypeError("PointSource.time_function must be TimeFunction")
+        self.emission_window = None
+        self.quadrature_dt = None
+        if emission_window is not None or quadrature_dt is not None:
+            if self.motion is not None or self.time_function is None:
+                raise ValueError(
+                    "emission_window and quadrature_dt on PointSource require "
+                    "a stationary source with a time_function"
+                )
+        if emission_window is not None:
+            if len(emission_window) != 2:
+                raise ValueError("emission_window requires an increasing pair")
+            start, end = (
+                _scalar_in_units(value, "s", "emission_window")
+                for value in emission_window
+            )
+            if start >= end:
+                raise ValueError("emission_window requires an increasing pair")
+            self.emission_window = (start, end)
+        if quadrature_dt is not None:
+            self.quadrature_dt = _scalar_in_units(quadrature_dt, "s", "quadrature_dt")
+            if self.quadrature_dt <= 0:
+                raise ValueError("quadrature_dt must be positive")
         self._init_extra(extra_fields, **kwargs)
 
     @classmethod
@@ -764,6 +796,16 @@ class PointSource(ExtraFieldsMixin):
         payload = {
             **({"name": self.name} if self.name is not None else {}),
             **({"motion": self.motion.to_fs()} if self.motion is not None else {}),
+            **(
+                {"emission_window": list(self.emission_window)}
+                if self.emission_window is not None
+                else {}
+            ),
+            **(
+                {"quadrature_dt": self.quadrature_dt}
+                if self.quadrature_dt is not None
+                else {}
+            ),
             **(
                 {"time_function": self.time_function.to_fs()}
                 if self.time_function is not None

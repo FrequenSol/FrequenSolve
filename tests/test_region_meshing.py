@@ -164,7 +164,7 @@ def test_volume_builder_coaxial_regions_named_boundaries_and_reload():
         xr.DataArray([1, 2], dims="x", coords={"x": [0, 4]}), units="mm"
     )
     model = fs.ModelBuilder(dimension=3)
-    steel = model.append(
+    steel = model.add_region(
         fs.Region(
             "steel", shell.inside & tube.outside & span, "elastic", mesh_block_id=9
         )
@@ -178,6 +178,8 @@ def test_volume_builder_coaxial_regions_named_boundaries_and_reload():
         )
     )
     raw = model.to_fs()
+    assert steel.mesh_block_id == 9 and water.mesh_block_id == 1
+    assert model.regions["water"] is water
     assert [s["mesh_block_id"] for s in raw["subdomains"]] == [9, 1]
     assert [r["mesh_block_id"] for r in raw["regions"]] == [9, 1]
     assert [s["_type"] for s in raw["surfaces"]].count("plane") == 2

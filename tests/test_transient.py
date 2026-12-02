@@ -113,7 +113,7 @@ def test_resolves_preferred_output_grid_and_ignores_schedule_in_frequency_payloa
         schedule=fs.TimeOutput(interval=cadence, align="exact"),
     )
     job += output
-    assert "schedule" not in output.to_fs()
+    assert fs.VtkOutput.from_fs(output.to_fs()).schedule == output.schedule
     harmonic = fs.FrequencyDomainJob("harmonic", job.simulation, [10], outputs=[output])
     assert "schedule" not in harmonic.to_fs()["Outputs"]["ParaView"][0]
     assert job.resolved_time.dt == pytest.approx(cadence)
@@ -132,9 +132,7 @@ def test_exact_output_times_align_at_nonzero_start(tmp_path, start):
     job.time = fs.TimeIntegration.implicit(
         start, start + 1, f_max=5, period_error=capped.estimated_period_error
     )
-    schedule = fs.TimeOutput(
-        times=[start + i * 0.1 for i in (1, 2, 3)], align="exact"
-    )
+    schedule = fs.TimeOutput(times=[start + i * 0.1 for i in (1, 2, 3)], align="exact")
     job += fs.VtkOutput(name="pressure", fields=["pressure"], schedule=schedule)
 
     assert job.resolved_time.dt == pytest.approx(0.05)
@@ -162,7 +160,8 @@ def test_device_schedule_fallback_and_disabled_outputs(tmp_path):
         dict(name="slow", stride=3)
     ]
     job += fs.WavefieldOutput(
-        name="receiver_grid", device=group.device,
+        name="receiver_grid",
+        device=group.device,
         grid=fs.CartesianGrid(x0=[0, 0], x1=[1, 1], n=[2, 2]),
     )
     assert job.to_fs()["Time"]["output_requests"]["wavefields"] == [
@@ -180,6 +179,47 @@ def test_device_schedule_fallback_and_disabled_outputs(tmp_path):
         assert "traces" not in data["Outputs"]
         assert data["Time"]["output_requests"]["traces_enabled"] is False
         assert data["Time"]["output_requests"]["default_traces"] is False
+
+
+def test_output_authoring_roundtrip_preserves_time_options_and_disabled_traces(
+    tmp_path,
+):
+    schedule = fs.TimeOutput(stride=2)
+    trace = fs.TraceOutput(schedule=schedule, shard_samples=8, rate_operator=False)
+    assert fs.TraceOutput.from_fs(trace.to_fs()) == trace
+    assert (
+        fs.JobOutputs.from_fs({"traces": None, "receivers": trace.to_fs()}).traces
+        == trace
+    )
+    wavefield = fs.WavefieldOutput(
+        name="pressure",
+        field="pressure",
+        grid=fs.CartesianGrid(x0=[0, 0], x1=[1, 1], n=[2, 2]),
+        schedule=schedule,
+    )
+    assert fs.WavefieldOutput.from_fs(wavefield.to_fs()).schedule == schedule
+    outputs = fs.JobOutputs(traces=False, wavefields=[wavefield])
+    assert outputs.to_fs()["traces"] is False
+    restored = fs.JobOutputs.from_fs(outputs.to_fs())
+    assert not restored.trace_enabled
+    assert restored.wavefields[0].schedule == schedule
+
+    job = job_at(tmp_path, outputs=restored)
+    restored_job = fs.TransientJob.load(job.job_file)
+    payload = restored_job.to_fs()
+    assert "traces" not in payload["Outputs"]
+    assert payload["Time"]["output_requests"]["traces_enabled"] is False
+    assert payload["Outputs"]["wavefields"][0]["schedule"] == {"stride": 2}
+    assert restored_job.traces("samples", schedule=schedule) is restored_job
+    enabled = restored_job.to_fs()
+    assert enabled["Outputs"]["traces"]["path"] == "samples"
+    assert enabled["Time"]["output_requests"]["traces_enabled"] is True
+
+    harmonic = fs.FrequencyDomainJob("forward", job.simulation, [10], outputs=trace)
+    assert harmonic.to_fs()["Outputs"]["traces"] == {
+        "_type": "TraceOutput",
+        "path": "traces",
+    }
 
 
 def test_disabled_traces_accept_completed_result_with_moving_receivers(tmp_path):
@@ -376,25 +416,37 @@ def test_explicit_coupled_job_with_impedance_roundtrip(tmp_path, scheme):
     sim.model.attenuation_model = "none"
     sim.mesh.set_adapt(elems_per_wave=1, f_adapt=2)
     sim += fs.BoundaryCondition(boundaries=["z_min"], conditions="free")
-    sim += fs.BoundaryCondition(boundaries=["x_min", "x_max", "z_max"], conditions="impedance")
+    sim += fs.BoundaryCondition(
+        boundaries=["x_min", "x_max", "z_max"], conditions="impedance"
+    )
     job = fs.TransientJob(
-        "pulse", sim, time=fs.TimeIntegration.explicit(0, 5, scheme=scheme, cfl=0.9),
+        "pulse",
+        sim,
+        time=fs.TimeIntegration.explicit(0, 5, scheme=scheme, cfl=0.9),
         source=fs.TimeFunction.ricker(0.8, delay=2),
     )
     job.save()
     restored = fs.TransientJob.load(job.job_file)
     assert restored.time == job.time
     assert restored.simulation.physics == "coupled"
-    assert any(bc.to_fs()["conditions"] == ["impedance"] for bc in restored.simulation.BCs)
+    assert any(
+        bc.to_fs()["conditions"] == ["impedance"] for bc in restored.simulation.BCs
+    )
 
 
 def test_regional_mesh_output_job_roundtrip(tmp_path):
     project = fs.Project(name="regional", path=tmp_path / "regional")
     sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
     sim.model.attenuation_model = "none"
-    integration = fs.TimeIntegration.explicit(0, 1, f_max=20, regional=fs.RegionalTimeStepping(
-        "local_explicit", write_mesh=True))
-    job = fs.TransientJob("pulse", sim, time=integration, source=fs.TimeFunction.ricker(10, delay=0.3))
+    integration = fs.TimeIntegration.explicit(
+        0,
+        1,
+        f_max=20,
+        regional=fs.RegionalTimeStepping("local_explicit", write_mesh=True),
+    )
+    job = fs.TransientJob(
+        "pulse", sim, time=integration, source=fs.TimeFunction.ricker(10, delay=0.3)
+    )
     job.save()
     assert fs.TransientJob.load(job.job_file).time == integration
 
@@ -403,14 +455,29 @@ def test_regional_mesh_output_job_roundtrip(tmp_path):
 def test_centered_coupled_attenuation_pml_job(tmp_path, regional):
     project = fs.Project(name="layer", path=tmp_path / "layer")
     sim = project.new_simulation(name="wave", physics="coupled", dimension=3)
-    sim.model.attenuation = fs.AttenuationConfig("gsls", frequency_min=2, frequency_max=32, reference_frequency=8)
-    sim.BCs.append(fs.BoundaryCondition(name="outer", boundaries=["zmax"], conditions=["pml:fixed"]))
-    time = fs.TimeIntegration.explicit(0, .5, f_max=32, regional=fs.RegionalTimeStepping("local_explicit") if regional else None)
-    job = fs.TransientJob("pulse", sim, time=time, source=fs.TimeFunction.ricker(8, delay=.2))
+    sim.model.attenuation = fs.AttenuationConfig(
+        "gsls", frequency_min=2, frequency_max=32, reference_frequency=8
+    )
+    sim.BCs.append(
+        fs.BoundaryCondition(
+            name="outer", boundaries=["zmax"], conditions=["pml:fixed"]
+        )
+    )
+    time = fs.TimeIntegration.explicit(
+        0,
+        0.5,
+        f_max=32,
+        regional=fs.RegionalTimeStepping("local_explicit") if regional else None,
+    )
+    job = fs.TransientJob(
+        "pulse", sim, time=time, source=fs.TimeFunction.ricker(8, delay=0.2)
+    )
     job.save()
     restored = fs.TransientJob.load(job.job_file)
     assert restored.time.regional == time.regional
-    assert restored.simulation.model.attenuation.to_fs() == sim.model.attenuation.to_fs()
+    assert (
+        restored.simulation.model.attenuation.to_fs() == sim.model.attenuation.to_fs()
+    )
     assert restored.simulation.BCs[0].to_fs()["conditions"] == ["pml:fixed"]
 
 
@@ -418,9 +485,15 @@ def test_centered_coupled_attenuation_pml_job(tmp_path, regional):
 def test_standalone_biot_pml_workflow(tmp_path, scheme):
     project = fs.Project(name="biot", path=tmp_path / "biot")
     sim = project.new_simulation(name="wave", physics="poroelastic", dimension=2)
-    sim.BCs.append(fs.BoundaryCondition(name="outer", boundaries=["zmax"], conditions=["pml:fixed"]))
-    time = fs.TimeIntegration.explicit(0, .5, f_max=32, scheme=scheme)
-    job = fs.TransientJob("pulse", sim, time=time, source=fs.TimeFunction.ricker(8, delay=.2))
+    sim.BCs.append(
+        fs.BoundaryCondition(
+            name="outer", boundaries=["zmax"], conditions=["pml:fixed"]
+        )
+    )
+    time = fs.TimeIntegration.explicit(0, 0.5, f_max=32, scheme=scheme)
+    job = fs.TransientJob(
+        "pulse", sim, time=time, source=fs.TimeFunction.ricker(8, delay=0.2)
+    )
     job.save()
     assert fs.TransientJob.load(job.job_file).time == time
 
@@ -430,16 +503,26 @@ def test_implicit_axisymmetric_biot_with_absorbing_boundary(tmp_path, physics):
     project = fs.Project(name="biot", path=tmp_path / "biot")
     sim = project.new_simulation(name="wave", physics=physics, dimension=2)
     sim += fs.BoundaryCondition(boundaries=["x_min"], conditions="axis")
-    sim += fs.BoundaryCondition(boundaries=["x_max", "z_max"], conditions="pml:impedance")
+    sim += fs.BoundaryCondition(
+        boundaries=["x_max", "z_max"], conditions="pml:impedance"
+    )
     sim.acquisition.add_sources(
-        kind="vector", coords=fs.Q_([[12, 18]], "m"), direction=[0, 1], amplitude=fs.Q_(1, "N"),
+        kind="vector",
+        coords=fs.Q_([[12, 18]], "m"),
+        direction=[0, 1],
+        amplitude=fs.Q_(1, "N"),
     )
     sim.acquisition.add_receiver_group(
-        "solid", fs.ReceiverNode(components=[fs.ReceiverComponent(field="velocity", direction=[0, 1])]),
+        "solid",
+        fs.ReceiverNode(
+            components=[fs.ReceiverComponent(field="velocity", direction=[0, 1])]
+        ),
         coords=fs.Q_([[10, 20]], "m"),
     )
-    time = fs.TimeIntegration(0, .5, .001, scheme="radau", f_max=32)
-    job = fs.TransientJob("pulse", sim, time=time, source=fs.TimeFunction.ricker(8, delay=.2))
+    time = fs.TimeIntegration(0, 0.5, 0.001, scheme="radau", f_max=32)
+    job = fs.TransientJob(
+        "pulse", sim, time=time, source=fs.TimeFunction.ricker(8, delay=0.2)
+    )
     job.validate(raise_errors=True)
     job.save()
     assert fs.TransientJob.load(job.job_file).time == time
@@ -575,18 +658,20 @@ def test_resolved_adaptive_regional_clock_checks_macro_cfl(tmp_path, macro_step,
     payload = commit(job)
     grid = job._result_path / "time-grid.json"
     grid.write_text(
-        json.dumps({
-            "schema": "fs-transient-time-grid-1",
-            "method": "central_difference",
-            "start": 0,
-            "requested_end": 1,
-            "end": 1,
-            "steps": 10,
-            "cfl": 0.85,
-            "stability_bound": 0.07,
-            "time_step": 0.1,
-            "initial_macro_step": macro_step,
-        })
+        json.dumps(
+            {
+                "schema": "fs-transient-time-grid-1",
+                "method": "central_difference",
+                "start": 0,
+                "requested_end": 1,
+                "end": 1,
+                "steps": 10,
+                "cfl": 0.85,
+                "stability_bound": 0.07,
+                "time_step": 0.1,
+                "initial_macro_step": macro_step,
+            }
+        )
     )
     payload["artifacts"].append(
         dict(
@@ -1576,9 +1661,12 @@ def test_axisymmetric_coupled_radau7_preserves_gsls_on_reload(tmp_path):
     sim.model.attenuation = fs.AttenuationConfig(
         "gsls", frequency_min=15, frequency_max=60, reference_frequency=30
     )
-    sim += fs.BoundaryCondition(boundaries=["x_max", "z_max"], conditions="pml:impedance")
+    sim += fs.BoundaryCondition(
+        boundaries=["x_max", "z_max"], conditions="pml:impedance"
+    )
     job = fs.TransientJob(
-        "pulse", sim,
+        "pulse",
+        sim,
         time=fs.TimeIntegration(-0.1, 0.1, dt=0.002, f_max=60, scheme="radau", order=7),
         source=fs.TimeFunction.ricker(30, delay=0.0),
     )
@@ -1586,7 +1674,9 @@ def test_axisymmetric_coupled_radau7_preserves_gsls_on_reload(tmp_path):
     restored = fs.TransientJob.load(job.job_file)
     assert restored.time.method_name == "radau7"
     assert restored.simulation.physics == "coupled_axisym"
-    assert restored.simulation.model.attenuation.to_fs() == sim.model.attenuation.to_fs()
+    assert (
+        restored.simulation.model.attenuation.to_fs() == sim.model.attenuation.to_fs()
+    )
 
 
 def test_transient_configures_unset_defaults_and_preserves_explicit_choices(tmp_path):
@@ -1737,6 +1827,7 @@ def test_wavefield_adaptation_accepts_supported_vector_physics(tmp_path, physics
     )
     job.validate_outputs()
 
+
 @pytest.mark.parametrize(
     "scheme,physics,pml,gsls",
     [
@@ -1749,11 +1840,18 @@ def test_wavefield_adaptive_explicit_losses(tmp_path, scheme, physics, pml, gsls
     project = fs.Project(name="adaptive", path=tmp_path / "adaptive")
     sim = project.new_simulation(name="wave", physics=physics, dimension=3)
     if pml:
-        sim += fs.BoundaryCondition(name="outer", boundaries=["zmax"], conditions="pml:fixed")
+        sim += fs.BoundaryCondition(
+            name="outer", boundaries=["zmax"], conditions="pml:fixed"
+        )
     if gsls:
-        sim.model.attenuation = fs.AttenuationConfig("gsls", frequency_min=2, frequency_max=32, reference_frequency=8)
-    time = fs.TimeIntegration.explicit(0, .5, f_max=32, scheme=scheme,
-                                       adapt=fs.WavefieldAdaptivity(mesh_output=True))
-    job = fs.TransientJob("pulse", sim, time=time, source=fs.TimeFunction.ricker(8, delay=.2))
+        sim.model.attenuation = fs.AttenuationConfig(
+            "gsls", frequency_min=2, frequency_max=32, reference_frequency=8
+        )
+    time = fs.TimeIntegration.explicit(
+        0, 0.5, f_max=32, scheme=scheme, adapt=fs.WavefieldAdaptivity(mesh_output=True)
+    )
+    job = fs.TransientJob(
+        "pulse", sim, time=time, source=fs.TimeFunction.ricker(8, delay=0.2)
+    )
     job.save()
     assert fs.TransientJob.load(job.job_file).time == time

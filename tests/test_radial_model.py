@@ -170,6 +170,20 @@ def test_meshing_owns_gmsh_session_in_worker_thread(tmp_path):
         assert not gmsh.isInitialized()
 
 
+def test_radial_material_uses_unoccupied_block_ids():
+    from frequensolve.model import ModelSubdomain
+
+    model = RadialModel()
+    model.add_subdomain(
+        ModelSubdomain(mesh_block_id=2, name="existing", properties=WATER)
+    )
+    core = model.add_layer(name="core", radius=1, properties=WATER)
+    shell = model.add_layer(name="shell", radius=2, properties=STEEL)
+
+    assert [core.mesh_block_id, shell.mesh_block_id] == [1, 3]
+    assert [part["mesh_block_id"] for part in model.to_fs()["subdomains"]] == [2, 1, 3]
+
+
 def test_radial_pml_carries_physical_geometry():
     model = RadialModel(center=Q_([1, 2], "cm"), units="mm")
     model.add_layer(name="bath", radius=20, properties=WATER)

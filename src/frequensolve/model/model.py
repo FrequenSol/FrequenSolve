@@ -490,6 +490,10 @@ class ModelBase(ExtraFieldsMixin):
             return model_class.from_fs(data)
         raise ValueError(f"Unknown model class: {class_name}")
 
+    def _next_available_mesh_block_id(self) -> int:
+        used = {item.mesh_block_id for item in (*self.subdomains, *self.regions)}
+        return next(value for value in range(1, len(used) + 2) if value not in used)
+
     def add_subdomain(self, subdomain: ModelSubdomain) -> None:
         """Add a material subdomain to the model.
 

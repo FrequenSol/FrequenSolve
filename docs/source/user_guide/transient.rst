@@ -335,7 +335,11 @@ Choose one of three schedules, in physical seconds or completed steps:
 as a time quantity. An explicit schedule takes precedence over the device
 interval. Otherwise, outputs use every completed step. Omitting ``outputs``
 creates default receiver traces. Pass ``outputs=None`` or ``outputs=[]`` to
-disable trace and spatial output. Frequency-domain jobs ignore time schedules.
+disable trace and spatial output. To keep spatial outputs and disable receiver
+traces, pass ``outputs=fs.JobOutputs(traces=False, vtk=[...])`` to a direct
+transient job. Call ``job.traces(...)`` or add a ``TraceOutput`` to enable traces
+again. Output definitions retain their schedules when serialized and
+loaded on their own. Frequency-domain job payloads omit time schedules.
 
 ``interval`` and ``stride`` include the initial state. ``times`` selects the
 listed times. The default ``align="auto"`` selects the nearest completed step
@@ -690,7 +694,10 @@ fixed. Receiver groups move independently of sources and of each other::
     simulation.acquisition = fs.Acquisition(
         source_geometry=fs.SourceGeometry(kind="pressure_monopole", sources=[
             fs.PointSource([0.4, 0.5], motion=source_path, time_function=pulse),
-            fs.PointSource([0.6, 0.4], time_function=fs.TimeFunction.ricker(8, delay=0.3)),
+            fs.PointSource(
+                [0.6, 0.4], time_function=fs.TimeFunction.ricker(8, delay=0.3),
+                emission_window=(0, 1), quadrature_dt=0.001,
+            ),
         ]),
         receivers=[fs.ReceiverGroup(
             "rover",
@@ -711,16 +718,17 @@ fixed. Receiver groups move independently of sources and of each other::
         "moving_frequency", simulation, np.arange(161) * 0.5 - 1j,
         receiver_times=np.arange(201) * 0.005,
     )
-    transient.add_traces()
-    harmonic.add_traces()
     # After solving the frequency job:
     pressure = harmonic.moving_receiver_trace("rover", "p")
 
-``Motion`` uses seconds and Cartesian metres, regardless of coordinate units.
-``quadrature_dt`` controls source integration in frequency jobs; transient jobs
-sample at their integrator load nodes. ``SourceMotion`` remains an alias.
+``Motion`` accepts Pint time, length, and angle arrays. Bare values use seconds,
+Cartesian metres, and radians. ``quadrature_dt`` controls frequency source
+integration. Transient jobs sample at their integrator load nodes.
+``SourceMotion`` remains an alias, and the job-level ``source_motion`` option
+is shorthand for a single moving source.
 A receiver group's path gives the absolute position of its first receiver.
-Other authored coordinates define offsets from that anchor. Rotations move those
+Other authored coordinates define offsets from that anchor, using their explicit
+units or the simulation's default length units. Rotations move those
 offsets and rotate explicitly directional components. In 2D, use unwrapped
 ``rotation_angles`` in radians; in 3D, use unit ``rotations`` quaternions in
 ``[w, x, y, z]`` order, interpolated by the shortest spherical arc. Full vector
@@ -731,9 +739,12 @@ coherent experiment: all physical source loads add into one RHS. Stationary
 sources in that experiment participate in the sum. Ordinary stationary catalogs
 without these fields keep their existing independent-shot encoding and batching.
 Transient ``source=`` remains a shared waveform fallback. Frequency experiments
-require a ``time_function`` on every source; a stationary emitter integrates over
-the union of the moving-source intervals. To define a stationary-only coherent
-frequency experiment, give at least one emitter a fixed-position ``Motion``.
+require a ``time_function`` on every source. Set
+``emission_window=(start, end)`` and ``quadrature_dt`` on a stationary emitter
+to define its frequency integration in seconds or as Pint quantities. Sampled
+waveforms default to their recording interval when no moving source supplies a
+quadrature interval. In a mixed acquisition, omitting the stationary window
+uses the earliest start and latest end of the moving sources.
 Existing encodings, source signatures, boundary loads and surveys cannot be
 combined with this coherent source API.
 
@@ -916,7 +927,8 @@ Default synthesis uses a uniform nonnegative frequency grid starting at zero,
 with constant nonpositive Laplace offset: the DC weight is ``df`` and positive
 frequency weights are ``2*df``. The upper bin is treated as an ordinary positive
 frequency, not a special Nyquist bin; choose a sufficiently high cutoff. Supply
-explicit real ``weights=`` for another integration rule. Include every requested
+explicit real ``weights=`` in the order of the job's ``f_list`` for another
+integration rule. Include every requested
 frequency and resolve both the source-motion and receiver-motion bandwidths.
 The sampling interval ``receiver_times`` is independent of source quadrature.
 Stored spectra already contain the source waveforms: do not apply them again.
@@ -944,6 +956,9 @@ including HDF5 projects; it preserves coordinate units and first-dimension-faste
 data order. Times must increase strictly. The solver interpolates linearly in time
 and holds the endpoint values outside the sampled interval. Singleton time axes
 retain their temporal declaration.
+Each inline field supports up to 1,000,000 samples across all spatial and time
+axes. Reduce the spatial grid or select fewer time frames before exporting a
+larger field.
 
 Use fixed-step Newmark, Galerkin, attenuation ``none``, resolved fluid volumes,
 and the monolithic iterative solver. Density, sound speed, slowness, bulk modulus

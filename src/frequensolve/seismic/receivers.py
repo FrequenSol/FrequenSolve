@@ -35,7 +35,12 @@ from frequensolve.geometry.grids import CartesianGrid, Grid
 from frequensolve.seismic.convolution import ConvolutionFilters
 from frequensolve.seismic.source_signature import ReceiverTransferFunction
 from frequensolve.seismic.sparse_survey import ReceiverSampling
-from frequensolve.units import _scalar_in_units, is_quantity, unit_expression, value_and_units_to_fs
+from frequensolve.units import (
+    _scalar_in_units,
+    is_quantity,
+    unit_expression,
+    value_and_units_to_fs,
+)
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.fields import canonical_field
 from frequensolve.util.mixins import (
@@ -531,7 +536,9 @@ class ReceiverDevice(TypeTaggedMixin, ABC):
 
     def __post_init__(self) -> None:
         if self.sampling_interval is not None:
-            interval = _scalar_in_units(self.sampling_interval, "s", "sampling_interval")
+            interval = _scalar_in_units(
+                self.sampling_interval, "s", "sampling_interval"
+            )
             if interval <= 0:
                 raise ValueError("sampling_interval must be positive")
             self.sampling_interval = interval
@@ -601,7 +608,11 @@ class ReceiverDevice(TypeTaggedMixin, ABC):
         return {
             **({"name": self.name} if self.name is not None else {}),
             "components": [c.to_fs(ctx) for c in self.resolved_components(ctx)],
-            **({"sampling_interval": self.sampling_interval} if self.sampling_interval is not None else {}),
+            **(
+                {"sampling_interval": self.sampling_interval}
+                if self.sampling_interval is not None
+                else {}
+            ),
         }
 
     def output_components(self) -> Iterator[ReceiverComponent]:
@@ -1324,9 +1335,7 @@ class ReceiverFiber(ReceiverDevice):
         self.channel_spacing = (
             None
             if coordinate_mode == "gauge_centers"
-            else channel_spacing
-            if channel_spacing is not None
-            else gauge_length
+            else channel_spacing if channel_spacing is not None else gauge_length
         )
         self.sample_spacing = sample_spacing
         self.points_per_gauge = points_per_gauge

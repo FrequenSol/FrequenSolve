@@ -358,7 +358,9 @@ def test_radau_defaults_support_fitting(order):
 
 @pytest.mark.parametrize("x", [0.001, 0.01, 0.099, 0.1, 0.5, 1.0, 2.0, math.pi])
 def test_radau_phase_model_matches_full_tableau(x):
-    time = fs.TimeIntegration(0, 1, 0.01, scheme="radau", f_max=x / (2 * math.pi * 0.01))
+    time = fs.TimeIntegration(
+        0, 1, 0.01, scheme="radau", f_max=x / (2 * math.pi * 0.01)
+    )
     assert time.estimated_period_error == pytest.approx(
         harmonic_lag(x, "radau"), abs=6e-16
     )
@@ -412,10 +414,18 @@ def test_wavefield_padding_controls(factor):
 def test_wavefield_bands_roundtrip_and_schema(indicator):
     import json
     from pathlib import Path
+
     import jsonschema
 
     bands = (fs.WavefieldBand(0.001, 4, 2 / 3), fs.WavefieldBand(0.01, 6))
-    adapt = fs.WavefieldAdaptivity(background_order=2, bands=bands, indicator=indicator, buffer_factor=0.5, backward_factor=0.5, speed_bound="global")
+    adapt = fs.WavefieldAdaptivity(
+        background_order=2,
+        bands=bands,
+        indicator=indicator,
+        buffer_factor=0.5,
+        backward_factor=0.5,
+        speed_bound="global",
+    )
     assert fs.WavefieldAdaptivity.from_fs(adapt.to_fs()) == adapt
     time = fs.TimeIntegration(0, 1, 0.01, adapt=adapt)
     assert fs.TimeIntegration.from_fs(time.to_fs()) == time
@@ -434,6 +444,7 @@ def test_wavefield_bands_roundtrip_and_schema(indicator):
 def test_wavefield_checkpoint_schema_guard():
     import json
     from pathlib import Path
+
     import jsonschema
     from referencing import Registry, Resource
 
@@ -520,13 +531,15 @@ def test_wavefield_activity_reference_roundtrip(reference):
 
 @pytest.mark.parametrize("enabled", [True, False])
 def test_wavefield_zero_inactive_is_explicit_and_roundtrips(enabled):
-    adapt = fs.WavefieldAdaptivity(zero_inactive=enabled, buffer_factor=1.0, buffer_periods=0)
-    assert adapt.to_fs()['zero_inactive'] is enabled
+    adapt = fs.WavefieldAdaptivity(
+        zero_inactive=enabled, buffer_factor=1.0, buffer_periods=0
+    )
+    assert adapt.to_fs()["zero_inactive"] is enabled
     assert fs.WavefieldAdaptivity.from_fs(adapt.to_fs()) == adapt
-    assert fs.WavefieldAdaptivity().to_fs()['zero_inactive'] is True
+    assert fs.WavefieldAdaptivity().to_fs()["zero_inactive"] is True
     assert fs.WavefieldAdaptivity.from_fs({}).zero_inactive is True
-    for value in (1, 'true', None):
-        with pytest.raises(TypeError, match='zero_inactive'):
+    for value in (1, "true", None):
+        with pytest.raises(TypeError, match="zero_inactive"):
             fs.WavefieldAdaptivity(zero_inactive=value)
 
 
@@ -657,7 +670,7 @@ def test_single_step_with_negative_quiet_start_roundtrips():
     """Subtraction at a negative start can put an integral step just below one."""
     time = fs.TimeIntegration(start=-0.00625, end=-0.005625, dt=0.000625)
     assert fs.TimeIntegration.from_fs(time.to_fs()) == time
-    assert round((time.end-time.start)/time.dt) == 1
+    assert round((time.end - time.start) / time.dt) == 1
 
 
 @pytest.mark.parametrize("factor", [0.25, 0.5, 1.0])
@@ -689,7 +702,9 @@ def test_wavefield_speed_bound_rejects_invalid_value(bound):
 
 
 def test_regional_time_roundtrip():
-    regional = fs.RegionalTimeStepping("local_explicit", max_levels=4, rebalance=False, write_mesh=True)
+    regional = fs.RegionalTimeStepping(
+        "local_explicit", max_levels=4, rebalance=False, write_mesh=True
+    )
     time = fs.TimeIntegration.explicit(0, 1, regional=regional)
     assert fs.TimeIntegration.from_fs(time.to_fs()) == time
     assert time.with_dt(0.01).regional == regional
@@ -698,7 +713,11 @@ def test_regional_time_roundtrip():
 
 
 def test_regional_time_with_remesh_and_solver_options():
-    options = {"adjust_time_step": True, "fixed_fraction": 1.01, "elastic_mode_marking": True}
+    options = {
+        "adjust_time_step": True,
+        "fixed_fraction": 1.01,
+        "elastic_mode_marking": True,
+    }
     adapt = fs.WavefieldAdaptivity(interval=100, extra=options)
     regional = fs.RegionalTimeStepping("local_explicit", max_levels=4)
     time = fs.TimeIntegration.explicit(0, 1, adapt=adapt, regional=regional)
@@ -732,7 +751,9 @@ def test_elastic_mode_adaptivity_roundtrip_and_inheritance():
     with pytest.raises(ValueError, match="requires explicit integration"):
         fs.TimeIntegration(0, 2, 0.005, adapt=adapt)
     with pytest.raises(ValueError, match="enables elastic_mode_marking"):
-        fs.WavefieldAdaptivity(elastic_modes=modes, extra={"elastic_mode_marking": False})
+        fs.WavefieldAdaptivity(
+            elastic_modes=modes, extra={"elastic_mode_marking": False}
+        )
     with pytest.raises(ValueError, match="mutually exclusive"):
         fs.WavefieldAdaptivity(elastic_modes=modes, bands=(fs.WavefieldBand(0.1, 4),))
 

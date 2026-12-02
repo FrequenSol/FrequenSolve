@@ -405,7 +405,14 @@ def _validate_field(field: Any, path: str, ctx: _ValidationContext) -> None:
         # Velocity samples the Newmark rate (solids) or the accumulated
         # pressure integral (fluids); harmonic recovery is not used.
         physics = str(ctx.simulation.physics).removesuffix("_axisym")
-        poroelastic = {"displacement", "velocity", "stress", "pressure", "fluid_displacement", "fluid_flux"}
+        poroelastic = {
+            "displacement",
+            "velocity",
+            "stress",
+            "pressure",
+            "fluid_displacement",
+            "fluid_flux",
+        }
         allowed = {
             "acoustic": {"pressure", "velocity"},
             "elastic": {"displacement", "velocity", "stress", "strain"},

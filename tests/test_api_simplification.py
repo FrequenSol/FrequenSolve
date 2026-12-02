@@ -2032,6 +2032,21 @@ def test_axisymmetric_normalizes_poroelastic_alias(tmp_path):
     assert sim.physics == sim.to_fs()["physics"] == "poroelastic_axisym"
 
 
+def test_coupled_biot_axisymmetry_can_be_disabled_and_reloaded(tmp_path):
+    sim = SeismicSimulation(
+        name="biot",
+        physics="coupled_aep",
+        dimension=2,
+        axisymmetric=True,
+        project_path=tmp_path,
+    )
+    assert sim.physics == "coupled_aep_axisym"
+    sim.axisymmetric = False
+    restored = type(sim).from_fs(sim.to_fs())
+    assert restored.physics == sim.physics == "coupled_aep"
+    assert not restored.axisymmetric
+
+
 def test_project_new_simulation_preserves_typed_and_extra_options(tmp_path):
     project = Project(name="project", path=tmp_path)
     sim = project.new_simulation(

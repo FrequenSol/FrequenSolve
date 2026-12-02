@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
+
 import numpy as np
 
 from frequensolve.simulation.source_motion import Motion
-from frequensolve.simulation.time import TimeFunction
+from frequensolve.simulation.time import _GRID_RTOL, TimeFunction
 
 
 def source_points(acquisition):
@@ -44,7 +45,9 @@ def _source_rows(acquisition):
     return [{**g.get("defaults", {}), **p} for p in g["sources"]]
 
 
-def transient_sources(acquisition, time, default_source, physics, dimension=None):
+def transient_sources(
+    acquisition, time, default_source, physics, dimension=None, *, length_units=None
+):
     """Describe coherent source loads; the native solver caches each path at load nodes."""
     from frequensolve.seismic.sources import _effective_source_kind
 
@@ -81,12 +84,14 @@ def transient_sources(acquisition, time, default_source, physics, dimension=None
                         "Coherent transient source coordinates require the global system"
                     )
                 x = (
-                    ureg.Quantity(coords["value"], coords.get("units", "km"))
+                    ureg.Quantity(
+                        coords["value"], coords.get("units") or length_units or "km"
+                    )
                     .to("m")
                     .magnitude
                 )
             else:
-                x = np.asarray(coords) * 1000
+                x = ureg.Quantity(coords, length_units or "km").to("m").magnitude
             motion = Motion([time.start, time.end], [x, x]).to_fs()
         if motion is not None:
             m = Motion.from_fs(motion)
@@ -122,37 +127,54 @@ def transient_sources(acquisition, time, default_source, physics, dimension=None
 
 def frequency_sources(acquisition, physics, dimension=None):
     """Combine independent physical waveforms into one coherent frequency RHS."""
-    from frequensolve.seismic import Acquisition, SourceGeometry, SourceEncoding
+    from frequensolve.seismic import Acquisition, SourceEncoding, SourceGeometry
 
     rows = _source_rows(acquisition)
     motions = [Motion.from_fs(p["motion"]) for p in rows if "motion" in p]
-    if not motions:
+    if dimension is None:
+        coords = rows[0]["coordinates"]
+        dimension = len(coords["value"] if isinstance(coords, Mapping) else coords)
+    if dimension not in (2, 3):
         raise ValueError(
-            "Frequency time functions need a motion interval (use a fixed path for stationary emission)"
+            "Coherent frequency sources require Cartesian 2D or 3D coordinates"
         )
-    dimension = dimension or motions[0].positions.shape[1]
+    dimension = int(dimension)
     if any(m.positions.shape[1] != dimension for m in motions):
         raise ValueError("Source motion dimension must match the simulation")
-    dt = (
-        min(m.quadrature_dt for m in motions if m.quadrature_dt is not None)
-        if any(m.quadrature_dt is not None for m in motions)
+    default_dt = min(
+        (m.quadrature_dt for m in motions if m.quadrature_dt is not None), default=None
+    )
+    default_window = (
+        (min(m.times[0] for m in motions), max(m.times[-1] for m in motions))
+        if motions
         else None
     )
-    start, end = min(m.times[0] for m in motions), max(m.times[-1] for m in motions)
     geometry, times, amplitudes, ids = [], [], [], []
     for p in rows:
         p = copy.deepcopy(p)
         motion = p.pop("motion", None)
         signal = p.pop("time_function", None)
+        window = p.pop("emission_window", None)
+        dt = p.pop("quadrature_dt", None)
         if signal is None:
             raise ValueError(
                 "Every source in a coherent frequency acquisition needs time_function"
             )
+        waveform = TimeFunction.from_fs(signal)
         if motion is None:
             # Preserve the authored coordinates and native coordinate-system conversion.
+            window = default_window if window is None else window
+            if window is None:
+                raise ValueError("Stationary frequency sources require emission_window")
+            if dt is None:
+                dt = default_dt
+                if dt is None and waveform.wavelet is not None:
+                    dt = waveform.wavelet.dt
+            if dt is None:
+                raise ValueError("Stationary frequency sources require quadrature_dt")
             m = Motion(
-                [start, end],
-                np.zeros((2, motions[0].positions.shape[1])),
+                window,
+                np.zeros((2, dimension)),
                 quadrature_dt=dt,
             )
         else:
@@ -164,9 +186,7 @@ def frequency_sources(acquisition, physics, dimension=None):
                 sources=[p],
             )
         )
-        compiled = m.frequency_acquisition(
-            a, source=TimeFunction.from_fs(signal), physics=physics
-        )
+        compiled = m.frequency_acquisition(a, source=waveform, physics=physics)
         q = compiled.source_encoding._to_fs_weights()
         points = compiled.source_geometry.to_fs()["sources"]
         if motion is None:
@@ -195,7 +215,9 @@ def frequency_sources(acquisition, physics, dimension=None):
     return result
 
 
-def compile_receivers(acquisition, times, *, transient, dimension, steps=None):
+def compile_receivers(
+    acquisition, times, *, transient, dimension, steps=None, length_units=None
+):
     """Expand only moving point groups into time-major path points and orientations."""
     from frequensolve.seismic.receivers import CoordsArray, ReceiverNode
     from frequensolve.units import ureg
@@ -228,10 +250,13 @@ def compile_receivers(acquisition, times, *, transient, dimension, steps=None):
             raise ValueError(
                 "Moving receivers require point nodes with explicit coordinates and no sparse survey or material diagnostics"
             )
+        tolerance = _GRID_RTOL * max(
+            abs(t[0]), abs(t[-1]), abs(m.times[0]), abs(m.times[-1])
+        )
         if (
             m.positions.shape[1] != dimension
-            or t[0] < m.times[0]
-            or t[-1] > m.times[-1]
+            or t[0] < m.times[0] - tolerance
+            or t[-1] > m.times[-1] + tolerance
         ):
             raise ValueError(
                 "Receiver motion must match the dimension and cover recording times"
@@ -251,11 +276,11 @@ def compile_receivers(acquisition, times, *, transient, dimension, steps=None):
             raise ValueError(
                 "Moving receiver coordinates must be a nonempty finite Cartesian array"
             )
-        units = group.coordinates.units or "km"
+        units = group.coordinates.units or length_units or "km"
         x = np.asarray(ureg.Quantity(x, units).to("m").magnitude)
         offset = x - x[0]
         anchor = np.column_stack([np.interp(t, m.times, v) for v in m.positions.T])
-        rotation = m.rotation_matrices(t)
+        rotation = m.rotation_matrices(np.clip(t, m.times[0], m.times[-1]))
         path = anchor[:, None, :] + (
             offset[None, :, :]
             if rotation is None

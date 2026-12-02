@@ -25,12 +25,12 @@ from frequensolve.simulation.outputs import JobOutputs
 from frequensolve.simulation.overrides import reference_overrides
 from frequensolve.simulation.source_motion import SourceMotion
 from frequensolve.simulation.time import (
+    _CHECKPOINT_METHOD_IDS,
+    _EXPLICIT_SCHEMES,
     CheckpointSchedule,
     TimeFunction,
     TimeIntegration,
     TimeOutput,
-    _CHECKPOINT_METHOD_IDS,
-    _EXPLICIT_SCHEMES,
     _aligned_timestep,
     _fields,
     _grid_integer,
@@ -225,9 +225,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 defaults["Mesh"] = {"adapt": {"f_adapt": self.time.f_max}}
         result = merge_simulation_overrides(defaults, explicit)
         from frequensolve.simulation._acquisition_motion import (
-            has_source_motion,
-            has_receiver_motion,
             compile_receivers,
+            has_receiver_motion,
+            has_source_motion,
         )
 
         a = simulation.acquisition
@@ -262,10 +262,13 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 acquisition=a.to_fs(),
                 physics=simulation.physics,
                 dimension=simulation.dimension,
+                length_units=simulation.units.defaults.get("length"),
                 time=self._resolved_time_for(a).to_fs(),
                 source=self.source.to_fs(),
                 receiver_moves=receiver_moves,
-                trace=(self._trace_schedule or self._output_schedule).to_fs(legacy=True),
+                trace=(self._trace_schedule or self._output_schedule).to_fs(
+                    legacy=True
+                ),
                 receiver_schedules={
                     name: value.to_fs()
                     for name, value in self._request_schedules(a)["receivers"].items()
@@ -286,7 +289,12 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             from frequensolve.simulation._acquisition_motion import transient_sources
 
             transient_sources(
-                a, self.time, self.source, simulation.physics, simulation.dimension
+                a,
+                self.time,
+                self.source,
+                simulation.physics,
+                simulation.dimension,
+                length_units=simulation.units.defaults.get("length"),
             )
             # One coherent physical experiment; ordinary stationary catalogs retain identity batching.
             a.source_encoding = SourceEncoding.dense(
@@ -312,6 +320,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 transient=True,
                 dimension=simulation.dimension,
                 steps=steps,
+                length_units=simulation.units.defaults.get("length"),
             )
         from frequensolve.util.mixins import ExportContext
 
@@ -558,7 +567,12 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         sim = self._simulation_with_overrides(super()._simulation_overrides_payload())
         if has_source_motion(sim.acquisition):
             payload["source_motions"] = transient_sources(
-                sim.acquisition, self.time, self.source, sim.physics, sim.dimension
+                sim.acquisition,
+                self.time,
+                self.source,
+                sim.physics,
+                sim.dimension,
+                length_units=sim.units.defaults.get("length"),
             )
         return payload
 
@@ -623,24 +637,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     def to_fs(self, ctx: Any = None, *, project_relative: Any = False) -> dict:
         payload = super().to_fs(ctx, project_relative=project_relative)
         payload["Time"] = self._time_payload()
-        outputs = payload["Outputs"]
-        if self.outputs.trace_enabled:
-            traces = self.outputs.traces
-            if traces.schedule is not None:
-                outputs["traces"]["schedule"] = traces.schedule.to_fs()
-            for key in ("shard_samples", "rate_operator"):
-                if getattr(traces, key) is not None:
-                    outputs["traces"][key] = getattr(traces, key)
-        for key, values in (
-            ("ParaView", self.outputs.vtk),
-            ("wavefields", self.outputs.wavefields),
-        ):
-            for output, value in zip(values, outputs.get(key, ())):
-                if output.schedule is not None:
-                    value["schedule"] = output.schedule.to_fs()
         from frequensolve.simulation._acquisition_motion import (
-            has_source_motion,
             has_receiver_motion,
+            has_source_motion,
         )
 
         a = self._simulation_with_overrides(
@@ -735,7 +734,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             source_project=data.get("project_path"),
         )
         outputs = JobOutputs.from_fs(data.get("Outputs"))
-        outputs.trace_enabled = requests.get("traces_enabled", True)
+        outputs.trace_enabled = requests.get("traces_enabled", outputs.trace_enabled)
         job = cls(
             data["name"],
             sim,
@@ -759,14 +758,21 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         job._job_id = data.get("job_id")
         job._imported_point_source = copy.deepcopy(point_source_config)
         if requests and job.time._step_cap is not None:
-            if not np.isclose(config["time_step"], job.resolved_time.dt, rtol=1e-12, atol=0):
-                raise ValueError("Saved time_step differs from the output-aligned integration grid")
+            if not np.isclose(
+                config["time_step"], job.resolved_time.dt, rtol=1e-12, atol=0
+            ):
+                raise ValueError(
+                    "Saved time_step differs from the output-aligned integration grid"
+                )
         return job
 
     def _validate_source_signatures(
         self, geometry: SourceGeometry, physics: str
     ) -> set[str]:
-        from frequensolve.seismic.sources import _effective_source_kind, _mechanism_to_fs
+        from frequensolve.seismic.sources import (
+            _effective_source_kind,
+            _mechanism_to_fs,
+        )
 
         defaults = geometry.defaults
         default_kind = _effective_source_kind(
@@ -867,21 +873,40 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 "rk4": {"acoustic", "elastic", "poroelastic", "coupled", "coupled_aep"},
                 "imex4": {"acoustic", "elastic", "poroelastic"},
             }[self.time.method_name]
-            if self.time.method_name == "central_difference" and self.time.regional is not None:
+            if (
+                self.time.method_name == "central_difference"
+                and self.time.regional is not None
+            ):
                 physics.add("coupled_aep")
-            axisymmetric_physics = {f"{family}_axisym" for family in physics & {"acoustic", "elastic", "coupled", "poroelastic"}}
+            axisymmetric_physics = {
+                f"{family}_axisym"
+                for family in physics
+                & {"acoustic", "elastic", "coupled", "poroelastic"}
+            }
             if sim.physics in axisymmetric_physics and sim.dimension == 2:
                 if sim.azimuthal_mode not in {None, 0} or self.n_modes is not None:
-                    raise ValueError("Explicit axisymmetric waves require a single mode-zero solve")
+                    raise ValueError(
+                        "Explicit axisymmetric waves require a single mode-zero solve"
+                    )
                 if self.time.adapt is not None or self.time.regional is not None:
-                    raise ValueError("Explicit axisymmetric waves require a fixed mesh and global stepping")
+                    raise ValueError(
+                        "Explicit axisymmetric waves require a fixed mesh and global stepping"
+                    )
                 if _transient_attenuation_model(sim.model) != "none" or any(
-                    condition.lower().startswith(("pml", "sponge", "impedance", "gravity_surface"))
+                    condition.lower().startswith(
+                        ("pml", "sponge", "impedance", "gravity_surface")
+                    )
                     for bc in sim.BCs
                     for condition in bc.to_fs().get("conditions", [])
                 ):
-                    raise ValueError("Explicit axisymmetric waves require no frame attenuation or absorbing or gravity boundaries")
-            elif sim.axisymmetric or sim.dimension not in {2, 3} or sim.physics not in physics:
+                    raise ValueError(
+                        "Explicit axisymmetric waves require no frame attenuation or absorbing or gravity boundaries"
+                    )
+            elif (
+                sim.axisymmetric
+                or sim.dimension not in {2, 3}
+                or sim.physics not in physics
+            ):
                 allowed = ", ".join(sorted(physics))
                 raise ValueError(
                     f"{self.time.method_name} requires Cartesian 2D/3D wave physics "
@@ -933,8 +958,12 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             if wall.interface is not None
         )
         if reduced:
-            if explicit and (physics != "elastic" or method not in {"central_difference", "rk4"}):
-                raise ValueError("Explicit fractures require standalone elasticity with central_difference or rk4")
+            if explicit and (
+                physics != "elastic" or method not in {"central_difference", "rk4"}
+            ):
+                raise ValueError(
+                    "Explicit fractures require standalone elasticity with central_difference or rk4"
+                )
             if sim.dimension not in {2, 3} or physics not in {"elastic", "coupled"}:
                 raise ValueError(
                     "Native reduced fractures require Cartesian 2D/3D or axisymmetric 2D elastic or coupled physics"
@@ -945,7 +974,8 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                     "or average-acceleration Newmark"
                 )
         if (
-            physics not in {"acoustic", "elastic", "poroelastic", "coupled", "coupled_aep"}
+            physics
+            not in {"acoustic", "elastic", "poroelastic", "coupled", "coupled_aep"}
             or sim.dimension not in {2, 3}
             or (axisymmetric and sim.dimension != 2)
         ):
@@ -967,17 +997,26 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                     "Axisymmetric Biot absorption requires implicit stepping with stretch PML or characteristic impedance"
                 )
         if self.time.adapt is not None:
-            if self.time.adapt.elastic_modes is not None and physics in {"acoustic", "poroelastic"}:
+            if self.time.adapt.elastic_modes is not None and physics in {
+                "acoustic",
+                "poroelastic",
+            }:
                 raise ValueError("adapt.elastic_modes requires elastic volumes")
             adaptive_physics = {"acoustic", "elastic", "coupled"}
             if method == "central_difference":
                 adaptive_physics.add("poroelastic")
                 if self.time.regional is not None:
                     adaptive_physics.add("coupled_aep")
-            if physics not in adaptive_physics or axisymmetric or (not explicit and sim.dimension != 2):
+            if (
+                physics not in adaptive_physics
+                or axisymmetric
+                or (not explicit and sim.dimension != 2)
+            ):
                 allowed = ", ".join(sorted(adaptive_physics))
                 dimensions = "2D/3D" if explicit else "2D"
-                raise ValueError(f"Wavefield adaptation requires Cartesian {dimensions} physics ({allowed})")
+                raise ValueError(
+                    f"Wavefield adaptation requires Cartesian {dimensions} physics ({allowed})"
+                )
             if self.checkpoint.stride > 0:
                 raise ValueError("Wavefield adaptation does not support checkpointing")
             if self.restart is not None:
@@ -992,14 +1031,21 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             for bc in getattr(sim, "BCs", []):
                 conditions = [str(c).lower() for c in bc.to_fs().get("conditions", [])]
                 has_pml = any(c.startswith("pml") for c in conditions)
-                if not explicit and (has_pml or any(c.startswith("sponge") for c in conditions)):
-                    raise ValueError("Wavefield adaptation requires boundaries without PML or sponge histories")
+                if not explicit and (
+                    has_pml or any(c.startswith("sponge") for c in conditions)
+                ):
+                    raise ValueError(
+                        "Wavefield adaptation requires boundaries without PML or sponge histories"
+                    )
                 if explicit and method != "central_difference" and has_pml:
-                    raise ValueError("Wavefield adaptation with stretch PML requires central_difference")
+                    raise ValueError(
+                        "Wavefield adaptation with stretch PML requires central_difference"
+                    )
         attenuation = _transient_attenuation_model(sim.model)
         stretching_pml = any(
             condition.lower().startswith("pml")
-            for bc in sim.BCs for condition in bc.to_fs().get("conditions", [])
+            for bc in sim.BCs
+            for condition in bc.to_fs().get("conditions", [])
         )
         if (
             self.time.rho_infinity is not None
@@ -1011,9 +1057,17 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             )
         if method == "rk4" and physics in {"coupled", "coupled_aep"}:
             if attenuation != "none" or stretching_pml:
-                raise ValueError("Coupled RK4 requires no GSLS attenuation or stretching PML")
-        if self.time.regional is not None and physics == "coupled_aep" and stretching_pml:
-            raise ValueError("Regional coupled Biot stepping requires boundaries without stretched interface histories")
+                raise ValueError(
+                    "Coupled RK4 requires no GSLS attenuation or stretching PML"
+                )
+        if (
+            self.time.regional is not None
+            and physics == "coupled_aep"
+            and stretching_pml
+        ):
+            raise ValueError(
+                "Regional coupled Biot stepping requires boundaries without stretched interface histories"
+            )
         if physics == "poroelastic" and attenuation != "none":
             raise ValueError("Transient poroelastic frame attenuation is unavailable")
         if attenuation == "gsls":
@@ -1068,7 +1122,8 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 if (
                     physics == "poroelastic"
                     and not axisymmetric
-                    and method not in {"central_difference", "rk4", "imex4", "generalized_alpha"}
+                    and method
+                    not in {"central_difference", "rk4", "imex4", "generalized_alpha"}
                     and not self.time.uses_multiple_shifts
                 ):
                     raise ValueError(

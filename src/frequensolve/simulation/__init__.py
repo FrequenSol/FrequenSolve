@@ -25,12 +25,12 @@ from frequensolve.simulation.simulation import *  # noqa: F403
 from frequensolve.simulation.simulation import __all__ as _simulation_all
 from frequensolve.simulation.solver import *  # noqa: F403
 from frequensolve.simulation.solver import __all__ as _solver_all
+from frequensolve.simulation.source_motion import *  # noqa: F403
+from frequensolve.simulation.source_motion import __all__ as _motion_all
 from frequensolve.simulation.study import *  # noqa: F403
 from frequensolve.simulation.study import __all__ as _study_all
 from frequensolve.simulation.task_index import *  # noqa: F403
 from frequensolve.simulation.task_index import __all__ as _task_index_all
-from frequensolve.simulation.source_motion import *  # noqa: F403
-from frequensolve.simulation.source_motion import __all__ as _motion_all
 from frequensolve.simulation.time import *  # noqa: F403
 from frequensolve.simulation.time import __all__ as _time_all
 

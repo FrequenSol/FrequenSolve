@@ -18,10 +18,10 @@ import numpy as np
 
 from frequensolve.seismic.spectra import SampledWavelet
 from frequensolve.simulation._transient_compat import (
-    _LegacyTimeOutputAPI,
-    _LegacyTimeOutputOptions,
     _TIME_OUTPUT_ARGS,
     _deprecated_time_output_options,
+    _LegacyTimeOutputAPI,
+    _LegacyTimeOutputOptions,
 )
 from frequensolve.units import _scalar_in_units, is_quantity
 from frequensolve.util.mixins import ExtraFieldsMixin
@@ -85,7 +85,12 @@ _CHECKPOINT_METHOD_IDS = {
     "gauss6": 8,
     "generalized_alpha": 9,
 }
-_EXPLICIT_SCHEMES = {"central_difference": 2, "central_difference4": 4, "rk4": 4, "imex4": 4}
+_EXPLICIT_SCHEMES = {
+    "central_difference": 2,
+    "central_difference4": 4,
+    "rk4": 4,
+    "imex4": 4,
+}
 _MAX_STEPS = 999_999_999_999
 _GRID_RTOL = 64 * np.finfo(float).eps
 
@@ -330,7 +335,9 @@ class WavefieldAdaptivity(ExtraFieldsMixin):
                 settings = {
                     name: _number(value, f"{prefix}.{name}")
                     for name, value in _fields(
-                        settings, {"relative_threshold", "strain_floor", "elems_per_wave"}, prefix
+                        settings,
+                        {"relative_threshold", "strain_floor", "elems_per_wave"},
+                        prefix,
                     ).items()
                 }
                 if not 0 < settings.get("relative_threshold", 0.5) < 1:
@@ -414,16 +421,26 @@ class RegionalTimeStepping:
         if levels > 12:
             raise ValueError("max_levels must be in [0, 12]")
         object.__setattr__(self, "max_levels", levels)
-        if not isinstance(self.rebalance, bool) or not isinstance(self.write_mesh, bool):
+        if not isinstance(self.rebalance, bool) or not isinstance(
+            self.write_mesh, bool
+        ):
             raise TypeError("rebalance and write_mesh must be booleans")
 
     def to_fs(self) -> dict:
-        return dict(strategy=self.strategy, max_levels=self.max_levels,
-                    rebalance=self.rebalance, write_mesh=self.write_mesh)
+        return dict(
+            strategy=self.strategy,
+            max_levels=self.max_levels,
+            rebalance=self.rebalance,
+            write_mesh=self.write_mesh,
+        )
 
     @classmethod
     def from_fs(cls, data: Mapping[str, Any]) -> RegionalTimeStepping:
-        return cls(**_fields(data, {"strategy", "max_levels", "rebalance", "write_mesh"}, "regional"))
+        return cls(
+            **_fields(
+                data, {"strategy", "max_levels", "rebalance", "write_mesh"}, "regional"
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -476,7 +493,9 @@ class TimeIntegration:
     cfl: float | None = None
     regional: RegionalTimeStepping | None = None
     _step_cap: float | None = field(init=False, repr=False, compare=False, default=None)
-    _stability_bound: float | None = field(init=False, repr=False, compare=False, default=None)
+    _stability_bound: float | None = field(
+        init=False, repr=False, compare=False, default=None
+    )
 
     @classmethod
     def explicit(
@@ -564,10 +583,15 @@ class TimeIntegration:
         else:
             if self.beta is not None or self.gamma is not None:
                 raise ValueError("beta and gamma require the newmark scheme")
-            orders = {"radau": (3, 5, 7), "gauss": (4, 6, 8), "generalized_alpha": (2,)}[scheme]
+            orders = {
+                "radau": (3, 5, 7),
+                "gauss": (4, 6, 8),
+                "generalized_alpha": (2,),
+            }[scheme]
             if scheme == "generalized_alpha":
                 rho = (
-                    0.8 if self.rho_infinity is None
+                    0.8
+                    if self.rho_infinity is None
                     else _number(self.rho_infinity, "rho_infinity")
                 )
                 if not 0 <= rho <= 1:
@@ -671,7 +695,9 @@ class TimeIntegration:
             if not isinstance(self.adapt, WavefieldAdaptivity):
                 raise TypeError("adapt must be WavefieldAdaptivity()")
             if scheme not in {"central_difference", "central_difference4"}:
-                raise ValueError("Explicit wavefield adaptation requires central_difference or central_difference4")
+                raise ValueError(
+                    "Explicit wavefield adaptation requires central_difference or central_difference4"
+                )
         if any(
             value is not None
             for value in (
@@ -970,7 +996,9 @@ class TimeIntegration:
         if name != "newmark" and "newmark" in data:
             raise ValueError("Only Newmark accepts newmark coefficients")
         if name != "generalized_alpha" and "generalized_alpha" in data:
-            raise ValueError("Only generalized-alpha accepts generalized_alpha coefficients")
+            raise ValueError(
+                "Only generalized-alpha accepts generalized_alpha coefficients"
+            )
         if name != "gauss4" and "gauss" in data:
             raise ValueError("Only Gauss-4 accepts gauss coefficients")
         if name == "newmark":
@@ -1015,7 +1043,11 @@ class TimeIntegration:
             **coefficients,
             pml_frequency=data.get("pml_frequency"),
             cfl=data.get("cfl"),
-            regional=RegionalTimeStepping.from_fs(data["regional"]) if "regional" in data else None,
+            regional=(
+                RegionalTimeStepping.from_fs(data["regional"])
+                if "regional" in data
+                else None
+            ),
             adapt=(
                 None
                 if "adapt" not in data
@@ -1208,7 +1240,9 @@ class TimeFunction:
         w = self.wavelet
         assert w is not None
         clamp = [(1, 0.0), (2, 0.0)]
-        return make_interp_spline(np.arange(len(w.samples)), w.samples, k=5, bc_type=(clamp, clamp))
+        return make_interp_spline(
+            np.arange(len(w.samples)), w.samples, k=5, bc_type=(clamp, clamp)
+        )
 
     def _evaluate_sampled(self, time: np.ndarray, derivative: int) -> np.ndarray:
         w = self.wavelet
@@ -1226,7 +1260,9 @@ class TimeFunction:
         )
         q = np.clip(q, 0, last)
         nearest = np.rint(q)
-        at_knot = (time == first + nearest * w.dt) | (np.abs(q - nearest) <= eps * np.maximum(1, q))
+        at_knot = (time == first + nearest * w.dt) | (
+            np.abs(q - nearest) <= eps * np.maximum(1, q)
+        )
         q = np.where(at_knot, nearest, q)
         value = self._sample_spline(q, nu=derivative) / w.dt**derivative
         if derivative == 0:
