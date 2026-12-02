@@ -23,6 +23,7 @@ from frequensolve.simulation.simulation import BaseSimulation
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import ExportContext
 
+from frequensolve.units import _frequencies_in_hz
 __all__ = [
     "FrequencyDomainJob",
     "TimeDomainJob",
@@ -47,9 +48,9 @@ class FrequencyDomainJob(BaseJob):
     Args:
         name: Job name used in project paths and serialized payloads.
         simulation: Simulation object to run.
-        f_list: Frequencies to solve. Complex values encode Laplace damping in
-            their imaginary component; damping is normalized to a negative
-            imaginary value for the solver.
+        f_list: Frequencies in Hz or Pint quantities, such as ``[1 * u.MHz]``.
+            Complex values encode Laplace damping in their imaginary component;
+            damping is normalized to a negative imaginary value for the solver.
         outputs: Optional output request or output collection.
         k_list: Optional signed physical Fourier wavenumbers for 2.5D jobs.
         k_weights: Optional quadrature weights paired with ``k_list``.
@@ -100,7 +101,7 @@ class FrequencyDomainJob(BaseJob):
         self.patches = patches
 
         workflow = "forward_df" if phase_derivatives else "forward"
-        frequencies = np.asarray(f_list)
+        frequencies = _frequencies_in_hz(f_list)
         if np.iscomplexobj(frequencies):
             frequencies = np.asarray([f.real - 1j * abs(f.imag) for f in frequencies])
         super().__init__(

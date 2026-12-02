@@ -31,7 +31,7 @@ from frequensolve.simulation.overrides import (
     simulation_reference_path,
 )
 from frequensolve.simulation.simulation import BaseSimulation
-from frequensolve.units import ureg
+from frequensolve.units import _frequencies_in_hz, ureg
 from frequensolve.util.mixins import ExportContext
 from frequensolve.util.store import SimulationStore
 
@@ -384,8 +384,8 @@ class BaseJob(
         name: Job name used in project paths and serialized payloads.
         simulation: Simulation object this job runs.
         workflow: Solver workflow identifier.
-        f_list: One frequency per solver task. Complex values encode Laplace
-            damping in their imaginary component.
+        f_list: One frequency per solver task, in Hz or as Pint quantities.
+            Complex values encode Laplace damping in their imaginary component.
         outputs: Output configuration or output requests for this job.
         k_list: Optional signed physical Fourier wavenumbers for 2.5D jobs.
         k_weights: Optional quadrature weights paired with ``k_list``.
@@ -435,7 +435,7 @@ class BaseJob(
             raise ValueError("BaseJob requires a non-empty name")
         if self.simulation is None:
             raise ValueError("BaseJob requires a simulation")
-        frequencies = np.asarray(self.f_list)
+        frequencies = _frequencies_in_hz(self.f_list)
         if frequencies.size == 0 and not self.frequency_independent:
             raise ValueError("BaseJob requires at least one frequency")
         self.f_list = frequencies.tolist()

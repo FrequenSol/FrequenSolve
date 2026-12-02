@@ -7,7 +7,7 @@ from pathlib import Path
 from shutil import copy2
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
-from frequensolve.units import value_and_units_to_fs
+from frequensolve.units import _scalar_in_units, is_quantity, value_and_units_to_fs
 from frequensolve.util.mixins import (
     ExportContext,
     ExtraFieldsMixin,
@@ -540,7 +540,7 @@ class MeshAdaptor(ExtraFieldsMixin):
             aspect closure (native default True); False restores physical closure.
         f_low: Low frequency used for adaptation.
         f_high: High frequency used for adaptation.
-        f_adapt: Explicit physical frequency in hertz used for adaptation.
+        f_adapt: Explicit physical frequency in hertz or a Pint quantity.
             Required and positive for transient wave simulations.
         adapt_order: Whether to adapt element order.
         source_grading: Optional distance grading around sources.
@@ -686,9 +686,11 @@ class MeshAdaptor(ExtraFieldsMixin):
                 if self.guided_anisotropy is not None
                 else {}
             ),
-            **({"f_low": self.f_low} if self.f_low is not None else {}),
-            **({"f_high": self.f_high} if self.f_high is not None else {}),
-            **({"f_adapt": self.f_adapt} if self.f_adapt is not None else {}),
+            **{
+                name: _scalar_in_units(value, "Hz", name) if is_quantity(value) else value
+                for name in ("f_low", "f_high", "f_adapt")
+                if (value := getattr(self, name)) is not None
+            },
             **({"adapt_order": self.adapt_order} if self.adapt_order else {}),
             **(
                 {"src_grading": self.source_grading.to_fs(ctx)}
@@ -909,7 +911,7 @@ class MeshManager:
                 sizing ratio (native default True). False restores physical closure.
             f_low: Low frequency used for adaptation.
             f_high: High frequency used for adaptation.
-            f_adapt: Explicit physical frequency in hertz used for adaptation.
+            f_adapt: Explicit physical frequency in hertz or a Pint quantity.
                 Required and positive for transient wave simulations.
             adapt_order: Whether to adapt element order.
             source_grading: Optional distance grading around sources.

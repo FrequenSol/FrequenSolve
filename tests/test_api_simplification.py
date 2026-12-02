@@ -2740,6 +2740,15 @@ def test_extra_fields_are_preserved_but_cannot_collide():
         subdomain.to_fs()
 
 
+def test_frequency_scale_is_opt_in_and_preserves_explicit_units():
+    assert UnitConfig().to_fs() == {}
+    assert UnitConfig(f0=8).to_fs() == {"f0": 8}
+    assert UnitConfig(f0=Q_(1, "MHz")).to_fs() == {
+        "f0": 1,
+        "Units": {"scales": {"f0": "MHz"}},
+    }
+
+
 def test_unit_config_round_trips_defaults_scales_and_extra():
     config = UnitConfig.from_fs(
         {

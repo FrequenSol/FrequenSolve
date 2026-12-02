@@ -149,6 +149,15 @@ def _scalar_in_units(value: Any, units: str, name: str) -> float:
     return float(value)
 
 
+def _frequencies_in_hz(values: Any) -> np.ndarray:
+    """Convert frequency quantities to Hz, preserving complex Laplace samples."""
+    if is_quantity(values):
+        values = values.to("Hz").magnitude
+    else:
+        values = [v.to("Hz").magnitude if is_quantity(v) else v for v in values]
+    return np.asarray(values)
+
+
 def _plain_value(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {key: _plain_value(item) for key, item in value.items()}
@@ -230,7 +239,9 @@ class UnitConfig:
 
     Args:
         disable_scaling: Optional flag that disables solver unit scaling.
-        f0: Optional reference frequency scale.
+        f0: Optional numerical frequency target for solver scaling. Leave unset
+            for automatic scaling. A frequency quantity supplies its magnitude
+            in Hz as the target. Set the pulse frequency on the source.
         length_scale: Optional length scale.
         time_scale: Optional time scale.
         mass_scale: Optional mass scale.
