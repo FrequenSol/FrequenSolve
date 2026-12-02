@@ -885,7 +885,7 @@ class MeshManager:
     """
 
     mesh: Optional[BaseMeshGenerator] = None
-    file: Optional[str] = None
+    file: Optional[Union[str, Path]] = None
     format: Optional[str] = None
     parallel: Optional[MeshParallelism] = None
     adapt: Optional[MeshAdaptor] = None

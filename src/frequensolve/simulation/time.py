@@ -96,8 +96,8 @@ _GRID_RTOL = 64 * np.finfo(float).eps
 
 
 def _grid_integer(ratio: float) -> bool:
-    return math.isfinite(ratio) and abs(ratio - round(ratio)) <= _GRID_RTOL * max(
-        1, abs(ratio)
+    return math.isfinite(ratio) and bool(
+        abs(ratio - round(ratio)) <= _GRID_RTOL * max(1, abs(ratio))
     )
 
 
@@ -292,7 +292,7 @@ class WavefieldAdaptivity(ExtraFieldsMixin):
     elastic_modes: Mapping[str, Mapping[str, float]] | None = field(
         default=None, kw_only=True, hash=False
     )
-    extra: Mapping[str, Any] = field(default_factory=dict, kw_only=True, hash=False)
+    extra: dict[str, Any] = field(default_factory=dict, kw_only=True, hash=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "extra", self.merged_extra({}))
@@ -1233,7 +1233,7 @@ class TimeFunction:
         return self.amplitude * value
 
     @cached_property
-    def _sample_spline(self):
+    def _sample_spline(self) -> Any:
         """Build the C4 interpolant once in dimensionless recording coordinates."""
         from scipy.interpolate import make_interp_spline
 

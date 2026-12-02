@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from frequensolve.simulation.source_motion import Motion
-from frequensolve.simulation.time import _GRID_RTOL, TimeFunction
+from frequensolve.simulation.time import _GRID_RTOL, TimeFunction, TimeIntegration
+
+if TYPE_CHECKING:
+    from frequensolve.seismic.acquisition import Acquisition
+    from frequensolve.seismic.sources import PointSource, SourceGeometry
+    from frequensolve.simulation.jobs.base import BaseJob
+    from frequensolve.simulation.simulation import SeismicSimulation
 
 
-def source_points(acquisition):
+def source_points(acquisition: Acquisition) -> list[PointSource]:
     geometry = acquisition.source_geometry
     return (
         geometry.sources
@@ -20,18 +28,20 @@ def source_points(acquisition):
     )
 
 
-def has_source_motion(acquisition):
+def has_source_motion(acquisition: Acquisition) -> bool:
     return any(
         p.motion is not None or p.time_function is not None
         for p in source_points(acquisition)
     )
 
 
-def has_receiver_motion(acquisition):
+def has_receiver_motion(acquisition: Acquisition) -> bool:
     return any(g.motion is not None for g in acquisition.receiver_groups)
 
 
-def _source_rows(acquisition):
+def _source_rows(
+    acquisition: Acquisition,
+) -> tuple[SourceGeometry, list[dict[str, Any]]]:
     if (
         acquisition.source_encoding is not None
         or acquisition.source_signature is not None
@@ -41,13 +51,22 @@ def _source_rows(acquisition):
         raise ValueError(
             "Acquisition motion requires unencoded point sources without signatures, boundary loads or surveys"
         )
-    g = acquisition.source_geometry.to_fs()
-    return [{**g.get("defaults", {}), **p} for p in g["sources"]]
+    geometry = acquisition.source_geometry
+    if geometry is None:
+        raise ValueError("Coherent source loads require a source geometry")
+    g = geometry.to_fs()
+    return geometry, [{**g.get("defaults", {}), **p} for p in g["sources"]]
 
 
 def transient_sources(
-    acquisition, time, default_source, physics, dimension=None, *, length_units=None
-):
+    acquisition: Acquisition,
+    time: TimeIntegration,
+    default_source: TimeFunction,
+    physics: str,
+    dimension: int | None = None,
+    *,
+    length_units: str | None = None,
+) -> list[dict[str, Any]]:
     """Describe coherent source loads; the native solver caches each path at load nodes."""
     from frequensolve.seismic.sources import _effective_source_kind
 
@@ -55,10 +74,10 @@ def transient_sources(
         raise ValueError(
             "Source motion requires acoustic, elastic or poroelastic physics"
         )
-    rows = _source_rows(acquisition)
+    source_geometry, rows = _source_rows(acquisition)
     result = []
     for i, p in enumerate(rows):
-        kind = _effective_source_kind(p, acquisition.source_geometry.kind)
+        kind = _effective_source_kind(p, source_geometry.kind)
         allowed = (
             {"pressure_monopole", "scalar", "dipole"}
             if physics == "acoustic"
@@ -125,11 +144,13 @@ def transient_sources(
     return result
 
 
-def frequency_sources(acquisition, physics, dimension=None):
+def frequency_sources(
+    acquisition: Acquisition, physics: str, dimension: int | None = None
+) -> Acquisition:
     """Combine independent physical waveforms into one coherent frequency RHS."""
     from frequensolve.seismic import Acquisition, SourceEncoding, SourceGeometry
 
-    rows = _source_rows(acquisition)
+    source_geometry, rows = _source_rows(acquisition)
     motions = [Motion.from_fs(p["motion"]) for p in rows if "motion" in p]
     if dimension is None:
         coords = rows[0]["coordinates"]
@@ -149,7 +170,10 @@ def frequency_sources(acquisition, physics, dimension=None):
         if motions
         else None
     )
-    geometry, times, amplitudes, ids = [], [], [], []
+    geometry: list[dict[str, Any]] = []
+    times: list[float] = []
+    amplitudes: list[float] = []
+    ids: list[int] = []
     for p in rows:
         p = copy.deepcopy(p)
         motion = p.pop("motion", None)
@@ -181,12 +205,16 @@ def frequency_sources(acquisition, physics, dimension=None):
             m = Motion.from_fs(motion)
         a = Acquisition(
             source_geometry=SourceGeometry(
-                kind=acquisition.source_geometry.kind,
-                domain=acquisition.source_geometry.domain,
+                kind=source_geometry.kind,
+                domain=source_geometry.domain,
                 sources=[p],
             )
         )
         compiled = m.frequency_acquisition(a, source=waveform, physics=physics)
+        assert (
+            compiled.source_encoding is not None
+            and compiled.source_geometry is not None
+        )
         q = compiled.source_encoding._to_fs_weights()
         points = compiled.source_geometry.to_fs()["sources"]
         if motion is None:
@@ -201,8 +229,8 @@ def frequency_sources(acquisition, physics, dimension=None):
         ids.extend(offset + v for v in q["source_ids"])
     result = copy.deepcopy(acquisition)
     result.source_geometry = SourceGeometry(
-        kind=acquisition.source_geometry.kind,
-        domain=acquisition.source_geometry.domain,
+        kind=source_geometry.kind,
+        domain=source_geometry.domain,
         sources=geometry,
     )
     result.source_encoding = SourceEncoding(
@@ -216,8 +244,14 @@ def frequency_sources(acquisition, physics, dimension=None):
 
 
 def compile_receivers(
-    acquisition, times, *, transient, dimension, steps=None, length_units=None
-):
+    acquisition: Acquisition,
+    times: ArrayLike | Mapping[str, ArrayLike],
+    *,
+    transient: bool,
+    dimension: int,
+    steps: ArrayLike | Mapping[str, ArrayLike] | None = None,
+    length_units: str | None = None,
+) -> Acquisition:
     """Expand only moving point groups into time-major path points and orientations."""
     from frequensolve.seismic.receivers import CoordsArray, ReceiverNode
     from frequensolve.units import ureg
@@ -289,7 +323,7 @@ def compile_receivers(
         group.coordinates = CoordsArray(
             coordinates=path.reshape(-1, dimension), units="m"
         )
-        directions = []
+        directions: list[list[list[float]] | None] = []
         for component in group.device.components:
             if component.transfer is not None or group.device.transfer is not None:
                 raise ValueError(
@@ -327,13 +361,15 @@ def compile_receivers(
     return result
 
 
-def receiver_trace_coordinates(job, group, times):
+def receiver_trace_coordinates(
+    job: BaseJob, group: str, times: ArrayLike
+) -> dict[str, tuple[tuple[str, str], NDArray[np.float64], dict[str, str]]]:
     """Return time-dependent metre coordinates from a job's compiled receiver catalog."""
     if not has_receiver_motion(
-        job.simulation.acquisition
+        cast("SeismicSimulation", job.simulation).acquisition
     ) and not job.simulation_overrides.get("Acquisition"):
         return {}
-    acquisition = job.effective_simulation.acquisition
+    acquisition = cast("SeismicSimulation", job.effective_simulation).acquisition
     groups = {g.name: g for g in acquisition.receiver_groups}
     if group not in groups:
         return {}
@@ -350,6 +386,10 @@ def receiver_trace_coordinates(job, group, times):
     )
     if not np.allclose(clock[indices], times, rtol=1e-12, atol=1e-14):
         raise ValueError("Receiver trace times do not match the compiled trajectory")
+    from frequensolve.seismic.receivers import CoordsArray
+
+    if not isinstance(receiver.coordinates, CoordsArray):
+        raise ValueError("Compiled receiver motion requires explicit coordinates")
     points = np.asarray(receiver.coordinates.coordinates).reshape(
         len(clock), sampling["receiver_count"], -1
     )[indices]
@@ -360,7 +400,13 @@ def receiver_trace_coordinates(job, group, times):
     }
 
 
-def synthesize_samples(frequencies, times, samples, *, weights=None):
+def synthesize_samples(
+    frequencies: ArrayLike,
+    times: ArrayLike,
+    samples: Iterable[ArrayLike],
+    *,
+    weights: ArrayLike | None = None,
+) -> NDArray[np.float64]:
     """Stream time-major receiver samples into real traces using Fourier/Laplace synthesis.
 
     samples yields one array per frequency with leading dimension len(times).
@@ -413,6 +459,6 @@ def synthesize_samples(frequencies, times, samples, *, weights=None):
         phase = weights[k] * np.exp(2j * np.pi * f[k] * t)
         result += np.real(a * phase.reshape((-1,) + (1,) * (a.ndim - 1)))
         count += 1
-    if count != len(f):
+    if result is None or count != len(f):
         raise ValueError("Missing frequency samples")
     return result

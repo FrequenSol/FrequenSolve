@@ -4,11 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from numbers import Integral
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from frequensolve.units import Q_
+from frequensolve.util.mixins import ExportContext
+
+if TYPE_CHECKING:
+    from pint import Quantity
+
+    from frequensolve.seismic.acquisition import Acquisition
 
 __all__ = ["CircularTransducerArray"]
 
@@ -81,13 +87,13 @@ class CircularTransducerArray:
         return self.start_angle + np.arange(self.count) * 360.0 / self.count
 
     @property
-    def centers(self):
+    def centers(self) -> Quantity:
         """Physical aperture centers on the circular sheet, in metres."""
         angles = np.deg2rad(self.angles_deg)
         normal = np.column_stack((np.cos(angles), np.sin(angles)))
         return self.center.to("m") + self.radius.to("m") * normal
 
-    def to_fs(self, ctx=None) -> dict:
+    def to_fs(self, ctx: ExportContext | None = None) -> dict:
         """Serialize the experimental equivalent-source contract in explicit units."""
         return {
             "surface": {
@@ -108,7 +114,7 @@ class CircularTransducerArray:
             },
         }
 
-    def acquisition(self):
+    def acquisition(self) -> Acquisition:
         """Create one independent RHS per aperture; add receiver groups as usual."""
         from frequensolve.seismic.acquisition import Acquisition
 

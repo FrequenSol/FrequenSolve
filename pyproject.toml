@@ -235,6 +235,7 @@ module = [
     "boto3",
     "botocore.*",
     "distro",
+    "gmsh",
     "h5py",
     "mpl_toolkits.*",
     "nest_asyncio",

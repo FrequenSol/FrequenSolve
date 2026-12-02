@@ -7,13 +7,20 @@ import uuid
 from collections import defaultdict
 from contextlib import ExitStack
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 
 import numpy as np
+from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from frequensolve.model.radial import RadialModel
 
 _GMSH_LOCK = threading.RLock()
 
 
-def build_radial_mesh(model, path: Path, size: float, curvature_points: int):
+def build_radial_mesh(
+    model: RadialModel, path: Path, size: float, curvature_points: int
+) -> None:
     """Mesh disjoint CAD material regions, preserving native boundary labels."""
     try:
         import gmsh
@@ -23,7 +30,7 @@ def build_radial_mesh(model, path: Path, size: float, curvature_points: int):
     with _GMSH_LOCK, ExitStack() as cleanup:
         if not gmsh.isInitialized():
 
-            def finalize_session():
+            def finalize_session() -> None:
                 if gmsh.isInitialized():
                     gmsh.finalize()
 
@@ -62,7 +69,9 @@ def build_radial_mesh(model, path: Path, size: float, curvature_points: int):
         _generate(gmsh, model, path, size, curvature_points)
 
 
-def _generate(gmsh, model, path, size, curvature_points):
+def _generate(
+    gmsh: Any, model: RadialModel, path: Path, size: float, curvature_points: int
+) -> None:
     """Fragment nested volumes and map each resulting entity to one material."""
     occ = gmsh.model.occ
     dim = model.dimension
@@ -75,6 +84,7 @@ def _generate(gmsh, model, path, size, curvature_points):
             if b > a:
                 occ.rotate([(2, tag)], cx, cy, 0, 0, 0, 1, np.pi / 2)
         else:
+            assert model.z_limits is not None
             z0, z1 = model.z_limits
             tag = occ.addCylinder(cx, cy, z0, 0, 0, z1 - z0, 1)
             occ.dilate([(3, tag)], cx, cy, z0, a, b, 1)
@@ -111,6 +121,7 @@ def _generate(gmsh, model, path, size, curvature_points):
         if dim == 3:
             bounds = gmsh.model.getBoundingBox(d, tag)
             tolerance = max(size * 1e-5, 1e-6)
+            assert model.z_limits is not None
             for end, z in zip(("z_min", "z_max"), model.z_limits):
                 if abs(bounds[2] - z) < tolerance and abs(bounds[5] - z) < tolerance:
                     label = end
@@ -220,16 +231,16 @@ def _generate(gmsh, model, path, size, curvature_points):
 
 
 def _write_gmp(
-    model,
-    path,
-    points,
-    cells,
-    domains,
-    boundaries,
-    quads=(),
-    quad_domains=(),
-    mesh_circles=(),
-):
+    model: RadialModel,
+    path: Path,
+    points: NDArray[np.float64],
+    cells: NDArray[np.integer],
+    domains: Sequence[int],
+    boundaries: Mapping[str, Sequence[Sequence[int]]],
+    quads: Sequence[Sequence[int]] = (),
+    quad_domains: Sequence[int] = (),
+    mesh_circles: Sequence[tuple[Sequence[float] | NDArray[np.float64], float]] = (),
+) -> None:
     """Write GMP v2 with shared topology and exact circular edges in 2D."""
     dim = model.dimension
     # Normalize volume orientation independently of the external mesher.
@@ -249,7 +260,9 @@ def _write_gmp(
         f'@Units = "{model.units}"',
     ]
 
-    def section(name, records, domain=False, indexed=False):
+    def section(
+        name: str, records: Sequence[str], domain: bool = False, indexed: bool = False
+    ) -> None:
         lines.extend([f"${name}", f"@Count = {len(records)}", "@TypePos = 1"])
         if domain:
             lines.append("@DomainPos = 2")
@@ -258,7 +271,7 @@ def _write_gmp(
         lines.extend(records)
         lines.append(f"$End{name}")
 
-    def numbers(values):
+    def numbers(values: Iterable[float]) -> str:
         return " ".join(format(float(v), ".17g") for v in values)
 
     section(
@@ -268,11 +281,11 @@ def _write_gmp(
     )
     curved_edges = set()
     if dim == 2:
-        edges = {}
+        edges: dict[tuple[int, ...], int] = {}
         for row in [*cells, *quads]:
             for a, b in zip(row, np.roll(row, -1)):
                 edges.setdefault(tuple(sorted((a, b))), len(edges) + 1)
-        circles = [
+        circles: list[tuple[Sequence[float] | NDArray[np.float64], float]] = [
             (model.center, layer["radii"][0])
             for layer in model.layers
             if layer["radii"][0] == layer["radii"][1]
@@ -316,7 +329,7 @@ def _write_gmp(
             for label, rows in boundaries.items()
         }
     else:
-        faces = {}
+        faces: dict[tuple[int, ...], int] = {}
         for rows in boundaries.values():
             for row in rows:
                 faces.setdefault(tuple(sorted(row)), len(faces) + 1)
@@ -353,7 +366,14 @@ def _write_gmp(
     path.write_text("\n".join(lines) + "\n")
 
 
-def build_sector_mesh(model, path, sectors, *, core="triangles", core_radius=None):
+def build_sector_mesh(
+    model: RadialModel,
+    path: Path,
+    sectors: int,
+    *,
+    core: str = "triangles",
+    core_radius: float | NDArray[np.float64] | None = None,
+) -> None:
     """Create an exact circular seed with a triangular core and annular quads."""
     if model.dimension != 2:
         raise ValueError("Sector seeds currently require a 2D model")

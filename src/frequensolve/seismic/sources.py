@@ -77,14 +77,15 @@ _SOURCE_KINDS = {
 
 def _effective_source_kind(basis: Mapping[str, Any], default: str) -> str:
     """Resolve a native mechanism's load kind without converting its basis or units."""
-    return {
+    kind = {
         "force": "vector",
         "isotropic": "isotropic_moment",
         "moment_tensor": "tensor",
         "double_couple": "tensor",
         "clvd": "tensor",
         "microseismic": "tensor",
-    }.get((basis.get("mechanism") or {}).get("type"), basis.get("kind", default))
+    }.get((basis.get("mechanism") or {}).get("type"))
+    return basis.get("kind", default) if kind is None else kind
 
 
 def _path_to_fs(path: Union[str, Path], ctx: Optional[ExportContext]) -> str:

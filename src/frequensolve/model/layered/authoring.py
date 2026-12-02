@@ -11,7 +11,19 @@ from __future__ import annotations
 import copy
 import warnings
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, TypeVar, Union
+from typing import (
+    Any,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+    TypeVar,
+    Union,
+    cast,
+    overload,
+)
 
 import numpy as np
 import xarray as xr
@@ -22,7 +34,7 @@ from frequensolve.model.implicit_geometry import (
     RBFSurface,
     is_implicit_surface_payload,
 )
-from frequensolve.model.model import ModelSubdomain
+from frequensolve.model.model import ModelBase, ModelSubdomain
 from frequensolve.model.regions import ModelRegion
 from frequensolve.util.named_list import NamedList
 
@@ -40,6 +52,8 @@ from .borehole import (
 from .surfaces import Fracture, Layer, SimpleSurface
 
 _LayeredModelT = TypeVar("_LayeredModelT", bound="LayeredAuthoringMixin")
+_ImplicitSurface = Union[ImplicitSurface, RBFSurface]
+_DepthSurface = Union[float, str, Path, xr.DataArray, Mapping[str, Any]]
 
 
 class LayeredAuthoringMixin:
@@ -123,19 +137,30 @@ class LayeredAuthoringMixin:
         )
         self += layer
 
+    @overload
+    def add_surface(
+        self, *, surface: Union[_ImplicitSurface, Mapping[str, Any]]
+    ) -> _ImplicitSurface: ...
+
+    @overload
+    def add_surface(self, depth: _ImplicitSurface, /) -> _ImplicitSurface: ...
+
+    @overload
     def add_surface(
         self,
-        depth: Optional[
-            Union[
-                float,
-                str,
-                Path,
-                xr.DataArray,
-                Dict[str, Any],
-                ImplicitSurface,
-                RBFSurface,
-            ]
-        ] = None,
+        depth: Optional[_DepthSurface] = None,
+        name: Optional[str] = None,
+        grid: Optional[xr.DataArray] = None,
+        scale: float = 1.0,
+        units: Optional[Any] = None,
+        system: Optional[str] = None,
+        cutting: bool = False,
+        **kwargs: Any,
+    ) -> Optional[_ImplicitSurface]: ...
+
+    def add_surface(
+        self,
+        depth: Optional[Union[_DepthSurface, _ImplicitSurface]] = None,
         name: Optional[str] = None,
         grid: Optional[xr.DataArray] = None,
         scale: float = 1.0,
@@ -143,9 +168,9 @@ class LayeredAuthoringMixin:
         system: Optional[str] = None,
         cutting: bool = False,
         *,
-        surface: Optional[Union[ImplicitSurface, RBFSurface, Mapping[str, Any]]] = None,
-        **kwargs,
-    ):
+        surface: Optional[Union[_ImplicitSurface, Mapping[str, Any]]] = None,
+        **kwargs: Any,
+    ) -> Optional[_ImplicitSurface]:
         """Register an implicit surface or add an ordered depth surface.
 
         Args:
@@ -174,11 +199,11 @@ class LayeredAuthoringMixin:
                 conflict.
         """
 
-        if surface is None and (
-            isinstance(depth, (ImplicitSurface, RBFSurface))
-            or is_implicit_surface_payload(depth)
-        ):
-            surface, depth = depth, None
+        if surface is None:
+            if isinstance(depth, (ImplicitSurface, RBFSurface)):
+                surface, depth = depth, None
+            elif isinstance(depth, Mapping) and is_implicit_surface_payload(depth):
+                surface, depth = depth, None
         if surface is not None:
             if (
                 depth is not None
@@ -193,7 +218,7 @@ class LayeredAuthoringMixin:
                 raise TypeError(
                     "Pass the implicit surface on its own, with parameters set on the object"
                 )
-            return super().add_surface(surface)
+            return ModelBase.add_surface(cast(ModelBase, self), surface)
 
         interface = len(self.surfaces) == 0
 
@@ -222,17 +247,18 @@ class LayeredAuthoringMixin:
         name = self._get_unique_name(name, self._surface_names)
         self._surface_names.add(name)
 
-        surface = SimpleSurface(
+        depth_surface = SimpleSurface(
             name=name,
             interface=interface,
-            depth=depth,
+            depth=cast(_DepthSurface, depth),
             grid=grid,
             scale=scale,
             units=units,
             system=system,
             cutting=cutting,
         )
-        self += surface
+        self += depth_surface
+        return None
 
     def truncate(
         self: _LayeredModelT,
@@ -734,7 +760,7 @@ class LayeredAuthoringMixin:
         return self
 
     def _reserved_surface_names(self) -> set:
-        names = super()._reserved_surface_names()
+        names = ModelBase._reserved_surface_names(cast(ModelBase, self))
         names.update(surface.name for surface in self.surfaces)
         names.update(self._surface_names)
         return names

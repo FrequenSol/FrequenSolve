@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any, Mapping
 
 import numpy as np
+from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from frequensolve.seismic.acquisition import Acquisition
+    from frequensolve.simulation.time import TimeFunction
 
 from frequensolve.units import _scalar_in_units, is_quantity
 
 __all__ = ["Motion", "SourceMotion"]
 
 
-def _motion_array(value, units):
+def _motion_array(value: Any, units: str) -> NDArray[np.float64]:
     if is_quantity(value):
         value = value.to(units).magnitude
     return np.array(value, dtype=float, copy=True)
@@ -116,7 +121,7 @@ class Motion:
         self.rotation_angles, self.rotations = angles, q
         self.quadrature_dt = None if quadrature_dt is None else float(quadrature_dt)
 
-    def rotation_matrices(self, times):
+    def rotation_matrices(self, times: Any) -> NDArray[np.float64] | None:
         """Evaluate active Cartesian rotations: planar angles or shortest-arc SLERP."""
         times = _motion_array(times, "s")
         if self.rotation_angles is not None:
@@ -131,8 +136,14 @@ class Motion:
         return None
 
     def frequency_acquisition(
-        self, acquisition, *, source, frequencies=None, dt=None, physics="acoustic"
-    ):
+        self,
+        acquisition: Acquisition,
+        *,
+        source: TimeFunction,
+        frequencies: Any = None,
+        dt: Any = None,
+        physics: str = "acoustic",
+    ) -> Acquisition:
         """Compile one physical source into an independent frequency acquisition.
 
         With no ``frequencies``, return compact TimeQuadrature encoding: Sauce
@@ -166,7 +177,10 @@ class Motion:
         )
 
     def to_fs(self) -> dict:
-        payload = {"times": self.times.tolist(), "positions": self.positions.tolist()}
+        payload: dict[str, Any] = {
+            "times": self.times.tolist(),
+            "positions": self.positions.tolist(),
+        }
         if self.directions is not None:
             payload["directions"] = self.directions.tolist()
         if self.rotation_angles is not None:
@@ -178,7 +192,7 @@ class Motion:
         return payload
 
     @classmethod
-    def from_fs(cls, data: dict) -> Motion:
+    def from_fs(cls, data: Mapping[str, Any]) -> Motion:
         unknown = set(data) - {
             "times",
             "positions",

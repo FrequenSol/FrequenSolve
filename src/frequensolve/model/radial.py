@@ -4,20 +4,28 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
-from typing import Mapping
+from typing import TYPE_CHECKING, Any, Mapping, cast
 
 import numpy as np
+from numpy.typing import NDArray
 
 from frequensolve.model.implicit_geometry import ImplicitSurface
 from frequensolve.model.model import ModelBase, ModelSubdomain
-from frequensolve.model.property import Property, coord, var
+from frequensolve.model.property import Property, PropertyExpression, coord, var
 from frequensolve.units import Q_, is_quantity
 from frequensolve.util.class_registry import register_class
+from frequensolve.util.mixins import ExportContext
+
+if TYPE_CHECKING:
+    from matplotlib.axes import Axes
+
+    from frequensolve.mesh.boundary_conditions import BoundaryCondition
+    from frequensolve.mesh.mesh_manager import MeshManager
 
 __all__ = ["RadialModel"]
 
 
-def _length(value, units):
+def _length(value: Any, units: Any) -> NDArray[np.float64]:
     if is_quantity(value):
         value = value.to(units).magnitude
     elif isinstance(value, Mapping):
@@ -43,16 +51,18 @@ class RadialModel(ModelBase):
     during authoring; execution and adaptive refinement remain native.
     """
 
+    dimension: int
+
     def __init__(
         self,
         *,
-        name="pipe",
-        dimension=2,
-        center=(0, 0),
-        z_limits=None,
-        units="m",
-        attenuation_model=None,
-    ):
+        name: str = "pipe",
+        dimension: int = 2,
+        center: Any = (0, 0),
+        z_limits: Any = None,
+        units: Any = "m",
+        attenuation_model: str | None = None,
+    ) -> None:
         if dimension not in (2, 3):
             raise ValueError("RadialModel dimension must be 2 or 3")
         Q_(1, units).to("m")
@@ -70,24 +80,34 @@ class RadialModel(ModelBase):
                 raise ValueError("3D pipes require increasing z_limits")
         elif z_limits is not None:
             raise ValueError("z_limits is only used by 3D pipes")
-        self.layers = []
-        self.inclusions = []
+        self.layers: list[dict[str, Any]] = []
+        self.inclusions: list[dict[str, Any]] = []
         super().__init__(
             name=name, dimension=dimension, attenuation_model=attenuation_model
         )
 
-    def _material(self, name, properties, physics):
+    def _material(
+        self, name: str, properties: Mapping[str, Any] | None, physics: str | None
+    ) -> ModelSubdomain:
         if not name or name in {s.name for s in self.subdomains}:
             raise ValueError("Material region names must be nonempty and unique")
         domain = ModelSubdomain(
             mesh_block_id=self._next_available_mesh_block_id(),
             name=name,
-            properties=properties,
+            properties=None if properties is None else dict(properties),
             physics=physics,
         )
         return domain
 
-    def add_layer(self, *, name, properties, radius=None, thickness=None, physics=None):
+    def add_layer(
+        self,
+        *,
+        name: str,
+        properties: Mapping[str, Any] | None,
+        radius: Any = None,
+        thickness: Any = None,
+        physics: str | None = None,
+    ) -> ModelSubdomain:
         """Append a disk or annular layer; return its material subdomain."""
         if (radius is None) == (thickness is None):
             raise ValueError("Specify exactly one of radius or thickness")
@@ -109,8 +129,16 @@ class RadialModel(ModelBase):
         return material
 
     def add_inclusion(
-        self, *, name, center, radius, host, properties, physics=None, fitted=True
-    ):
+        self,
+        *,
+        name: str,
+        center: Any,
+        radius: Any,
+        host: str,
+        properties: Mapping[str, Any] | None,
+        physics: str | None = None,
+        fitted: bool = True,
+    ) -> ModelSubdomain:
         """Add a disk/sphere strictly inside a host, rejecting touching regions.
 
         The containment test is conservative for ellipses: it requires the
@@ -123,12 +151,12 @@ class RadialModel(ModelBase):
         if not isinstance(fitted, bool):
             raise TypeError("fitted must be a boolean")
         c = _length(center, self.units)
-        r = _length(radius, self.units)
-        if c.shape != (self.dimension,) or r.ndim != 0 or r <= 0:
+        radius_value = _length(radius, self.units)
+        if c.shape != (self.dimension,) or radius_value.ndim != 0 or radius_value <= 0:
             raise ValueError(
                 "Inclusion needs dimension-sized center and positive radius"
             )
-        r = float(r)
+        r = float(radius_value)
         index = next(
             (i for i, layer in enumerate(self.layers) if layer["name"] == host), None
         )
@@ -142,7 +170,7 @@ class RadialModel(ModelBase):
             inner = np.array(self.layers[index - 1]["radii"])
             if np.linalg.norm(delta / inner) - r / min(inner) <= 1:
                 raise ValueError("Inclusion intersects the inner host boundary")
-        if self.dimension == 3 and (
+        if self.z_limits is not None and (
             c[2] - r <= self.z_limits[0] or c[2] + r >= self.z_limits[1]
         ):
             raise ValueError("Inclusion intersects a pipe end")
@@ -184,14 +212,20 @@ class RadialModel(ModelBase):
         self._add_material_inclusion(host_material, material, c, r)
         return host_material
 
-    def _add_material_inclusion(self, host, material, center, radius):
+    def _add_material_inclusion(
+        self,
+        host: ModelSubdomain,
+        material: ModelSubdomain,
+        center: NDArray[np.float64],
+        radius: float,
+    ) -> None:
         """Overlay a disk/sphere using existing property expressions and named fields."""
         axes = ("x", "z") if self.dimension == 2 else ("x", "y", "z")
         symbols = {f"radial_{a}": coord("global", a, units=self.units) for a in axes}
         distance2 = sum(
             (var(f"radial_{a}") - float(c)) ** 2 for a, c in zip(axes, center)
         )
-        condition = (distance2 < radius**2).to_fs()
+        condition = (cast(PropertyExpression, distance2) < radius**2).to_fs()
         for key, value in material.properties.items():
             background = f"radial_background_{key}"
             field = f"radial_inclusion_{material.name}_{key}"
@@ -204,11 +238,13 @@ class RadialModel(ModelBase):
                 }
                 host.properties[key] = Property.expr(expression, symbols=symbols)
             host.fields[field] = copy.deepcopy(value)
-            host.properties[key].expression.node["branches"].append(
+            property_expression = host.properties[key].expression
+            assert property_expression is not None
+            property_expression.node["branches"].append(
                 {"if": condition, "then": {"field": field}}
             )
 
-    def to_fs(self, ctx=None):
+    def to_fs(self, ctx: ExportContext | None = None) -> dict[str, Any]:
         """Export standard material domains plus round-trip authoring geometry."""
         payload = super().to_fs(ctx)
         payload.setdefault("surfaces", [])
@@ -222,14 +258,14 @@ class RadialModel(ModelBase):
         return payload
 
     @classmethod
-    def from_fs(cls, data):
-        payload = copy.deepcopy(data)
+    def from_fs(cls, data: Mapping[str, Any]) -> RadialModel:
+        payload = copy.deepcopy(dict(data))
         geometry = payload.pop("radial_geometry")
         payload["_type"] = "ModelBase"
         base = ModelBase.from_fs(payload)
         model = cls(
             name=base.name,
-            dimension=base.dimension,
+            dimension=cast(int, base.dimension),
             center=geometry["center"],
             z_limits=geometry["z_limits"],
             units=geometry["units"],
@@ -242,14 +278,14 @@ class RadialModel(ModelBase):
 
     def mesh(
         self,
-        path,
+        path: str | Path,
         *,
-        element_size=None,
-        curvature_points=16,
-        sectors=None,
-        core="triangles",
-        core_radius=None,
-    ):
+        element_size: Any = None,
+        curvature_points: int = 16,
+        sectors: int | None = None,
+        core: str = "triangles",
+        core_radius: Any = None,
+    ) -> MeshManager:
         """Write a conforming GMP mesh and return its ``MeshManager``.
 
         ``sectors=4`` creates four curved triangles in the central disk and
@@ -295,7 +331,7 @@ class RadialModel(ModelBase):
         build_radial_mesh(self, destination, float(size), int(curvature_points))
         return MeshManager(file=destination, format="gmp")
 
-    def pml(self, **kwargs):
+    def pml(self, **kwargs: Any) -> BoundaryCondition:
         """Absorb radially outside a circular exterior layer in either job family.
 
         Inner material layers may be elliptical. The exterior circle supplies
@@ -320,7 +356,9 @@ class RadialModel(ModelBase):
             boundaries="radial_outer", conditions="pml", pml_radial=radial, **kwargs
         )
 
-    def plot(self, *, ax=None, figsize=(7, 6)):
+    def plot(
+        self, *, ax: Axes | None = None, figsize: tuple[float, float] = (7, 6)
+    ) -> Axes:
         """Plot the authored cross-section (central slice for a 3D pipe)."""
         import matplotlib.pyplot as plt
         from matplotlib.patches import Circle, Ellipse, Patch
@@ -333,7 +371,7 @@ class RadialModel(ModelBase):
             a, b = layer["radii"]
             ax.add_patch(
                 Ellipse(
-                    self.center,
+                    (float(self.center[0]), float(self.center[1])),
                     2 * a,
                     2 * b,
                     facecolor=colors(i % 10),
@@ -344,7 +382,7 @@ class RadialModel(ModelBase):
             handles.append(Patch(facecolor=colors(i % 10), label=layer["name"]))
         for item in self.inclusions:
             r = item["radius"]
-            if self.dimension == 3:
+            if self.z_limits is not None:
                 dz = item["center"][2] - np.mean(self.z_limits)
                 if abs(dz) >= r:
                     continue

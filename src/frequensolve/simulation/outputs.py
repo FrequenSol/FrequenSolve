@@ -1883,17 +1883,19 @@ class JobOutputs:
             raise ValueError(
                 "Disabling receiver traces is supported only by TransientJob"
             )
-        payload = {
+        trace_payload = self.traces.to_fs(ctx) if self.trace_enabled else None
+        payload: dict[str, Any] = {
             "Units": self.units.to_fs(ctx) if self.units is not None else None,
-            "traces": self.traces.to_fs(ctx) if self.trace_enabled else None,
+            "traces": trace_payload,
             "ParaView": [vtk_out.to_fs(ctx) for vtk_out in self.vtk],
             "wavefields": [wf_out.to_fs(ctx) for wf_out in self.wavefields],
         }
         if workflow is not None and workflow != "transient":
+            assert trace_payload is not None
             for key in ("shard_samples", "rate_operator"):
-                payload["traces"].pop(key, None)
+                trace_payload.pop(key, None)
             for request in (
-                payload["traces"],
+                trace_payload,
                 *payload["ParaView"],
                 *payload["wavefields"],
             ):
@@ -1920,7 +1922,7 @@ class JobOutputs:
         if traces is not False:
             traces = traces or data.get("receivers")
         if isinstance(traces, Mapping):
-            traces = TraceOutput.from_fs(traces)
+            traces = TraceOutput.from_fs(dict(traces))
         paraview_data = data.get("ParaView", [])
         if isinstance(paraview_data, Mapping):
             paraview_data = [paraview_data]

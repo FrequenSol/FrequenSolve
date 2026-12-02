@@ -386,7 +386,7 @@ class ImplicitSurface:
                 "graph dimensions must name distinct Cartesian axes other than the graph axis"
             )
 
-        def length_units(unit):
+        def length_units(unit: Any) -> str:
             if not unit or not ureg.Quantity(1, unit).check("[length]"):
                 raise ValueError("graph values and coordinates require length units")
             return unit_expression(unit)

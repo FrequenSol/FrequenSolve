@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 
 from frequensolve.geometry.volumes import Volume
+from frequensolve.model.implicit_geometry import ImplicitSurface
 from frequensolve.model.model import ModelBase, ModelSubdomain
 from frequensolve.model.regions import GeometryExpression, ModelRegion
 from frequensolve.util.class_registry import register_class
@@ -18,7 +19,7 @@ class Region:
     name: str
     volume: Volume
     physics: str
-    properties: Mapping[str, Any] = field(default_factory=dict)
+    properties: Mapping[str, Any] | None = field(default_factory=dict)
     priority: Optional[int] = None
     mesh_block_id: Optional[int] = None
 
@@ -52,9 +53,9 @@ class ModelBuilder(ModelBase):
             raise ValueError(f"Mesh block ID {block} is already used")
 
         surfaces = {s.name.casefold(): s for s in self.implicit_surfaces}
-        pending = []
+        pending: list[ImplicitSurface] = []
 
-        def register(surface):
+        def register(surface: ImplicitSurface) -> str:
             key = surface.name.casefold()
             existing = surfaces.get(key)
             if existing is None:
@@ -70,7 +71,7 @@ class ModelBuilder(ModelBase):
             block,
             name=region.name,
             physics=region.physics,
-            properties=region.properties,
+            properties=None if region.properties is None else dict(region.properties),
         )
         self.implicit_surfaces.extend(pending)
         self.regions.append(native)
@@ -81,7 +82,9 @@ class ModelBuilder(ModelBase):
         """Register a material region through the original builder entry point."""
         return self.add_region(region)
 
-    def interface(self, a, b) -> str:
+    def interface(
+        self, a: str | Region | ModelRegion, b: str | Region | ModelRegion
+    ) -> str:
         """Name of the Sauce face set between two touching material regions."""
         names = [
             item.name if isinstance(item, (Region, ModelRegion)) else item

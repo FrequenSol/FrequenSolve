@@ -66,9 +66,10 @@ from .surfaces import (
 __all__ = ["LayeredModel"]
 
 
+# A positional mapping can be a legacy depth payload on LayeredModel.
 @register_class
 @dataclass(kw_only=True)
-class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):
+class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # type: ignore[misc]
     """Layered seismic model with ordered surfaces and material intervals.
 
     Args:

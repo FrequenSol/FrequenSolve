@@ -4,13 +4,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from frequensolve.units import ureg
 
+if TYPE_CHECKING:
+    from matplotlib.axes import Axes
+    from xarray import DataArray
 
-def _length(value, units, shape=None):
+    from frequensolve.model.implicit_geometry import ImplicitSurface
+
+_FloatArray = NDArray[np.float64]
+_Bounds = tuple[_FloatArray, _FloatArray]
+_RegisterSurface = Callable[["ImplicitSurface"], str]
+
+
+def _length(
+    value: Any, units: Any, shape: tuple[int, ...] | None = None
+) -> _FloatArray:
     """Convert a scalar, coordinate array, or sequence of quantities to metres."""
     if hasattr(value, "to"):
         data = np.asarray(value.to("m").magnitude, dtype=float)
@@ -25,7 +39,7 @@ def _length(value, units, shape=None):
     return data
 
 
-def _direction(value):
+def _direction(value: str | ArrayLike) -> _FloatArray:
     if isinstance(value, str):
         if value not in ("x", "y", "z"):
             raise ValueError("Axis must be x, y or z")
@@ -40,7 +54,7 @@ def _direction(value):
     return vector / np.linalg.norm(vector)
 
 
-def _surface(kind, name, fields):
+def _surface(kind: str, name: str | None, fields: dict[str, Any]) -> ImplicitSurface:
     from frequensolve.model.implicit_geometry import ImplicitSurface
 
     if name is None:
@@ -55,7 +69,13 @@ def _surface(kind, name, fields):
 class Line:
     """An oriented axis through an origin. Distances along it increase in direction."""
 
-    def __init__(self, origin=(0, 0, 0), direction="x", *, units="m"):
+    def __init__(
+        self,
+        origin: Any = (0, 0, 0),
+        direction: str | ArrayLike = "x",
+        *,
+        units: Any = "m",
+    ) -> None:
         self.units = units
         self.origin = _length(origin, units, (3,))
         self.direction = _direction(direction)
@@ -64,42 +84,48 @@ class Line:
 class Volume:
     """A volume that can be combined, assigned to a region, or sectioned."""
 
-    def __and__(self, other):
+    def __and__(self, other: Volume) -> Volume:
         return _Boolean("intersection", self, other)
 
-    def __or__(self, other):
+    def __or__(self, other: Volume) -> Volume:
         return _Boolean("union", self, other)
 
-    def __sub__(self, other):
+    def __sub__(self, other: Volume) -> Volume:
         return _Boolean("difference", self, other)
 
-    def __bool__(self):
+    def __bool__(self) -> bool:
         raise TypeError("Combine volumes with &, | and -")
 
-    def section(self, plane):
+    def section(self, plane: Plane) -> _Section:
         """Intersect with a physical plane for inspection before meshing."""
         if not isinstance(plane, Plane):
             raise TypeError("section requires a geometry.Plane")
         return _Section(self, plane)
 
+    if TYPE_CHECKING:
+
+        def _compile(self, register: _RegisterSurface) -> dict[str, Any]: ...
+        def _field(self, points: _FloatArray, tol: float = 0.0) -> _FloatArray: ...
+        def _bounds(self) -> _Bounds: ...
+
 
 class _Boolean(Volume):
-    def __init__(self, operation, a, b):
+    def __init__(self, operation: str, a: Volume, b: Volume) -> None:
         if not isinstance(b, Volume):
             raise TypeError("Boolean operations require volumes on both sides")
         self.operation, self.a, self.b = operation, a, b
 
-    def _compile(self, register):
+    def _compile(self, register: _RegisterSurface) -> dict[str, Any]:
         a, b = self.a._compile(register), self.b._compile(register)
         return {"_type": self.operation, "a": a, "b": b}
 
-    def _field(self, points, tol=0.0):
+    def _field(self, points: _FloatArray, tol: float = 0.0) -> _FloatArray:
         a, b = self.a._field(points, tol), self.b._field(points, tol)
         if self.operation == "union":
             return np.minimum(a, b)
         return np.maximum(a, -b if self.operation == "difference" else b)
 
-    def _bounds(self):
+    def _bounds(self) -> _Bounds:
         a, b = self.a._bounds(), self.b._bounds()
         if self.operation == "difference":
             return a
@@ -109,36 +135,44 @@ class _Boolean(Volume):
 
 
 class _HalfSpace(Volume):
-    def __init__(self, surface, sign):
+    def __init__(self, surface: _OrientedSurface | Cylinder, sign: int) -> None:
         self.surface, self.sign = surface, sign
 
-    def _compile(self, register):
+    def _compile(self, register: _RegisterSurface) -> dict[str, Any]:
         name = register(self.surface._surface)
         sign = self.sign * self.surface._native_sign
         return {"surface": name} if sign == 1 else {"surface": name, "sign": -1}
 
-    def _bounds(self):
+    def _bounds(self) -> _Bounds:
         return self.surface._halfspace_bounds(self.sign)
 
-    def _field(self, points, tol=0.0):
+    def _field(self, points: _FloatArray, tol: float = 0.0) -> _FloatArray:
         return self.sign * self.surface._field(points) - tol
 
 
 class _NamedSurface:
+    _surface: ImplicitSurface
+    _native_sign: int
+
     @property
-    def boundary(self):
+    def boundary(self) -> str:
         """Name of the exposed mesh boundary on this surface."""
         return self._surface.name
 
 
 class _OrientedSurface(_NamedSurface):
+    if TYPE_CHECKING:
+
+        def _halfspace_bounds(self, sign: int) -> _Bounds: ...
+        def _field(self, points: _FloatArray) -> _FloatArray: ...
+
     @property
-    def negative(self):
+    def negative(self) -> Volume:
         """Half-space on the negative side of the oriented surface."""
         return _HalfSpace(self, 1)
 
     @property
-    def positive(self):
+    def positive(self) -> Volume:
         """Half-space on the positive side of the oriented surface."""
         return _HalfSpace(self, -1)
 
@@ -146,7 +180,14 @@ class _OrientedSurface(_NamedSurface):
 class Plane(_OrientedSurface):
     """An oriented plane. Its negative half-space lies opposite the normal."""
 
-    def __init__(self, point=(0, 0, 0), normal="z", *, name=None, units="m"):
+    def __init__(
+        self,
+        point: Any = (0, 0, 0),
+        normal: str | ArrayLike = "z",
+        *,
+        name: str | None = None,
+        units: Any = "m",
+    ) -> None:
         self.units = units
         self.point = _length(point, units, (3,))
         self.normal = _direction(normal)
@@ -162,7 +203,7 @@ class Plane(_OrientedSurface):
             "plane", name, dict(p0=origin.tolist(), n=n.tolist(), units="m")
         )
 
-    def _halfspace_bounds(self, sign):
+    def _halfspace_bounds(self, sign: int) -> _Bounds:
         lo, hi = np.full(3, -np.inf), np.full(3, np.inf)
         axes = np.flatnonzero(self.normal)
         if axes.size == 1:
@@ -171,7 +212,7 @@ class Plane(_OrientedSurface):
             bound[axis] = self.point[axis]
         return lo, hi
 
-    def _field(self, points):
+    def _field(self, points: _FloatArray) -> _FloatArray:
         return (points - self.point) @ self.normal
 
 
@@ -180,7 +221,14 @@ class Cylinder(_NamedSurface, Volume):
 
     _native_sign = 1
 
-    def __init__(self, *, axis, radius, name=None, units=None):
+    def __init__(
+        self,
+        *,
+        axis: Line | str | ArrayLike,
+        radius: Any,
+        name: str | None = None,
+        units: Any = None,
+    ) -> None:
         self.axis = axis if isinstance(axis, Line) else Line(direction=axis)
         units = units or self.axis.units
         self.radius = float(_length(radius, units, ()))
@@ -194,29 +242,29 @@ class Cylinder(_NamedSurface, Volume):
         )
 
     @property
-    def inside(self):
+    def inside(self) -> Cylinder:
         """Volume within the given radius of the axis."""
         return self
 
     @property
-    def outside(self):
+    def outside(self) -> Volume:
         """Volume beyond the given radius of the axis."""
         return _HalfSpace(self, -1)
 
-    def _compile(self, register):
+    def _compile(self, register: _RegisterSurface) -> dict[str, Any]:
         return {"surface": register(self._surface)}
 
-    def _field(self, points, tol=0.0):
+    def _field(self, points: _FloatArray, tol: float = 0.0) -> _FloatArray:
         delta = points - self.axis.origin
         axial = delta @ self.axis.direction
         radial = np.linalg.norm(delta - axial[..., None] * self.axis.direction, axis=-1)
         return radial - self.radius - tol
 
-    def _bounds(self):
+    def _bounds(self) -> _Bounds:
         width = np.where(self.axis.direction == 0, self.radius, np.inf)
         return self.axis.origin - width, self.axis.origin + width
 
-    def _halfspace_bounds(self, sign):
+    def _halfspace_bounds(self, sign: int) -> _Bounds:
         if sign > 0:
             return self._bounds()
         return np.full(3, -np.inf), np.full(3, np.inf)
@@ -225,7 +273,9 @@ class Cylinder(_NamedSurface, Volume):
 class Sphere(_NamedSurface, Volume):
     """A solid sphere with an addressable curved boundary."""
 
-    def __init__(self, center, radius, *, name=None, units="m"):
+    def __init__(
+        self, center: Any, radius: Any, *, name: str | None = None, units: Any = "m"
+    ) -> None:
         self.center = _length(center, units, (3,))
         self.radius = float(_length(radius, units, ()))
         if self.radius <= 0:
@@ -234,13 +284,13 @@ class Sphere(_NamedSurface, Volume):
             "sphere", name, dict(c=self.center.tolist(), r=self.radius, units="m")
         )
 
-    def _compile(self, register):
+    def _compile(self, register: _RegisterSurface) -> dict[str, Any]:
         return {"surface": register(self._surface)}
 
-    def _field(self, points, tol=0.0):
+    def _field(self, points: _FloatArray, tol: float = 0.0) -> _FloatArray:
         return np.linalg.norm(points - self.center, axis=-1) - self.radius - tol
 
-    def _bounds(self):
+    def _bounds(self) -> _Bounds:
         return self.center - self.radius, self.center + self.radius
 
 
@@ -249,7 +299,14 @@ class GraphSurface(_OrientedSurface):
 
     _native_sign = 1
 
-    def __init__(self, elevation, *, axis="z", name=None, units=None):
+    def __init__(
+        self,
+        elevation: DataArray,
+        *,
+        axis: str = "z",
+        name: str | None = None,
+        units: str | None = None,
+    ) -> None:
         from frequensolve.model.implicit_geometry import ImplicitSurface
 
         graph = ImplicitSurface.graph(
@@ -258,7 +315,7 @@ class GraphSurface(_OrientedSurface):
         self._surface = _surface(graph.type, name, graph.fields)
         self.axis = axis
 
-    def _halfspace_bounds(self, sign):
+    def _halfspace_bounds(self, sign: int) -> _Bounds:
         f = self._surface.fields["function"]
         lo, hi = np.full(3, -np.inf), np.full(3, np.inf)
         axis = "xyz".index(self.axis)
@@ -268,7 +325,7 @@ class GraphSurface(_OrientedSurface):
             lo[axis] = _length(min(f["data"]), f["units"])
         return lo, hi
 
-    def _field(self, points):
+    def _field(self, points: _FloatArray) -> _FloatArray:
         from scipy.interpolate import RegularGridInterpolator
 
         f = self._surface.fields["function"]
@@ -289,12 +346,18 @@ class GraphSurface(_OrientedSurface):
 
 
 class _Section:
-    def __init__(self, volume, plane):
+    def __init__(self, volume: Volume, plane: Plane) -> None:
         self.volume, self.plane = volume, plane
 
     def plot(
-        self, ax=None, *, units=None, limits=None, resolution=301, color="#2887a8"
-    ):
+        self,
+        ax: Axes | None = None,
+        *,
+        units: Any = None,
+        limits: ArrayLike | None = None,
+        resolution: int = 301,
+        color: str = "#2887a8",
+    ) -> Axes:
         """Plot a filled section. Limits are two increasing pairs in the display units."""
         import matplotlib.pyplot as plt
 
@@ -312,27 +375,28 @@ class _Section:
                 raise ValueError("Supply plot limits for an unbounded or empty volume")
             # An unbounded direction normal to the section has no effect on its plot.
             offsets = np.stack((lo, hi)) - self.plane.point
-            limits = np.empty((2, 2))
+            inferred_limits = np.empty((2, 2))
             for i, basis in enumerate((u, v)):
                 mask = basis != 0
                 terms = offsets[:, mask] * basis[mask]
-                limits[i] = [terms.min(axis=0).sum(), terms.max(axis=0).sum()]
-            if not np.isfinite(limits).all():
+                inferred_limits[i] = [terms.min(axis=0).sum(), terms.max(axis=0).sum()]
+            if not np.isfinite(inferred_limits).all():
                 raise ValueError(
                     "Supply plot limits when section bounds cannot be inferred"
                 )
-            limits /= scale
-            limits += np.diff(limits, axis=1) * [-0.04, 0.04]
-        limits = np.asarray(limits, dtype=float)
+            inferred_limits /= scale
+            inferred_limits += np.diff(inferred_limits, axis=1) * [-0.04, 0.04]
+            limits = inferred_limits
+        plot_limits = np.asarray(limits, dtype=float)
         if (
-            limits.shape != (2, 2)
-            or not np.isfinite(limits).all()
-            or np.any(limits[:, 0] >= limits[:, 1])
+            plot_limits.shape != (2, 2)
+            or not np.isfinite(plot_limits).all()
+            or np.any(plot_limits[:, 0] >= plot_limits[:, 1])
         ):
             raise ValueError("Plot limits require two increasing pairs")
         if resolution < 2:
             raise ValueError("Section resolution must be at least two")
-        x, y = np.meshgrid(*(np.linspace(a, b, resolution) for a, b in limits))
+        x, y = np.meshgrid(*(np.linspace(a, b, resolution) for a, b in plot_limits))
         points = self.plane.point + scale * (x[..., None] * u + y[..., None] * v)
         # Include coincident end faces; apply the tolerance to leaves before subtraction.
         tol = 8 * np.finfo(float).eps * np.max(abs(points))
@@ -353,6 +417,6 @@ class _Section:
                 else fallback
             )
             setter(f"{label} from section origin ({units})")
-        ax.set_xlim(*limits[0])
-        ax.set_ylim(*limits[1])
+        ax.set_xlim(*plot_limits[0])
+        ax.set_ylim(*plot_limits[1])
         return ax

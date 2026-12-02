@@ -41,6 +41,7 @@ from frequensolve.util.class_registry import register_class
 
 if TYPE_CHECKING:
     from frequensolve.seismic.sources import PointSource, SourceGeometry
+    from frequensolve.simulation.simulation import SeismicSimulation
 
 __all__ = ["TransientJob"]
 _DEFAULT_OUTPUTS = object()
@@ -112,7 +113,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         if source_motion is not None and not isinstance(source_motion, SourceMotion):
             raise TypeError("source_motion must be SourceMotion")
         self.source_motion = source_motion
-        self._acquisition_motion_compilation = None
+        self._acquisition_motion_compilation: tuple[str, dict[str, Any]] | None = None
         self._imported_point_source: dict[str, Any]
         self.checkpoint = checkpoint or CheckpointSchedule()
         if not isinstance(self.checkpoint, CheckpointSchedule):
@@ -441,7 +442,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         """Integration grid known to the SDK before launching the solver."""
         if self.time._step_cap is None:
             return self.time
-        return self._resolved_time_for(self.effective_simulation.acquisition)
+        return self._resolved_time_for(
+            cast("SeismicSimulation", self.effective_simulation).acquisition
+        )
 
     def result_time(self, *, result_path: Any = None, task: int = 1) -> TimeIntegration:
         """Return the resolved time grid of a completed transient task."""
@@ -475,6 +478,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         ):
             raise ValueError("Transient time grid does not match the requested method")
         resolved = time.with_dt(grid["time_step"])
+        assert resolved.dt is not None
         bound = float(grid["stability_bound"])
         macro_step = float(grid.get("initial_macro_step", grid["time_step"]))
         if "initial_macro_step" in grid:
@@ -511,7 +515,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         return resolved
 
     def _time_payload(self) -> dict:
-        acquisition = self.effective_simulation.acquisition
+        acquisition = cast("SeismicSimulation", self.effective_simulation).acquisition
         schedules = self._request_schedules(acquisition)
         time = self._resolved_time_for(acquisition)
         payload = {
@@ -564,14 +568,17 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             transient_sources,
         )
 
-        sim = self._simulation_with_overrides(super()._simulation_overrides_payload())
+        sim = cast(
+            "SeismicSimulation",
+            self._simulation_with_overrides(super()._simulation_overrides_payload()),
+        )
         if has_source_motion(sim.acquisition):
             payload["source_motions"] = transient_sources(
                 sim.acquisition,
                 self.time,
                 self.source,
                 sim.physics,
-                sim.dimension,
+                cast(int, sim.dimension),
                 length_units=sim.units.defaults.get("length"),
             )
         return payload
@@ -642,8 +649,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             has_source_motion,
         )
 
-        a = self._simulation_with_overrides(
-            super()._simulation_overrides_payload()
+        a = cast(
+            "SeismicSimulation",
+            self._simulation_with_overrides(super()._simulation_overrides_payload()),
         ).acquisition
         if has_source_motion(a) or has_receiver_motion(a):
             payload["acquisition_motion"] = {
@@ -758,8 +766,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         job._job_id = data.get("job_id")
         job._imported_point_source = copy.deepcopy(point_source_config)
         if requests and job.time._step_cap is not None:
-            if not np.isclose(
-                config["time_step"], job.resolved_time.dt, rtol=1e-12, atol=0
+            resolved_dt = job.resolved_time.dt
+            if resolved_dt is None or not np.isclose(
+                config["time_step"], resolved_dt, rtol=1e-12, atol=0
             ):
                 raise ValueError(
                     "Saved time_step differs from the output-aligned integration grid"
@@ -985,7 +994,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         if sim.discretization.to_fs().get("method", "").lower() != "galerkin":
             raise ValueError("TransientJob requires Discretization(method='Galerkin')")
         if physics in {"poroelastic", "coupled_aep"} and axisymmetric:
-            boundaries = ("sponge", "impedance2", "gravity_surface")
+            boundaries: tuple[str, ...] = ("sponge", "impedance2", "gravity_surface")
             if explicit:
                 boundaries += ("pml", "impedance")
             if any(
@@ -1435,7 +1444,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 return False
             expected_roles = set()
             if self.outputs.trace_enabled:
-                acquisition = self.effective_simulation.acquisition
+                acquisition = cast(
+                    "SeismicSimulation", self.effective_simulation
+                ).acquisition
                 if acquisition is not None and acquisition.receiver_groups:
                     expected_roles.add("simulated_traces")
             if self.outputs.wavefields:

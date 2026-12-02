@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Union
 
 import numpy as np
+from numpy.typing import NDArray
 
 from frequensolve.units import is_quantity, unit_expression, ureg, value_and_units_to_fs
 
@@ -130,14 +131,14 @@ class BlockMeshGenerator(BaseMeshGenerator):
         units = unit_expression(self.units or "km")
         if not ureg.Quantity(1, units).check("[length]"):
             raise ValueError("BlockMeshGenerator units must be a length")
-        payload = {
+        payload: Dict[str, Any] = {
             "_type": type(self).__name__,
             "path": str(ctx.rel_path if ctx is not None else self.path or "."),
         }
         if self.units is not None:
             payload["units"] = units
 
-        def length(value):
+        def length(value: Any) -> NDArray[np.float64]:
             if isinstance(value, Mapping):
                 value = ureg.Quantity(
                     value["value"], value.get("units") or units
