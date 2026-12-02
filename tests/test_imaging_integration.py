@@ -35,6 +35,7 @@ from frequensolve.project import Project
 from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
 from frequensolve.units import ureg as u
+from tests.native_solver_fixture import native_candidate_solver
 
 pytestmark = pytest.mark.integration
 
@@ -178,7 +179,8 @@ def _multi_frequency_source_problem(
 ):
     from frequensolve.orchestrator.sites.local import LocalSite
 
-    site = LocalSite(solver=_executable(), n_workers=1, threads_per_worker=2)
+    solver = _executable()
+    site = LocalSite(solver=solver, n_workers=1, threads_per_worker=2)
     project = Project(name="multi", path=tmp_path / "project", load_if_exists=False)
     truth = _simulation(
         project,
@@ -201,7 +203,8 @@ def _multi_frequency_source_problem(
     frequencies = [FREQUENCY - 1.0, FREQUENCY]
 
     observed_job = FrequencyDomainJob("observed", truth, frequencies)
-    assert site.run(observed_job, check=True).successful
+    with native_candidate_solver(solver):
+        assert site.run(observed_job, check=True).successful
 
     return ImagingProblem(
         initial,
