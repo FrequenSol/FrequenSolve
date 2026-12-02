@@ -5,6 +5,7 @@ from typing import Any, Mapping
 
 import h5py
 import numpy as np
+from numpy.typing import NDArray
 
 from .controls import ControlSpace, ControlVector
 
@@ -140,7 +141,7 @@ class ReceiverBlocks:
             raise ValueError(
                 "block solve requires the selected controls to cover the active space"
             )
-        scale: np.ndarray = np.ones(len(names))
+        scale: NDArray[np.float64] = np.ones(len(names))
         if scales is not None:
             if not isinstance(scales, Mapping):
                 raise TypeError("scales must map control names to positive values")

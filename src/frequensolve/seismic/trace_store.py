@@ -1402,8 +1402,7 @@ class TraceStore:
         if missing and not available:
             for record in missing:
                 warnings.warn(
-                    "Trace file is missing and will be omitted from the VDS: "
-                    f"{record}",
+                    f"Trace file is missing and will be omitted from the VDS: {record}",
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -1608,11 +1607,14 @@ class TraceStore:
             }
         )
 
-    def read_h5(self, group: str) -> DataArray:
+    def read_h5(
+        self, group: str, *, frequency_chunk_size: int | None = None
+    ) -> DataArray:
         """Open a lazy frequency-domain xarray view for one trace group.
 
         Args:
             group: Receiver or wavefield group name.
+            frequency_chunk_size: Frequency rows per lazy chunk for consolidated data.
 
         Returns:
             Lazy ``xarray.DataArray`` with physical coordinates and complex-axis
@@ -1686,7 +1688,7 @@ class TraceStore:
                 )
             data = da.stack(arrays, axis=0)
         else:
-            chunks = (dset.shape[0], 1, 1, *dset.shape[3:])
+            chunks = (frequency_chunk_size or dset.shape[0], 1, 1, *dset.shape[3:])
             data = da.from_array(_LazyH5Dataset(h5, dset), chunks=chunks)
         fd = DataArray(data, dims=dims, coords=coords)
         if "wavenumber" in fd.coords and "wavenumber" in h5:
@@ -2057,6 +2059,9 @@ class TraceStore:
         component: str,
         source: int,
         wavelet: Optional[Wavelet | TransferFunction] = None,
+        *,
+        fill_missing: bool = True,
+        frequency_chunk_size: int | None = None,
         **kwargs,
     ):
         """Read one complex frequency-domain gather.
@@ -2066,16 +2071,19 @@ class TraceStore:
             component: Component name.
             source: One-based source id.
             wavelet: Optional wavelet used to scale frequency samples.
+            fill_missing: Replace absent samples with zero (legacy behavior).
+            frequency_chunk_size: Frequency rows per lazy chunk for consolidated data.
             **kwargs: Optional wavelet/taper controls.
 
         Returns:
             Complex ``xarray.DataArray`` indexed by frequency and receiver axes.
         """
 
-        dset = self.read_h5(group)
+        dset = self.read_h5(group, frequency_chunk_size=frequency_chunk_size)
         gather = self._select_gather(dset, group, component, source)
         fd = gather.sel(complex="real") + 1j * gather.sel(complex="imag")
-        fd = fd.fillna(0)
+        if fill_missing:
+            fd = fd.fillna(0)
         fd.attrs.update(
             self._trace_array_attrs(
                 group,

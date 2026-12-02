@@ -86,21 +86,26 @@
       "additional_fields_status": "contract-dependent"
     },
     "solver": {
-      "solve_on_values": [
-        "final",
-        "all"
+      "solver_values": [
+        "auto",
+        "mumps",
+        "pcg",
+        "gmres",
+        "shifted_laplace",
+        "mr"
       ],
       "precision_values": [
         "single",
         "double"
       ],
       "defaults": {
-        "solve_on": "final",
-        "max_iter": 300,
+        "solver": "auto",
+        "max_iter": null,
         "tolerance": null,
         "precision": "single"
       },
       "tolerance_guidance": "Leaving SolverConfig.tolerance unset omits it from solver JSON: transient Newmark and Gauss solves default to 1e-3, and frequency-domain solves default to 1e-4. Preserve explicit user-selected tolerances. Use 1e-4 by default for other iterative solvers, smoothers and regularization/proximal solves. Keep relative tolerances strictly above 1e-7 for single-precision solves; tighter tolerances need a documented accuracy benefit. Absolute tolerances depend on residual scaling and units.",
+      "solver_guidance": "SolverConfig(solver=...) selects the linear solver; leaving it at auto omits it from solver JSON so the backend chooses. gmres uses restart 5 and gmres(N) sets restart N >= 1; mr is for transient solves. Backend options for a selector, such as laplace_shift for shifted_laplace, pass through as extra SolverConfig keywords. Leaving max_iter unset uses the backend iteration budget.",
       "additional_fields_status": "contract-dependent"
     },
     "frequencies": {
@@ -379,7 +384,7 @@
       "aliases": [],
       "kind": "class",
       "category": "numerics",
-      "summary": "Configure supported solver convergence, precision, and solve-on settings.",
+      "summary": "Configure the solver selector, convergence, iteration budget, and precision settings.",
       "related_glossary": [
         "solver-configuration"
       ]
@@ -661,7 +666,7 @@
       "aliases": [
         "solver settings"
       ],
-      "definition": "The supported convergence, precision, and solve-on choices attached to a simulation.",
+      "definition": "The supported solver selector, convergence, iteration, and precision choices attached to a simulation.",
       "related_api": [
         "solver-config"
       ]
@@ -939,6 +944,29 @@
       ]
     },
     {
+      "id": "coupled_aep_axisym",
+      "aliases": [
+        "coupled_aep_axisym"
+      ],
+      "summary": "Frequency-domain axisymmetric acoustic, elastic, and poroelastic propagation.",
+      "supported_dimensions": [
+        2
+      ],
+      "property_requirements": "domain-specific",
+      "required_properties": [],
+      "output_components": [
+        "pressure",
+        "velocity",
+        "fluid_flux",
+        "stress",
+        "strain",
+        "displacement",
+        "fluid_displacement",
+        "p_velocity",
+        "s_velocity"
+      ]
+    },
+    {
       "id": "coupled_axisym",
       "aliases": [
         "coupled_axisym"
@@ -990,6 +1018,40 @@
         2,
         2.5,
         3
+      ],
+      "property_requirements": "cataloged",
+      "material_profile": "poroelastic:iso",
+      "required_properties": [
+        "vp",
+        "vs",
+        "rho",
+        "k_solid",
+        "k_fluid",
+        "rho_solid",
+        "rho_fluid",
+        "porosity",
+        "tortuosity",
+        "kappa",
+        "viscosity"
+      ],
+      "output_components": [
+        "velocity",
+        "fluid_flux",
+        "stress",
+        "pressure",
+        "strain",
+        "displacement",
+        "fluid_displacement"
+      ]
+    },
+    {
+      "id": "poroelastic_axisym",
+      "aliases": [
+        "poroelastic_axisym"
+      ],
+      "summary": "Axisymmetric propagation coupling the solid frame and pore fluid.",
+      "supported_dimensions": [
+        2
       ],
       "property_requirements": "cataloged",
       "material_profile": "poroelastic:iso",

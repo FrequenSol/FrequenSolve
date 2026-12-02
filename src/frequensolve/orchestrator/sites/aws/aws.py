@@ -1091,6 +1091,8 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
         Args:
             job: The task to submit.
             **kwargs: Run options, including name and status email preferences.
+                With ``accept_credit_quote=callback``, the callback receives the
+                server quote before execution. Return True to accept its fingerprint.
                 Pass ``check=True`` to make ``wait()`` raise by
                 default for failed runs, or ``validate=False`` to skip SDK
                 pre-run validation. Pass ``allow_cpu_sharing=True`` to allow up to
@@ -1124,6 +1126,9 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
             )
         if "sizing_policy" in kwargs:
             return self.submit_automatically(job, **kwargs)
+        accept_quote = kwargs.pop("accept_credit_quote", None)
+        if accept_quote is not None and not callable(accept_quote):
+            raise ValueError("accept_credit_quote must be callable")
         unsupported = kwargs.keys() - {
             "cluster_id",
             "partition",
@@ -1264,7 +1269,7 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
             project_identity_arguments: Dict[str, Any] = (
                 {"project_id": identity.project_id} if identity else {}
             )
-            result = self.graphql_client.submit_job(
+            submission_arguments: dict[str, Any] = dict(
                 job_file_s3_key=str(s3_job_key),
                 job_name=kwargs.get("name", f"frequensolve-{uuid.uuid4().hex[:8]}"),
                 **project_identity_arguments,
@@ -1277,6 +1282,24 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
                 **retry_arguments,
                 **execution_arguments,
             )
+            if accept_quote is not None:
+                preview = self.graphql_client.submit_job(
+                    **submission_arguments, quote_only=True
+                )
+                quote = preview.get("creditQuote")
+                fingerprint = (
+                    quote.get("fingerprint") if isinstance(quote, dict) else None
+                )
+                if (
+                    preview.get("status") != "CREDIT_QUOTE"
+                    or not isinstance(fingerprint, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+                ):
+                    raise ValueError("Cloud returned an invalid credit quote")
+                if accept_quote(quote) is not True:
+                    raise ValueError("Credit quote declined")
+                submission_arguments["accepted_credit_quote_fingerprint"] = fingerprint
+            result = self.graphql_client.submit_job(**submission_arguments)
 
             simulation_id = result["simulationId"]
             self._emit(

@@ -29,6 +29,7 @@ from frequensolve.seismic.receivers import (
 )
 from frequensolve.seismic.source_signature import SourceSignature
 from frequensolve.seismic.sources import (
+    _SOURCE_KINDS,
     EncodedSource,
     PointSource,
     SourceEncoding,
@@ -47,17 +48,6 @@ from frequensolve.util.mixins import (
 from frequensolve.util.named_list import NamedList
 
 __all__ = ["Acquisition"]
-
-_SOURCE_KINDS = {
-    "scalar",
-    "vector",
-    "tensor",
-    "monopole",
-    "dipole",
-    "volume_injection",
-    "pressure_monopole",
-    "isotropic_moment",
-}
 
 
 def _coerce_source_geometry(value: Any) -> Optional[SourceGeometry]:

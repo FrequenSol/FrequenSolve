@@ -1,0 +1,445 @@
+"""Acquisition-owned motion, coherent forcing, and moving observations."""
+
+import h5py
+import numpy as np
+import pytest
+
+import frequensolve as fs
+from frequensolve.simulation._acquisition_motion import (
+    compile_receivers,
+    frequency_sources,
+    synthesize_samples,
+    transient_sources,
+)
+
+
+def acquisition():
+    motion = fs.Motion([0, 1], [[400, 500], [500, 500]], quadrature_dt=0.02)
+    return fs.Acquisition(
+        source_geometry=fs.SourceGeometry(
+            kind="pressure_monopole",
+            sources=[
+                fs.PointSource(
+                    [0.4, 0.5],
+                    motion=motion,
+                    time_function=fs.TimeFunction.ricker(4, delay=0.45),
+                ),
+                fs.PointSource(
+                    [0.6, 0.5], time_function=fs.TimeFunction.ricker(6, delay=0.5)
+                ),
+            ],
+        ),
+        receivers=[
+            fs.ReceiverGroup(
+                "rover",
+                fs.ReceiverNode(
+                    components=[
+                        fs.ReceiverComponent(name="p", field="pressure"),
+                        fs.ReceiverComponent(
+                            name="v", field="velocity", direction=[1, 0]
+                        ),
+                    ]
+                ),
+                np.array([[0.7, 0.5], [0.8, 0.5]]),
+                motion=fs.Motion(
+                    [0, 1], [[700, 500], [800, 500]], rotation_angles=[0, np.pi / 2]
+                ),
+            )
+        ],
+    )
+
+
+def test_acquisition_roundtrip_and_rigid_receiver_array():
+    a = acquisition()
+    restored = fs.Acquisition.from_fs(a.to_fs())
+    assert restored.to_fs() == a.to_fs()
+    b = compile_receivers(a, [0, 0.5, 1], transient=True, dimension=2, steps=[0, 5, 10])
+    g = b.receiver_groups[0]
+    x = np.asarray(g.coordinates.coordinates).reshape(3, 2, 2)
+    np.testing.assert_allclose(x[:, 0], [[700, 500], [750, 500], [800, 500]])
+    np.testing.assert_allclose(
+        x[:, 1] - x[:, 0],
+        [[100, 0], [100 / 2**0.5, 100 / 2**0.5], [0, 100]],
+        atol=1e-12,
+    )
+    d = np.asarray(g.extra["motion_sampling"]["directions"][1]).reshape(3, 2, 2)
+    np.testing.assert_allclose(
+        d[:, 0], [[1, 0], [1 / 2**0.5, 1 / 2**0.5], [0, 1]], atol=1e-15
+    )
+    assert g.extra["motion_sampling"]["steps"] == [0, 5, 10]
+    assert g.motion is None
+    assert a.receiver_groups[0].motion is not None
+
+
+def test_motion_converts_pint_arrays_and_intervals():
+    u = fs.ureg
+    motion = fs.Motion(
+        np.array([0, 100]) * u.ms,
+        np.array([[0, 0], [20, 0]]) * u.cm,
+        rotation_angles=np.array([0, 180]) * u.degree,
+        quadrature_dt=10 * u.ms,
+    )
+    assert motion.to_fs() == {
+        "times": [0, 0.1],
+        "positions": [[0, 0], [0.2, 0]],
+        "rotation_angles": [0, np.pi],
+        "quadrature_dt": 0.01,
+    }
+    assert fs.SourceMotion is fs.Motion
+
+
+@pytest.mark.parametrize("transient", [True, False])
+def test_moving_receivers_use_simulation_units_and_allow_endpoint_roundoff(
+    tmp_path, transient
+):
+    project = fs.Project(name="motion", path=tmp_path)
+    sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
+    sim.acquisition = acquisition()
+    group = sim.acquisition.receiver_groups[0]
+    group.coordinates = fs.CoordsArray(coordinates=np.array([[10, 10], [11, 10]]))
+    group.motion = fs.Motion([0, 0.3], [[10, 10], [20, 10]])
+    sim.units.defaults["length"] = "m"
+    if transient:
+        job = fs.TransientJob(
+            "moving", sim, time=fs.TimeIntegration(0, 0.3, 0.1, f_max=20)
+        )
+    else:
+        job = fs.FrequencyDomainJob(
+            "moving", sim, [0, 1], receiver_times=np.array([0, 300]) * fs.ureg.ms
+        )
+
+    compiled = job.effective_simulation.acquisition.receiver_groups[0]
+    np.testing.assert_allclose(
+        compiled.coordinates.coordinates.values[-2:], [[20, 10], [21, 10]]
+    )
+    sim.units.defaults["length"] = "cm"
+    compiled = job.effective_simulation.acquisition.receiver_groups[0]
+    np.testing.assert_allclose(
+        compiled.coordinates.coordinates.values[-2:], [[20, 10], [20.01, 10]]
+    )
+
+
+def test_stationary_frequency_sources_own_their_emission_windows(tmp_path):
+    project = fs.Project(name="stationary", path=tmp_path)
+    sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
+    u = fs.ureg
+    sim.acquisition = fs.Acquisition(
+        source_geometry=fs.SourceGeometry(
+            kind="pressure_monopole",
+            sources=[
+                fs.PointSource(
+                    [0.4, 0.5],
+                    time_function=fs.TimeFunction.constant(amplitude=2),
+                    emission_window=(0 * u.ms, 250 * u.ms),
+                    quadrature_dt=50 * u.ms,
+                ),
+                fs.PointSource(
+                    [0.5, 0.6],
+                    time_function=fs.TimeFunction.constant(amplitude=3),
+                    emission_window=(0.5, 1),
+                    quadrature_dt=0.05,
+                ),
+            ],
+        )
+    )
+    job = fs.FrequencyDomainJob("pulse", sim, [0, 1])
+    job.save()
+    restored = fs.FrequencyDomainJob.load(job.job_file)
+    assert restored.fingerprint() == job.fingerprint()
+    assert restored.simulation.acquisition.source_geometry.sources[
+        0
+    ].emission_window == (0, 0.25)
+    effective = restored.effective_simulation.acquisition
+    encoding = effective.source_encoding.to_fs()
+    np.testing.assert_allclose(
+        np.bincount(encoding["source_ids"], weights=encoding["amplitudes"])[1:],
+        [0.5, 1.5],
+    )
+    assert [
+        row["coordinates"] for row in effective.source_geometry.to_fs()["sources"]
+    ] == [[0.4, 0.5], [0.5, 0.6]]
+
+
+def test_coherent_source_transform_preserves_distinct_waveforms():
+    a = acquisition()
+    b = frequency_sources(a, "acoustic")
+    q = b.source_encoding.to_fs()
+    f = 3 - 0.2j
+    values = np.asarray(q["amplitudes"]) * np.exp(
+        -2j * np.pi * f * np.asarray(q["times"])
+    )
+    expected = 0j
+    for p in a.source_geometry.sources:
+        m = p.motion or fs.Motion([0, 1], [[600, 500], [600, 500]], quadrature_dt=0.02)
+        single = fs.Acquisition(
+            source_geometry=fs.SourceGeometry(
+                kind="pressure_monopole", sources=[fs.PointSource(p.coordinates)]
+            )
+        )
+        expected += m.frequency_acquisition(
+            single, source=p.time_function, frequencies=[f]
+        ).source_encoding.weights.sum()
+    np.testing.assert_allclose(values.sum(), expected, rtol=1e-6)
+    assert b.source_encoding.field_count == 1
+    assert a.source_encoding is None
+    rows = transient_sources(
+        a, fs.TimeIntegration(0, 1, 0.01), fs.TimeFunction.constant(), "acoustic"
+    )
+    assert rows[1]["source_motion"]["positions"] == [[600, 500], [600, 500]]
+    assert rows[0]["source"] != rows[1]["source"]
+
+
+@pytest.mark.parametrize("frequency", [False, True])
+def test_job_roundtrip_cache_invalidation_and_stationary_fast_path(tmp_path, frequency):
+    p = fs.Project(name="moving", path=tmp_path / "project")
+    s = p.new_simulation(name="wave", physics="acoustic", dimension=2)
+    s.acquisition = acquisition()
+    s.mesh.set_adapt(elems_per_wave=1, f_adapt=20)
+    if frequency:
+        j = fs.FrequencyDomainJob(
+            "moving", s, [0 - 1j, 1 - 1j], receiver_times=[0, 0.5, 1]
+        )
+    else:
+        j = fs.TransientJob(
+            "moving",
+            s,
+            time=fs.TimeIntegration(0, 1, 0.01),
+            outputs=fs.TraceOutput(schedule=fs.TimeOutput(stride=25)),
+            point_source="dirac",
+        )
+    j.save()
+    assert type(j).load(j.job_file).fingerprint() == j.fingerprint()
+    cached = j._acquisition_motion_compilation
+    j.to_fs()
+    assert cached is j._acquisition_motion_compilation
+    g = s.acquisition.receiver_groups[0]
+    g.motion = fs.Motion([0, 1], [[700, 500], [900, 500]])
+    j.to_fs()
+    assert cached is not j._acquisition_motion_compilation
+    g.motion = None
+    for point in s.acquisition.source_geometry.sources:
+        point.motion = point.time_function = None
+    result = j.to_fs()
+    assert "acquisition_motion" not in result
+    assert "Acquisition" not in j._simulation_overrides_payload()
+
+
+def test_transient_reports_the_source_with_an_active_waveform(tmp_path):
+    project = fs.Project(name="moving", path=tmp_path / "project")
+    sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
+    sim.acquisition = acquisition()
+    sim.mesh.set_adapt(elems_per_wave=1, f_adapt=20)
+    point = sim.acquisition.source_geometry.sources[1]
+    point.name = "early"
+    point.time_function = fs.TimeFunction.ricker(6, delay=100 * fs.ureg.ms)
+
+    with pytest.raises(
+        ValueError, match=r"Source 2 'early' \(pressure_monopole\)"
+    ) as exc:
+        fs.TransientJob(
+            "moving", sim, time=fs.TimeIntegration(0, 1, 0.01), point_source="dirac"
+        )
+    message = str(exc.value)
+    assert "time.start=0 s" in message
+    assert "ricker waveform's value" in message
+    assert "above the limit 1e-08" in message
+    assert "source delay is 0.1 s" in message
+    assert "Decrease time.start or increase the source delay" in message
+
+
+def test_transient_maps_only_trace_schedule(tmp_path):
+    p = fs.Project(name="moving", path=tmp_path / "project")
+    s = p.new_simulation(name="wave", physics="acoustic", dimension=2)
+    s.acquisition = acquisition()
+    j = fs.TransientJob(
+        "moving",
+        s,
+        time=fs.TimeIntegration(0, 1, 0.01, f_max=20),
+        point_source="dirac",
+        outputs=fs.TraceOutput(schedule=fs.TimeOutput(times=[0.25, 0.5, 0.75, 1.0])),
+    )
+    sampling = j._simulation_overrides_payload()["Acquisition"]["receiver_groups"][0][
+        "motion_sampling"
+    ]
+    assert sampling["steps"] == [25, 50, 75, 100]
+    assert sampling["times"] == [0.25, 0.5, 0.75, 1]
+
+
+def test_wavefield_adaptation_rejects_acquisition_source_motion(tmp_path):
+    project = fs.Project(name="moving", path=tmp_path / "project")
+    simulation = project.new_simulation(name="wave", physics="acoustic", dimension=2)
+    simulation.acquisition = acquisition()
+    time = fs.TimeIntegration(0, 1, 0.01, f_max=20, adapt=fs.WavefieldAdaptivity())
+
+    with pytest.raises(ValueError, match="Wavefield adaptation.*source motion"):
+        fs.TransientJob("moving", simulation, time=time)
+
+
+def test_moving_receiver_doppler_synthesis():
+    # A traveling plane wave sampled at x(t)=v*t changes observed frequency by 1-v/c.
+    t = np.linspace(0, 1, 101)
+    frequency = 8
+    v, c = 75, 300
+    spatial = np.exp(-2j * np.pi * frequency * v * t / c)[:, None]
+    result = synthesize_samples([frequency], t, [spatial], weights=[1])
+    np.testing.assert_allclose(
+        result[:, 0], np.cos(2 * np.pi * frequency * (1 - v / c) * t), atol=1e-14
+    )
+    # Laplace damping cancels the synthesis growth on the same contour.
+    damped = spatial * np.exp(-2 * np.pi * 0.3 * t[:, None])
+    np.testing.assert_allclose(
+        synthesize_samples([frequency - 0.3j], t, [damped], weights=[1]),
+        result,
+        atol=1e-14,
+    )
+
+
+def test_moving_receiver_trace_reads_each_frequency_once(tmp_path, monkeypatch):
+    pytest.importorskip("dask.array")
+    from frequensolve.seismic.traces import TraceDataset
+    from frequensolve.simulation.jobs.artifacts import TraceManifest, TraceOutputHandle
+
+    project = fs.Project(name="moving", path=tmp_path / "project")
+    simulation = project.new_simulation(name="wave", physics="acoustic", dimension=2)
+    simulation.acquisition = acquisition()
+    frequencies = np.arange(16, dtype=float)
+    authored = frequencies[::-1]
+    job = fs.FrequencyDomainJob(
+        "moving", simulation, authored, receiver_times=[0, 0.5, 1]
+    )
+
+    path = tmp_path / "consolidated.h5"
+    with h5py.File(path, "w") as file:
+        file["frequency"] = frequencies
+        samples = file.create_dataset(
+            "rover", shape=(len(frequencies), 1, 1, 6, 2), dtype="f4"
+        )
+        samples.attrs["dims"] = ["source", "component", "receiver", "frequency"]
+        samples.attrs["component"] = ["p"]
+        samples[0, ..., 0] = 1.0
+    traces = TraceDataset(
+        TraceManifest(
+            files=[path],
+            frequencies=dict(enumerate(authored, 1)),
+            groups=["rover"],
+            simulation=tmp_path / "simulation.json",
+            result_path=tmp_path,
+            output_path=tmp_path,
+            project_path=project.path,
+        )
+    )
+    traces.store._consolidated = path
+    monkeypatch.setattr(TraceOutputHandle, "open", lambda self: traces)
+    original_getitem = h5py.Dataset.__getitem__
+    frequency_reads = []
+
+    def record_read(dataset, index):
+        if dataset.name == "/rover" and isinstance(index, tuple):
+            selection = index[0]
+            if isinstance(selection, slice):
+                frequency_reads.extend(range(*selection.indices(len(frequencies))))
+        return original_getitem(dataset, index)
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", record_read)
+    monkeypatch.setattr(
+        TraceDataset,
+        "laplace",
+        lambda *_: pytest.fail("Use the gather's Laplace coordinate"),
+    )
+    weights = np.zeros(len(frequencies))
+    weights[-1] = 1
+    np.testing.assert_allclose(
+        job.moving_receiver_trace("rover", "p", weights=weights).values, 1
+    )
+    assert sorted(frequency_reads) == list(range(len(frequencies)))
+
+
+@pytest.mark.parametrize("times", [[1, 0], [0, 0], [np.nan], []])
+def test_invalid_receiver_times(times):
+    with pytest.raises(ValueError, match="recording times"):
+        compile_receivers(acquisition(), times, transient=True, dimension=2)
+
+
+def test_receiver_rotation_3d():
+    a = acquisition()
+    a.receivers = [
+        fs.ReceiverGroup(
+            "r",
+            fs.ReceiverNode(
+                components=[
+                    fs.ReceiverComponent(
+                        name="v", field="velocity", direction=[1, 0, 0]
+                    )
+                ]
+            ),
+            np.array([[0, 0, 0], [0.1, 0, 0]]),
+            motion=fs.Motion(
+                [0, 1], [[0, 0, 0], [0, 0, 0]], rotations=[[1, 0, 0, 0], [0, 0, 0, 1]]
+            ),
+        )
+    ]
+    b = compile_receivers(a, [0, 0.5, 1], transient=False, dimension=3)
+    g = b.receiver_groups[0]
+    np.testing.assert_allclose(
+        np.asarray(g.coordinates.coordinates)[3], [0, 100, 0], atol=1e-12
+    )
+    np.testing.assert_allclose(
+        g.extra["motion_sampling"]["directions"][0][3], [0, 1, 0], atol=1e-15
+    )
+
+
+def test_trace_coordinates_follow_selected_recording_times(tmp_path):
+    from frequensolve.simulation._acquisition_motion import receiver_trace_coordinates
+
+    p = fs.Project(name="moving", path=tmp_path / "project")
+    s = p.new_simulation(name="wave", physics="acoustic", dimension=2)
+    s.acquisition = acquisition()
+    j = fs.TransientJob(
+        "moving",
+        s,
+        time=fs.TimeIntegration(0, 1, 0.01, f_max=20),
+        outputs=fs.TraceOutput(schedule=fs.TimeOutput(stride=25)),
+    )
+    coords = receiver_trace_coordinates(j, "rover", [0.25, 1])
+    assert coords["x"][0] == ("time", "receiver")
+    np.testing.assert_allclose(coords["x"][1][-1], [800, 800])
+    np.testing.assert_allclose(coords["z"][1][-1], [500, 600])
+    assert coords["x"][2] == {"units": "m"}
+    with pytest.raises(ValueError, match="compiled trajectory"):
+        receiver_trace_coordinates(j, "rover", [0.12])
+
+
+def test_absolute_receiver_directions_leave_pressure_omnidirectional():
+    a = acquisition()
+    a.receiver_groups[0].motion = fs.Motion(
+        [0, 1], [[700, 500], [800, 500]], directions=[[1, 0], [0, 1]]
+    )
+    group = compile_receivers(a, [0, 1], transient=False, dimension=2).receiver_groups[
+        0
+    ]
+    directions = group.extra["motion_sampling"]["directions"]
+    assert directions[0] is None
+    np.testing.assert_allclose(directions[1], [[1, 0], [1, 0], [0, 1], [0, 1]])
+
+
+def test_native_source_program_is_not_silently_dropped_on_reload():
+    payload = {
+        "workflow": "transient",
+        "Time": {
+            **fs.TimeIntegration(0, 1, 0.01).to_fs(),
+            "source_motions": [{}],
+        },
+    }
+    with pytest.raises(ValueError, match="authoring metadata"):
+        fs.TransientJob.from_fs(payload)
+
+
+def test_receiver_positional_extra_remains_compatible():
+    device = fs.ReceiverNode(
+        components=[fs.ReceiverComponent(name="p", field="pressure")]
+    )
+    group = fs.ReceiverGroup(
+        "fixed", device, np.array([[0.5, 0.5]]), None, None, None, None, {"custom": 1}
+    )
+    assert group.motion is None
+    assert group.to_fs()["custom"] == 1

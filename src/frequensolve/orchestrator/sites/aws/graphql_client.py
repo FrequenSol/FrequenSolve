@@ -486,6 +486,8 @@ class GraphQLClient:
         job_name: Optional[str] = None,
         send_simulation_status_email: Optional[bool] = None,
         fresh: bool = False,
+        quote_only: bool = False,
+        accepted_credit_quote_fingerprint: Optional[str] = None,
         retry: bool = False,
         project_id: Optional[str] = None,
         project_name: Optional[str] = None,
@@ -508,13 +510,39 @@ class GraphQLClient:
             or not re.fullmatch(r"[a-f0-9]{64}", expected_compute_identity)
         ):
             raise ValueError("Invalid expected compute identity")
+        if quote_only and accepted_credit_quote_fingerprint is not None:
+            raise ValueError("A quote request cannot also accept a quote")
+        if accepted_credit_quote_fingerprint is not None and not re.fullmatch(
+            r"[0-9a-f]{64}", accepted_credit_quote_fingerprint
+        ):
+            raise ValueError("Invalid accepted credit quote fingerprint")
+        if project_id is not None:
+            from frequensolve.project_identity import ProjectIdentity
+
+            ProjectIdentity(project_id)
+        # Avoid declaring fields an older backend doesn't know on ordinary submissions.
+        optional_arguments = [
+            ("projectId", "String", project_id),
+            ("retry", "Boolean", True if retry else None),
+            ("quoteOnly", "Boolean", True if quote_only else None),
+            (
+                "acceptedCreditQuoteFingerprint",
+                "String",
+                accepted_credit_quote_fingerprint,
+            ),
+        ]
+        active = [
+            (key, kind, value)
+            for key, kind, value in optional_arguments
+            if value is not None
+        ]
         mutation = """
             mutation SubmitJob(
                 $jobFileS3Key: String!, $jobName: String, $sendSimulationStatusEmail: Boolean,
                 $projectName: String, $projectDisplayName: String, $simulationName: String,
                 $simulationJobName: String, $executionSiteId: String, $executionResources: AWSJSON,
                 $expectedComputeIdentity: String, $partition: String, $allowUnverifiedCompute: Boolean,
-                $forceRun: Boolean
+                $forceRun: Boolean OPTIONAL_DEFINITIONS
             ) {
                 submitJob(jobFileS3Key: $jobFileS3Key, jobName: $jobName,
                     sendSimulationStatusEmail: $sendSimulationStatusEmail,
@@ -522,30 +550,23 @@ class GraphQLClient:
                     simulationName: $simulationName, simulationJobName: $simulationJobName,
                     executionSiteId: $executionSiteId, executionResources: $executionResources,
                     expectedComputeIdentity: $expectedComputeIdentity, partition: $partition, allowUnverifiedCompute: $allowUnverifiedCompute,
-                    forceRun: $forceRun) {
-                    simulationId status executionSiteId executionRegistrationFingerprint logicalAttemptId providerJobId executionState computePlacement
+                    forceRun: $forceRun OPTIONAL_ARGUMENTS) {
+                    QUOTE_FIELD simulationId status executionSiteId executionRegistrationFingerprint logicalAttemptId providerJobId executionState computePlacement
                 }
             }
         """
-        if project_id is not None:
-            from frequensolve.project_identity import ProjectIdentity
-
-            ProjectIdentity(project_id)
-            mutation = mutation.replace(
-                "$forceRun: Boolean", "$projectId: String, $forceRun: Boolean"
-            ).replace(
-                "forceRun: $forceRun)", "projectId: $projectId, forceRun: $forceRun)"
+        mutation = (
+            mutation.replace(
+                "OPTIONAL_DEFINITIONS",
+                " ".join(f"${key}: {kind}" for key, kind, _ in active),
             )
-        if retry:
-            # Ordinary submissions remain compatible with backends predating retries.
-            mutation = mutation.replace(
-                "$forceRun: Boolean", "$forceRun: Boolean, $retry: Boolean"
-            ).replace(
-                "forceRun: $forceRun)",
-                "forceRun: $forceRun, retry: $retry)",
+            .replace(
+                "OPTIONAL_ARGUMENTS", " ".join(f"{key}: ${key}" for key, _, _ in active)
             )
+            .replace("QUOTE_FIELD", "creditQuote" if quote_only else "")
+        )
         variables = {
-            **({"projectId": project_id} if project_id is not None else {}),
+            **{key: value for key, _, value in active},
             "jobFileS3Key": job_file_s3_key,
             "jobName": job_name,
             "sendSimulationStatusEmail": send_simulation_status_email,
@@ -563,7 +584,6 @@ class GraphQLClient:
                 else None
             ),
             "forceRun": fresh,
-            "retry": retry if retry else None,
         }
         result = self.execute(
             mutation,
@@ -572,6 +592,8 @@ class GraphQLClient:
         if not result.get("submitJob"):
             raise RuntimeError("Job submission failed: No response from API")
         submission = result["submitJob"]
+        if quote_only and isinstance(submission.get("creditQuote"), str):
+            submission["creditQuote"] = json.loads(submission["creditQuote"])
         if isinstance(submission.get("computePlacement"), str):
             submission["computePlacement"] = json.loads(submission["computePlacement"])
         return submission

@@ -369,7 +369,6 @@ class SimpleSurface:
         if self.depth.darr is not None and "time" in self.depth.darr.dims:
             # Native temporal surfaces use inline frames in first-dimension-fastest order.
             depth = self.depth.to_fs(preserve_inline_coordinates=True)
-            depth["data"] = np.asarray(depth.pop("value")).ravel(order="F").tolist()
             data["depth"] = depth
             return data
         ctx = ctx or ExportContext()

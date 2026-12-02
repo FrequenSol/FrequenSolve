@@ -89,6 +89,8 @@ jobs:
             exit 1
           fi
 
+          git show "$rc_sha:.github/workflows/release.yml" | ruby scripts/check_publisher_inputs.rb
+
           rc_release="$(
             gh release view "$RC_TAG" --json tagName,isDraft,isPrerelease
           )"

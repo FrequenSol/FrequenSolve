@@ -29,6 +29,92 @@ Generated meshes use a ``BaseMeshGenerator`` subclass wrapped by
 The current external mesh path supports FrequenSolve's :term:`GMP` mesh format. Public
 support for other mesh formats can be added as needed.
 
+Boolean volumes and curved blocks
+---------------------------------
+
+Construct finite volumes with ``fs.geometry`` and assign each material with
+one ``ModelBuilder.add_region`` call. It returns the registered region with
+its assigned ``mesh_block_id``. Here a plane sets the inlet at −30 mm.
+The outlet is a sampled axial position ``x(y, z)`` near +30 mm. Water and
+steel share these end surfaces. A separate graph ``z(x, y)`` defines the waterline.
+
+.. code-block:: python
+
+   import frequensolve as fs
+   import xarray as xr
+
+   g, u = fs.geometry, fs.ureg
+   axis = g.Line(origin=(0, 0, 0), direction="x", units="mm")
+   bore = g.Cylinder(axis=axis, radius=26, name="bore")
+   wall = g.Cylinder(axis=axis, radius=28, name="wall")
+   inlet = g.Plane(point=(-30, 0, 0), normal="x", units="mm", name="inlet")
+   outlet_x = xr.DataArray(outlet_x_mm, dims=("y", "z"),
+                           coords={"y": outlet_y_mm, "z": outlet_z_mm})
+   outlet = g.GraphSurface(outlet_x, axis="x", units="mm", name="outlet")
+   span = inlet.positive & outlet.negative
+   heights = xr.DataArray(z_mm, dims=("x", "y"), coords={"x": x_mm, "y": y_mm})
+   level = g.GraphSurface(heights, axis="z", units="mm", name="fluid_air")
+   bubble = g.Sphere((0, 7, 1), radius=4, units="mm", name="bubble")
+
+   water = (bore.inside & span & level.negative) - bubble
+   steel = wall.inside & bore.outside & span
+   water.section(g.Plane(normal="x", units="mm")).plot()
+
+   model = fs.ModelBuilder(name="pipe", dimension=3)
+   water_region = model.add_region(fs.Region("water", volume=water, physics="acoustic",
+       properties={"Vp": 1500*u.m/u.s, "Rho": 1000*u.kg/u.m**3}))
+   steel_region = model.add_region(fs.Region("steel", volume=steel, physics="elastic",
+       properties={"Vp": 5800*u.m/u.s, "Vs": 3100*u.m/u.s, "Rho": 7800*u.kg/u.m**3}))
+
+   sim += model
+   sim += fs.BlockMeshGenerator(x_limits=(-35, 35), y_limits=(-32, 32),
+       z_limits=(-32, 32), units="mm", spacing=4, far_spacing=9)
+   sim += fs.BoundaryCondition(boundaries=[level.boundary, bubble.boundary],
+       conditions="free")
+   sim += fs.BoundaryCondition(boundaries=[bore.boundary], conditions="free")
+   sim += fs.BoundaryCondition(boundaries=[inlet.boundary, outlet.boundary],
+       conditions="impedance")
+
+Volumes support intersection (``&``), union (``|``) and difference (``-``).
+Use ``cylinder.inside`` and ``cylinder.outside`` to select radial volumes.
+A bare cylinder also denotes its interior. Both volumes extend along the axis.
+For two flat ends, use two planes to define the shared axial span.
+Bare cylinder lengths use the line's units. Lines, spheres and planes use metres
+by default and accept length quantities. Graphs use the array's coordinate and
+value units, or the explicit fallback. For a plane, ``positive`` is the side
+its normal points toward. For a graph, ``positive`` selects coordinates above
+the sampled value along the graph axis, and ``negative`` selects coordinates
+below it. A curved inlet uses the same selectors as a curved outlet.
+
+Each region defines its named material subdomain. The builder registers the
+surfaces used by the volume and assigns the next unused block ID. An explicit
+``mesh_block_id`` can be supplied when matching existing materials. In an overlap
+the higher ``priority`` owns the material. Exposed faces take their surface name.
+Here ``bore.boundary`` selects exposed steel, and
+``model.interface(water_region, steel_region)`` selects the wetted interface.
+Place the named inlet and outlet inside the generator box as shown.
+Faces coincident with the box receive its side names, such as ``left`` and ``right``.
+
+Curved Edges and Faces
+----------------------
+
+A generated mesh keeps the exact geometry of curved interfaces on its initial
+elements. By default an element blends the relief of a curved edge or face
+linearly across itself, so every refined element inside it is curved too.
+``blending_rate`` opts into an extension that lets each wave of that relief die
+out inside the element over a distance set by its own wavelength, leaving
+straighter elements away from the interface:
+
+.. code-block:: python
+
+   sim.mesh.blending_rate = 1.0
+
+The rate lies in ``[0, 1]``: ``1`` is one wavelength, smaller values decay more
+slowly, and ``0`` or leaving it unset keeps the linear blend. Interfaces,
+element boundaries and conformity do not change. An element that would fold
+takes a smaller rate on its own. Tetrahedra, pyramids, swept and
+source-projected volumes keep the linear blend.
+
 Root Patch Preparation
 ----------------------
 
@@ -206,25 +292,26 @@ Initial meshes do not need to resolve the final wavefield. A coarse generated
 mesh plus :term:`mesh adaptivity` is the preferred starting point for most
 tutorials.
 
-Multigrid Cycles
-------------------
+Solver Settings
+---------------
 
-Traversal and smoothing are independent solver settings:
+``SolverConfig`` names only the settings FrequenSolve validates:
 
 .. code-block:: python
 
-   sim += fs.SolverConfig(mode="fast", cycle="auto")
-   sim.solver.cycle = "V"
-   sim.solver.pre_smooth = 0      # Post-smoothing only
-   sim.solver.post_smooth = 1
+   sim += fs.SolverConfig()                           # backend chooses
+   sim += fs.SolverConfig(solver="gmres(10)", mode="fast", tolerance=1e-4)
 
-``cycle="auto"`` is the default and leaves the backend's preset policy intact:
-2D fast mode with MUMPS uses V cycles, while 3D fast mode uses log-growth visits.
-Explicit choices are ``"V"``, ``"W"`` and ``"log"``. Log-growth chooses
-intermediate-level visits from DOF growth, retaining one fine-level visit.
-Both smoothing counts default to one; zero skips that leg.
+``solver`` selects the linear solver: ``"auto"`` (default), ``"mumps"``,
+``"pcg"``, ``"gmres"`` (restart 5), ``"gmres(N)"`` with restart ``N >= 1``,
+``"shifted_laplace"`` (pass backend options such as ``laplace_shift`` as
+extras) and ``"mr"`` for transient solves. ``mode`` is ``None``, ``"fast"``,
+``"robust"`` or ``"memory"``. Unset ``solver``, ``mode``, ``tolerance`` and
+``max_iter`` are omitted from solver JSON so the backend defaults apply;
+``precision`` (``"single"`` or ``"double"``) is always written.
 
-For a custom traversal, use ``cycle={"visits": [1, 2, 2]}``. Entries run from
-finest toward coarsest by default; missing entries mean one visit.
-``anchor="coarse"`` reverses the indexing origin, and ``coarse`` selects the
-coarse-solve grid. Coarse-solver iteration controls remain separate.
+Set the multigrid traversal with ``cycle`` and the smoothing sweeps with
+``pre_smooth`` and ``post_smooth``. These settings can also be updated on
+``sim.solver``. Additional keywords such as ``grids`` and
+``relaxed_assembly`` are passed to the solver unchanged and are available
+in ``sim.solver.extra``.

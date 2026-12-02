@@ -83,17 +83,38 @@ def update_progress(run: Any, status: Any) -> Any:
     job = run.job
     if getattr(job, "workflow", None) != "transient":
         return
-    total_per_task = job.time.steps
-    total = total_per_task * job.n_tasks
+    time = getattr(job, "resolved_time", job.time)
+    total_per_task = time.steps if getattr(time, "dt", 1) is not None else None
+    reader = getattr(run.site, "_read_transient_progress", None)
+    payloads = None
+    if total_per_task is None:
+        total_per_task = run.backend.get("transient_resolved_steps")
+        if total_per_task is None and not status.is_queued and callable(reader):
+            payloads = reader(run)
+            payload = payloads.get(1)
+            candidate = (
+                payload.get("total_steps") if isinstance(payload, dict) else None
+            )
+            if (
+                type(candidate) is int
+                and 0 < candidate < 10**12
+                and _completed_steps(
+                    payload, candidate, run.backend.get("progress_not_before")
+                )
+                is not None
+            ):
+                total_per_task = candidate
+                run.backend["transient_resolved_steps"] = candidate
+    total = total_per_task * job.n_tasks if total_per_task is not None else None
     completed = None
     estimated_completion = None
     if status.is_successful:
         completed = total
     elif status.is_queued:
         completed = 0
-    else:
-        reader = getattr(run.site, "_read_transient_progress", None)
-        payloads = reader(run) if callable(reader) else {}
+    elif total_per_task is not None:
+        if payloads is None:
+            payloads = reader(run) if callable(reader) else {}
         current = set((run.backend.get("task_plan") or {}).get("current_tasks", []))
         cached = run.backend.setdefault("transient_completed_steps", {})
         estimates = run.backend.setdefault("transient_completion_estimates", {})
@@ -130,7 +151,7 @@ def update_progress(run: Any, status: Any) -> Any:
     status.raw["time_progress"] = {"completed_steps": completed, "total_steps": total}
     if estimated_completion is not None:
         status.raw["time_progress"]["estimated_completion"] = estimated_completion
-    status.progress = None if completed is None else completed / total
+    status.progress = completed / total if completed is not None and total else None
     summary = progress_summary(status.raw["time_progress"])
     # Preserve diagnostics on failure; task counts remain available in raw status.
     if status.is_complete and not status.is_successful and status.message:
@@ -143,6 +164,8 @@ def update_progress(run: Any, status: Any) -> Any:
 def progress_summary(payload: Any) -> Any:
     completed = payload["completed_steps"]
     total = payload["total_steps"]
+    if total is None:
+        return "waiting for solver to resolve the CFL time grid"
     if completed is None:
         return f"waiting for solver progress ({total} time steps)"
     summary = f"{completed}/{total} time steps completed"

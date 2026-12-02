@@ -12,8 +12,9 @@ FrequenSolve uses Stampede3 as a remote execution site. The normal setup is:
 
 Installing the Python package does not install or license the solver. Obtain
 the Stampede3 solver installation path from the FrequenSol administrator
-before trying to submit a job. The built-in site preset supplies the standard
-runtime modules; a different solver build may require an explicit override.
+before trying to submit a job. A solver installation that ships its runtime
+script selects its own compiler, MPI, and GPU runtime; for one without, the
+built-in site preset supplies the standard runtime modules.
 
 Prerequisites
 -------------
@@ -83,7 +84,11 @@ Enter your TACC username when prompted. The command writes
 ``~/.frequensolve/site.toml`` with conservative ``skx-dev`` defaults. Shared
 machine settings come from the packaged ``stampede3`` preset, including the
 login host, ``ibrun``, partition shapes, and the modules ``intel/25.1``,
-``impi/21.15``, ``petsc/3.23``, and ``phdf5``.
+``impi/21.15``, ``petsc/3.23``, and ``phdf5``. Those modules serve solver
+installations without a runtime script. An installation that ships
+``runtime/env.sh`` next to ``FS_seismic``, such as a GCC build, runs with the
+toolchain it was built with instead; ``frequensolve site check`` prints the
+runtime in use.
 
 The profile does not need explicit ``credential``, ``ssh_key``, ``hostname``,
 ``modules``, or partition-shape entries. It contains no password, private key,

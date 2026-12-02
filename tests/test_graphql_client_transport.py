@@ -350,3 +350,34 @@ def test_simulation_logs_reject_missing_response(monkeypatch):
     )
     with pytest.raises(graphql_client.CloudAPIError, match="no valid"):
         _client().get_simulation_logs("simulation-synthetic")
+
+
+@pytest.mark.parametrize("quote_only", [True, False])
+def test_submit_credit_quote_wire_contract(quote_only):
+    client = graphql_client.GraphQLClient("https://example.test", FakeAuth())
+    fingerprint = "b" * 64
+
+    def execute(document, variables):
+        if quote_only:
+            assert variables["quoteOnly"] is True
+            assert "creditQuote" in document
+            assert "acceptedCreditQuoteFingerprint" not in variables
+            return {
+                "submitJob": {"status": "CREDIT_QUOTE", "creditQuote": '{"maximum":7}'}
+            }
+        assert variables["acceptedCreditQuoteFingerprint"] == fingerprint
+        assert "quoteOnly" not in variables
+        return {"submitJob": {"simulationId": "new-run"}}
+
+    client.execute = execute
+    if quote_only:
+        assert client.submit_job("project/job.json", quote_only=True)[
+            "creditQuote"
+        ] == {"maximum": 7}
+    else:
+        assert (
+            client.submit_job(
+                "project/job.json", accepted_credit_quote_fingerprint=fingerprint
+            )["simulationId"]
+            == "new-run"
+        )

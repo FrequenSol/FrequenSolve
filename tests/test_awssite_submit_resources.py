@@ -746,3 +746,39 @@ def test_invalid_compute_selection_fails_before_cloud_or_upload(kwargs):
         site.submit(FakeJob(), **kwargs)
     assert not site.graphql_client.resolve_calls
     assert not site.graphql_client.submit_calls
+
+
+@pytest.mark.parametrize("accept", [True, False])
+def test_submit_credit_quote_requires_explicit_acceptance(accept):
+    site = make_graphql_site()
+    fingerprint = "b" * 64
+    original_submit = site.graphql_client.submit_job
+    calls = []
+
+    def submit(**kwargs):
+        calls.append(kwargs)
+        if kwargs.get("quote_only"):
+            return {
+                "status": "CREDIT_QUOTE",
+                "creditQuote": {"fingerprint": fingerprint},
+            }
+        return original_submit(**kwargs)
+
+    site.graphql_client.submit_job = submit
+    seen = []
+
+    def decide(quote):
+        seen.append(quote["fingerprint"])
+        return accept
+
+    if accept:
+        site.submit(FakeJob(), accept_credit_quote=decide)
+        preview, admitted = (dict(call) for call in calls)
+        assert preview.pop("quote_only") is True
+        assert admitted.pop("accepted_credit_quote_fingerprint") == fingerprint
+        assert preview == admitted
+    else:
+        with pytest.raises(RuntimeError, match="Credit quote declined"):
+            site.submit(FakeJob(), accept_credit_quote=decide)
+        assert len(calls) == 1 and calls[0]["quote_only"]
+    assert seen == [fingerprint]

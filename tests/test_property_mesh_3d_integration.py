@@ -53,7 +53,7 @@ def _simulation(project, name, vp):
     )
     simulation += acquisition
     simulation += Discretization()
-    simulation += SolverConfig(solve_on="final", max_iter=300, tolerance=1e-4)
+    simulation += SolverConfig(max_iter=300, tolerance=1e-4)
     simulation.save()
     return simulation
 

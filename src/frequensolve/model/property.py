@@ -1641,12 +1641,14 @@ class PropertyMap(MutableMapping):
                 and not use_store
                 and not prop.is_constant
                 and prop.darr is not None
+                and "time" not in prop.darr.dims
             ):
                 file = file_factory(key, prop)
             if (
                 dataset_factory is not None
                 and not prop.is_constant
                 and prop.darr is not None
+                and "time" not in prop.darr.dims
             ):
                 dataset = dataset_factory(key, prop)
             payload[key] = prop.to_fs(
@@ -2247,6 +2249,7 @@ class Property:
             or ``expr`` plus optional units, system, grid, and extra fields.
         """
 
+        payload: Dict[str, Any]
         if self.expression is not None:
             payload = {"expr": self.expression.to_fs(ctx)}
             depends_on = self.expression.depends_on()
@@ -2256,6 +2259,31 @@ class Property:
                 payload["symbols"] = copy.deepcopy(self.expression_symbols)
         elif self.file_path is not None and self.darr is None:
             payload = self._file_payload(ctx)
+        elif self.darr is not None and "time" in self.darr.dims:
+            # The solver's temporal provider consumes inline, first-axis-fastest frames.
+            max_inline_samples = 1_000_000
+            if self.darr.size > max_inline_samples:
+                raise ValueError(
+                    f"Temporal property has {self.darr.size:,} samples. Inline temporal "
+                    f"properties support at most {max_inline_samples:,} samples per field. "
+                    "Reduce the spatial grid or select fewer time frames before export."
+                )
+            times = self.darr.coords.get("time")
+            if times is None:
+                raise ValueError(
+                    "Temporal properties require explicit time coordinates"
+                )
+            samples = np.asarray(times.values, dtype=float)
+            if (
+                samples.size == 0
+                or not np.all(np.isfinite(samples))
+                or np.any(np.diff(samples) <= 0)
+            ):
+                raise ValueError(
+                    "Property time coordinates must be finite and strictly increasing"
+                )
+            payload = _inline_dataarray_coordinates_to_fs(self.darr)
+            payload["data"] = np.asarray(self.darr.values).ravel(order="F").tolist()
         elif self.is_constant:
             value = self.get()
             payload = {"value": value.tolist() if hasattr(value, "tolist") else value}

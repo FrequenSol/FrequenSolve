@@ -406,6 +406,20 @@ hardware, MPI/network information, CPU-sharing support, and resource ceilings.
 and your ``fs.Site`` connection name. The shared cluster uses
 ``frequensol-shared-us-east-1``; other clusters have their own identifiers.
 
+On a Cloud deployment with credit preflight enabled, pass a callback to review
+the server's quote before submitting a job. The SDK sends the same staged input,
+resources, and resolved compute identity for the quote and submission. The
+callback must return ``True`` to accept that quote. A decline or an exception
+stops submission. For example, to require explicit operator acceptance:
+
+.. code-block:: python
+
+   def accept_quote(quote):
+       print(quote)
+       return input("Accept this credit quote? [y/N] ").strip().lower() == "y"
+
+   run = site.submit(job, accept_credit_quote=accept_quote)
+
 Compatibility checks are best effort. ``allow_unverified_compute=True`` requires
 an explicit partition and can override missing metadata or incorrect findings.
 Any user with submission access to a customer-owned cluster may use it without
@@ -803,8 +817,17 @@ The generated profile is equivalent to this minimal configuration:
        login node. Defaults to ``/tmp``, which ``storage`` does not change.
    * - ``modules``
      - Environment modules loaded from left to right before the solver starts.
-       A preset may supply a runtime stack; an explicit profile array replaces
-       it when a different solver build needs other modules.
+       A preset may supply a runtime stack, used for solver installations that
+       ship no runtime script (see ``solver_runtime``); an explicit profile
+       array replaces it and selects the runtime for every installation.
+   * - ``solver_runtime``
+     - Whether runs source the runtime script that the solver installation
+       ships next to ``FS_seismic`` (``runtime/env.sh``) when it exists, in
+       place of ``modules`` and the partitions' ``runtime_environment``. The
+       script is the toolchain environment the solver was built with, so a GCC
+       build runs with the GCC runtime and an Intel build with Intel's.
+       Defaults to ``true``, or to ``false`` when the profile lists its own
+       ``modules``.
    * - ``environment``
      - Non-secret environment variables exported for solver runs. Credential
        variables are rejected and must use the credential mechanisms below.
@@ -861,8 +884,10 @@ The generated profile is equivalent to this minimal configuration:
        devices, and ``gpu_memory_per_gpu`` (MiB per device) also bounds each
        rank's share of a task's memory estimate. A partition's
        ``environment`` table is exported by jobs on that partition; the site
-       ``environment`` overrides its values. The Stampede3 ``pvc`` preset uses
-       it to enable GPU-aware MPI.
+       ``environment`` overrides its values. Its ``runtime_environment`` table
+       completes the ``modules`` runtime on that partition and is exported
+       only with them. The Stampede3 ``pvc`` preset uses it to run the module
+       runtime with GPU-aware Intel MPI.
    * - ``nodes``
      - Requested nodes for submitted jobs.
    * - ``duration``
@@ -986,6 +1011,15 @@ The generated setup is equivalent to:
 Only simple braced references such as ``${NAME}`` are expanded. This supports
 composition with variables created by module files while preventing profile
 values from becoming arbitrary shell commands.
+
+A solver installation built from a toolchain script ships that script as
+``runtime/env.sh`` next to ``FS_seismic``. When it exists, jobs and
+``frequensolve site check`` source it instead of loading ``modules`` and
+exporting the partition's ``runtime_environment``; installations without one
+keep using the modules. The site and partition ``environment`` tables apply
+either way. ``frequensolve site check`` reports which runtime the configured
+installation selects. Set ``solver_runtime = false`` to always use
+``modules``.
 
 The common resource settings can be passed directly when constructing a
 profile-based HPC site, without creating a ``SlurmRunConfig``:

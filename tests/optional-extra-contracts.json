@@ -30,6 +30,24 @@
       "coverage_branch_floor": 3
     },
     {
+      "name": "meshing",
+      "distribution": "wheel",
+      "imports": [
+        "gmsh"
+      ],
+      "selectors": [
+        "tests/test_radial_model.py::test_conforming_mesh_materials_and_orientation",
+        "tests/test_radial_model.py::test_meshing_preserves_an_existing_gmsh_session",
+        "tests/test_radial_model.py::test_meshing_owns_gmsh_session_in_worker_thread",
+        "tests/test_radial_model.py::test_circular_sector_seed_ignores_material_inclusions"
+      ],
+      "coverage_prefixes": [
+        "frequensolve/mesh/radial.py"
+      ],
+      "coverage_floor": 65.0,
+      "coverage_branch_floor": 75
+    },
+    {
       "name": "fast-fft",
       "distribution": "wheel",
       "imports": [

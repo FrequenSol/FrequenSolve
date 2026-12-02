@@ -64,9 +64,7 @@ def _author_3d_job(root):
         name="reciprocal", device=hydrophone, coords=coordinates
     )
     sim += acquisition
-    sim += SolverConfig(
-        solve_on="final", coarse_solver="MUMPS", max_iter=300, tolerance=1e-6, grids=1
-    )
+    sim += SolverConfig(coarse_solver="MUMPS", max_iter=300, tolerance=1e-6, grids=1)
     sim += Discretization(method="DPG")
     return FrequencyDomainJob(name="frequency", simulation=sim, f_list=[2.0])
 

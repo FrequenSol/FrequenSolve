@@ -1,6 +1,6 @@
 """Borehole geometry and radial material objects for layered models.
 
-These classes describe vertical 2D boreholes, their cumulative-radius surfaces,
+These classes describe vertical 2D/3D boreholes, their cumulative-radius surfaces,
 radial layers, axial plugs, and the solver subdomains generated from that
 authoring model.
 """
@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BoreholeLinearSlip",
+    "BoreholeFluidInterface",
     "BoreholeGrading",
     "BoreholeAnnularPadding",
     "BoreholeSurface",
@@ -414,11 +415,103 @@ class BoreholeLinearSlip:
         return cls(**payload)
 
 
-def _coerce_borehole_interface(value: Any) -> Optional[BoreholeLinearSlip]:
-    """Normalize an optional bond from an SDK object or native payload."""
-    if value is None or isinstance(value, BoreholeLinearSlip):
+@dataclass(kw_only=True)
+class BoreholeFluidInterface:
+    """Thin fluid layer reduced onto a borehole wall or planar radial crack.
+
+    ``set_interface`` selects a constant-radius solid–solid wall; 3D planar
+    cracks use ``add_radial_crack``. ``aperture`` is the physical layer thickness. Water properties are the
+    defaults. Set ``viscosity=0`` for inviscid acoustics; positive viscosity
+    resolves slit-flow inertia and shear using ``aperture_modes`` sine modes.
+    Scalars use SI; Pint quantities such as ``0.1 * u.mm`` are accepted.
+    The geometric wall is not opened into a volumetric annulus. Both adjacent
+    layers must be elastic. Axisymmetric axial PML uses retained rational histories.
+    """
+
+    aperture: Any
+    density: Any = 1000.0
+    bulk_modulus: Any = 2.25e9
+    viscosity: Any = 1e-3
+    aperture_modes: int = 32
+
+    def __post_init__(self) -> None:
+        for name, units in (
+            ("aperture", "m"),
+            ("density", "kg/m^3"),
+            ("bulk_modulus", "Pa"),
+            ("viscosity", "Pa*s"),
+        ):
+            value = getattr(self, name)
+            if isinstance(value, (bool, np.bool_)):
+                raise ValueError(f"{name} must be a scalar physical quantity")
+            if is_quantity(value):
+                value = value.to(units).magnitude
+            value = _scalar_number(value, name)
+            if (
+                not np.isfinite(value)
+                or value < 0
+                or (name != "viscosity" and value == 0)
+            ):
+                raise ValueError(
+                    f"{name} must be finite and {'nonnegative' if name == 'viscosity' else 'positive'}"
+                )
+            setattr(self, name, value)
+        if isinstance(self.aperture_modes, (bool, np.bool_)):
+            raise ValueError("aperture_modes must be an integer")
+        modes = _scalar_number(self.aperture_modes, "aperture_modes")
+        if not np.isfinite(modes) or not 1 <= modes <= 64 or modes != int(modes):
+            raise ValueError("aperture_modes must be an integer between 1 and 64")
+        self.aperture_modes = int(modes)
+
+    def to_fs(self) -> Dict[str, Any]:
+        viscous = self.viscosity > 0
+        constitutive = {
+            "fluid_density": self.density,
+            "fluid_bulk_modulus": self.bulk_modulus,
+        }
+        if viscous:
+            constitutive.update(
+                dynamic_viscosity=self.viscosity, aperture_modes=self.aperture_modes
+            )
+        return {
+            "model": (
+                "lower_dimensional_viscous_fluid"
+                if viscous
+                else "lower_dimensional_fluid"
+            ),
+            "aperture": self.aperture,
+            "constitutive": constitutive,
+        }
+
+    @classmethod
+    def from_fs(cls, data: Mapping[str, Any]) -> "BoreholeFluidInterface":
+        payload = dict(data)
+        model = payload.pop("model")
+        if model not in ("lower_dimensional_fluid", "lower_dimensional_viscous_fluid"):
+            raise ValueError(f"Unsupported borehole fluid interface: {model}")
+        parameters = dict(payload.pop("constitutive", {}))
+        viscosity = parameters.pop("dynamic_viscosity", 1e-3)
+        return cls(
+            aperture=payload.pop("aperture"),
+            density=parameters.pop("fluid_density", 1000.0),
+            bulk_modulus=parameters.pop("fluid_bulk_modulus", 2.25e9),
+            viscosity=viscosity if model.endswith("viscous_fluid") else 0.0,
+            aperture_modes=parameters.pop("aperture_modes", 32),
+            **payload,
+            **parameters,
+        )
+
+
+BoreholeInterface = Union[BoreholeLinearSlip, BoreholeFluidInterface]
+
+
+def _coerce_borehole_interface(value: Any) -> Optional[BoreholeInterface]:
+    """Normalize an optional physical interface from an SDK object or payload."""
+    if value is None or isinstance(value, (BoreholeLinearSlip, BoreholeFluidInterface)):
         return value
-    return BoreholeLinearSlip.from_fs(value)
+    if value.get("model", "linear_slip") == "linear_slip":
+        return BoreholeLinearSlip.from_fs(value)
+    return BoreholeFluidInterface.from_fs(value)
 
 
 @dataclass(kw_only=True)
@@ -444,7 +537,7 @@ class BoreholeSurface(ExtraFieldsMixin):
 
     name: Optional[str]
     r: Property = field(default_factory=Property)
-    interface: Optional[BoreholeLinearSlip] = None
+    interface: Optional[BoreholeInterface] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
@@ -456,7 +549,7 @@ class BoreholeSurface(ExtraFieldsMixin):
         scale: float = 1.0,
         units: Optional[Any] = None,
         system: Optional[str] = None,
-        interface: Optional[Union[BoreholeLinearSlip, Mapping[str, Any]]] = None,
+        interface: Optional[Union[BoreholeInterface, Mapping[str, Any]]] = None,
         extra: Optional[Mapping[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
@@ -523,7 +616,7 @@ class BoreholeSurface(ExtraFieldsMixin):
                 raise ValueError("A borehole interface cannot lie on the axis")
             if not self.r.is_constant:
                 raise ValueError(
-                    "Borehole linear-slip interfaces currently require a constant radius"
+                    "Borehole interfaces currently require a constant radius"
                 )
             payload["interface"] = self.interface.to_fs()
         payload.update(self.merged_extra(payload))
@@ -559,7 +652,7 @@ class BoreholeLayer:
     """
 
     name: Optional[str] = None
-    interface: Optional[BoreholeLinearSlip] = None
+    interface: Optional[BoreholeInterface] = None
     width: Optional[Any] = None
     mesh_block_id: Optional[int] = None
     physics: Optional[str] = None
@@ -577,7 +670,7 @@ class BoreholeLayer:
         name: Optional[str] = None,
         *,
         width: Optional[Any] = None,
-        interface: Optional[Union[BoreholeLinearSlip, Mapping[str, Any]]] = None,
+        interface: Optional[Union[BoreholeInterface, Mapping[str, Any]]] = None,
         mesh_block_id: Optional[int] = None,
         physics: Optional[str] = None,
         properties: Optional[dict] = None,
@@ -1154,6 +1247,7 @@ class Borehole:
             for surface in self.surfaces
         ):
             raise ValueError("A borehole interface cannot lie on the axis")
+        self._validate_fluid_interfaces()
         payload = {
             "name": self.name,
             "axis": {
@@ -1197,12 +1291,47 @@ class Borehole:
             _store_borehole_grading(extra, self.grading)
         return merge_extra(payload, extra, "Borehole")
 
+    def _validate_fluid_interfaces(self) -> None:
+        """Check known radial neighbours before exporting a reduced fluid wall."""
+        if self._model is None:
+            return
+        if (
+            self.extra.get("radial_cracks")
+            or any(part.extra.get("sectors") for part in self.parts)
+        ) and any(surface.interface is not None for surface in self.surfaces):
+            raise ValueError("Borehole sectors cannot be combined with interface laws")
+        domains = {domain.mesh_block_id: domain for domain in self._model.subdomains}
+        outer_indices = self._resolve_part_outer_surface_indices()
+        for wall_index, wall in enumerate(self.surfaces):
+            if not isinstance(wall.interface, BoreholeFluidInterface):
+                continue
+            for index, part in enumerate(self.parts):
+                inner = outer_indices[index - 1] if index else -1
+                outer = outer_indices[index]
+                if not inner < wall_index <= outer:
+                    continue
+                neighbours = [part]
+                if wall_index == outer and index + 1 < len(self.parts):
+                    neighbours.append(self.parts[index + 1])
+                for neighbour in neighbours:
+                    domain = domains.get(neighbour.mesh_block_id)
+                    if (
+                        domain
+                        and domain.physics
+                        and "elastic" not in domain.physics.lower()
+                    ):
+                        raise ValueError(
+                            "Borehole fluid interfaces require elastic layers on both sides; "
+                            f"'{neighbour.name}' uses {domain.physics!r}"
+                        )
+                break
+
     def set_interface(
         self,
         layer: str,
-        interface: Optional[Union[BoreholeLinearSlip, Mapping[str, Any]]],
+        interface: Optional[Union[BoreholeInterface, Mapping[str, Any]]],
     ) -> BoreholeSurface:
-        """Set the bond on a named material layer's outer wall.
+        """Set a spring bond or reduced fluid layer on a material layer's outer wall.
 
         For example, ``set_interface("casing", bond)`` selects PVC–cement,
         while ``set_interface("cement", bond)`` selects cement–formation.
@@ -1417,7 +1546,7 @@ class Borehole:
         name: Optional[str] = None,
         *,
         width: Optional[Any] = None,
-        interface: Optional[Union[BoreholeLinearSlip, Mapping[str, Any]]] = None,
+        interface: Optional[Union[BoreholeInterface, Mapping[str, Any]]] = None,
         mesh_block_id: Optional[int] = None,
         physics: Optional[str] = None,
         properties: Optional[dict] = None,
@@ -1439,7 +1568,7 @@ class Borehole:
             name: Optional layer name.
             width: Optional scalar radial width. If supplied, the layer is
                 closed immediately.
-            interface: Optional linear-slip bond on this layer's outer wall.
+            interface: Optional linear-slip or reduced-fluid law on this layer's outer wall.
             mesh_block_id: Existing or generated solver mesh-block id.
             physics: Optional physics/material family for generated
                 subdomains.
@@ -1523,7 +1652,7 @@ class Borehole:
         name: Optional[str] = None,
         r: Any = None,
         *,
-        interface: Optional[Union[BoreholeLinearSlip, Mapping[str, Any]]] = None,
+        interface: Optional[Union[BoreholeInterface, Mapping[str, Any]]] = None,
         grid: Optional[xr.DataArray] = None,
         scale: float = 1.0,
         units: Optional[Any] = None,
@@ -1537,7 +1666,7 @@ class Borehole:
                 it is treated as ``r`` for compact authoring.
             r: Cumulative radius for the surface. ``radius`` is accepted as an
                 alias.
-            interface: Optional solid–solid linear-slip bond on this wall.
+            interface: Optional linear-slip or reduced-fluid law between elastic layers.
             grid: Optional grid metadata for file-backed radius values.
             scale: Multiplicative scale applied to loaded radius values.
             units: Optional radius units.
@@ -1661,6 +1790,138 @@ class Borehole:
         self._part_outer_surface_indices.append(len(self.surfaces) - 1)
         self._pending_layer = None
         return surface
+
+    def add_radial_crack(
+        self,
+        name: str,
+        *,
+        layer: str,
+        angle: Any,
+        fluid: BoreholeFluidInterface,
+    ) -> str:
+        """Add a planar water-filled crack through an annular layer in 3D.
+
+        The reduced acoustic sheet spans the layer thickness and borehole
+        length. Its aperture is physical; the geometric faces remain coincident.
+        Angles are counterclockwise from +x, in degrees or Pint angular units.
+        Current conforming seeds require 45 + 90*n degrees and inviscid fluid.
+        Cracks do not hydraulically penetrate adjacent casing or formation.
+        """
+        if self._model is None or self._model.dimension != 3:
+            raise ValueError("Radial cracks require a parent 3D LayeredModel")
+        parts = [part for part in self.parts if part.name == layer]
+        if not parts or parts[0] is self.parts[0]:
+            raise ValueError("Radial cracks require an existing annular layer")
+        domains = {d.mesh_block_id: d for d in self._model.subdomains}
+        if "elastic" not in (domains[parts[0].mesh_block_id].physics or ""):
+            raise ValueError("Radial cracks require an elastic layer")
+        if not isinstance(fluid, BoreholeFluidInterface) or fluid.viscosity != 0:
+            raise ValueError(
+                "3D radial cracks currently require inviscid BoreholeFluidInterface"
+            )
+        if any(part.extra.get("sectors") for part in self.parts) or any(
+            surface.interface is not None for surface in self.surfaces
+        ):
+            raise ValueError(
+                "Radial cracks cannot be combined with material sectors or wall interface laws"
+            )
+        theta = (
+            float(angle.to("degree").magnitude) if is_quantity(angle) else float(angle)
+        )
+        if not np.isfinite(theta) or not np.isclose(
+            (theta - 45) / 90, round((theta - 45) / 90), rtol=0, atol=1e-9
+        ):
+            raise ValueError("Radial crack angles must be at 45 + 90*n degrees")
+        theta %= 360
+        cracks = self.extra.get("radial_cracks", [])
+        if not name.strip() or any(crack["name"] == name for crack in cracks):
+            raise ValueError("Radial crack names must be nonempty and unique")
+        if any(
+            crack["layer"] == layer and np.isclose(crack["angle"], theta)
+            for crack in cracks
+        ):
+            raise ValueError("Radial cracks must not overlap")
+        self.extra.setdefault("radial_cracks", []).append(
+            {
+                "name": name,
+                "layer": layer,
+                "angle": theta,
+                "interface": fluid.to_fs(),
+            }
+        )
+        return f"{self.name}_crack_{name}"
+
+    def add_sector(
+        self,
+        name: str,
+        *,
+        layer: str,
+        start_angle: Any,
+        end_angle: Any,
+        physics: str,
+        properties: Mapping[str, Any],
+    ) -> ModelSubdomain:
+        """Replace an annular sector with a separate material in a 3D borehole.
+
+        Angles run counterclockwise from +x. Bare angles are degrees; Pint
+        angles are accepted. Current conforming seeds support boundaries at
+        45 + 90*n degrees, i.e. one or more whole quadrants. The central disk
+        and borehole interface laws cannot be combined with sector overrides.
+        The sector spans the selected layer's full thickness and axial extent.
+        """
+        if self._model is None or self._model.dimension != 3:
+            raise ValueError("Borehole sectors require a parent 3D LayeredModel")
+        if not str(name).strip():
+            raise ValueError("Borehole sector name must not be empty")
+        matches = [i for i, part in enumerate(self.parts) if part.name == layer]
+        if not matches:
+            raise ValueError(f"Unknown borehole layer: {layer}")
+        index = matches[0]
+        if index == 0:
+            raise ValueError("Borehole sectors require an annular layer")
+        if self.extra.get("radial_cracks") or any(
+            surface.interface is not None for surface in self.surfaces
+        ):
+            raise ValueError(
+                "Borehole sectors cannot be combined with interface laws or radial cracks"
+            )
+        start, end = [
+            float(value.to("degree").magnitude) if is_quantity(value) else float(value)
+            for value in (start_angle, end_angle)
+        ]
+        if not np.isfinite([start, end]).all() or not 0 < end - start <= 360:
+            raise ValueError(
+                "Sector angles require a positive span of at most 360 degrees"
+            )
+        boundaries = (np.array([start, end]) - 45) / 90
+        if not np.allclose(boundaries, np.rint(boundaries), rtol=0, atol=1e-9):
+            raise ValueError("Sector boundaries must be at 45 + 90*n degrees")
+        part = self.parts[index]
+        sectors = part.extra.get("sectors", [])
+        centers = np.arange(4) * 90.0
+        occupied = (centers - start) % 360 < end - start
+        for sector in sectors:
+            previous = (centers - sector["start_angle"]) % 360 < sector[
+                "end_angle"
+            ] - sector["start_angle"]
+            if np.any(occupied & previous):
+                raise ValueError("Borehole material sectors must not overlap")
+        domain = ModelSubdomain(
+            name=f"{self.name}_{name}",
+            mesh_block_id=self._model._next_mesh_block_id(),
+            physics=physics,
+            properties=dict(properties),
+        )
+        self._model._add_unique_subdomain(domain)
+        part.extra.setdefault("sectors", []).append(
+            {
+                "name": name,
+                "start_angle": start,
+                "end_angle": end,
+                "mesh_block_id": domain.mesh_block_id,
+            }
+        )
+        return domain
 
     def add_plug(
         self,

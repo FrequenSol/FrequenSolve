@@ -107,7 +107,6 @@ def _case(
         sim += acquisition
         sim += Discretization(method="DPG", form_execution="compiled")
         sim += SolverConfig(
-            solve_on="final",
             max_iter=600,
             tolerance=wave_tolerance,
             relaxed_assembly=False,

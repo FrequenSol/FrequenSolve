@@ -121,17 +121,24 @@ def _validate_formulation(
         "coupled",
         "coupled_axisym",
     }
+    if workflow in {None, "mesh", "transient"}:
+        supported |= {
+            "poroelastic",
+            "poroelastic_axisym",
+            "coupled_aep",
+            "coupled_aep_axisym",
+        }
     if physics not in supported:
         report.error(
             "discretization.method.incompatible",
             f"Galerkin discretization is not supported by physics {physics!r}.",
             path="discretization.method",
-            hint="Use acoustic, elastic, coupled, or their axisymmetric variants.",
+            hint="Use acoustic, elastic, or coupled physics, or use TransientJob for Biot Galerkin.",
         )
 
-    # The backend selects MUMPS and a single grid for frequency-domain
-    # Galerkin, unless its explicit galerkin_multigrid option is enabled.
-    # Authoring a Galerkin job therefore needs no grid-count override.
+    # With the default Solver/solver "auto" the backend selects MUMPS and a
+    # single grid for frequency-domain Galerkin. Authoring a Galerkin job
+    # therefore needs no grid-count override.
 
 
 def _validate_helmholtz_projection(simulation: Any, report: ValidationReport) -> None:
@@ -1143,6 +1150,7 @@ def _validate_source_kind(
         "coupled",
         "coupled2",
         "coupled_aep",
+        "coupled_aep_axisym",
         "acoustic_axisym",
         "coupled_axisym",
     }:

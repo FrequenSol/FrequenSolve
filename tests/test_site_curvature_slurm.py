@@ -115,9 +115,10 @@ class FakeCluster:
         self.processed = 0
         self.bin.mkdir()
         self.install.mkdir()
+        system = "Linux" if linux else "Darwin"
         scripts = {
             "task_affinity": 'exec "$@"\n',
-            "uname": "echo Linux\n" if linux else "echo Darwin\n",
+            "uname": f"echo {system}\n",
         }
         for name, version in _VERSIONS.items():
             # Each launcher records its command line, then starts the program.

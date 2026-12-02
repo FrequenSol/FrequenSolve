@@ -10,11 +10,13 @@ def test_center_mode_roundtrip_and_units():
         gauge_length=23.93 * fs.ureg.m,
         points_per_gauge=129,
         coordinate_mode="gauge_centers",
+        sampling_interval=2 * fs.ureg.ms,
         components=[fs.ReceiverComponent(name="strain", field="elastic:strain")],
     )
     payload = fiber.to_fs()
     assert payload["coordinate_mode"] == "gauge_centers"
     assert payload["points_per_gauge"] == 129
+    assert payload["sampling_interval"] == 0.002
     assert "channel_spacing" not in payload
     assert fs.ReceiverFiber.from_fs(payload).to_fs() == payload
 

@@ -220,7 +220,6 @@ ACQUISITION_PARAMS = {
 SIMULATION_PARAMS = {
     "discretization": {},
     "solver": {
-        "solve_on": "final",
         "max_iter": 300,
         "tolerance": 1.0e-4,
     },
@@ -883,9 +882,8 @@ def test_simulation_setup(simulation):
     simulation += method
 
     # Add solver config with exact notebook parameters
-    solver = SolverConfig(solve_on="final", max_iter=300, tolerance=1.0e-4)
+    solver = SolverConfig(max_iter=300, tolerance=1.0e-4)
     simulation += solver
-    assert simulation.solver.solve_on == "final", "Should solve on final mesh"
     assert simulation.solver.max_iter == 300, "Maximum iterations should be 300"
     assert simulation.solver.tolerance == 1.0e-4, "Tolerance should be 1e-4"
 

@@ -44,7 +44,9 @@ def test_stampede3_preset_describes_the_pvc_partition():
 
 
 def test_stampede3_pvc_jobs_default_to_gpu_aware_mpi():
-    pvc = Stampede3Config("pvc").partition_environment
+    # The MPI runtime completes the preset modules; installations that ship a
+    # runtime script bring their own.
+    pvc = Stampede3Config("pvc").partition_runtime_environment
 
     assert pvc["I_MPI_OFFLOAD"] == "1"
     assert pvc["I_MPI_OFFLOAD_IPC_MODE"] == "drmfd"
@@ -56,7 +58,9 @@ def test_stampede3_pvc_jobs_default_to_gpu_aware_mpi():
         == f"{runtime}/lib:${{CMPLR_ROOT}}/lib:${{LD_LIBRARY_PATH}}"
     )
     assert "FS_CUDA_AWARE_MPI" not in pvc
+    assert Stampede3Config("pvc").partition_environment == {"KMP_BLOCKTIME": "0"}
     assert Stampede3Config("spr").partition_environment == {}
+    assert Stampede3Config("spr").partition_runtime_environment == {}
 
 
 @pytest.mark.parametrize(

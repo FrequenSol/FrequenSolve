@@ -109,7 +109,7 @@ def _simulation(
     )
     simulation += acquisition
     simulation += Discretization()
-    simulation += SolverConfig(solve_on="final", max_iter=300, tolerance=wave_tolerance)
+    simulation += SolverConfig(max_iter=300, tolerance=wave_tolerance)
     simulation.save()
     return simulation
 
@@ -360,7 +360,6 @@ def _extension_simulation(
     simulation = _simulation(project, name, vp_lower)
     simulation += Discretization(form_execution="compiled")
     simulation += SolverConfig(
-        solve_on="final",
         max_iter=600,
         tolerance=wave_tolerance,
         relaxed_assembly=False,

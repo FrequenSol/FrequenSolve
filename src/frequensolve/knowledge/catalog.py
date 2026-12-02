@@ -88,6 +88,23 @@ _DOCUMENTED_BOUNDARY_CONDITIONS = (
     "axis",
     "symmetric_r",
 )
+_POROELASTIC_MATERIAL = (
+    "cataloged",
+    "poroelastic:iso",
+    (
+        "vp",
+        "vs",
+        "rho",
+        "k_solid",
+        "k_fluid",
+        "rho_solid",
+        "rho_fluid",
+        "porosity",
+        "tortuosity",
+        "kappa",
+        "viscosity",
+    ),
+)
 _EXPECTED_MATERIAL_REQUIREMENTS = {
     "acoustic": ("cataloged", "acoustic", ("vp", "rho")),
     "acoustic_axisym": ("cataloged", "acoustic", ("vp", "rho")),
@@ -100,25 +117,11 @@ _EXPECTED_MATERIAL_REQUIREMENTS = {
     ),
     "coupled": ("domain-specific", None, ()),
     "coupled_aep": ("domain-specific", None, ()),
+    "coupled_aep_axisym": ("domain-specific", None, ()),
     "coupled_axisym": ("domain-specific", None, ()),
     "coupled_axisym_torsion": ("domain-specific", None, ()),
-    "poroelastic": (
-        "cataloged",
-        "poroelastic:iso",
-        (
-            "vp",
-            "vs",
-            "rho",
-            "k_solid",
-            "k_fluid",
-            "rho_solid",
-            "rho_fluid",
-            "porosity",
-            "tortuosity",
-            "kappa",
-            "viscosity",
-        ),
-    ),
+    "poroelastic": _POROELASTIC_MATERIAL,
+    "poroelastic_axisym": _POROELASTIC_MATERIAL,
     "em": ("not-cataloged", None, ()),
 }
 
@@ -156,6 +159,12 @@ __all__ = [
 
 class CatalogValidationError(ValueError):
     """Raised when simulation-knowledge catalog data is invalid."""
+
+
+# Mirrors frequensolve.simulation.solver; the catalog must not import the
+# simulation package.
+_SOLVER_SELECTORS = ("auto", "mumps", "pcg", "gmres", "shifted_laplace", "mr")
+_GMRES_RESTART = re.compile(r"gmres\(([1-9][0-9]*)\)")
 
 
 @dataclass(frozen=True)
@@ -231,14 +240,15 @@ class DiscretizationAuthoringRules:
 class SolverAuthoringRules:
     """Public solver defaults and constrained choices."""
 
-    solve_on_values: tuple[str, ...]
+    solver_values: tuple[str, ...]
     precision_values: tuple[str, ...]
-    default_solve_on: str
-    default_max_iter: int
+    default_solver: str
+    default_max_iter: Optional[int]
     default_tolerance: Optional[float]
     default_precision: str
     additional_fields_status: str
     tolerance_guidance: str = ""
+    solver_guidance: str = ""
 
 
 @dataclass(frozen=True)
@@ -1036,18 +1046,18 @@ def _solver_rules(value: object, path: str) -> SolverAuthoringRules:
     _keys(
         data,
         required={
-            "solve_on_values",
+            "solver_values",
             "precision_values",
             "defaults",
             "additional_fields_status",
         },
-        optional={"tolerance_guidance"},
+        optional={"tolerance_guidance", "solver_guidance"},
         path=path,
     )
     defaults = _mapping(data["defaults"], f"{path}.defaults")
     _keys(
         defaults,
-        required={"solve_on", "max_iter", "tolerance", "precision"},
+        required={"solver", "max_iter", "tolerance", "precision"},
         path=f"{path}.defaults",
     )
     return SolverAuthoringRules(
@@ -1056,14 +1066,21 @@ def _solver_rules(value: object, path: str) -> SolverAuthoringRules:
             if "tolerance_guidance" in data
             else ""
         ),
-        solve_on_values=_string_tuple(
-            data["solve_on_values"], f"{path}.solve_on_values"
+        solver_guidance=(
+            _string(data["solver_guidance"], f"{path}.solver_guidance")
+            if "solver_guidance" in data
+            else ""
         ),
+        solver_values=_string_tuple(data["solver_values"], f"{path}.solver_values"),
         precision_values=_string_tuple(
             data["precision_values"], f"{path}.precision_values"
         ),
-        default_solve_on=_string(defaults["solve_on"], f"{path}.defaults.solve_on"),
-        default_max_iter=_integer(defaults["max_iter"], f"{path}.defaults.max_iter"),
+        default_solver=_string(defaults["solver"], f"{path}.defaults.solver"),
+        default_max_iter=(
+            None
+            if defaults["max_iter"] is None
+            else _integer(defaults["max_iter"], f"{path}.defaults.max_iter")
+        ),
         default_tolerance=(
             None
             if defaults["tolerance"] is None
@@ -1977,16 +1994,17 @@ def _validate_starter_setup(
         setup["solver"],
         f"{setup_path}.solver",
         {"tolerance", "grids"},
-        optional={"solve_on", "max_iter", "precision"},
+        optional={"solver", "max_iter", "precision"},
     )
     _positive_number(solver["tolerance"], f"{setup_path}.solver.tolerance")
     _positive_integer(solver["grids"], f"{setup_path}.solver.grids")
-    if "solve_on" in solver:
-        _enum_string(
-            solver["solve_on"],
-            f"{setup_path}.solver.solve_on",
-            {"final", "all"},
-        )
+    if "solver" in solver:
+        selector = _string(solver["solver"], f"{setup_path}.solver.solver")
+        if selector not in _SOLVER_SELECTORS and not _GMRES_RESTART.fullmatch(selector):
+            raise CatalogValidationError(
+                f"{setup_path}.solver.solver must be one of: "
+                f"{', '.join(_SOLVER_SELECTORS)} or gmres(N) with N >= 1"
+            )
     if "max_iter" in solver:
         _positive_integer(solver["max_iter"], f"{setup_path}.solver.max_iter")
     if "precision" in solver:
@@ -2270,13 +2288,13 @@ def _validate_authoring_rules(
         )
 
     solver = rules.solver
-    if solver.solve_on_values != ("final", "all"):
-        raise CatalogValidationError("solver solve_on values are invalid")
+    if solver.solver_values != _SOLVER_SELECTORS:
+        raise CatalogValidationError("solver selector values are invalid")
     if solver.precision_values != ("single", "double"):
         raise CatalogValidationError("solver precision values are invalid")
     if (
-        solver.default_solve_on != "final"
-        or solver.default_max_iter != 300
+        solver.default_solver != "auto"
+        or solver.default_max_iter is not None
         or solver.default_tolerance is not None
         or solver.default_precision != "single"
     ):

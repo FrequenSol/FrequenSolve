@@ -322,13 +322,13 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "solve_on_values",
+        "solver_values",
         "precision_values",
         "defaults",
         "additional_fields_status"
       ],
       "properties": {
-        "solve_on_values": {
+        "solver_values": {
           "$ref": "#/$defs/nonEmptyStringArray"
         },
         "precision_values": {
@@ -338,17 +338,20 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "solve_on",
+            "solver",
             "max_iter",
             "tolerance",
             "precision"
           ],
           "properties": {
-            "solve_on": {
+            "solver": {
               "$ref": "#/$defs/nonEmptyString"
             },
             "max_iter": {
-              "type": "integer",
+              "type": [
+                "integer",
+                "null"
+              ],
               "minimum": 1
             },
             "tolerance": {
@@ -364,6 +367,9 @@
           }
         },
         "tolerance_guidance": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "solver_guidance": {
           "$ref": "#/$defs/nonEmptyString"
         },
         "additional_fields_status": {
@@ -1290,11 +1296,9 @@
                 "grids"
               ],
               "properties": {
-                "solve_on": {
-                  "enum": [
-                    "final",
-                    "all"
-                  ]
+                "solver": {
+                  "type": "string",
+                  "pattern": "^(auto|mumps|pcg|gmres|gmres\\([1-9][0-9]*\\)|shifted_laplace|mr)$"
                 },
                 "max_iter": {
                   "type": "integer",

@@ -17,6 +17,7 @@ from frequensolve.model.implicit_geometry import (
 )
 from frequensolve.model.parameterization import MeshPropertySpace
 from frequensolve.model.property import Property, PropertyMap
+from frequensolve.model.regions import ModelRegion
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.mixins import (
     ExportContext,
@@ -284,6 +285,7 @@ class ModelBase(ExtraFieldsMixin):
         implicit_surfaces: Named implicit-geometry surfaces
             (:class:`RBFSurface`, :class:`ImplicitSurface` or their payloads)
             serialized into ``Model/surfaces`` after any graph surfaces.
+        regions: Named Boolean volumes assigned to material blocks.
         extra: Additional serialized fields preserved on round trip.
 
     Notes:
@@ -298,6 +300,7 @@ class ModelBase(ExtraFieldsMixin):
     subdomains: NamedList = field(default_factory=NamedList)
     property_spaces: Dict[str, MeshPropertySpace] = field(default_factory=dict)
     implicit_surfaces: NamedList = field(default_factory=NamedList)
+    regions: NamedList = field(default_factory=NamedList)
     extra: Dict[str, Any] = field(default_factory=dict)
     _attenuation_extra: Dict[str, Any] = field(
         default_factory=dict,
@@ -316,9 +319,25 @@ class ModelBase(ExtraFieldsMixin):
         surfaces = list(self.implicit_surfaces or [])
         self.implicit_surfaces = NamedList()
         for surface in surfaces:
-            self.add_implicit_surface(surface)
+            self.add_surface(surface)
 
-    def add_implicit_surface(
+        regions = list(self.regions)
+        self.regions = NamedList()
+        for region in regions:
+            self.add_region(region)
+
+    def add_region(self, region: Union[ModelRegion, Mapping[str, Any]]) -> ModelRegion:
+        """Register a named material volume for geometry-based meshing."""
+        if isinstance(region, Mapping):
+            region = ModelRegion.from_fs(region)
+        if not isinstance(region, ModelRegion):
+            raise TypeError("add_region requires a ModelRegion")
+        if any(item.name.casefold() == region.name.casefold() for item in self.regions):
+            raise ValueError(f"Region name '{region.name}' is already used")
+        self.regions.append(region)
+        return region
+
+    def add_surface(
         self,
         surface: Union[RBFSurface, ImplicitSurface, Mapping[str, Any]],
     ) -> Union[RBFSurface, ImplicitSurface]:
@@ -339,11 +358,14 @@ class ModelBase(ExtraFieldsMixin):
         if isinstance(surface, Mapping):
             surface = implicit_surface_from_fs(surface)
         if not isinstance(surface, (RBFSurface, ImplicitSurface)):
-            raise TypeError("add_implicit_surface requires an implicit surface")
+            raise TypeError("add_surface requires an implicit surface")
         if surface.name in self._reserved_surface_names():
             raise ValueError(f"Surface name '{surface.name}' is already used")
         self.implicit_surfaces.append(surface)
         return surface
+
+    # Compatibility with the original implicit-surface registration API.
+    add_implicit_surface = add_surface
 
     def _reserved_surface_names(self) -> set:
         return {surface.name for surface in self.implicit_surfaces}
@@ -408,6 +430,7 @@ class ModelBase(ExtraFieldsMixin):
             ),
             "subdomains": [subdomain.to_fs(ctx) for subdomain in self.subdomains],
             **({"surfaces": surfaces} if surfaces else {}),
+            **({"regions": [r.to_fs() for r in self.regions]} if self.regions else {}),
         }
         return merge_extra(payload, extra, "Model")
 
@@ -453,6 +476,7 @@ class ModelBase(ExtraFieldsMixin):
                     [ModelSubdomain.from_fs(item) for item in subdomains]
                 ),
                 property_spaces=data.pop("property_spaces", None) or {},
+                regions=data.pop("regions", []),
                 implicit_surfaces=NamedList(
                     [implicit_surface_from_fs(item) for item in implicit_payloads]
                 ),
@@ -466,6 +490,10 @@ class ModelBase(ExtraFieldsMixin):
             return model_class.from_fs(data)
         raise ValueError(f"Unknown model class: {class_name}")
 
+    def _next_available_mesh_block_id(self) -> int:
+        used = {item.mesh_block_id for item in (*self.subdomains, *self.regions)}
+        return next(value for value in range(1, len(used) + 2) if value not in used)
+
     def add_subdomain(self, subdomain: ModelSubdomain) -> None:
         """Add a material subdomain to the model.
 
@@ -478,10 +506,12 @@ class ModelBase(ExtraFieldsMixin):
         self.subdomains.append(subdomain)
 
     def __iadd__(
-        self, other: Union[ModelSubdomain, RBFSurface, ImplicitSurface]
+        self, other: Union[ModelSubdomain, RBFSurface, ImplicitSurface, ModelRegion]
     ) -> "ModelBase":
-        if isinstance(other, (RBFSurface, ImplicitSurface)):
-            self.add_implicit_surface(other)
+        if isinstance(other, ModelRegion):
+            self.add_region(other)
+        elif isinstance(other, (RBFSurface, ImplicitSurface)):
+            self.add_surface(other)
         else:
             self.add_subdomain(other)
         return self

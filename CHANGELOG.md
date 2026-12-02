@@ -5,6 +5,50 @@ prepared.
 
 ## Unreleased
 
+- Native transient shards (`fs-time-step-1`, `fs-time-steps-1`) from current
+  solvers store real float32 samples without the real/imaginary axis and say so
+  with `/value_kind = "real"`, halving their size. `TransientDataset.read`
+  follows `/value_kind` and still reads older shards with a zero imaginary
+  plane; results are unchanged.
+- `MeshManager.blending_rate` (default `None`, a number in `[0, 1]`) writes
+  the solver's opt-in `Mesh/blending_rate`: the modal extension of curved
+  element edges and faces, which lets their relief die out inside the element
+  instead of being blended linearly across it. Unset, nothing is written and
+  the solver keeps the linear blend.
+- SLURM sites run a solver installation with the runtime it was built with:
+  when the installation ships `runtime/env.sh` next to `FS_seismic`, jobs and
+  `frequensolve site check` source it instead of loading the site `modules`
+  and the partition's new `runtime_environment` table, so a GCC build of the
+  solver no longer runs under the preset's Intel modules. Installations
+  without the script keep the modules. `solver_runtime = false` always uses
+  the modules; a profile that lists its own `modules` keeps them unless it
+  sets `solver_runtime = true`. The Stampede3 `pvc` preset moves its Intel
+  MPI runtime settings to `runtime_environment`; `KMP_BLOCKTIME = "0"` stays
+  in its `environment`. `site check` prints the runtime in use.
+- `SolverConfig` follows the solver's single `Solver/solver` selector:
+  `SolverConfig(solver="auto", *, mode=None, tolerance=None, max_iter=None,
+  precision="single", cycle="auto", pre_smooth=1, post_smooth=1, **extra)`.
+  `solver` accepts `"auto"`, `"mumps"`,
+  `"pcg"`, `"gmres"` (restart 5), `"gmres(N)"` with `N >= 1`,
+  `"shifted_laplace"` and `"mr"` (transient); `mode` accepts `"fast"`,
+  `"robust"` or `"memory"`. Only settings you set are written: `solver` is
+  omitted when `"auto"`, and `mode`, `tolerance` and `max_iter` when `None`, so
+  the backend defaults apply (`max_iter` no longer defaults to 300);
+  `precision` is always written. Every other keyword, including the
+  `shifted_laplace` options such as `laplace_shift`, passes through
+  unchanged in `extra`. `cycle`, `pre_smooth` and `post_smooth` remain
+  validated settings and can be updated on the config object. `solve_on` is
+  deprecated: passing it, or `"final"`/`"all"` as the first positional
+  argument, emits a `DeprecationWarning` and it is not serialized;
+  `SolverConfig.from_fs` drops a saved `solve_on` silently. The positional
+  `SolverConfig(solve_on, max_iter, tolerance, precision)` form raises
+  `TypeError`; pass those settings as keywords. The solver now rejects the
+  retired `galerkin_multigrid`, `fgmres_restart`, `fgmres`,
+  `preconditioner_damping` and `preconditioner_fine_operator` options and the
+  `"fgmres"` and `"direct"` selectors (use `"mumps"`). The knowledge catalog
+  lists `solver_values` and `defaults.solver` in place of `solve_on_values`
+  and `defaults.solve_on`, with `defaults.max_iter` now `null`.
+
 - Local and SLURM sites read the solver backend's `--capabilities-json`
   operation catalog before using features older builds would silently ignore
   or reject. A job with an `extrapolate="hold"` control map fails with

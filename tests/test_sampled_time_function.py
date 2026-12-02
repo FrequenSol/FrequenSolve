@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from scipy.interpolate import CubicHermiteSpline
+from scipy.interpolate import make_interp_spline
 
 import frequensolve as fs
 
@@ -18,8 +18,8 @@ def recording(**kwargs):
 def test_interpolation_matches_independent_spline(derivative):
     w = recording()
     f = fs.TimeFunction.sampled(w, amplitude=2.3, delay=0.117)
-    slopes = np.r_[0.0, (w.samples[2:] - w.samples[:-2]) / (2 * w.dt), 0.0]
-    ref = CubicHermiteSpline(w.times, w.samples, slopes)
+    clamp = [(1, 0.0), (2, 0.0)]
+    ref = make_interp_spline(w.times, w.samples, k=5, bc_type=(clamp, clamp))
     # Both knots and off-grid times, including the negative original clock.
     t = np.r_[w.times, np.linspace(w.times[0], w.times[-1], 201)]
     np.testing.assert_allclose(
@@ -37,7 +37,7 @@ def test_interpolation_matches_independent_spline(derivative):
 def test_sample_values_scaling_and_fourier_normalization():
     for normalization in ("dft", "integral"):
         w = recording(normalization=normalization)
-        f = fs.TimeFunction.sampled(w, delay=0.008, amplitude=3)
+        f = fs.TimeFunction.sampled(w, delay=8 * fs.ureg.ms, amplitude=3)
         np.testing.assert_allclose(
             f.evaluate(w.times + 0.008), 3 * w.samples, atol=2e-14
         )

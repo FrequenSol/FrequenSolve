@@ -1038,10 +1038,7 @@ class TraceOutputHandle:
             The owning job, allowing fluent configuration.
         """
 
-        from frequensolve.simulation.outputs import TraceOutput
-
-        self.job.outputs.traces = TraceOutput(path=path, **kwargs)
-        return self.job
+        return self.job.output_traces(path, **kwargs)
 
     @property
     def manifest(self) -> TraceManifest:
@@ -1119,10 +1116,7 @@ class WavefieldOutputHandle:
             The owning job, allowing fluent configuration.
         """
 
-        from frequensolve.simulation.outputs import wavefield
-
-        self.job.add_output(wavefield(*args, **kwargs))
-        return self.job
+        return self.job.wavefield(*args, **kwargs)
 
     @property
     def manifest(self) -> TraceManifest:

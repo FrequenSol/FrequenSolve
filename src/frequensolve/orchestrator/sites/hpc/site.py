@@ -275,6 +275,36 @@ def _quote_runtime_environment_value(value: str) -> str:
     return f'"{"".join(pieces)}"'
 
 
+# Runtime script a solver installation ships next to FS_seismic: the toolchain
+# environment (modules, compiler and GPU runtime libraries, MPI settings) its
+# executables were built against.
+SOLVER_RUNTIME_SCRIPT = PurePosixPath("runtime") / "env.sh"
+
+
+def _solver_runtime_command(script: str, fallback: Sequence[str]) -> str:
+    """Return one shell command that sources ``script`` or runs ``fallback``.
+
+    The command is a single line so that login-node probes can chain it with
+    ``&&``. Lmod and toolchain scripts read unset variables, so ``nounset``
+    is lifted while the script runs and restored afterwards; the command's
+    status is the script's, so ``set -e`` jobs and ``&&`` chains stop when the
+    runtime cannot be selected. The selected runtime is reported on stderr,
+    which keeps probe output parseable.
+    """
+
+    quoted = shlex.quote(script)
+    selected = (
+        f"if [ -r {quoted} ]; then "
+        "case $- in *u*) fs_runtime_nounset=1; set +u ;; *) fs_runtime_nounset= ;; esac; "
+        f". {quoted}; fs_runtime_status=$?; "
+        'if [ -n "$fs_runtime_nounset" ]; then set -u; fi; '
+        f"printf 'FrequenSolve solver runtime: %s\\n' {quoted} >&2; "
+        '[ "$fs_runtime_status" -eq 0 ]; '
+    )
+    otherwise = " && ".join(fallback) if fallback else ":"
+    return f"{selected}else {otherwise}; fi"
+
+
 # ----------------------------------
 # Generic SLURM Config
 # ----------------------------------
@@ -285,8 +315,11 @@ class SlurmPartitionConfig:
     ``gpus_per_node`` counts the GPU devices the solver binds ranks to (GPU
     stacks on Intel Data Center GPU Max nodes); ``gpu_memory_per_gpu`` is one
     device's memory in MiB, or 0 when unknown. ``environment`` holds non-secret
-    values exported by jobs on this partition, such as the GPU-aware MPI setup
-    of GPU nodes; the site ``environment`` overrides them.
+    values exported by jobs on this partition; the site ``environment``
+    overrides them. ``runtime_environment`` belongs to the site ``modules``:
+    values such as the MPI runtime paths of GPU nodes that complete that module
+    runtime. Jobs export it only with the modules, not when the solver
+    installation ships its own runtime script.
     """
 
     max_duration: str = "00-02:00:00"
@@ -298,9 +331,15 @@ class SlurmPartitionConfig:
     gpus_per_node: int = 0
     gpu_memory_per_gpu: int = 0
     environment: Mapping[str, str] = field(default_factory=dict)
+    runtime_environment: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "environment", validate_environment(self.environment))
+        object.__setattr__(
+            self,
+            "runtime_environment",
+            validate_environment(self.runtime_environment),
+        )
 
 
 @dataclass
@@ -336,6 +375,7 @@ class SlurmSiteConfig(BaseSiteConfig):
     gpus_per_node: int = 0
     gpu_memory_per_gpu: int = 0
     partition_environment: Mapping[str, str] = field(default_factory=dict)
+    partition_runtime_environment: Mapping[str, str] = field(default_factory=dict)
     partitions: Mapping[str, Union[SlurmPartitionConfig, Mapping[str, Any]]] = field(
         default_factory=dict
     )
@@ -429,7 +469,11 @@ class SlurmSiteConfig(BaseSiteConfig):
                 f"Unknown SLURM partition {partition!r}. Known partitions: {known}"
             ) from exc
         for item in dataclass_fields(SlurmPartitionConfig):
-            name = "partition_environment" if item.name == "environment" else item.name
+            name = (
+                f"partition_{item.name}"
+                if item.name in {"environment", "runtime_environment"}
+                else item.name
+            )
             setattr(self, name, getattr(values, item.name))
 
     def validate_request(self, nodes: int, tasks: int, duration: Optional[str]) -> str:
@@ -823,6 +867,13 @@ class SlurmSite(BaseSite):
         modules: Environment modules loaded before remote solver execution.
         environment: Non-secret environment values exported before remote
             solver execution.
+        solver_runtime: Whether runs source the runtime script that a solver
+            installation ships next to ``FS_seismic`` (``runtime/env.sh``)
+            when it exists, instead of loading ``modules`` and the partitions'
+            ``runtime_environment``, which remain the fallback for
+            installations without one. Defaults to ``True`` without
+            ``modules`` and ``False`` with them; ``site.toml`` profiles enable
+            it unless they list their own modules.
         solver_policy: Compatibility behavior: ``"warn"`` (default),
             ``"strict"``, or ``"off"``.
         run_config: Default SLURM resource request.
@@ -858,6 +909,7 @@ class SlurmSite(BaseSite):
     _scratch_dir: Optional[Path]
     modules: List[str]
     environment: Dict[str, str]
+    solver_runtime: bool
     solver_policy: Optional[str]
     _solver_compatibility_result: Optional[SolverCompatibility]
     _solver_compatibility_policy: Optional[str]
@@ -901,6 +953,7 @@ class SlurmSite(BaseSite):
         curvature_run_config: Optional[Union[SlurmRunConfig, Mapping[str, Any]]] = None,
         storage: Optional[str] = None,
         background_layout: str = "rank",
+        solver_runtime: Optional[bool] = None,
     ):
         if (
             default_partition is not None
@@ -997,6 +1050,14 @@ class SlurmSite(BaseSite):
             raise ValueError("modules must be an array of module names")
         self.modules = [str(module) for module in (modules or [])]
         self.environment = validate_environment(environment)
+        if solver_runtime is not None and not isinstance(solver_runtime, bool):
+            raise ValueError("solver_runtime must be true or false")
+        # Explicit modules choose the runtime; site.toml presets pass theirs
+        # with solver_runtime set, as the fallback for installations without
+        # a runtime script.
+        self.solver_runtime = (
+            not self.modules if solver_runtime is None else solver_runtime
+        )
         self.solver_policy = solver_policy
         self._solver_compatibility_result = None
         self._solver_compatibility_policy = None
@@ -3739,7 +3800,9 @@ class SlurmSite(BaseSite):
         )
 
     def _runtime_setup_lines(
-        self, partition_environment: Optional[Mapping[str, str]] = None
+        self,
+        partition_environment: Optional[Mapping[str, str]] = None,
+        runtime_environment: Optional[Mapping[str, str]] = None,
     ) -> List[str]:
         """Return safely quoted module and environment setup commands.
 
@@ -3748,25 +3811,59 @@ class SlurmSite(BaseSite):
         value that references its own variable, such as
         ``LD_LIBRARY_PATH = "/lib:${LD_LIBRARY_PATH}"``, extends the
         partition's value instead of replacing it.
+
+        The runtime comes first. With ``solver_runtime`` the commands source
+        the runtime script of the solver installation when it exists: the
+        toolchain environment the solver was built with, which selects the
+        compiler runtime, MPI, and GPU libraries its executables link against.
+        Otherwise they load ``modules`` and export the partition's
+        ``runtime_environment``, which completes that module runtime.
         """
 
-        lines = [f"module load {shlex.quote(module)}" for module in self.modules]
-        if self.modules:
-            lines.append("LMOD_PAGER=cat module list")
         site_environment = solver_environment(self._get_solver_path(), self.environment)
-        inherited = {
-            name: value
-            for name, value in {
-                **_HPC_RUNTIME_DEFAULTS,
-                **dict(partition_environment or {}),
-            }.items()
-            if name not in site_environment or f"${{{name}}}" in site_environment[name]
-        }
+
+        def inherited(name: str) -> bool:
+            return (
+                name not in site_environment or f"${{{name}}}" in site_environment[name]
+            )
+
+        def exports(values: Mapping[str, str]) -> List[str]:
+            return [
+                f"export {name}={_quote_runtime_environment_value(value)}"
+                for name, value in values.items()
+                if inherited(name)
+            ]
+
+        module_runtime = [
+            f"module load {shlex.quote(module)}" for module in self.modules
+        ]
+        if self.modules:
+            module_runtime.append("LMOD_PAGER=cat module list")
+        module_runtime.extend(exports(dict(runtime_environment or {})))
+        script = self._solver_runtime_script()
+        lines = (
+            list(module_runtime)
+            if script is None
+            else [_solver_runtime_command(script, module_runtime)]
+        )
+        lines.extend(
+            exports({**_HPC_RUNTIME_DEFAULTS, **dict(partition_environment or {})})
+        )
         lines.extend(
             f"export {name}={_quote_runtime_environment_value(value)}"
-            for name, value in (*inherited.items(), *site_environment.items())
+            for name, value in site_environment.items()
         )
         return lines
+
+    def _solver_runtime_script(self) -> Optional[str]:
+        """Return the runtime script path of the configured solver, if enabled."""
+
+        if not getattr(self, "solver_runtime", False):
+            return None
+        solver = PurePosixPath(self._get_solver_path())
+        if str(solver.parent) in {"", "."}:
+            return None
+        return str(solver.parent / SOLVER_RUNTIME_SCRIPT)
 
     def _submit_sbatch(self, cmd: str) -> str:
         """Run an sbatch command and return the submitted job id."""
@@ -4142,7 +4239,8 @@ class SlurmSite(BaseSite):
                 else ""
             ),
             runtime_setup=self._runtime_setup_lines(
-                getattr(config, "partition_environment", None)
+                getattr(config, "partition_environment", None),
+                getattr(config, "partition_runtime_environment", None),
             ),
             mpi_async_progress_setup=mpi_async_progress_setup,
             scheduler_config_shell=shlex.quote(json.dumps(scheduler_config, indent=2)),

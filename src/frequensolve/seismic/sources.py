@@ -35,6 +35,7 @@ from frequensolve.geometry.frame import (
 )
 from frequensolve.seismic.convolution import ConvolutionFilters
 from frequensolve.units import (
+    _scalar_in_units,
     is_quantity,
     unit_expression,
     ureg,
@@ -64,6 +65,7 @@ __all__ = [
 
 
 _SOURCE_KINDS = {
+    "gradient",
     "scalar",
     "vector",
     "tensor",
@@ -73,6 +75,19 @@ _SOURCE_KINDS = {
     "pressure_monopole",
     "isotropic_moment",
 }
+
+
+def _effective_source_kind(basis: Mapping[str, Any], default: str) -> str:
+    """Resolve a native mechanism's load kind without converting its basis or units."""
+    kind = {
+        "force": "vector",
+        "isotropic": "isotropic_moment",
+        "moment_tensor": "tensor",
+        "double_couple": "tensor",
+        "clvd": "tensor",
+        "microseismic": "tensor",
+    }.get((basis.get("mechanism") or {}).get("type", ""))
+    return basis.get("kind", default) if kind is None else kind
 
 
 def _path_to_fs(path: Optional[Union[str, Path]], ctx: Optional[ExportContext]) -> str:
@@ -610,7 +625,14 @@ class GaussianSupport:
 
 @dataclass(init=False)
 class PointSource(ExtraFieldsMixin):
-    """One physical source point in a source geometry catalog."""
+    """One physical emitter, with optional acquisition-owned motion and waveform.
+
+    ``motion`` is a Cartesian metre/second ``Motion``. ``time_function`` sets this
+    emitter's waveform; authored source programs sum into one coherent RHS.
+    For stationary frequency emission, set ``emission_window=(start, end)``
+    and ``quadrature_dt`` in seconds or as Pint quantities. Sampled waveforms
+    can use their recording interval for quadrature.
+    """
 
     coordinates: Any
     name: Optional[str] = None
@@ -620,6 +642,10 @@ class PointSource(ExtraFieldsMixin):
     amplitude: Optional[Any] = None
     mechanism: Optional[Any] = None
     support: Optional[GaussianSupport] = None
+    motion: Any = None
+    time_function: Any = None
+    emission_window: tuple[float, float] | None = None
+    quadrature_dt: Optional[float] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
@@ -635,6 +661,10 @@ class PointSource(ExtraFieldsMixin):
         amplitude: Optional[Any] = None,
         mechanism: Optional[Any] = None,
         support: Optional[GaussianSupport] = None,
+        motion: Any = None,
+        time_function: Any = None,
+        emission_window: Optional[Sequence[Any]] = None,
+        quadrature_dt: Any = None,
         extra: Optional[Mapping[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
@@ -680,6 +710,47 @@ class PointSource(ExtraFieldsMixin):
         )
         if self.support is not None and not isinstance(self.support, GaussianSupport):
             raise TypeError("support must be GaussianSupport")
+        from frequensolve.simulation.source_motion import Motion
+        from frequensolve.simulation.time import TimeFunction
+
+        motion = extra_fields.pop("motion", motion)
+        time_function = extra_fields.pop("time_function", time_function)
+        emission_window = extra_fields.pop("emission_window", emission_window)
+        quadrature_dt = extra_fields.pop("quadrature_dt", quadrature_dt)
+        self.motion = Motion.from_fs(motion) if isinstance(motion, Mapping) else motion
+        self.time_function = (
+            TimeFunction.from_fs(time_function)
+            if isinstance(time_function, Mapping)
+            else time_function
+        )
+        if self.motion is not None and not isinstance(self.motion, Motion):
+            raise TypeError("PointSource.motion must be Motion")
+        if self.time_function is not None and not isinstance(
+            self.time_function, TimeFunction
+        ):
+            raise TypeError("PointSource.time_function must be TimeFunction")
+        self.emission_window = None
+        self.quadrature_dt = None
+        if emission_window is not None or quadrature_dt is not None:
+            if self.motion is not None or self.time_function is None:
+                raise ValueError(
+                    "emission_window and quadrature_dt on PointSource require "
+                    "a stationary source with a time_function"
+                )
+        if emission_window is not None:
+            if len(emission_window) != 2:
+                raise ValueError("emission_window requires an increasing pair")
+            start, end = (
+                _scalar_in_units(value, "s", "emission_window")
+                for value in emission_window
+            )
+            if start >= end:
+                raise ValueError("emission_window requires an increasing pair")
+            self.emission_window = (start, end)
+        if quadrature_dt is not None:
+            self.quadrature_dt = _scalar_in_units(quadrature_dt, "s", "quadrature_dt")
+            if self.quadrature_dt <= 0:
+                raise ValueError("quadrature_dt must be positive")
         self._init_extra(extra_fields, **kwargs)
 
     @classmethod
@@ -729,6 +800,22 @@ class PointSource(ExtraFieldsMixin):
     ) -> Dict[str, Any]:
         payload = {
             **({"name": self.name} if self.name is not None else {}),
+            **({"motion": self.motion.to_fs()} if self.motion is not None else {}),
+            **(
+                {"emission_window": list(self.emission_window)}
+                if self.emission_window is not None
+                else {}
+            ),
+            **(
+                {"quadrature_dt": self.quadrature_dt}
+                if self.quadrature_dt is not None
+                else {}
+            ),
+            **(
+                {"time_function": self.time_function.to_fs()}
+                if self.time_function is not None
+                else {}
+            ),
             "coordinates": coordinate_value_to_fs(self.coordinates),
             **_basis_to_fs(
                 kind=_source_kind(self.kind) if self.kind is not None else None,
@@ -1268,6 +1355,8 @@ class SourceGeometry(ExtraFieldsMixin):
                     source.direction is not None
                     or source.amplitude is not None
                     or source.mechanism is not None
+                    or source.motion is not None
+                    or source.time_function is not None
                     or source.domain is not None
                     or source.extra
                     or (
@@ -1794,6 +1883,14 @@ class _FrequencyDenseSourceEncoding:
 
 
 @dataclass
+class _TimeQuadratureSourceEncoding:
+    fields: List[EncodedSource]
+    times: np.ndarray
+    amplitudes: np.ndarray
+    source_ids: np.ndarray
+
+
+@dataclass
 class _HDF5SourceEncoding:
     file: Union[str, Path]
     dataset: str
@@ -1807,6 +1904,7 @@ SourceEncodingStorage = Union[
     _DenseSourceEncoding,
     _FrequencyDenseSourceEncoding,
     _HDF5SourceEncoding,
+    _TimeQuadratureSourceEncoding,
 ]
 
 
@@ -1893,7 +1991,54 @@ class SourceEncoding(ExtraFieldsMixin):
             raise TypeError("conjugate_coefficients must be boolean")
         self.conjugate_coefficients = bool(conjugate_coefficients)
         self._init_extra(extra, **kwargs)
-        if normalized_type == "named":
+        if normalized_type == "timequadrature":
+            if (
+                matrix is not None
+                or file is not None
+                or frequency_axis is not None
+                or self.filters is not None
+                or field_objects
+                or dataset is not None
+                or normalized_count is not None
+                or field_names_dataset is not None
+                or frequencies_dataset is not None
+            ):
+                raise ValueError(
+                    "TimeQuadrature cannot include dense storage, frequency axes or filters"
+                )
+            times = np.array(self.extra.pop("times", []), dtype=float)
+            amplitudes = np.array(self.extra.pop("amplitudes", []), dtype=float)
+            ids = np.asarray(self.extra.pop("source_ids", []))
+            if self.extra:
+                raise ValueError(
+                    "Unsupported TimeQuadrature fields: " + ", ".join(self.extra)
+                )
+            if (
+                times.ndim != 1
+                or not times.size
+                or amplitudes.shape != times.shape
+                or ids.shape != times.shape
+                or not np.isfinite(times).all()
+                or not np.isfinite(amplitudes).all()
+                or not np.any(amplitudes)
+                or not np.issubdtype(ids.dtype, np.integer)
+                or np.any(ids < 1)
+                or np.any(ids > np.iinfo(np.int32).max)
+            ):
+                raise ValueError(
+                    "TimeQuadrature requires matching finite times/amplitudes and positive int32 source_ids"
+                )
+            for a in (times, amplitudes):
+                a.flags.writeable = False
+            ids = np.array(ids, dtype=np.int32, copy=True)
+            ids.flags.writeable = False
+            self._storage = _TimeQuadratureSourceEncoding(
+                [EncodedSource(name=self.name or "moving_source")],
+                times,
+                amplitudes,
+                ids,
+            )
+        elif normalized_type == "named":
             if not field_objects:
                 raise ValueError("Named source encoding requires fields")
             if matrix is not None or file is not None or dataset:
@@ -1998,7 +2143,7 @@ class SourceEncoding(ExtraFieldsMixin):
         else:
             raise ValueError(
                 "source encoding type must be Named, JsonDense, FrequencyDense, "
-                "or HDF5Dense"
+                "HDF5Dense, or TimeQuadrature"
             )
         if normalized_count is not None and normalized_count < 1:
             raise ValueError("source encoding count must be >= 1")
@@ -2006,6 +2151,8 @@ class SourceEncoding(ExtraFieldsMixin):
 
     @property
     def encoding_type(self) -> str:
+        if isinstance(self._storage, _TimeQuadratureSourceEncoding):
+            return "TimeQuadrature"
         if isinstance(self._storage, _NamedSourceEncoding):
             return "Named"
         if isinstance(self._storage, _DenseSourceEncoding):
@@ -2133,6 +2280,15 @@ class SourceEncoding(ExtraFieldsMixin):
     def validate_dense_shape(self, source_count: Optional[int] = None) -> None:
         """Validate dense rows and absorb compatible field assignment."""
 
+        if isinstance(self._storage, _TimeQuadratureSourceEncoding):
+            if (
+                source_count is not None
+                and np.max(self._storage.source_ids) > source_count
+            ):
+                raise ValueError(
+                    "TimeQuadrature source_ids exceed the physical source count"
+                )
+            return
         if isinstance(self._storage, _FrequencyDenseSourceEncoding):
             if source_count is not None and self._storage.coefficients.shape[2] != int(
                 source_count
@@ -2463,6 +2619,19 @@ class SourceEncoding(ExtraFieldsMixin):
 
     def _to_fs_weights(self, ctx: Any = None) -> Any:
         self.validate_dense_shape()
+        if isinstance(self._storage, _TimeQuadratureSourceEncoding):
+            return {
+                "_type": "TimeQuadrature",
+                "name": self.field_names()[0],
+                "times": self._storage.times.tolist(),
+                "amplitudes": self._storage.amplitudes.tolist(),
+                "source_ids": self._storage.source_ids.tolist(),
+                **(
+                    {"conjugate_coefficients": True}
+                    if self.conjugate_coefficients
+                    else {}
+                ),
+            }
         store = getattr(ctx, "store", None) if ctx is not None else None
         if self.encoding_type == "FrequencyDense":
             if store is None:

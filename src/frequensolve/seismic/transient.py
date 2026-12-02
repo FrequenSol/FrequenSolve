@@ -8,6 +8,7 @@ from typing import Any
 
 import h5py
 import numpy as np
+from numpy.typing import NDArray
 
 __all__ = ["TransientDataset"]
 
@@ -49,6 +50,7 @@ class TransientDataset:
         self.job = job
         self.role = role
         self.result = job.operation_result(result_path=result_path, task=task)
+        self._time = job._result_time(self.result)
         self._groups: dict[str, Any] = {}
         metadata = {
             a.id: a
@@ -78,11 +80,10 @@ class TransientDataset:
                     raise ValueError("Expected a physical-time shard")
                 if job.n_modes is not None and _scalar(h5, "task_id") != task:
                     raise ValueError("Time shard belongs to a different angular task")
+                times: NDArray[np.float64]
                 if block:
                     steps = np.asarray(h5["time_step"][()]).reshape(-1)
-                    times: np.ndarray = np.asarray(h5["time"][()], dtype=float).reshape(
-                        -1
-                    )
+                    times = np.asarray(h5["time"][()], dtype=float).reshape(-1)
                     if (
                         steps.size == 0
                         or steps.size != times.size
@@ -99,9 +100,9 @@ class TransientDataset:
                     samples, times = [step], np.array([time])
                     name = f"step_{step:012d}.h5"
                 for step, time in zip(samples, times):
-                    if step < 0 or step > job.time.steps:
+                    if step < 0 or step > self._time.steps:
                         raise ValueError("Invalid completed time step")
-                    expected = job.time.start + step * job.time.dt
+                    expected = self._time.start + step * self._time.dt
                     if not np.isfinite(time) or abs(time - expected) > 64 * np.finfo(
                         float
                     ).eps * max(1, abs(expected)):
@@ -122,10 +123,15 @@ class TransientDataset:
                 if step in rows["steps"]:
                     raise ValueError("Duplicate output for a completed time step")
                 rows["steps"][step] = (artifact.path, index if block else None)
-        schedule = job.output_schedule
-        if role == "simulated_traces" and job.trace_schedule is not None:
-            schedule = job.trace_schedule
-        expected_steps = set(schedule.steps(job.time))
+        traces = role == "simulated_traces"
+        requests = job._request_schedules(job.effective_simulation.acquisition)[
+            "receivers" if traces else "wavefields"
+        ]
+        default_schedule = (
+            (job._trace_schedule or job._output_schedule)
+            if traces
+            else job._output_schedule
+        )
         try:
             first_step = job.restart_step(task)
         except FileNotFoundError:
@@ -135,12 +141,8 @@ class TransientDataset:
                 (step for family in families.values() for step in family["steps"]),
                 default=0,
             )
-        expected_steps = {s for s in expected_steps if s >= first_step}
+        all_steps: set[int] = set()
         for family in families.values():
-            if set(family["steps"]) != expected_steps:
-                raise ValueError(
-                    "Committed time output does not cover the requested schedule"
-                )
             with h5py.File(family["metadata"].path, "r") as h5:
                 base = "survey/receiver_groups/_catalog/"
                 names = _strings(h5[base + "group_name"][()])
@@ -148,13 +150,29 @@ class TransientDataset:
                 if len(names) != len(paths):
                     raise ValueError("Invalid time-output group catalog")
                 for name, path in zip(names, paths):
+                    schedule = requests.get(name, default_schedule)
+                    expected = {
+                        s
+                        for s in schedule.steps(self._time, legacy=name not in requests)
+                        if s >= first_step
+                    }
+                    if set(family["steps"]) != expected:
+                        raise ValueError(
+                            f"Committed time output does not cover the requested schedule for {name!r}"
+                        )
+                    all_steps.update(expected)
                     if name in self._groups:
                         raise ValueError(f"Ambiguous time-output group: {name}")
                     self._groups[name] = (family, path)
+        for name, schedule in requests.items():
+            if name not in self._groups and np.any(
+                schedule.steps(self._time) >= first_step
+            ):
+                raise ValueError(f"Missing committed time output for {name!r}")
         if not self._groups:
             raise ValueError("No committed time outputs for this family")
-        self.steps = np.array(sorted(expected_steps), dtype=np.int64)
-        self.times = job.time.start + self.steps * job.time.dt
+        self.steps = np.array(sorted(all_steps), dtype=np.int64)
+        self.times = self._time.start + self.steps * self._time.dt
 
     @property
     def groups(self) -> Any:
@@ -168,7 +186,11 @@ class TransientDataset:
         from frequensolve.seismic.trace_store import TraceStore
 
         family, path = self._groups[group]
-        selected = self.steps if steps is None else np.asarray(steps)
+        selected = (
+            np.array(sorted(family["steps"]), dtype=np.int64)
+            if steps is None
+            else np.asarray(steps)
+        )
         if (
             selected.ndim != 1
             or len(selected) == 0
@@ -197,29 +219,42 @@ class TransientDataset:
             loaded = {}
             for file, indices in wanted.items():
                 with h5py.File(file, "r") as h5:
+                    # Real shards say so; older shards hold a zero imaginary plane.
+                    real = "value_kind" in h5 and _strings(h5["value_kind"][()]) == [
+                        "real"
+                    ]
                     if indices[0] is None:
-                        loaded[file] = {None: np.asarray(h5[path][()])}
+                        loaded[file] = (real, {None: np.asarray(h5[path][()])})
                     else:
                         rows = sorted(set(indices))
                         block = np.asarray(h5[path][rows])
-                        loaded[file] = dict(zip(rows, block))
+                        loaded[file] = (real, dict(zip(rows, block)))
             for step in selected:
                 file, index = family["steps"][int(step)]
-                data = loaded[file][index]
-                if data.ndim != len(dims) + 1 or data.shape[-1] != 2:
-                    raise ValueError("Invalid transient complex-pair storage layout")
+                real, samples = loaded[file]
+                data = samples[index]
+                if not real:
+                    if data.ndim != len(dims) + 1 or data.shape[-1] != 2:
+                        raise ValueError(
+                            "Invalid transient complex-pair storage layout"
+                        )
+                    if np.any(data[..., 1] != 0):
+                        raise ValueError("Native time output must be finite and real")
+                    data = data[..., 0]
+                elif data.ndim != len(dims):
+                    raise ValueError("Invalid transient real storage layout")
                 if shape is not None and data.shape != shape:
                     raise ValueError("Transient group shape changed between steps")
                 shape = data.shape
-                if not np.isfinite(data).all() or np.any(data[..., 1] != 0):
+                if not np.isfinite(data).all():
                     raise ValueError("Native time output must be finite and real")
-                arrays.append(data[..., 0])
+                arrays.append(data)
             assert shape is not None
             coords: dict[str, Any] = dict(
-                TraceStore._trace_coordinates(meta, meta[path], group, dims, shape[:-1])
+                TraceStore._trace_coordinates(meta, meta[path], group, dims, shape)
             )
             coords.update(
-                time=self.job.time.start + selected * self.job.time.dt,
+                time=self._time.start + selected * self._time.dt,
                 step=("time", selected.astype(np.int64)),
             )
             output = xr.DataArray(
@@ -250,6 +285,14 @@ class TransientDataset:
                     output = output.assign_coords(
                         {axis: ("receiver", xyz[:, i]) for i, axis in enumerate(axes)}
                     )
+            if "receiver" in dims:
+                from frequensolve.simulation._acquisition_motion import (
+                    receiver_trace_coordinates,
+                )
+
+                output = output.assign_coords(
+                    receiver_trace_coordinates(self.job, group, output.time)
+                )
             output.attrs.update(sample_axis="time", time_units="s")
             return output
 

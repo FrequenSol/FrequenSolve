@@ -83,6 +83,8 @@ jobs:
             target_sha="$(git rev-parse --verify "${TARGET_REF}^{commit}")"
           fi
 
+          git show "$target_sha:.github/workflows/release.yml" | ruby scripts/check_publisher_inputs.rb
+
           ci_evidence="$(
             python scripts/verify_ci_evidence.py \
               --repository "$GITHUB_REPOSITORY" \

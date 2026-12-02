@@ -105,7 +105,7 @@ def simulation(project, name):
     sim += acquisition
     sim += fs.Discretization()
     # The single-precision multigrid build reaches a residual floor near 1e-5.
-    sim += fs.SolverConfig(solve_on="final", max_iter=500, tolerance=1e-4)
+    sim += fs.SolverConfig(max_iter=500, tolerance=1e-4)
     return sim
 
 

@@ -656,12 +656,16 @@ class JobRunStateMixin:
         job["preserve_task_outputs"] = None
         job.setdefault("artifact_contract", {})["output_request"] = None
         identity = {"job": job, "simulation": simulation}
+        # Solver keys that change the assembled operators or mesh hierarchy;
+        # the shifted-Laplace extras alter the assembled preconditioner.
         protected = (
+            "solver",
+            "laplace_shift",
+            "fine_system",
             "grids",
             "refinements",
             "refinement_flags",
             "hp",
-            "galerkin_multigrid",
             "relaxed_assembly",
             "mode",
         )

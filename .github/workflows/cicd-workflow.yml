@@ -59,6 +59,12 @@ jobs:
       if: matrix.python-version == '3.10'
       run: make validate-optional-extra-contracts
 
+    - name: Check release publisher and required solver test collection
+      if: matrix.python-version == '3.12'
+      run: |
+        ruby scripts/check_publisher_inputs.rb < .github/workflows/release.yml
+        python scripts/check_solver_collection.py
+
     - name: Run incremental strict type check
       if: matrix.python-version == '3.10'
       run: make typecheck
@@ -163,6 +169,12 @@ jobs:
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.12"
+
+    - name: Install Gmsh system dependency
+      if: matrix.contract == 'meshing'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libglu1-mesa
 
     - name: Install clean built-package contract
       env:
@@ -416,8 +428,19 @@ jobs:
         for name in ("Project", "LayeredModel", "LocalSite", "AWSSite"):
             if getattr(fs, name, None) is None:
                 raise SystemExit(f"missing installed-package export: {name}")
+        from importlib.metadata import distribution
+        from frequensolve.adaptive import ENGINE_VERSION, scheduler_source
+
+        metadata = distribution("frequensolve")
+        assert "notebook" in metadata.metadata.get_all("Provides-Extra", [])
+        assert ENGINE_VERSION == "adaptive-scheduler.v1" and scheduler_source().is_file()
+        for name in ("frequensolve-workflow", "frequensolve-adaptive-scheduler"):
+            entry = metadata.entry_points.select(group="console_scripts", name=name)
+            assert callable(next(iter(entry)).load()), name
         print(fs.__version__)
         PY
+        python -m pip install "${package}[cloud]"
+        python -I -c 'from frequensolve.orchestrator.sites.aws.plans import PlanHandle'
         if [ "$DISTRIBUTION" = wheel ]; then
           python -m pip install "${package}[mcp]"
           frequensolve-mcp doctor

@@ -66,9 +66,10 @@ from .surfaces import (
 __all__ = ["LayeredModel"]
 
 
+# A positional mapping can be a legacy depth payload on LayeredModel.
 @register_class
 @dataclass(kw_only=True)
-class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):
+class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # type: ignore[misc]
     """Layered seismic model with ordered surfaces and material intervals.
 
     Args:
@@ -386,11 +387,14 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):
             raise ValueError(f"Property '{property}' not found in any layer")
         return vmin, vmax
 
-    def hex_mesh_generator(self, n: Optional[List[int]] = None) -> HexMeshGenerator:
+    def hex_mesh_generator(
+        self, n: Optional[List[int]] = None, *, core_type: Optional[str] = None
+    ) -> HexMeshGenerator:
         """Create a hexahedral mesh generator covering the model bounds.
 
         Args:
             n: Optional element counts passed to ``HexMeshGenerator``.
+            core_type: Optional 3D borehole core cell type ("prism" or "hex").
 
         Returns:
             Configured hexahedral mesh generator.
@@ -402,7 +406,9 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):
 
         self._validate_bounds_for_meshing()
         l_bound, u_bound, units = self._mesh_bounds()
-        return HexMeshGenerator(l_bound=l_bound, u_bound=u_bound, n=n, units=units)
+        return HexMeshGenerator(
+            l_bound=l_bound, u_bound=u_bound, n=n, units=units, core_type=core_type
+        )
 
     def tet_mesh_generator(self, n: Optional[List[int]] = None) -> TetMeshGenerator:
         """Create a tetrahedral mesh generator covering the model bounds.
@@ -525,6 +531,8 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):
         )
         if attenuation is not None:
             model._attenuation_extra = attenuation.fs_extra()
+        for region in data.pop("regions", []):
+            model.add_region(region)
         model.extra = data
 
         def add_model_surface(surface_payload: Mapping[str, Any]) -> None:
