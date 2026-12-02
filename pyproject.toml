@@ -83,7 +83,7 @@ hpc = [
     "distributed>=2025.1.0,<2026.0.0",
     "keyring>=25.0.0,<26.0.0",
     "jsonschema>=4.23.0,<5.0.0",
-    "paramiko>=3.5.0,<4.0.0",
+    "paramiko>=3.5.0,<5.0.0",
     "pyfftw>=0.14,<0.16",
 ]
 # Backward-compatible alias for existing install commands.
@@ -94,7 +94,7 @@ parallel = [
     "distributed>=2025.1.0,<2026.0.0",
     "keyring>=25.0.0,<26.0.0",
     "jsonschema>=4.23.0,<5.0.0",
-    "paramiko>=3.5.0,<4.0.0",
+    "paramiko>=3.5.0,<5.0.0",
     "pyfftw>=0.14,<0.16",
 ]
 inversion = [
