@@ -59,6 +59,8 @@ def test_meshed_controls_allow_water_only_rank(tmp_path):
         name="empty_control_partition", path=tmp_path / "project", load_if_exists=False
     )
     simulation = _simulation(project, "initial", START_VP)
+    # Resolve the serial and distributed objectives across independent factorizations.
+    simulation.solver.extra["mumps_precision"] = "double"
     mesh = tmp_path / "water_sediment.gmp"
     _water_sediment_mesh(mesh)
     simulation.mesh.mesh = None
