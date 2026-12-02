@@ -164,6 +164,12 @@ jobs:
       with:
         python-version: "3.12"
 
+    - name: Install Gmsh system dependency
+      if: matrix.contract == 'meshing'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libglu1-mesa
+
     - name: Install clean built-package contract
       env:
         CONTRACT: ${{ matrix.contract }}

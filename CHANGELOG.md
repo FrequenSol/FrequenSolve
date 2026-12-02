@@ -5,6 +5,11 @@ prepared.
 
 ## Unreleased
 
+- `MeshManager.blending_rate` (default `None`, a number in `[0, 1]`) writes
+  the solver's opt-in `Mesh/blending_rate`: the modal extension of curved
+  element edges and faces, which lets their relief die out inside the element
+  instead of being blended linearly across it. Unset, nothing is written and
+  the solver keeps the linear blend.
 - `SolverConfig` follows the solver's single `Solver/solver` selector:
   `SolverConfig(solver="auto", *, mode=None, tolerance=None, max_iter=None,
   precision="single", cycle="auto", pre_smooth=1, post_smooth=1, **extra)`.

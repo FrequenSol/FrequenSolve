@@ -535,6 +535,9 @@ class MeshAdaptor(ExtraFieldsMixin):
         jump_factor: Multiplicative adaptation factor on jump elements.
         smooth_refs: Whether to add smoothing refinements around constrained
             degrees of freedom.
+        triangle_quad_refinement: Prefer a corner triangle plus a quad in 2D;
+            subsequent sizing passes refine children only as needed. Closure may
+            expand the split. Disabled by default.
         aspect_limit: Baseline physical element aspect limit (native default 3).
         guided_anisotropy: Use local guided-wave spacing anisotropy to relax
             aspect closure (native default True); False restores physical closure.
@@ -559,6 +562,7 @@ class MeshAdaptor(ExtraFieldsMixin):
     jump_tolerance: Optional[float] = None  # 0.2
     jump_factor: Optional[float] = None  # 1.0
     smooth_refs: Optional[bool] = None  # False
+    triangle_quad_refinement: Optional[bool] = None
     aspect_limit: Optional[float] = None
     guided_anisotropy: Optional[bool] = None
     f_low: Optional[float] = None
@@ -580,6 +584,7 @@ class MeshAdaptor(ExtraFieldsMixin):
         jump_tolerance: Optional[float] = None,
         jump_factor: Optional[float] = None,
         smooth_refs: Optional[bool] = None,
+        triangle_quad_refinement: Optional[bool] = None,
         aspect_limit: Optional[float] = None,
         guided_anisotropy: Optional[bool] = None,
         f_low: Optional[float] = None,
@@ -606,6 +611,7 @@ class MeshAdaptor(ExtraFieldsMixin):
         self.jump_tolerance = jump_tolerance
         self.jump_factor = jump_factor
         self.smooth_refs = smooth_refs
+        self.triangle_quad_refinement = triangle_quad_refinement
         self.aspect_limit = aspect_limit
         self.guided_anisotropy = guided_anisotropy
         self.f_low = f_low
@@ -620,6 +626,10 @@ class MeshAdaptor(ExtraFieldsMixin):
         self.__post_init__()
 
     def __post_init__(self):
+        if self.triangle_quad_refinement is not None and not isinstance(
+            self.triangle_quad_refinement, bool
+        ):
+            raise TypeError("triangle_quad_refinement must be a boolean")
         if self.aspect_limit is not None:
             import math
 
@@ -676,6 +686,11 @@ class MeshAdaptor(ExtraFieldsMixin):
             **({"jump_tolerance": self.jump_tolerance} if self.jump_tolerance else {}),
             **({"jump_factor": self.jump_factor} if self.jump_factor else {}),
             **({"smooth_refs": self.smooth_refs} if self.smooth_refs else {}),
+            **(
+                {"triangle_quad_refinement": self.triangle_quad_refinement}
+                if self.triangle_quad_refinement is not None
+                else {}
+            ),
             **(
                 {"aspect_limit": self.aspect_limit}
                 if self.aspect_limit is not None
@@ -736,6 +751,7 @@ class MeshAdaptor(ExtraFieldsMixin):
             jump_tolerance=data.pop("jump_tolerance", None),
             jump_factor=data.pop("jump_factor", None),
             smooth_refs=data.pop("smooth_refs", None),
+            triangle_quad_refinement=data.pop("triangle_quad_refinement", None),
             aspect_limit=data.pop("aspect_limit", None),
             guided_anisotropy=data.pop("guided_anisotropy", None),
             f_low=data.pop("f_low", None),
@@ -858,6 +874,12 @@ class MeshManager:
         format: Mesh file format understood by the solver.
         parallel: Optional mesh distribution settings.
         adapt: Optional mesh adaptivity settings.
+        blending_rate: Opt-in modal extension of curved element edges and
+            faces, in ``[0, 1]``. ``None`` leaves the setting out, so the
+            solver keeps its linear blend (the same as ``0``). A positive
+            rate lets each wave of an edge's or face's relief die out inside
+            the element over a distance set by its own wavelength; ``1`` is
+            one wavelength.
     """
 
     mesh: Optional[BaseMeshGenerator] = None
@@ -866,6 +888,19 @@ class MeshManager:
     parallel: Optional[MeshParallelism] = None
     adapt: Optional[MeshAdaptor] = None
     root_patch: Optional["RootPatchDescriptor"] = None
+    blending_rate: Optional[float] = None
+
+    def _blending_rate_to_fs(self) -> Optional[float]:
+        """Return the validated blending rate, or ``None`` when it is unset."""
+
+        rate = self.blending_rate
+        if rate is None:
+            return None
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+            raise TypeError("blending_rate must be a number in [0, 1]")
+        if not 0.0 <= rate <= 1.0:
+            raise ValueError(f"blending_rate must be in [0, 1], got {rate}")
+        return float(rate)
 
     def set_adapt(
         self,
@@ -877,6 +912,7 @@ class MeshManager:
         jump_tolerance: Optional[float] = None,
         jump_factor: Optional[float] = None,
         smooth_refs: Optional[bool] = None,
+        triangle_quad_refinement: Optional[bool] = None,
         aspect_limit: Optional[float] = None,
         guided_anisotropy: Optional[bool] = None,
         f_low: Optional[float] = None,
@@ -906,6 +942,9 @@ class MeshManager:
             jump_factor: Multiplicative adaptation factor on jump elements.
             smooth_refs: Whether to add smoothing refinements around constrained
                 degrees of freedom.
+            triangle_quad_refinement: Prefer a corner triangle plus a quad in 2D;
+                subsequent sizing passes refine children only as needed. Closure may
+                expand the split. Disabled by default.
             aspect_limit: Baseline physical element aspect limit (native default 3).
             guided_anisotropy: Relax aspect closure using the local guided-wave
                 sizing ratio (native default True). False restores physical closure.
@@ -931,6 +970,7 @@ class MeshManager:
             jump_tolerance=jump_tolerance,
             jump_factor=jump_factor,
             smooth_refs=smooth_refs,
+            triangle_quad_refinement=triangle_quad_refinement,
             aspect_limit=aspect_limit,
             guided_anisotropy=guided_anisotropy,
             f_low=f_low,
@@ -1102,6 +1142,8 @@ class MeshManager:
         if "adapt" in data:
             manager.adapt = MeshAdaptor.from_fs(data["adapt"])
 
+        manager.blending_rate = data.get("blending_rate")
+
         return manager
 
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
@@ -1138,6 +1180,10 @@ class MeshManager:
 
         if self.parallel:
             mesh_dict["parallel"] = self.parallel.to_fs(ctx)
+
+        blending_rate = self._blending_rate_to_fs()
+        if blending_rate is not None:
+            mesh_dict["blending_rate"] = blending_rate
 
         # Mesh determined by file
         if self.mesh is None:

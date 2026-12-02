@@ -5,6 +5,7 @@ from frequensolve.model.attenuation import *  # noqa: F403
 from frequensolve.model.attenuation import __all__ as _attenuation_all
 from frequensolve.model.blend import *  # noqa: F403
 from frequensolve.model.blend import __all__ as _blend_all
+from frequensolve.model.builder import ModelBuilder, Region
 from frequensolve.model.dispersion import *  # noqa: F403
 from frequensolve.model.dispersion import __all__ as _dispersion_all
 from frequensolve.model.implicit_geometry import *  # noqa: F403
@@ -17,17 +18,24 @@ from frequensolve.model.parameterization import *  # noqa: F403
 from frequensolve.model.parameterization import __all__ as _parameterization_all
 from frequensolve.model.property import *  # noqa: F403
 from frequensolve.model.property import __all__ as _property_all
+from frequensolve.model.radial import *  # noqa: F403
+from frequensolve.model.radial import __all__ as _radial_all
+from frequensolve.model.regions import *  # noqa: F403
+from frequensolve.model.regions import __all__ as _regions_all
 from frequensolve.model.representation import *  # noqa: F403
 from frequensolve.model.representation import __all__ as _representation_all
 
 __all__ = unique_exports(
     _attenuation_all,
     _blend_all,
+    ("ModelBuilder", "Region"),
     _dispersion_all,
     _model_all,
     _layered_all,
     _implicit_geometry_all,
     _parameterization_all,
     _property_all,
+    _regions_all,
     _representation_all,
+    _radial_all,
 )

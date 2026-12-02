@@ -56,6 +56,9 @@ Documentation = "https://docs.frequensol.com"
 Support = "https://frequensol.com/support"
 
 [project.optional-dependencies]
+meshing = [
+    "gmsh>=4.13,<5.0",
+]
 fast-fft = [
     "pyfftw>=0.14,<0.16",
 ]

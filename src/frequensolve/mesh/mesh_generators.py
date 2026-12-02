@@ -5,13 +5,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Union
 
-from frequensolve.units import is_quantity, unit_expression, value_and_units_to_fs
+import numpy as np
+
+from frequensolve.units import is_quantity, unit_expression, ureg, value_and_units_to_fs
 
 from ..util.class_registry import class_registry, register_class
 from ..util.mixins import ExportContext, TypeTaggedMixin, merge_extra
+from ..util.physics import model_dimension
 
 __all__ = [
     "BaseMeshGenerator",
+    "BlockMeshGenerator",
     "HorizontalSpacing",
     "HorizontalSpacingControl",
     "HexMeshGenerator",
@@ -87,6 +91,82 @@ class BaseMeshGenerator(TypeTaggedMixin, ABC):
         """
 
         return cls.dispatch_from_fs(data, class_registry)
+
+
+@register_class
+@dataclass(kw_only=True)
+class BlockMeshGenerator(BaseMeshGenerator):
+    """Generate a 3D curved mesh from the named volumes in Model/regions.
+
+    The box limits are increasing pairs. Bare lengths use ``units`` (km by
+    default). ``spacing`` and ``far_spacing`` control the native surface
+    discretization. The solver labels exposed faces with their surface names.
+    """
+
+    x_limits: Any
+    y_limits: Any
+    z_limits: Any
+    units: Optional[str] = None
+    spacing: Optional[Any] = None
+    far_spacing: Optional[Any] = None
+    regions: Optional[List[str]] = None
+    mesher: Optional[Dict[str, Any]] = None
+    features: Optional[List[Dict[str, Any]]] = None
+    path: Optional[str] = None
+
+    @classmethod
+    def from_fs(cls, data: Mapping[str, Any]) -> "BlockMeshGenerator":
+        """Load a native block generator, including its selection and features."""
+        return cls(**{k: v for k, v in data.items() if k != "_type"})
+
+    def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict[str, Any]:
+        """Write the generator into the current simulation's export directory."""
+        if ctx is not None and ctx.dimension is not None and model_dimension(ctx.dimension) != 3:
+            raise ValueError("BlockMeshGenerator requires a 3D simulation")
+        units = unit_expression(self.units or "km")
+        if not ureg.Quantity(1, units).check("[length]"):
+            raise ValueError("BlockMeshGenerator units must be a length")
+        payload = {
+            "_type": type(self).__name__,
+            "path": str(ctx.rel_path if ctx is not None else self.path or "."),
+        }
+        if self.units is not None:
+            payload["units"] = units
+
+        def length(value):
+            if isinstance(value, Mapping):
+                value = ureg.Quantity(
+                    value["value"], value.get("units") or units
+                ) * value.get("scale", 1)
+            return np.asarray(_strip_bound_quantities(value, units), dtype=float)
+
+        for key in ("x_limits", "y_limits", "z_limits"):
+            pair = length(getattr(self, key))
+            if (
+                pair.shape != (2,)
+                or not np.all(np.isfinite(pair))
+                or pair[0] >= pair[1]
+            ):
+                raise ValueError(f"{key} must be an increasing pair of finite lengths")
+            payload[key] = pair.tolist()
+        for key in ("spacing", "far_spacing"):
+            value = getattr(self, key)
+            if value is not None:
+                size = length(value)
+                if size.ndim != 0 or not np.isfinite(size) or size <= 0:
+                    raise ValueError(f"{key} must be a positive finite length")
+                payload[key] = float(size)
+        if (
+            self.spacing is not None
+            and self.far_spacing is not None
+            and payload["far_spacing"] < payload["spacing"]
+        ):
+            raise ValueError("far_spacing must be at least spacing")
+        for key in ("regions", "features", "mesher"):
+            value = getattr(self, key)
+            if value is not None:
+                payload[key] = value
+        return payload
 
 
 @dataclass
@@ -268,6 +348,7 @@ class HexMeshGenerator(BaseMeshGenerator):
         clip_to_envelope: Whether to clip the mesh to the model envelope.
         triangulate_strips: Whether to triangulate strip-like cells.
         horizontal_spacing: Optional layered-mesh horizontal spacing policy.
+        core_type: Borehole core cells, "prism" (default) or "hex" in 3D.
     """
 
     l_bound: Optional[List[float]] = None
@@ -278,6 +359,7 @@ class HexMeshGenerator(BaseMeshGenerator):
     clip_to_envelope: Optional[bool] = None
     triangulate_strips: Optional[bool] = None
     horizontal_spacing: Optional[Union[HorizontalSpacing, Dict[str, Any]]] = None
+    core_type: Optional[str] = None
 
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict[str, Any]:
         """Serialize the mesh generator for solver input.
@@ -302,6 +384,9 @@ class HexMeshGenerator(BaseMeshGenerator):
         if self.n is None:
             self.n = [8] * len(self.l_bound)
 
+        if self.core_type not in (None, "prism", "hex"):
+            raise ValueError("Borehole core_type must be 'prism' or 'hex'")
+
         horizontal_spacing = self.horizontal_spacing
         if isinstance(horizontal_spacing, Mapping):
             horizontal_spacing = HorizontalSpacing.from_fs(horizontal_spacing)
@@ -310,6 +395,7 @@ class HexMeshGenerator(BaseMeshGenerator):
             "_type": self.__class__.__name__,
             "path": rel_path,
             "n": self.n,
+            **({"core_type": self.core_type} if self.core_type is not None else {}),
             "l_bound": l_bound,
             "u_bound": u_bound,
             **({"units": units} if units is not None else {}),

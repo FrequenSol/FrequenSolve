@@ -17,8 +17,13 @@ import numpy as np
 import xarray as xr
 from numpy.typing import ArrayLike
 
-from frequensolve.model.implicit_geometry import ImplicitSurface, RBFSurface
+from frequensolve.model.implicit_geometry import (
+    ImplicitSurface,
+    RBFSurface,
+    is_implicit_surface_payload,
+)
 from frequensolve.model.model import ModelSubdomain
+from frequensolve.model.regions import ModelRegion
 from frequensolve.util.named_list import NamedList
 
 from ._utils import _convert_units, _property_units
@@ -120,20 +125,33 @@ class LayeredAuthoringMixin:
 
     def add_surface(
         self,
-        depth: Optional[Union[float, str, Path, xr.DataArray, Dict[str, Any]]] = None,
+        depth: Optional[
+            Union[
+                float,
+                str,
+                Path,
+                xr.DataArray,
+                Dict[str, Any],
+                ImplicitSurface,
+                RBFSurface,
+            ]
+        ] = None,
         name: Optional[str] = None,
         grid: Optional[xr.DataArray] = None,
         scale: float = 1.0,
         units: Optional[Any] = None,
         system: Optional[str] = None,
         cutting: bool = False,
+        *,
+        surface: Optional[Union[ImplicitSurface, RBFSurface, Mapping[str, Any]]] = None,
         **kwargs,
     ):
-        """Add a depth surface to the model.
+        """Register an implicit surface or add an ordered depth surface.
 
         Args:
-            depth: Surface depth as a scalar, Pint quantity, path, serialized
-                property payload, or ``xarray.DataArray``.
+            depth: An implicit surface, or a depth supplied as a scalar, Pint
+                quantity, path, property payload, or ``xarray.DataArray``.
+            surface: A named implicit surface supplied by keyword.
             name: Optional surface name. If omitted or duplicated, the model
                 assigns a unique name.
             grid: Optional grid metadata for file-backed or ungridded depth
@@ -155,6 +173,27 @@ class LayeredAuthoringMixin:
             ValueError: If no depth is provided or coordinate-system aliases
                 conflict.
         """
+
+        if surface is None and (
+            isinstance(depth, (ImplicitSurface, RBFSurface))
+            or is_implicit_surface_payload(depth)
+        ):
+            surface, depth = depth, None
+        if surface is not None:
+            if (
+                depth is not None
+                or name is not None
+                or grid is not None
+                or scale != 1.0
+                or units is not None
+                or system is not None
+                or cutting
+                or kwargs
+            ):
+                raise TypeError(
+                    "Pass the implicit surface on its own, with parameters set on the object"
+                )
+            return super().add_surface(surface)
 
         interface = len(self.surfaces) == 0
 
@@ -678,6 +717,8 @@ class LayeredAuthoringMixin:
 
                 self.layers[-1].lower = prev_upper
             self._last_added = "layer"
+        elif isinstance(other, ModelRegion):
+            self.add_region(other)
         elif isinstance(other, ModelSubdomain):
             self.add_subdomain(other)
         elif isinstance(other, Borehole):
@@ -687,7 +728,7 @@ class LayeredAuthoringMixin:
         elif isinstance(other, (RBFSurface, ImplicitSurface)):
             # Implicit surfaces live beside the ordered graph surfaces; they
             # never bound layers or count as interfaces.
-            self.add_implicit_surface(other)
+            self.add_surface(other)
         else:
             raise ValueError(f"Cannot add {type(other)} to LayeredModel")
         return self
