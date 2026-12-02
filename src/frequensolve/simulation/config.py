@@ -36,6 +36,7 @@ class SimulationConfig:
     _AXISYMMETRIC_BASE_PHYSICS = {
         "acoustic_axisym": "acoustic",
         "elastic_axisym": "elastic",
+        "poroelastic_axisym": "poroelastic",
         "coupled_axisym": "coupled",
     }
 

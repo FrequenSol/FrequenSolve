@@ -88,6 +88,23 @@ _DOCUMENTED_BOUNDARY_CONDITIONS = (
     "axis",
     "symmetric_r",
 )
+_POROELASTIC_MATERIAL = (
+    "cataloged",
+    "poroelastic:iso",
+    (
+        "vp",
+        "vs",
+        "rho",
+        "k_solid",
+        "k_fluid",
+        "rho_solid",
+        "rho_fluid",
+        "porosity",
+        "tortuosity",
+        "kappa",
+        "viscosity",
+    ),
+)
 _EXPECTED_MATERIAL_REQUIREMENTS = {
     "acoustic": ("cataloged", "acoustic", ("vp", "rho")),
     "acoustic_axisym": ("cataloged", "acoustic", ("vp", "rho")),
@@ -100,25 +117,11 @@ _EXPECTED_MATERIAL_REQUIREMENTS = {
     ),
     "coupled": ("domain-specific", None, ()),
     "coupled_aep": ("domain-specific", None, ()),
+    "coupled_aep_axisym": ("domain-specific", None, ()),
     "coupled_axisym": ("domain-specific", None, ()),
     "coupled_axisym_torsion": ("domain-specific", None, ()),
-    "poroelastic": (
-        "cataloged",
-        "poroelastic:iso",
-        (
-            "vp",
-            "vs",
-            "rho",
-            "k_solid",
-            "k_fluid",
-            "rho_solid",
-            "rho_fluid",
-            "porosity",
-            "tortuosity",
-            "kappa",
-            "viscosity",
-        ),
-    ),
+    "poroelastic": _POROELASTIC_MATERIAL,
+    "poroelastic_axisym": _POROELASTIC_MATERIAL,
     "em": ("not-cataloged", None, ()),
 }
 

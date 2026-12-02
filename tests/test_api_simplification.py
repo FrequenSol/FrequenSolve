@@ -2021,15 +2021,15 @@ def test_project_new_simulation_accepts_coupled_aep_physics(tmp_path):
     assert components_for_physics("coupled_aep") is CoupledAEPComponents
 
 
-def test_axisymmetric_rejects_unsupported_physics(tmp_path):
-    with pytest.raises(ValueError, match="acoustic, elastic, and coupled"):
-        SeismicSimulation(
-            name="bad",
-            physics="poro",
-            dimension=2,
-            axisymmetric=True,
-            project_path=tmp_path,
-        )
+def test_axisymmetric_normalizes_poroelastic_alias(tmp_path):
+    sim = SeismicSimulation(
+        name="biot",
+        physics="poro",
+        dimension=2,
+        axisymmetric=True,
+        project_path=tmp_path,
+    )
+    assert sim.physics == sim.to_fs()["physics"] == "poroelastic_axisym"
 
 
 def test_project_new_simulation_preserves_typed_and_extra_options(tmp_path):

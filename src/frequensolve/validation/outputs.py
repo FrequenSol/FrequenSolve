@@ -404,12 +404,16 @@ def _validate_field(field: Any, path: str, ctx: _ValidationContext) -> None:
     if ctx.workflow == "transient":
         # Velocity samples the Newmark rate (solids) or the accumulated
         # pressure integral (fluids); harmonic recovery is not used.
+        physics = str(ctx.simulation.physics).removesuffix("_axisym")
+        poroelastic = {"displacement", "velocity", "stress", "pressure", "fluid_displacement", "fluid_flux"}
         allowed = {
             "acoustic": {"pressure", "velocity"},
             "elastic": {"displacement", "velocity", "stress", "strain"},
             "coupled": {"pressure", "displacement", "velocity", "stress", "strain"},
-        }.get(str(ctx.simulation.physics).removesuffix("_axisym"), set())
-        if allowed:
+            "poroelastic": poroelastic,
+            "coupled_aep": poroelastic | {"strain"},
+        }.get(physics, set())
+        if physics in {"acoustic", "elastic", "coupled"}:
             # Sauce enables velocity decomposition from the requested names.
             allowed |= {"p_velocity", "s_velocity"}
         projection = ctx.simulation.extra.get("helmholtz_projection", {})
