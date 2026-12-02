@@ -7,7 +7,8 @@ prepared.
 
 - `SolverConfig` follows the solver's single `Solver/solver` selector:
   `SolverConfig(solver="auto", *, mode=None, tolerance=None, max_iter=None,
-  precision="single", **extra)`. `solver` accepts `"auto"`, `"mumps"`,
+  precision="single", cycle="auto", pre_smooth=1, post_smooth=1, **extra)`.
+  `solver` accepts `"auto"`, `"mumps"`,
   `"pcg"`, `"gmres"` (restart 5), `"gmres(N)"` with `N >= 1`,
   `"shifted_laplace"` and `"mr"` (transient); `mode` accepts `"fast"`,
   `"robust"` or `"memory"`. Only settings you set are written: `solver` is
@@ -15,10 +16,8 @@ prepared.
   the backend defaults apply (`max_iter` no longer defaults to 300);
   `precision` is always written. Every other keyword, including the
   `shifted_laplace` options such as `laplace_shift`, passes through
-  unchanged in `extra`. `cycle`, `pre_smooth` and `post_smooth` are no longer
-  named or validated by the SDK: keyword use still works and round-trips
-  through `extra`, but set them later with `config.extra["pre_smooth"] = 0`
-  rather than as attributes. `solve_on`, which the solver never read, is
+  unchanged in `extra`. `cycle`, `pre_smooth` and `post_smooth` remain
+  validated settings and can be updated on the config object. `solve_on` is
   deprecated: passing it, or `"final"`/`"all"` as the first positional
   argument, emits a `DeprecationWarning` and it is not serialized;
   `SolverConfig.from_fs` drops a saved `solve_on` silently. The positional

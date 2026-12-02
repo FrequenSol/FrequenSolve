@@ -164,8 +164,11 @@ class SolverConfig(ExtraFieldsMixin):
         max_iter: Maximum iterations. None uses the backend default.
         precision: Floating-point precision used by the solver executable;
             always serialized.
+        cycle: Multigrid traversal or custom visits/anchor/coarse schedule.
+        pre_smooth: Smoothing sweeps before descending to the coarser grid.
+        post_smooth: Smoothing sweeps after applying the coarse correction.
         **extra: Additional solver-facing fields passed through unchanged,
-            for example ``grids``, ``relaxed_assembly`` or ``cycle``.
+            for example ``grids`` or ``relaxed_assembly``.
 
     ``solve_on`` is deprecated: passing it, or the legacy first positional
     ``"final"``/``"all"``, emits a ``DeprecationWarning`` and the value is
@@ -179,6 +182,9 @@ class SolverConfig(ExtraFieldsMixin):
     tolerance: Optional[float] = None
     max_iter: Optional[int] = None
     precision: Literal["single", "double"] = "single"
+    cycle: Union[str, int, Mapping[str, Any]] = "auto"
+    pre_smooth: int = 1
+    post_smooth: int = 1
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
@@ -189,6 +195,9 @@ class SolverConfig(ExtraFieldsMixin):
         tolerance: Optional[float] = None,
         max_iter: Optional[int] = None,
         precision: Literal["single", "double"] = "single",
+        cycle: Union[str, int, Mapping[str, Any]] = "auto",
+        pre_smooth: int = 1,
+        post_smooth: int = 1,
         **kwargs: Any,
     ) -> None:
         """Create solver settings."""
@@ -212,7 +221,11 @@ class SolverConfig(ExtraFieldsMixin):
         self.tolerance = tolerance
         self.max_iter = max_iter
         self.precision = precision
+        self.cycle = copy.deepcopy(dict(cycle)) if isinstance(cycle, Mapping) else cycle
+        self.pre_smooth = pre_smooth
+        self.post_smooth = post_smooth
         self._validate()
+        self._multigrid_fields()
         self._init_extra(None, **kwargs)
 
     def _validate(self) -> None:
@@ -270,6 +283,9 @@ class SolverConfig(ExtraFieldsMixin):
             tolerance=payload.pop("tolerance", None),
             max_iter=payload.pop("max_iter", None),
             precision=payload.pop("precision", "single"),
+            cycle=payload.pop("cycle", "auto"),
+            pre_smooth=payload.pop("pre_smooth", 1),
+            post_smooth=payload.pop("post_smooth", 1),
         )
         obj._init_extra(payload)
         return obj
@@ -315,8 +331,67 @@ class SolverConfig(ExtraFieldsMixin):
         if self.max_iter is not None:
             payload["max_iter"] = int(self.max_iter)
         payload["precision"] = self.precision
+        payload.update(self._multigrid_fields())
         return merge_extra(
             payload,
             _serialize_solver_extra(self.extra, ctx),
             "SolverConfig",
         )
+
+    def _multigrid_fields(self) -> Dict[str, Any]:
+        """Validate and serialize cycle controls, leaving automatic defaults unset."""
+        payload: Dict[str, Any] = {}
+        for name in ("pre_smooth", "post_smooth"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+            if value != 1:
+                payload[name] = int(value)
+        cycle = self.cycle
+        if isinstance(cycle, str):
+            if cycle.lower() not in {"auto", "v", "w", "log"}:
+                raise ValueError(
+                    "cycle must be auto, V, W, log, a visit count or a schedule"
+                )
+            if cycle.lower() != "auto":
+                payload["cycle"] = (
+                    cycle.upper() if cycle.lower() in {"v", "w"} else "log"
+                )
+        elif (
+            isinstance(cycle, Integral)
+            and not isinstance(cycle, bool)
+            and int(cycle) > 0
+        ):
+            payload["cycle"] = int(cycle)
+        elif isinstance(cycle, Mapping):
+            schedule = copy.deepcopy(dict(cycle))
+            if set(schedule) - {"visits", "anchor", "coarse"}:
+                raise ValueError(
+                    "cycle schedule accepts only visits, anchor and coarse"
+                )
+            if schedule.get("anchor", "fine") not in {"fine", "coarse"}:
+                raise ValueError("cycle anchor must be fine or coarse")
+            visits = schedule.get("visits", [1])
+            if not isinstance(visits, (list, tuple)) or not visits:
+                raise ValueError(
+                    "cycle visits must be a nonempty sequence of positive integers"
+                )
+            for value in [*visits, schedule.get("coarse", 1)]:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, Integral)
+                    or value < 1
+                ):
+                    raise ValueError(
+                        "cycle visits and coarse must be positive integers"
+                    )
+            if "visits" in schedule:
+                schedule["visits"] = [int(value) for value in visits]
+            if "coarse" in schedule:
+                schedule["coarse"] = int(schedule["coarse"])
+            payload["cycle"] = schedule
+        else:
+            raise ValueError(
+                "cycle must be auto, V, W, log, a visit count or a schedule"
+            )
+        return payload

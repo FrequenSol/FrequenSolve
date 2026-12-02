@@ -224,6 +224,8 @@ extras) and ``"mr"`` for transient solves. ``mode`` is ``None``, ``"fast"``,
 ``max_iter`` are omitted from solver JSON so the backend defaults apply;
 ``precision`` (``"single"`` or ``"double"``) is always written.
 
-Any other keyword, for example ``grids``, ``relaxed_assembly`` or multigrid
-cycle and smoothing controls, is passed to the solver unchanged and is
-available in ``sim.solver.extra``. The solver contract defines those options.
+Set the multigrid traversal with ``cycle`` and the smoothing sweeps with
+``pre_smooth`` and ``post_smooth``. These settings can also be updated on
+``sim.solver``. Additional keywords such as ``grids`` and
+``relaxed_assembly`` are passed to the solver unchanged and are available
+in ``sim.solver.extra``.

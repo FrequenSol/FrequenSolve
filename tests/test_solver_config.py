@@ -98,21 +98,14 @@ def test_backend_options_pass_through_opaquely():
         laplace_shift=2.5,
         fine_system="damped",
         restart=12,
-        cycle={"visits": [1, 2]},
-        pre_smooth=0,
-        post_smooth=2,
         grids=3,
     )
     assert config.extra == {
         "laplace_shift": 2.5,
         "fine_system": "damped",
         "restart": 12,
-        "cycle": {"visits": [1, 2]},
-        "pre_smooth": 0,
-        "post_smooth": 2,
         "grids": 3,
     }
-    assert not hasattr(config, "cycle")
     payload = config.to_fs()
     assert payload == {
         "solver": "shifted_laplace",
@@ -122,6 +115,29 @@ def test_backend_options_pass_through_opaquely():
     restored = SolverConfig.from_fs(json.loads(json.dumps(payload)))
     assert restored == config
     assert restored.to_fs() == payload
+
+
+def test_multigrid_settings_round_trip_and_serialize_mutations():
+    config = SolverConfig(cycle="v", pre_smooth=2, post_smooth=3)
+    config.pre_smooth = 0
+    payload = {"precision": "single", "cycle": "V", "pre_smooth": 0, "post_smooth": 3}
+    assert config.to_fs() == payload
+
+    restored = SolverConfig.from_fs(payload)
+    assert restored.to_fs() == payload
+    restored.cycle = {"visits": [1, 2], "anchor": "coarse"}
+    restored.post_smooth = 0
+    assert restored.to_fs()["cycle"] == {"visits": [1, 2], "anchor": "coarse"}
+    assert restored.to_fs()["post_smooth"] == 0
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{"cycle": "invalid"}, {"cycle": {"visits": []}}, {"pre_smooth": -1}],
+)
+def test_invalid_multigrid_settings_are_rejected(settings):
+    with pytest.raises(ValueError):
+        SolverConfig(**settings)
 
 
 def test_from_fs_round_trips_named_fields():
