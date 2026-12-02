@@ -10,8 +10,7 @@
   "type": "object",
   "required": [
     "start",
-    "end",
-    "time_step"
+    "end"
   ],
   "properties": {
     "schema": {
@@ -21,10 +20,19 @@
       "enum": [
         "newmark",
         "backward_euler",
+        "generalized_alpha",
         "gauss4",
-        "radau3"
+        "radau3",
+        "radau5",
+        "gauss6",
+        "radau7",
+        "gauss8",
+        "central_difference",
+        "central_difference4",
+        "rk4",
+        "imex4"
       ],
-      "description": "Implicit scheme. Acoustic, elastic, low-frequency Biot and supported coupled Galerkin waves default to Radau3 when omitted; an existing newmark coefficient block retains Newmark. Reduced boreholes also default to Radau3; their axial PML requires explicit Newmark selection. Backward Euler is used by pressure-form Darcy flow and temperature-form thermal diffusion. Gauss4 is fourth-order two-stage Gauss collocation for acoustic, elastic, their axisymmetric/coupled formulations, and low-frequency Biot with acoustic or bonded elastic coupling; its accepted state is real and its complex stage uses MR by default, with FGMRES selectable. CPU execution supports Cartesian/cylindrical PML, GSLS, restart and MPI within the physics restrictions. Metal and CUDA/HIP support complex FGMRES stages on their existing execution paths; SYCL bulk histories, coupled interface actions and Cartesian PML filters are resident, including frequency-shifted interface filters. Bulk GSLS and composed GSLS/PML histories are also resident, with Cartesian 2D/3D MPI and checkpoint/restart support. Radau3 is third-order, two-stage L-stable Radau IIA for the same wave formulations and PML/GSLS histories, with real accepted primary, rate and integral state and one complex stage solve. GPU execution follows Gauss4 backend capabilities and fallbacks. SYCL retains primary state, bulk/interface actions, Cartesian PML/GSLS histories and physical-channel PML reconstruction, including MPI and restart. Metal supports complex stages and resident GSLS with its existing host primary/PML paths. It damps unresolved high-frequency modes; its timestep must still resolve the desired signal band. Gauss phase fitting is unavailable with Radau3."
+      "description": "Time integration scheme. Central differences advance standalone lossless Cartesian acoustic and elastic waves and coupled acoustic–elastic waves. The fourth-order centered method central_difference4 supports the same unattenuated waves on the CPU step with two wave operator applications per step. Its stability limit is 2*sqrt(3) divided by the highest angular frequency. RK4 advances collocated Cartesian acoustic, elastic, low-frequency Biot and supported coupled waves. IMEX4 advances standalone Cartesian acoustic, elastic and low-frequency Biot waves with local implicit stages for acoustic memories and damping or Biot Darcy drag. Acoustic, elastic, low-frequency Biot and supported coupled Galerkin waves default to Radau3 when omitted; an existing newmark coefficient block retains Newmark. Reduced boreholes also default to Radau3; their axial PML requires explicit Newmark selection. Backward Euler advances pressure-form Darcy flow, temperature-form thermal diffusion, and real CPU elastic or elastoplastic closed faults. Generalized-alpha and damped Newmark also support those closed faults with undamped media and boundaries. Gauss4 is fourth-order two-stage Gauss collocation for acoustic, elastic, their axisymmetric/coupled formulations, and low-frequency Biot with acoustic or bonded elastic coupling; its accepted state is real and its complex stage uses GMRES(3) by default, with MR explicitly selectable. CPU execution supports Cartesian/cylindrical PML, GSLS, restart and MPI within the physics restrictions. Metal and CUDA/HIP support complex FGMRES stages on their existing execution paths; SYCL bulk histories, coupled interface actions and Cartesian PML filters are resident, including frequency-shifted interface filters. Bulk GSLS and composed GSLS/PML histories are also resident, with Cartesian 2D/3D MPI and checkpoint/restart support. Radau3 is third-order, two-stage L-stable Radau IIA for the same wave formulations and PML/GSLS histories, with real accepted primary, rate and integral state and one complex stage solve. GPU execution follows Gauss4 backend capabilities and fallbacks. SYCL retains primary state, bulk/interface actions, Cartesian PML/GSLS histories and physical-channel PML reconstruction, including MPI and restart. Metal FP32 retains accepted primary, rate and integral state, constrained history gathers, receiver sampling and GSLS; recovery can still stage through the host and PML retains its host path. It damps unresolved high-frequency modes; its timestep must still resolve the desired signal band. Gauss and Radau support fixed-step phase fitting at one frequency or over a band. Radau5 and Gauss6 are three-stage methods of orders five and six, using one complex conjugate pair and one real shift. Radau7 and Gauss8 use two independent complex shifts for orders seven and eight. Fixed monolithic second-order physics supports acoustic, elastic and low-frequency Biot PML with host histories (Metal requires Solver/gpu_history_fallback=true), including acoustic-elastic and open-pore acoustic-Biot interface filters, bonded sealed elastic-Biot contacts and checkpoint/restart. Biot supports impedance and pml:impedance termination with every method, using a passive local characteristic law for both compressional modes and shear of the inviscid principal part; Darcy drag remains a volume term. Biot PML includes cross-phase inertia and viscous drag; bonded sealed contacts require stretching to preserve the interface-normal direction. Open-pore PML frequency shifts must be constant per element. Cartesian acoustic, elastic and coupled acoustic-elastic GSLS histories, including checkpoint/restart, bank each solve on the device for Metal, CUDA and SYCL bulk plans and on the host otherwise; PML histories follow the absorbing-layer rules. Both solves read one common accepted attenuation state and commit their combined increment once per timestep, without increasing the number of GSLS mechanisms. Host GSLS mechanisms use shared-exponent FP16 by default, including shared-Q elastic PML; Solver/attenuation_history_precision=fp64 retains native precision. Checkpoints support either setting. Poroelastic GSLS and unrelated auxiliary memories remain unsupported."
     },
     "start": {
       "type": "number",
@@ -32,12 +40,53 @@
     },
     "end": {
       "type": "number",
-      "description": "Final physical time in seconds."
+      "description": "Upper bound on the final physical time in seconds. The last full step may end earlier."
     },
     "time_step": {
       "type": "number",
       "exclusiveMinimum": 0,
       "description": "Fixed physical step size in seconds."
+    },
+    "regional": {
+      "type": "object",
+      "description": "Split a centered step on a fixed mesh using leaf CFL estimates. Outputs and physical loss histories use the macro timestep. MPI exchanges shared master traces.",
+      "properties": {
+        "strategy": {"const": "local_explicit"},
+        "max_levels": {"type": "integer", "minimum": 0, "maximum": 12, "default": 3, "description": "Maximum number of dyadic halvings of the macro step. Zero selects uniform centered stepping."},
+        "rebalance": {"type": "boolean", "default": true, "description": "Repartition adapted MPI leaves with the spatial work estimate multiplied by the estimated substep count."},
+        "write_mesh": {"type": "boolean", "default": false, "description": "Export owned leaves in metres to regional_steps VTU pieces with level, effective timestep in seconds, implicit mask, volume CFL bound, and physics ID."}
+      },
+      "required": ["strategy"],
+      "additionalProperties": false
+    },
+    "cfl": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 1,
+      "default": 0.9,
+      "description": "Fraction of the prepared explicit operator's stability bound."
+    },
+    "alignment": {
+      "type": "object",
+      "properties": {
+        "preferred": {"type": "number", "minimum": 0},
+        "exact": {"type": "number", "minimum": 0}
+      },
+      "additionalProperties": false,
+      "description": "Common physical-time lattice for preferred or required automatic timestep alignment."
+    },
+    "output_requests": {
+      "type": "object",
+      "properties": {
+        "vtk": {"type": "array", "items": {"$ref": "#/$defs/namedSchedule"}},
+        "wavefields": {"type": "array", "items": {"$ref": "#/$defs/namedSchedule"}},
+        "receivers": {"type": "array", "items": {"$ref": "#/$defs/namedSchedule"}},
+        "traces_enabled": {"type": "boolean", "default": true},
+        "default_fields": {"type": "boolean", "default": true},
+        "default_traces": {"type": "boolean", "default": true}
+      },
+      "additionalProperties": false,
+      "description": "Cadence overrides keyed by output or receiver group name."
     },
     "newmark": {
       "type": "object",
@@ -46,13 +95,27 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "default": 0.25,
-          "description": "Newmark beta; acoustic/elastic PML requires 0.25."
+          "description": "Newmark beta; wave PML requires 0.25."
         },
         "gamma": {
           "type": "number",
           "minimum": 0.5,
           "default": 0.5,
-          "description": "Newmark gamma; acoustic/elastic PML requires 0.5."
+          "description": "Newmark gamma; wave PML requires 0.5."
+        }
+      },
+      "additionalProperties": false
+    },
+    "generalized_alpha": {
+      "type": "object",
+      "description": "Experimental Wood–Bossak–Zienkiewicz generalized-alpha controls for real CPU waves and reduced interfaces. Forces, rates and constraints use the endpoint state. Stretching PML and GSLS require rho_infinity=1.",
+      "properties": {
+        "rho_infinity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.8,
+          "description": "High-frequency spectral radius. Zero gives the strongest algorithmic damping and one recovers average acceleration."
         }
       },
       "additionalProperties": false
@@ -60,6 +123,24 @@
     "source": {
       "$ref": "#/$defs/timeFunction",
       "description": "Shared physical-time signature. Acoustic volume injection loads its first derivative; acoustic scalar/monopole moments load its second derivative times compressibility. Forces and elastic moments load its value. Fresh waves start from zero state; volume injection requires an initially quiet signature. Impulsive step derivatives are unsupported."
+    },
+    "source_variants": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "x-fs-visibility": "experimental",
+      "x-fs-docs": false,
+      "description": "Experimental CPU and Metal Gauss/Radau fixed-form alternatives. One catalog ID per physical source RHS, in acquisition order. Zero uses the base law; positive IDs select Model/reduced_water/variants entries in order. Requires one acquisition batch, dry floor, a fixed monolithic carrier layout, and checkpoint stride zero. Restart is unsupported."
+    },
+    "fault_samples": {
+      "type": "boolean",
+      "default": false,
+      "x-fs-visibility": "experimental",
+      "x-fs-docs": false,
+      "description": "Write accepted closed-fault quadrature samples on the spatial output schedule. MPI runs write separate shards for ranks that own fault pairs."
     },
     "output": {
       "type": "object",
@@ -166,6 +247,15 @@
       "default": 0,
       "description": "Frequency in Hz at which absorbing layers are sized, like the command line --pml-frequency (which takes precedence). Zero sizes them from the transient source-band floor."
     },
+    "console": {
+      "type": "string",
+      "enum": [
+        "detailed",
+        "compact"
+      ],
+      "default": "detailed",
+      "description": "Console output: detailed prints the per-step status line with solver iteration, refinement and timing tables; compact prints only the per-step status line. Warnings and errors are printed in both modes."
+    },
     "n_modes": {
       "type": "integer",
       "minimum": 1,
@@ -231,9 +321,270 @@
           }
         }
       ]
+    },
+    "source_motion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "times",
+        "positions"
+      ],
+      "description": "One Cartesian acoustic, elastic or poroelastic source trajectory with Dirac or compact volume Gaussian support. Acoustic kinds are pressure_monopole and dipole; solid kinds are vector, scalar, monopole and tensor (elastic also accepts gradient). Poroelastic sources load the solid frame. Times are physical seconds and positions are metres. Paths are linear between knots and must cover the full integration interval. Directions rotate a dipole or vector force at fixed physical strength using normalized linear interpolation; antipodal adjacent directions are invalid. The solver precomputes point mappings or Gaussian quadrature and sparse loads at every integrator load node before stepping. Gaussian width remains fixed; an automatic width is resolved at the acquisition point. The top-level legacy spelling requires one physical source. Within source_motions each entry identifies its own source; all entries form one coherent RHS without source convolution.",
+      "properties": {
+        "times": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "number"
+          },
+          "description": "Strictly increasing physical seconds."
+        },
+        "positions": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 3,
+            "items": {
+              "type": "number"
+            }
+          },
+          "description": "One Cartesian metre vector per time, matching the simulation dimension."
+        },
+        "directions": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 3,
+            "items": {
+              "type": "number"
+            }
+          },
+          "description": "Optional nonzero dipole direction at each time; normalized before interpolation."
+        },
+        "quadrature_dt": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Maximum source Fourier quadrature interval in physical seconds. Transient stepping ignores this authoring setting and samples its own integrator stages."
+        },
+        "rotation_angles": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "number"
+          },
+          "description": "One unwrapped active rotation angle in radians per 2D knot. Linear interpolation; positive angles rotate coordinate axis 1 towards axis 2."
+        },
+        "rotations": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": {
+              "type": "number"
+            }
+          },
+          "description": "One active quaternion [w,x,y,z] per 3D knot. Normalized, shortest-arc spherical interpolation. Mutually exclusive with directions and rotation_angles."
+        }
+      }
+    },
+    "source_motions": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Coherent physical emitters in source-geometry order; one entry per source, one encoded RHS. Cached native loads sum each waveform on its own trajectory. Mutually exclusive with source_motion.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_id",
+          "source",
+          "source_motion"
+        ],
+        "properties": {
+          "source_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "source": {
+            "$ref": "#/$defs/timeFunction"
+          },
+          "source_motion": {
+            "$ref": "#/properties/source_motion"
+          }
+        }
+      }
+    },
+    "adapt": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-fs-visibility": "internal",
+      "x-fs-docs": false,
+      "description": "Experimental accepted-state hp adaptation for one stationary encoded source field with one or more source points in Cartesian 2D lossless acoustic, elastic or acoustic-elastic Galerkin collocation. CPU supports MPI with replicated topology and initial geometry; FP32 Metal requires one rank. Distributed histories exchange only required donor-element coefficients; mesh rebuilding and projection assembly use the CPU, with Metal projection solves on GPU. PML, sponge, attenuation, auxiliary carrier fields, projected outputs, checkpointing and restart are unsupported.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Set false to keep the block but run without spatial adaptation."
+        },
+        "interval": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 10
+        },
+        "max_order_jump": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional maximum difference between isotropic requests on face-neighbor elements, including hanging interfaces. Raises lower requests, including during multigrid refinement, before applying the maximum trace-order rule. P requests use cell centers within buffered support; conservative overlap selects h refinement. Inherited directional orders preserve nested spaces. Omit to preserve minimum trace closure."
+        },
+        "background_order": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 2
+        },
+        "wave_order": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 4
+        },
+        "indicator": {
+          "type": "string",
+          "enum": [
+            "value",
+            "rate"
+          ],
+          "default": "value",
+          "description": "Mark the sampled maximum primary-field amplitude or its time derivative. Thresholds use the selected field and reference policy; inactive-region projection filtering is enabled by default; set zero_inactive to false to disable it."
+        },
+        "reference": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "instantaneous"
+          ],
+          "default": "auto",
+          "description": "Auto calibrates source-excluded running field peaks with the source envelope only before the wavelet peak. After that peak, it uses the latest accepted field maximum with a frozen floor equal to the lowest relative activity threshold times the startup reference. Instantaneous skips startup calibration and uses the current peak without that floor. Fields normalize independently; zero fields produce zero activity."
+        },
+        "relative_threshold": {
+          "description": "Mark elements above this fraction of the selected indicator peak. The value indicator uses absolute pressure or displacement norm; rate uses the corresponding time derivative. Coupled fields are normalized independently before uniting support. Integral history never marks support.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1,
+          "default": 0.001
+        },
+        "zero_inactive": {
+          "type": "boolean",
+          "default": true,
+          "description": "Zero all history projection loads on target elements outside buffered wave support and the protected source by default. Set false for unfiltered projection. Keeps the full mass matrix; continuity may retain nonzero values near the support boundary. This state filter is independent of order grading and is not an exact transfer."
+        },
+        "mesh_output": {
+          "type": "boolean",
+          "default": false,
+          "description": "Write curved leaf outlines and polynomial orders as appended-binary VTU files at each remesh, with a mesh.pvd time index."
+        },
+        "buffer_factor": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 1.5,
+          "description": "Multiplier on maximum-speed travel over one remeshing interval. Values below one predict less than a full interval of travel."
+        },
+        "speed_bound": {
+          "type": "string",
+          "enum": [
+            "support",
+            "global"
+          ],
+          "default": "support",
+          "description": "Support bounds physical speeds over active cells and their reachable halo. Global uses a cached domain-wide physical bound, constant unless material or geometry changes, independent of wave support and mesh resolution controls."
+        },
+        "backward_factor": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "default": 1,
+          "description": "Backward padding relative to forward reach. Values below one enable coherent acoustic wave-energy direction estimates, with full lateral reach and symmetric fallback for ambiguous directions or non-acoustic physics."
+        },
+        "buffer_periods": {
+          "type": "number",
+          "minimum": 0,
+          "default": 1,
+          "description": "Additional maximum-speed travel measured in source periods."
+        },
+        "bands": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Optional increasing activity thresholds with nondecreasing order and EPW scale, replacing relative_threshold and wave_order. Buffered overlaps and active source use the highest resolution. Band orders must be at least background_order.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "relative_threshold",
+              "order"
+            ],
+            "properties": {
+              "relative_threshold": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "exclusiveMaximum": 1
+              },
+              "order": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "epw_scale": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1,
+                "default": 1,
+                "description": "Multiplier on the configured elements per wavelength; below one permits larger cells."
+              }
+            }
+          }
+        }
+      }
+    },
+    "f_0": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Single phase-fitting frequency in Hz for Gauss or Radau. Zero selects the standard method. A positive frequency must be below Nyquist."
+    },
+    "fit_band": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "prefixItems": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      ],
+      "description": "Lower and upper phase-fitting frequencies in Hz, in ascending order below Nyquist. At fixed time_step, minimize the maximum absolute undamped harmonic phase error across this band."
     }
   },
   "$defs": {
+    "namedSchedule": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "stride": {"type": "integer", "minimum": 1},
+        "interval": {"type": "number", "exclusiveMinimum": 0},
+        "times": {"type": "array", "minItems": 1, "items": {"type": "number"}},
+        "align": {"enum": ["auto", "exact"]},
+        "write_initial": {"type": "boolean"},
+        "shard_samples": {"type": "integer", "minimum": 1},
+        "rate_operator": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    },
     "timeFunction": {
       "type": "object",
       "properties": {
@@ -379,10 +730,15 @@
         }
       ],
       "additionalProperties": false,
-      "description": "Analytic or sampled scalar source multiplier. Sampled sources use cubic Hermite interpolation with centered interior slopes, zero endpoint slopes and zero outside the recorded interval. First/second derivatives differentiate that interpolant and require zero endpoint samples; the piecewise second derivative uses the right interval at interior knots and the left interval at the last sample."
+      "description": "Analytic or sampled scalar source multiplier. Sampled sources interpolate a clamped quintic spline on the recording clock with zero endpoint slope and curvature and zero extension. First and second derivatives use the same spline and require zero endpoint samples."
     }
   },
   "allOf": [
+    {"if": {"required": ["regional"]}, "then": {"required": ["method"], "properties": {"method": {"const": "central_difference"}}}},
+    {
+      "if": {"required": ["method"], "properties": {"method": {"enum": ["central_difference", "central_difference4", "rk4", "imex4"]}}},
+      "else": {"required": ["time_step"], "not": {"required": ["cfl"]}}
+    },
     {
       "if": {
         "properties": {
@@ -423,6 +779,17 @@
     },
     {
       "if": {
+        "required": ["generalized_alpha"]
+      },
+      "then": {
+        "required": ["method"],
+        "properties": {
+          "method": {"const": "generalized_alpha"}
+        }
+      }
+    },
+    {
+      "if": {
         "required": [
           "gauss"
         ]
@@ -435,6 +802,101 @@
           "method": {
             "const": "gauss4"
           }
+        }
+      }
+    },
+    {
+      "not": {
+        "required": [
+          "source_motion",
+          "source_motions"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "adapt"
+        ],
+        "properties": {
+          "adapt": {
+            "not": {
+              "required": [
+                "enabled"
+              ],
+              "properties": {
+                "enabled": {
+                  "const": false
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "restart"
+          ]
+        },
+        "properties": {
+          "checkpoint": {
+            "properties": {
+              "stride": {
+                "const": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": [
+              "f_0"
+            ]
+          },
+          {
+            "required": [
+              "fit_band"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "method": {
+            "enum": [
+              "radau3",
+              "radau5",
+              "radau7",
+              "gauss4",
+              "gauss6",
+              "gauss8"
+            ]
+          }
+        },
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "gauss"
+              ]
+            },
+            {
+              "required": [
+                "newmark"
+              ]
+            },
+            {
+              "required": [
+                "f_0",
+                "fit_band"
+              ]
+            }
+          ]
         }
       }
     }

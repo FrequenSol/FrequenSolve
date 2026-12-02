@@ -7,6 +7,7 @@ either ``df`` or ``T_max`` so the solver can reconstruct time traces.
 
 from __future__ import annotations
 
+import copy
 from numbers import Integral
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, List, Literal, Optional, Union
@@ -14,16 +15,18 @@ from typing import TYPE_CHECKING, Any, Iterable, List, Literal, Optional, Union
 if TYPE_CHECKING:
     from frequensolve.mesh.patches import PatchSet
     from frequensolve.simulation.jobs._patches import PatchRunResult
+    from frequensolve.simulation.source_motion import SourceMotion
+    from frequensolve.simulation.time import TimeFunction
 
 import numpy as np
 
 from frequensolve.simulation.jobs.base import BaseJob
 from frequensolve.simulation.outputs import JobOutputs, Output
 from frequensolve.simulation.simulation import BaseSimulation
+from frequensolve.units import _frequencies_in_hz
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import ExportContext
 
-from frequensolve.units import _frequencies_in_hz
 __all__ = [
     "FrequencyDomainJob",
     "TimeDomainJob",
@@ -57,6 +60,10 @@ class FrequencyDomainJob(BaseJob):
         k_units: Optional units for ``k_list`` and ``k_weights``.
         patches: Optional ``PatchSet`` dispatched by ``site.run`` into ordinary
             child jobs. The returned composite exposes ``jobs`` and ``runs``.
+        source: Temporal multiplier for one moving physical source. Supply with
+            source_motion; ordinary stationary jobs retain their acquisition spectra.
+        source_motion: Cartesian path and optional rotations, with quadrature_dt
+            in seconds. The job owns compilation without modifying the simulation.
 
         phase_derivatives: Highest physical-frequency derivative to compute,
             from zero (the default) through four. A positive value selects the
@@ -86,7 +93,30 @@ class FrequencyDomainJob(BaseJob):
         preserve_task_outputs: bool = False,
         patches: PatchSet | None = None,
         simulation_overrides=None,
+        source: TimeFunction | None = None,
+        source_motion: SourceMotion | None = None,
+        receiver_times=None,
     ):
+        from frequensolve.simulation.source_motion import SourceMotion
+        from frequensolve.simulation.time import TimeFunction
+
+        if (source is None) != (source_motion is None):
+            raise ValueError(
+                "Frequency source and source_motion must be supplied together"
+            )
+        if source_motion is not None and (
+            not isinstance(source_motion, SourceMotion)
+            or not isinstance(source, TimeFunction)
+        ):
+            raise TypeError("Expected SourceMotion and TimeFunction")
+        self.source, self.source_motion = source, source_motion
+        self._motion_compilation = None
+        self._acquisition_motion_compilation = None
+        self.receiver_times = (
+            None
+            if receiver_times is None
+            else np.array(receiver_times, dtype=float, copy=True)
+        )
         if source_derivative not in {"total", "frozen"}:
             raise ValueError("source_derivative must be total or frozen")
         self.source_derivative = source_derivative
@@ -120,6 +150,172 @@ class FrequencyDomainJob(BaseJob):
         )
         self.phase_derivatives: int = phase_derivatives
 
+    def _simulation_overrides_payload(self) -> dict:
+        from frequensolve.simulation._acquisition_motion import (
+            has_source_motion,
+            has_receiver_motion,
+            frequency_sources,
+            compile_receivers,
+        )
+
+        if self.source_motion is not None and has_source_motion(
+            self._simulation_with_overrides(
+                super()._simulation_overrides_payload()
+            ).acquisition
+        ):
+            raise ValueError(
+                "Use acquisition source motion or job source_motion, not both"
+            )
+        explicit = self._legacy_motion_overrides_payload()
+        a = self.simulation.acquisition
+        if not (
+            has_source_motion(a) or has_receiver_motion(a) or "Acquisition" in explicit
+        ):
+            self._acquisition_motion_compilation = None
+            return explicit
+        sim = self._simulation_with_overrides(explicit)
+        a = sim.acquisition
+        sources, receivers = has_source_motion(a), has_receiver_motion(a)
+        if not (sources or receivers):
+            self._acquisition_motion_compilation = None
+            return explicit
+        if sim.axisymmetric or self.k_list is not None or self.phase_derivatives:
+            raise ValueError(
+                "Acquisition motion requires Cartesian frequency jobs without spectral derivatives"
+            )
+        if sources and self.source_motion is not None:
+            raise ValueError(
+                "Use acquisition source motion or job source_motion, not both"
+            )
+        if receivers and self.receiver_times is None:
+            raise ValueError("Moving frequency receivers require receiver_times")
+        key = self._hash_payload(
+            dict(
+                acquisition=a.to_fs(),
+                physics=sim.physics,
+                receiver_times=None
+                if self.receiver_times is None
+                else self.receiver_times.tolist(),
+            )
+        )
+        if (
+            self._acquisition_motion_compilation is None
+            or self._acquisition_motion_compilation[0] != key
+        ):
+            if sources:
+                a = frequency_sources(a, sim.physics, sim.dimension)
+            if receivers:
+                a = compile_receivers(
+                    a, self.receiver_times, transient=False, dimension=sim.dimension
+                )
+            self._acquisition_motion_compilation = (
+                key,
+                a.to_fs(ExportContext(physics=sim.physics, dimension=sim.dimension)),
+            )
+        return {
+            **explicit,
+            "Acquisition": copy.deepcopy(self._acquisition_motion_compilation[1]),
+        }
+
+    def moving_receiver_trace(self, group, component, *, source=1, weights=None):
+        """Stream frequency slices into the moving receiver trace, without a path-by-time IFFT."""
+        import xarray as xr
+        from frequensolve.simulation._acquisition_motion import synthesize_samples
+
+        if self.receiver_times is None:
+            raise ValueError("This job has no receiver recording times")
+        authored = self._simulation_with_overrides(
+            super()._simulation_overrides_payload()
+        ).acquisition.receiver_groups[group]
+        if authored.motion is None:
+            raise ValueError("The requested receiver group is stationary")
+        with self.traces.open() as traces:
+            fd = traces.frequency_domain(
+                group, component, source, fill_missing=False, frequency_chunk_size=1
+            )
+            frequencies = np.asarray(fd.frequency) + 1j * np.asarray(
+                traces.laplace(group)
+            )
+
+            expected = np.asarray(self.f_list, dtype=complex)
+            if len(frequencies) != len(expected) or not np.allclose(
+                np.sort_complex(frequencies), np.sort_complex(expected)
+            ):
+                raise ValueError(
+                    "Moving receiver synthesis requires every requested frequency"
+                )
+
+            def samples():
+                for k in range(len(frequencies)):
+                    yield np.asarray(fd.isel(frequency=k)).reshape(
+                        len(self.receiver_times), authored.size
+                    )
+
+            values = synthesize_samples(
+                frequencies, self.receiver_times, samples(), weights=weights
+            )
+        from frequensolve.simulation._acquisition_motion import (
+            receiver_trace_coordinates,
+        )
+
+        return xr.DataArray(
+            values,
+            dims=("time", "receiver"),
+            coords={
+                "time": self.receiver_times,
+                "receiver": np.arange(1, authored.size + 1),
+                **receiver_trace_coordinates(self, group, self.receiver_times),
+            },
+            attrs={"receiver_group": group, "component": component},
+        )
+
+    def _legacy_motion_overrides_payload(self) -> dict:
+        """Compile job-owned source loads without modifying the shared simulation."""
+        explicit = super()._simulation_overrides_payload()
+        if (self.source is None) != (self.source_motion is None):
+            raise ValueError(
+                "Frequency source and source_motion must be supplied together"
+            )
+        if self.source_motion is None:
+            return explicit
+        sim = self._simulation_with_overrides(explicit)
+        if (
+            sim.physics not in {"acoustic", "elastic", "poroelastic"}
+            or sim.axisymmetric
+            or sim.dimension not in {2, 3}
+            or self.k_list is not None
+        ):
+            raise ValueError(
+                "Frequency source motion requires Cartesian acoustic, elastic or poroelastic physics"
+            )
+        if self.phase_derivatives:
+            raise ValueError(
+                "Moving-source frequency derivative jobs are not yet qualified"
+            )
+        if self.source_motion.positions.shape[1] != sim.dimension:
+            raise ValueError("SourceMotion dimension must match the simulation")
+        key = self._hash_payload(
+            {
+                "acquisition": sim.acquisition.to_fs(),
+                "physics": sim.physics,
+                "motion": self.source_motion.to_fs(),
+                "source": self.source.to_fs(),
+            }
+        )
+        if self._motion_compilation is None or self._motion_compilation[0] != key:
+            acquisition = self.source_motion.frequency_acquisition(
+                sim.acquisition,
+                source=self.source,
+                physics=sim.physics,
+            )
+            # Compact O(path samples) data stays job-owned and portable; exporting
+            # an HDF5 geometry here would mix storage variants in the base overlay.
+            ctx = ExportContext(physics=sim.physics, dimension=sim.dimension)
+            self._motion_compilation = key, acquisition.to_fs(ctx)
+        result = copy.deepcopy(explicit)
+        result["Acquisition"] = copy.deepcopy(self._motion_compilation[1])
+        return result
+
     def to_fs(
         self, ctx: Optional[ExportContext] = None, *, project_relative: bool = False
     ) -> dict:
@@ -131,6 +327,19 @@ class FrequencyDomainJob(BaseJob):
             payload["source_derivative"] = self.source_derivative
         if self.patches is not None:
             payload["patches"] = self.patches.to_dict()
+        if self.source_motion is not None:
+            payload["source_motion"] = {
+                "motion": self.source_motion.to_fs(),
+                "source": self.source.to_fs(),
+                "base_overrides": super()._simulation_overrides_payload(),
+            }
+        if self._acquisition_motion_compilation is not None:
+            payload["acquisition_motion"] = {
+                "base_overrides": super()._simulation_overrides_payload(),
+                "receiver_times": None
+                if self.receiver_times is None
+                else self.receiver_times.tolist(),
+            }
         return payload
 
     def _run_composite(
@@ -161,6 +370,9 @@ class FrequencyDomainJob(BaseJob):
                 phase_derivatives=self.phase_derivatives,
                 source_derivative=self.source_derivative,
                 preserve_task_outputs=self.preserve_task_outputs,
+                source=self.source,
+                source_motion=self.source_motion,
+                receiver_times=self.receiver_times,
             )
             for child in children
         )
@@ -203,6 +415,11 @@ class FrequencyDomainJob(BaseJob):
         phase_derivatives = (
             int(d.get("derivative_order", 1)) if workflow == "forward_df" else 0
         )
+        from frequensolve.simulation.source_motion import SourceMotion
+        from frequensolve.simulation.time import TimeFunction
+
+        moving = d.get("source_motion")
+        acquisition_motion = d.get("acquisition_motion", {})
         job = cls(
             name=d["name"],
             simulation=sim,
@@ -213,11 +430,22 @@ class FrequencyDomainJob(BaseJob):
             k_units=d.get("k_units"),
             phase_derivatives=phase_derivatives,
             source_derivative=d.get("source_derivative", "total"),
+            receiver_times=acquisition_motion.get("receiver_times"),
+            source=None if moving is None else TimeFunction.from_fs(moving["source"]),
+            source_motion=None
+            if moving is None
+            else SourceMotion.from_fs(moving["motion"]),
             patches=(
                 None if d.get("patches") is None else cls._restore_patches(d["patches"])
             ),
         )
         job._restore_simulation_overrides(d)
+        if moving is not None:
+            job.simulation_overrides = copy.deepcopy(moving.get("base_overrides", {}))
+        if acquisition_motion:
+            job.simulation_overrides = copy.deepcopy(
+                acquisition_motion["base_overrides"]
+            )
         job.preserve_task_outputs = d.get("preserve_task_outputs", False)
         if not isinstance(job.preserve_task_outputs, bool):
             raise TypeError("preserve_task_outputs must be a boolean")

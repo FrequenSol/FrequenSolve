@@ -100,6 +100,18 @@ def test_missing_and_malformed_files_preserve_last_good_progress(run):
     assert run.status().progress == 0.4
 
 
+def test_progress_learns_cfl_step_count_from_current_solver(run):
+    run.job.time = SimpleNamespace(dt=None)
+    status = run.status()
+    assert status.raw["time_progress"]["total_steps"] is None
+    publish(run, 3, total_steps=12, started_at="1970-01-01T00:00:00+00:00")
+    assert run.status().progress is None
+    path = publish(run, 3, total_steps=12)
+    assert run.status().progress == 0.25
+    path.unlink()
+    assert run.status().progress == 0.25
+
+
 def test_solver_start_in_submission_second_is_current(run):
     run.backend["progress_not_before"] = 1000.9
     publish(run, 20)

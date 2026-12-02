@@ -5,6 +5,11 @@ prepared.
 
 ## Unreleased
 
+- Native transient shards (`fs-time-step-1`, `fs-time-steps-1`) from current
+  solvers store real float32 samples without the real/imaginary axis and say so
+  with `/value_kind = "real"`, halving their size. `TransientDataset.read`
+  follows `/value_kind` and still reads older shards with a zero imaginary
+  plane; results are unchanged.
 - `MeshManager.blending_rate` (default `None`, a number in `[0, 1]`) writes
   the solver's opt-in `Mesh/blending_rate`: the modal extension of curved
   element edges and faces, which lets their relief die out inside the element

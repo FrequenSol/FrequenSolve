@@ -218,9 +218,11 @@ def test_reduced_geometry_dimension_preflight(tmp_path):
     ],
 )
 @pytest.mark.parametrize("count", [1, 3])
-@pytest.mark.parametrize("method", ["newmark", "gauss4", "radau3"])
+@pytest.mark.parametrize(
+    "scheme,method", [("newmark", "newmark"), ("gauss", "gauss4"), ("radau", "radau3")]
+)
 def test_native_transient_fracture_authoring(
-    tmp_path, kind, physics, dimension, count, method
+    tmp_path, kind, physics, dimension, count, scheme, method
 ):
     import frequensolve as fs
 
@@ -252,9 +254,7 @@ def test_native_transient_fracture_authoring(
             0,
             1,
             0.00025,
-            {"newmark": fs.Newmark(), "gauss4": fs.Gauss(), "radau3": fs.Radau()}[
-                method
-            ],
+            scheme=scheme,
         ),
         source=fs.TimeFunction.ricker(100, delay=0.015),
     )

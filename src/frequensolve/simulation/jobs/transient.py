@@ -7,11 +7,12 @@ import json
 from datetime import datetime, timezone
 from numbers import Integral
 from pathlib import Path
-from typing import Any, Mapping, cast
+from typing import TYPE_CHECKING, Any, Mapping, cast
 
 import h5py
 import numpy as np
 
+from frequensolve.simulation._transient_compat import _LegacyTransientJobAPI
 from frequensolve.simulation.artifact_contract import (
     TaskResult,
     load_operation_result,
@@ -22,25 +23,32 @@ from frequensolve.simulation.jobs.base import BaseJob
 from frequensolve.simulation.jobs.run_state import SkipPolicy, TaskRunPlan
 from frequensolve.simulation.outputs import JobOutputs
 from frequensolve.simulation.overrides import reference_overrides
+from frequensolve.simulation.source_motion import SourceMotion
 from frequensolve.simulation.time import (
     CheckpointSchedule,
-    Gauss,
-    Newmark,
-    Radau,
     TimeFunction,
     TimeIntegration,
     TimeOutput,
+    _CHECKPOINT_METHOD_IDS,
+    _EXPLICIT_SCHEMES,
+    _aligned_timestep,
     _fields,
+    _grid_integer,
     _path,
+    _schedule_quanta,
 )
 from frequensolve.util.class_registry import register_class
 
+if TYPE_CHECKING:
+    from frequensolve.seismic.sources import PointSource, SourceGeometry
+
 __all__ = ["TransientJob"]
+_DEFAULT_OUTPUTS = object()
 
 
 @register_class
-class TransientJob(BaseJob):
-    """Fixed-step acoustic, elastic or coupled wave simulation.
+class TransientJob(_LegacyTransientJobAPI, BaseJob):
+    """Fixed-step acoustic, elastic, poroelastic or coupled wave simulation.
 
     ``n_modes=N`` creates N independent axisymmetric acoustic tasks, for angular
     orders 0 through N-1. Omit it for the legacy single-trajectory workflow.
@@ -53,10 +61,8 @@ class TransientJob(BaseJob):
     Cartesian point loads use automatic Gaussian support; ``point_source="dirac"``
     opts out. Explicit source supports take precedence. The width uses local
     material speed and ``time.f_max`` or the inferred wavelet/mesh bandwidth.
-    ``output_schedule`` selects spatial snapshots and, by default, receiver samples.
-    ``trace_schedule`` optionally overrides receiver sampling; the trace-only
-    ``shard_samples`` and ``rate_operator`` then belong on it. The existing
-    ``TimeDomainJob`` continues to provide harmonic reconstruction.
+    Set ``schedule`` on each output request. Receiver devices can provide a
+    default ``sampling_interval``. Omit ``outputs`` for default traces.
 
     Restart paths identify complete rank-local checkpoint directories. Keep the
     original interval and physical inputs. Copy a checkpoint before restarting
@@ -73,59 +79,116 @@ class TransientJob(BaseJob):
         simulation: Any,
         *,
         time: TimeIntegration,
-        source: TimeFunction,
+        source: TimeFunction | None = None,
         point_source: str = "auto",
-        outputs: Any = None,
+        source_motion: SourceMotion | None = None,
+        outputs: Any = _DEFAULT_OUTPUTS,
         n_modes: int | None = None,
-        output_schedule: TimeOutput | None = None,
-        trace_schedule: TimeOutput | None = None,
-        output_stride: int | None = None,
-        write_initial: bool | None = None,
         checkpoint: CheckpointSchedule | None = None,
         restart: str | Path | None = None,
         simulation_overrides: Mapping | None = None,
+        **deprecated: Any,
     ) -> None:
+        self._configure_legacy_schedules(deprecated)
         if not isinstance(time, TimeIntegration):
             raise TypeError("time must be TimeIntegration")
+        if source is None:
+            from frequensolve.simulation._acquisition_motion import source_points
+
+            points = source_points(simulation.acquisition)
+            if not points or any(p.time_function is None for p in points):
+                raise ValueError(
+                    "Supply source= or a time_function on every physical source"
+                )
+            source = TimeFunction.constant(amplitude=0)
         if not isinstance(source, TimeFunction):
             raise TypeError("source must be TimeFunction")
-        if output_schedule is not None and (
-            output_stride is not None or write_initial is not None
-        ):
-            raise ValueError(
-                "Pass output_schedule or output_stride/write_initial, not both"
-            )
         self.n_modes = n_modes
         self.time = time
         self.source = source
         if point_source not in {"auto", "dirac"}:
             raise ValueError("point_source must be auto or dirac")
         self.point_source = point_source
+        if source_motion is not None and not isinstance(source_motion, SourceMotion):
+            raise TypeError("source_motion must be SourceMotion")
+        self.source_motion = source_motion
+        self._acquisition_motion_compilation = None
         self._imported_point_source: dict[str, Any]
-        self.output_schedule = output_schedule or TimeOutput(
-            stride=output_stride,
-            write_initial=True if write_initial is None else write_initial,
-        )
-        self.trace_schedule = trace_schedule
-        if trace_schedule is not None and not isinstance(trace_schedule, TimeOutput):
-            raise TypeError("Expected TimeOutput for trace_schedule")
         self.checkpoint = checkpoint or CheckpointSchedule()
-        if not isinstance(self.output_schedule, TimeOutput) or not isinstance(
-            self.checkpoint, CheckpointSchedule
-        ):
-            raise TypeError("Expected TimeOutput and CheckpointSchedule")
+        if not isinstance(self.checkpoint, CheckpointSchedule):
+            raise TypeError("Expected CheckpointSchedule")
         self.restart = None if restart is None else _path(restart, "restart")
+        output_requests = JobOutputs(None if outputs is _DEFAULT_OUTPUTS else outputs)
+        if outputs is None or isinstance(outputs, (tuple, list)) and not outputs:
+            output_requests.trace_enabled = False
         super().__init__(
             name,
             simulation,
             "transient",
             [],
-            JobOutputs(outputs),
+            output_requests,
             simulation_overrides=(
                 {} if simulation_overrides is None else dict(simulation_overrides)
             ),
         )
         self.validate_outputs()
+
+    def _validate_source_motion(self, sim: Any) -> None:
+        from frequensolve.seismic.sources import _effective_source_kind
+
+        motion = self.source_motion
+        assert motion is not None
+        if (
+            sim.physics not in {"acoustic", "elastic", "poroelastic"}
+            or sim.axisymmetric
+            or self.n_modes is not None
+        ):
+            raise ValueError(
+                "Source motion requires Cartesian acoustic, elastic or poroelastic physics"
+            )
+        if motion.positions.shape[1] != sim.dimension:
+            raise ValueError("SourceMotion dimension must match the simulation")
+        if motion.times[0] > self.time.start or motion.times[-1] < self.time.end:
+            raise ValueError("SourceMotion times must cover the integration interval")
+        acquisition = sim.acquisition.to_fs()
+        geometry = acquisition.get("source_geometry", {})
+        rows = geometry.get("sources", [])
+        if geometry.get("_type") != "Inline" or len(rows) != 1:
+            raise ValueError("Source motion requires one Inline physical source")
+        defaults = geometry.get("defaults", {})
+        basis = {**defaults, **rows[0]}
+        kind = _effective_source_kind(basis, geometry.get("kind"))
+        kinds = (
+            {"pressure_monopole", "dipole"}
+            if sim.physics == "acoustic"
+            else {"vector", "scalar", "isotropic_moment", "monopole", "tensor"}
+        )
+        if sim.physics == "elastic":
+            kinds.add("gradient")
+        if kind not in kinds:
+            raise ValueError(
+                f"{sim.physics} source motion supports {', '.join(sorted(kinds))}"
+            )
+        if motion.directions is not None and kind not in {"dipole", "vector"}:
+            raise ValueError("Time-varying directions require a dipole or vector force")
+        if (
+            motion.rotations is not None or motion.rotation_angles is not None
+        ) and kind not in {"dipole", "vector", "tensor"}:
+            raise ValueError(
+                "Time-varying rotations require a dipole, vector force or tensor"
+            )
+        if any(
+            key in acquisition
+            for key in ("source_signature", "source_encoding", "boundary_loadings")
+        ):
+            raise ValueError(
+                "Source motion requires identity encoding without source convolution"
+            )
+        support = rows[0].get("support", defaults.get("support", {}))
+        if support and (support.get("type") != "gaussian" or support.get("surface")):
+            raise ValueError("Source motion requires Dirac or volume Gaussian support")
+        if "footprint" in rows[0] or "footprint" in defaults:
+            raise ValueError("Source motion does not support surface footprints")
 
     def _simulation_overrides_payload(self) -> dict:
         """Resolve transient defaults per job, preserving explicit simulation choices."""
@@ -160,7 +223,106 @@ class TransientJob(BaseJob):
         elif adapt is not None:
             if adapt.f_adapt is None and self.time.f_max is not None:
                 defaults["Mesh"] = {"adapt": {"f_adapt": self.time.f_max}}
-        return merge_simulation_overrides(defaults, explicit)
+        result = merge_simulation_overrides(defaults, explicit)
+        from frequensolve.simulation._acquisition_motion import (
+            has_source_motion,
+            has_receiver_motion,
+            compile_receivers,
+        )
+
+        a = simulation.acquisition
+        source_moves = has_source_motion(a)
+        receiver_moves = self.outputs.trace_enabled and has_receiver_motion(a)
+        if self.time.cfl is not None and (
+            self.source_motion is not None or source_moves or receiver_moves
+        ):
+            raise ValueError(
+                "Explicit time stepping requires stationary sources and receivers"
+            )
+        if self.time.uses_multiple_shifts and (
+            self.source_motion is not None or source_moves
+        ):
+            raise ValueError(
+                f"{self.time.method_name} requires stationary sources with a shared time function"
+            )
+        if self.time.adapt is not None and (
+            self.source_motion is not None or source_moves
+        ):
+            raise ValueError("Wavefield adaptation does not support source motion")
+        if not (source_moves or receiver_moves):
+            return result
+        if simulation.axisymmetric or self.n_modes is not None:
+            raise ValueError("Acquisition motion requires Cartesian transient physics")
+        if source_moves and self.source_motion is not None:
+            raise ValueError(
+                "Use acquisition source motion or job source_motion, not both"
+            )
+        key = self._hash_payload(
+            dict(
+                acquisition=a.to_fs(),
+                physics=simulation.physics,
+                dimension=simulation.dimension,
+                time=self._resolved_time_for(a).to_fs(),
+                source=self.source.to_fs(),
+                receiver_moves=receiver_moves,
+                trace=(self._trace_schedule or self._output_schedule).to_fs(legacy=True),
+                receiver_schedules={
+                    name: value.to_fs()
+                    for name, value in self._request_schedules(a)["receivers"].items()
+                },
+            )
+        )
+        if (
+            self._acquisition_motion_compilation is not None
+            and self._acquisition_motion_compilation[0] == key
+        ):
+            return {
+                **result,
+                "Acquisition": copy.deepcopy(self._acquisition_motion_compilation[1]),
+            }
+        a = copy.deepcopy(a)
+        if source_moves:
+            from frequensolve.seismic.sources import SourceEncoding
+            from frequensolve.simulation._acquisition_motion import transient_sources
+
+            transient_sources(
+                a, self.time, self.source, simulation.physics, simulation.dimension
+            )
+            # One coherent physical experiment; ordinary stationary catalogs retain identity batching.
+            a.source_encoding = SourceEncoding.dense(
+                np.ones((1, a.source_geometry.point_count))
+            )
+        if receiver_moves:
+            time = self._resolved_time_for(a)
+            receiver_schedules = self._request_schedules(a)["receivers"]
+            steps = {
+                group.name: (
+                    receiver_schedules[group.name].steps(time)
+                    if group.name in receiver_schedules
+                    else (self._trace_schedule or self._output_schedule).steps(
+                        time, legacy=True
+                    )
+                )
+                for group in a.receiver_groups
+                if group.motion is not None
+            }
+            a = compile_receivers(
+                a,
+                {name: time.start + values * time.dt for name, values in steps.items()},
+                transient=True,
+                dimension=simulation.dimension,
+                steps=steps,
+            )
+        from frequensolve.util.mixins import ExportContext
+
+        result["Acquisition"] = a.to_fs(
+            ExportContext(physics=simulation.physics, dimension=simulation.dimension)
+        )
+        self._acquisition_motion_compilation = (
+            key,
+            copy.deepcopy(result["Acquisition"]),
+        )
+        return result
 
     @property
     def n_tasks(self) -> Any:
@@ -194,20 +356,210 @@ class TransientJob(BaseJob):
             payload["azimuthal_mode"] = self.mode_for_task(task)
         return payload
 
+    def _request_schedules(self, acquisition: Any) -> dict[str, dict[str, TimeOutput]]:
+        """Resolve output overrides in the order output, device, legacy job schedule."""
+        traces = self.outputs.traces.schedule
+        receivers = {}
+        if self.outputs.trace_enabled and acquisition is not None:
+            for group in acquisition.receiver_groups:
+                interval = group.device.sampling_interval
+                if traces is not None or (
+                    self._trace_schedule is None and interval is not None
+                ):
+                    receivers[group.name] = traces or TimeOutput(interval=interval)
+        wavefields = {}
+        for output in self.outputs.wavefields:
+            interval = (
+                output.device.sampling_interval if output.device is not None else None
+            )
+            if output.schedule is not None or interval is not None:
+                wavefields[output.name] = output.schedule or TimeOutput(
+                    interval=interval
+                )
+        return {
+            "vtk": {
+                output.name: output.schedule
+                for output in self.outputs.vtk
+                if output.schedule is not None
+            },
+            "wavefields": wavefields,
+            "receivers": receivers,
+        }
+
+    def _schedule_inputs(
+        self, schedules: dict[str, dict[str, TimeOutput]], acquisition: Any
+    ) -> list[tuple[TimeOutput, bool]]:
+        values = [
+            (schedule, False)
+            for outputs in schedules.values()
+            for schedule in outputs.values()
+        ]
+        if any(
+            output.name not in schedules[key]
+            for key, outputs in (
+                ("vtk", self.outputs.vtk),
+                ("wavefields", self.outputs.wavefields),
+            )
+            for output in outputs
+        ):
+            values.append((self._output_schedule, True))
+        if self.outputs.trace_enabled and not self.outputs.traces.schedule:
+            if acquisition is not None and any(
+                group.name not in schedules["receivers"]
+                for group in acquisition.receiver_groups
+            ):
+                values.append((self._trace_schedule or self._output_schedule, True))
+        return values
+
+    def _resolved_time_for(self, acquisition: Any) -> TimeIntegration:
+        cap = self.time._step_cap
+        if cap is None:
+            return self.time
+        schedules = self._request_schedules(acquisition)
+        # Legacy job-level schedules remain bound to the legacy automatic grid.
+        if not any(schedules.values()):
+            return self.time
+        quanta = _schedule_quanta(
+            self.time.start, self._schedule_inputs(schedules, acquisition)
+        )
+        if not quanta["preferred"]:
+            return self.time
+        dt = _aligned_timestep(cap, quanta)
+        return self.time.with_dt(dt)
+
+    @property
+    def resolved_time(self) -> TimeIntegration:
+        """Integration grid known to the SDK before launching the solver."""
+        if self.time._step_cap is None:
+            return self.time
+        return self._resolved_time_for(self.effective_simulation.acquisition)
+
+    def result_time(self, *, result_path: Any = None, task: int = 1) -> TimeIntegration:
+        """Return the resolved time grid of a completed transient task."""
+        return self._result_time(
+            self.operation_result(result_path=result_path, task=task)
+        )
+
+    def _result_time(self, result: Any) -> TimeIntegration:
+        time = self.resolved_time
+        if time.cfl is None:
+            return time
+        grids = [
+            artifact for artifact in result.artifacts if artifact.role == "time_grid"
+        ]
+        if len(grids) != 1:
+            raise ValueError(
+                "The transient result requires one committed CFL time grid"
+            )
+        artifact = grids[0]
+        if (
+            not artifact.path.is_file()
+            or artifact.path.stat().st_size != artifact.bytes
+        ):
+            raise ValueError(
+                f"Missing or truncated transient time grid: {artifact.path}"
+            )
+        grid = json.loads(artifact.path.read_text())
+        if (
+            grid.get("schema") != "fs-transient-time-grid-1"
+            or grid.get("method") != time.method_name
+        ):
+            raise ValueError("Transient time grid does not match the requested method")
+        resolved = time.with_dt(grid["time_step"])
+        bound = float(grid["stability_bound"])
+        macro_step = float(grid.get("initial_macro_step", grid["time_step"]))
+        if "initial_macro_step" in grid:
+            if (
+                time.regional is None
+                or time.adapt is None
+                or not np.isfinite(macro_step)
+                or macro_step <= 0
+                or macro_step > grid["time_step"]
+                or not _grid_integer(grid["time_step"] / macro_step)
+            ):
+                raise ValueError(
+                    "Initial macro step must subdivide the adaptive regional clock"
+                )
+        cap = time.cfl * bound
+        if (
+            not np.isfinite(bound)
+            or bound <= 0
+            or macro_step > cap * (1 + 8 * np.finfo(float).eps)
+            or not np.isclose(grid["cfl"], time.cfl, rtol=1e-12, atol=0)
+            or not np.isclose(grid["requested_end"], time.end, rtol=1e-12, atol=0)
+            or (
+                time.dt is not None
+                and not np.isclose(resolved.dt, time.dt, rtol=1e-12, atol=0)
+            )
+            or not np.isclose(grid["start"], resolved.start, rtol=1e-12, atol=0)
+            or grid["steps"] != resolved.steps
+            or not np.isclose(grid["end"], resolved.actual_end, rtol=1e-12, atol=1e-15)
+        ):
+            raise ValueError(
+                "Transient time grid does not match the requested interval"
+            )
+        object.__setattr__(resolved, "_stability_bound", bound)
+        return resolved
+
     def _time_payload(self) -> dict:
+        acquisition = self.effective_simulation.acquisition
+        schedules = self._request_schedules(acquisition)
+        time = self._resolved_time_for(acquisition)
         payload = {
-            **self.time.to_fs(),
+            **time.to_fs(),
             "source": self.source.to_fs(),
-            "output": self.output_schedule.to_fs(),
+            "output": self._output_schedule.to_fs(legacy=True),
             "checkpoint": self.checkpoint.to_fs(),
         }
-        if self.trace_schedule is not None:
-            payload["trace_output"] = self.trace_schedule.to_fs()
+        if self._trace_schedule is not None:
+            payload["trace_output"] = self._trace_schedule.to_fs(legacy=True)
+        if any(schedules.values()) or not self.outputs.trace_enabled:
+            payload["output_requests"] = {
+                key: [
+                    dict(name=name, **schedule.to_fs())
+                    for name, schedule in values.items()
+                ]
+                for key, values in schedules.items()
+                if values
+            }
+            payload["output_requests"]["traces_enabled"] = self.outputs.trace_enabled
+            payload["output_requests"]["default_fields"] = any(
+                output.name not in schedules[key]
+                for key, outputs in (
+                    ("vtk", self.outputs.vtk),
+                    ("wavefields", self.outputs.wavefields),
+                )
+                for output in outputs
+            )
+            payload["output_requests"]["default_traces"] = (
+                self.outputs.trace_enabled
+                and acquisition is not None
+                and any(
+                    group.name not in schedules["receivers"]
+                    for group in acquisition.receiver_groups
+                )
+            )
+        if time.cfl is not None and time.dt is None:
+            payload["alignment"] = _schedule_quanta(
+                time.start, self._schedule_inputs(schedules, acquisition)
+            )
         if self.n_modes is not None:
             payload["n_modes"] = self.n_modes
         if self.restart is not None:
             payload["restart"] = {"path": self.restart}
         payload["point_source"] = self._point_source_payload()
+        if self.source_motion is not None:
+            payload["source_motion"] = self.source_motion.to_fs()
+        from frequensolve.simulation._acquisition_motion import (
+            has_source_motion,
+            transient_sources,
+        )
+
+        sim = self._simulation_with_overrides(super()._simulation_overrides_payload())
+        if has_source_motion(sim.acquisition):
+            payload["source_motions"] = transient_sources(
+                sim.acquisition, self.time, self.source, sim.physics, sim.dimension
+            )
         return payload
 
     def _point_source_payload(self) -> dict:
@@ -232,26 +584,36 @@ class TransientJob(BaseJob):
                 if adapt is not None and adapt.f_adapt is not None
                 else 0.0
             )
-            source = self.source
-            if source.kind == "ricker":
-                frequency = max(frequency, 3 * cast(float, source.frequency))
-            elif source.kind == "sine":
-                frequency = max(frequency, cast(float, source.frequency))
-            elif source.kind == "gaussian":
-                frequency = max(
-                    frequency,
-                    np.sqrt(2 * np.log(1000)) / (2 * np.pi * cast(float, source.width)),
-                )
-            elif source.kind == "sampled":
-                assert source.wavelet is not None
-                samples = np.asarray(source.wavelet.samples)
-                spectrum = np.abs(np.fft.rfft(samples, n=max(256, 4 * len(samples))))
-                frequencies = np.fft.rfftfreq(
-                    2 * (len(spectrum) - 1), source.wavelet.dt
-                )
-                active = np.flatnonzero(spectrum > 1e-3 * spectrum.max())
-                if active.size:
-                    frequency = max(frequency, float(frequencies[active[-1]]))
+            from frequensolve.simulation._acquisition_motion import source_points
+
+            signals = [self.source] + [
+                p.time_function
+                for p in source_points(sim.acquisition)
+                if p.time_function is not None
+            ]
+            for source in signals:
+                if source.kind == "ricker":
+                    frequency = max(frequency, 3 * cast(float, source.frequency))
+                elif source.kind == "sine":
+                    frequency = max(frequency, cast(float, source.frequency))
+                elif source.kind == "gaussian":
+                    frequency = max(
+                        frequency,
+                        np.sqrt(2 * np.log(1000))
+                        / (2 * np.pi * cast(float, source.width)),
+                    )
+                elif source.kind == "sampled":
+                    assert source.wavelet is not None
+                    samples = np.asarray(source.wavelet.samples)
+                    spectrum = np.abs(
+                        np.fft.rfft(samples, n=max(256, 4 * len(samples)))
+                    )
+                    frequencies = np.fft.rfftfreq(
+                        2 * (len(spectrum) - 1), source.wavelet.dt
+                    )
+                    active = np.flatnonzero(spectrum > 1e-3 * spectrum.max())
+                    if active.size:
+                        frequency = max(frequency, float(frequencies[active[-1]]))
         if not np.isfinite(frequency) or frequency <= 0:
             raise ValueError(
                 "Automatic point sources require time.f_max or a positive source/mesh bandwidth"
@@ -261,6 +623,33 @@ class TransientJob(BaseJob):
     def to_fs(self, ctx: Any = None, *, project_relative: Any = False) -> dict:
         payload = super().to_fs(ctx, project_relative=project_relative)
         payload["Time"] = self._time_payload()
+        outputs = payload["Outputs"]
+        if self.outputs.trace_enabled:
+            traces = self.outputs.traces
+            if traces.schedule is not None:
+                outputs["traces"]["schedule"] = traces.schedule.to_fs()
+            for key in ("shard_samples", "rate_operator"):
+                if getattr(traces, key) is not None:
+                    outputs["traces"][key] = getattr(traces, key)
+        for key, values in (
+            ("ParaView", self.outputs.vtk),
+            ("wavefields", self.outputs.wavefields),
+        ):
+            for output, value in zip(values, outputs.get(key, ())):
+                if output.schedule is not None:
+                    value["schedule"] = output.schedule.to_fs()
+        from frequensolve.simulation._acquisition_motion import (
+            has_source_motion,
+            has_receiver_motion,
+        )
+
+        a = self._simulation_with_overrides(
+            super()._simulation_overrides_payload()
+        ).acquisition
+        if has_source_motion(a) or has_receiver_motion(a):
+            payload["acquisition_motion"] = {
+                "base_overrides": super()._simulation_overrides_payload()
+            }
         if selection := self.time.selection_payload():
             payload["time_selection"] = selection
         return payload
@@ -283,15 +672,25 @@ class TransientJob(BaseJob):
                 "start",
                 "end",
                 "time_step",
+                "cfl",
+                "regional",
+                "output_requests",
+                "alignment",
                 "newmark",
+                "generalized_alpha",
                 "gauss",
+                "f_0",
+                "fit_band",
                 "source",
                 "output",
                 "trace_output",
                 "checkpoint",
                 "restart",
                 "point_source",
+                "source_motion",
+                "source_motions",
                 "pml_frequency",
+                "adapt",
             },
             "Time",
         )
@@ -311,8 +710,18 @@ class TransientJob(BaseJob):
                 raise ValueError(
                     "Gaussian point_source requires f_max > 0 and 0 < amplitude_ratio < 1"
                 )
+        if (
+            config.pop("source_motions", None) is not None
+            and "acquisition_motion" not in data
+        ):
+            raise ValueError(
+                "Reloading compiled source_motions requires acquisition_motion authoring metadata"
+            )
+        motion = config.pop("source_motion", None)
         source = TimeFunction.from_fs(config.pop("source", {}))
         output = TimeOutput.from_fs(config.pop("output", {}))
+        requests = config.pop("output_requests", {})
+        config.pop("alignment", None)
         trace_output = config.pop("trace_output", None)
         trace_schedule = (
             None if trace_output is None else TimeOutput.from_fs(trace_output)
@@ -325,37 +734,125 @@ class TransientJob(BaseJob):
             project_path=project_path or data.get("project_path"),
             source_project=data.get("project_path"),
         )
+        outputs = JobOutputs.from_fs(data.get("Outputs"))
+        outputs.trace_enabled = requests.get("traces_enabled", True)
         job = cls(
             data["name"],
             sim,
-            time=TimeIntegration.from_fs(config, selection=data.get("time_selection")),
+            time=TimeIntegration.from_fs(
+                config, selection=data.get("time_selection"), scheduled=bool(requests)
+            ),
             source=source,
+            source_motion=None if motion is None else SourceMotion.from_fs(motion),
             point_source=(
                 "auto" if point_source_config["type"] == "gaussian" else "dirac"
             ),
             n_modes=n_modes,
-            outputs=JobOutputs.from_fs(data.get("Outputs")),
-            output_schedule=output,
-            trace_schedule=trace_schedule,
+            outputs=outputs,
+            _saved_schedules=(output, trace_schedule),
             checkpoint=checkpoint,
             restart=restart.get("path"),
-            simulation_overrides=reference_overrides(data.get("simulation")),
+            simulation_overrides=data.get("acquisition_motion", {}).get(
+                "base_overrides", reference_overrides(data.get("simulation"))
+            ),
         )
         job._job_id = data.get("job_id")
         job._imported_point_source = copy.deepcopy(point_source_config)
+        if requests and job.time._step_cap is not None:
+            if not np.isclose(config["time_step"], job.resolved_time.dt, rtol=1e-12, atol=0):
+                raise ValueError("Saved time_step differs from the output-aligned integration grid")
         return job
+
+    def _validate_source_signatures(
+        self, geometry: SourceGeometry, physics: str
+    ) -> set[str]:
+        from frequensolve.seismic.sources import _effective_source_kind, _mechanism_to_fs
+
+        defaults = geometry.defaults
+        default_kind = _effective_source_kind(
+            {
+                "kind": defaults.get("kind", geometry.kind),
+                "mechanism": _mechanism_to_fs(defaults.get("mechanism")),
+            },
+            geometry.kind,
+        )
+        points: tuple[PointSource | None, ...] | list[PointSource]
+        if geometry.geometry_type != "Inline":
+            points = (None,)
+        elif geometry.is_bulk:
+            points = (geometry.point(0),)
+        else:
+            points = geometry.sources
+
+        kinds: set[str] = set()
+        checked_shared: set[str] = set()
+        for index, point in enumerate(points, start=1):
+            kind = default_kind
+            if point is not None and (
+                point.kind is not None
+                or point.mechanism is not None
+                or point.direction is not None
+            ):
+                kind = _effective_source_kind(
+                    {
+                        "kind": point.kind or geometry.kind,
+                        "mechanism": _mechanism_to_fs(point.mechanism),
+                    },
+                    geometry.kind,
+                )
+            kinds.add(kind)
+
+            signature = point.time_function if point is not None else None
+            if signature is None:
+                if kind in checked_shared:
+                    continue
+                checked_shared.add(kind)
+                signature = self.source
+
+            label = "Shared source" if point is None else f"Source {index}"
+            if point is not None and point.name:
+                label += f" {point.name!r}"
+            label += f" ({kind})"
+            derivatives: tuple[int, ...]
+            if kind == "volume_injection":
+                derivatives = (0, 1)
+            elif physics not in {"elastic", "poroelastic"} and kind in {
+                "isotropic_moment",
+                "monopole",
+            }:
+                derivatives = (2,)
+            else:
+                derivatives = (0,)
+            if signature.kind == "step" and derivatives != (0,):
+                raise ValueError(
+                    f"{label} requires smooth time functions. A step waveform "
+                    "has an impulsive derivative. Choose a Ricker, Gaussian, "
+                    "or smoothly sampled waveform."
+                )
+            if self.restart is None:
+                for derivative in derivatives:
+                    signature.require_quiet_start(
+                        self.time.start, derivative=derivative, source=label
+                    )
+        return kinds
 
     def validate_outputs(self) -> None:
         """Validate the supported physical and output boundary before export."""
-        self.output_schedule.validate(self.time)
-        if self.trace_schedule is not None:
-            self.trace_schedule.validate(self.time)
+        sim: Any = self.effective_simulation
+        schedules = self._request_schedules(sim.acquisition)
+        time = self._resolved_time_for(sim.acquisition)
+        self._output_schedule.validate(time, legacy=True)
+        for outputs in schedules.values():
+            for schedule in outputs.values():
+                schedule.validate(time)
+        if self._trace_schedule is not None:
+            self._trace_schedule.validate(time, legacy=True)
             # The solver configures traces from trace_output alone once it is
             # present, and wavefields ignore these knobs.
             ignored = [
                 name
                 for name in ("shard_samples", "rate_operator")
-                if getattr(self.output_schedule, name) is not None
+                if getattr(self._output_schedule._legacy, name) is not None
             ]
             if ignored:
                 raise ValueError(
@@ -363,8 +860,44 @@ class TransientJob(BaseJob):
                     "because trace_schedule sets the receiver trace cadence; set "
                     "them on trace_schedule"
                 )
-        sim: Any = self.effective_simulation
+        if self.time.method_name in _EXPLICIT_SCHEMES:
+            physics = {
+                "central_difference": {"acoustic", "elastic", "poroelastic", "coupled"},
+                "central_difference4": {"acoustic", "elastic", "coupled"},
+                "rk4": {"acoustic", "elastic", "poroelastic", "coupled", "coupled_aep"},
+                "imex4": {"acoustic", "elastic", "poroelastic"},
+            }[self.time.method_name]
+            if self.time.method_name == "central_difference" and self.time.regional is not None:
+                physics.add("coupled_aep")
+            axisymmetric_physics = {f"{family}_axisym" for family in physics & {"acoustic", "elastic", "coupled", "poroelastic"}}
+            if sim.physics in axisymmetric_physics and sim.dimension == 2:
+                if sim.azimuthal_mode not in {None, 0} or self.n_modes is not None:
+                    raise ValueError("Explicit axisymmetric waves require a single mode-zero solve")
+                if self.time.adapt is not None or self.time.regional is not None:
+                    raise ValueError("Explicit axisymmetric waves require a fixed mesh and global stepping")
+                if _transient_attenuation_model(sim.model) != "none" or any(
+                    condition.lower().startswith(("pml", "sponge", "impedance", "gravity_surface"))
+                    for bc in sim.BCs
+                    for condition in bc.to_fs().get("conditions", [])
+                ):
+                    raise ValueError("Explicit axisymmetric waves require no frame attenuation or absorbing or gravity boundaries")
+            elif sim.axisymmetric or sim.dimension not in {2, 3} or sim.physics not in physics:
+                allowed = ", ".join(sorted(physics))
+                raise ValueError(
+                    f"{self.time.method_name} requires Cartesian 2D/3D wave physics "
+                    f"({allowed})"
+                )
+            if self.restart is not None or self.checkpoint.stride:
+                raise ValueError(
+                    "Explicit stepping does not support checkpoint or restart"
+                )
+        if sim.acquisition.extra.get("equivalent_sources") is not None:
+            raise ValueError(
+                "Huygens equivalent sources currently support frequency-domain DPG only"
+            )
         sim._validate_azimuthal_mode()
+        if self.source_motion is not None:
+            self._validate_source_motion(sim)
         if self.n_modes is not None:
             if (
                 isinstance(self.n_modes, bool)
@@ -386,6 +919,8 @@ class TransientJob(BaseJob):
         )
         physics = sim.physics.removesuffix("_axisym")
         axisymmetric = sim.axisymmetric or sim.physics.endswith("_axisym")
+        method = self.time.method_name
+        explicit = method in _EXPLICIT_SCHEMES
         reduced = [
             s
             for s in getattr(sim.model, "surfaces", []) or []
@@ -398,38 +933,104 @@ class TransientJob(BaseJob):
             if wall.interface is not None
         )
         if reduced:
+            if explicit and (physics != "elastic" or method not in {"central_difference", "rk4"}):
+                raise ValueError("Explicit fractures require standalone elasticity with central_difference or rk4")
             if sim.dimension not in {2, 3} or physics not in {"elastic", "coupled"}:
                 raise ValueError(
                     "Native reduced fractures require Cartesian 2D/3D or axisymmetric 2D elastic or coupled physics"
                 )
-            if (
-                not isinstance(self.time.method, (Gauss, Radau))
-                and self.time.method != Newmark()
-            ):
+            if self.time._custom_newmark:
                 raise ValueError(
-                    "Native reduced fractures require Gauss-4, Radau-3 or Newmark(beta=0.25, gamma=0.5)"
+                    "Native reduced fractures require collocation, generalized-alpha "
+                    "or average-acceleration Newmark"
                 )
         if (
-            physics not in {"acoustic", "elastic", "coupled"}
+            physics not in {"acoustic", "elastic", "poroelastic", "coupled", "coupled_aep"}
             or sim.dimension not in {2, 3}
             or (axisymmetric and sim.dimension != 2)
         ):
             raise ValueError(
-                "TransientJob supports Cartesian 2D/3D or axisymmetric 2D acoustic, elastic and coupled physics"
+                "TransientJob supports Cartesian 2D/3D acoustic, elastic, poroelastic and coupled physics; axisymmetric acoustic, elastic, poroelastic and coupled jobs require 2D"
             )
         if sim.discretization.to_fs().get("method", "").lower() != "galerkin":
             raise ValueError("TransientJob requires Discretization(method='Galerkin')")
+        if physics in {"poroelastic", "coupled_aep"} and axisymmetric:
+            boundaries = ("sponge", "impedance2", "gravity_surface")
+            if explicit:
+                boundaries += ("pml", "impedance")
+            if any(
+                condition.lower().startswith(boundaries)
+                for bc in sim.BCs
+                for condition in bc.to_fs().get("conditions", [])
+            ):
+                raise ValueError(
+                    "Axisymmetric Biot absorption requires implicit stepping with stretch PML or characteristic impedance"
+                )
+        if self.time.adapt is not None:
+            if self.time.adapt.elastic_modes is not None and physics in {"acoustic", "poroelastic"}:
+                raise ValueError("adapt.elastic_modes requires elastic volumes")
+            adaptive_physics = {"acoustic", "elastic", "coupled"}
+            if method == "central_difference":
+                adaptive_physics.add("poroelastic")
+                if self.time.regional is not None:
+                    adaptive_physics.add("coupled_aep")
+            if physics not in adaptive_physics or axisymmetric or (not explicit and sim.dimension != 2):
+                allowed = ", ".join(sorted(adaptive_physics))
+                dimensions = "2D/3D" if explicit else "2D"
+                raise ValueError(f"Wavefield adaptation requires Cartesian {dimensions} physics ({allowed})")
+            if self.checkpoint.stride > 0:
+                raise ValueError("Wavefield adaptation does not support checkpointing")
+            if self.restart is not None:
+                raise ValueError("Wavefield adaptation does not support restart")
+            if (
+                method not in {"central_difference", "central_difference4"}
+                and _transient_attenuation_model(sim.model) != "none"
+            ):
+                raise ValueError(
+                    "Wavefield adaptation does not transfer attenuation histories"
+                )
+            for bc in getattr(sim, "BCs", []):
+                conditions = [str(c).lower() for c in bc.to_fs().get("conditions", [])]
+                has_pml = any(c.startswith("pml") for c in conditions)
+                if not explicit and (has_pml or any(c.startswith("sponge") for c in conditions)):
+                    raise ValueError("Wavefield adaptation requires boundaries without PML or sponge histories")
+                if explicit and method != "central_difference" and has_pml:
+                    raise ValueError("Wavefield adaptation with stretch PML requires central_difference")
         attenuation = _transient_attenuation_model(sim.model)
+        stretching_pml = any(
+            condition.lower().startswith("pml")
+            for bc in sim.BCs for condition in bc.to_fs().get("conditions", [])
+        )
+        if (
+            self.time.rho_infinity is not None
+            and self.time.rho_infinity < 1
+            and (stretching_pml or attenuation == "gsls")
+        ):
+            raise ValueError(
+                "Stretching PML and GSLS require generalized-alpha rho_infinity=1"
+            )
+        if method == "rk4" and physics in {"coupled", "coupled_aep"}:
+            if attenuation != "none" or stretching_pml:
+                raise ValueError("Coupled RK4 requires no GSLS attenuation or stretching PML")
+        if self.time.regional is not None and physics == "coupled_aep" and stretching_pml:
+            raise ValueError("Regional coupled Biot stepping requires boundaries without stretched interface histories")
+        if physics == "poroelastic" and attenuation != "none":
+            raise ValueError("Transient poroelastic frame attenuation is unavailable")
         if attenuation == "gsls":
+            if self.time.uses_multiple_shifts and (
+                method not in {"radau7", "gauss8"}
+                or physics not in {"acoustic", "elastic", "coupled"}
+            ):
+                raise ValueError(
+                    "Multi-shift gsls requires Radau-7 or Gauss-8 with "
+                    "acoustic, elastic, or coupled acoustic–elastic physics"
+                )
             # Sauce relaxes the axisymmetric hoop strain of azimuthal mode 0 only.
             if axisymmetric and physics != "acoustic" and angular_order:
                 raise ValueError(
                     "gsls attenuation in axisymmetric elastic or coupled models requires azimuthal mode 0"
                 )
-            if (
-                not isinstance(self.time.method, (Gauss, Radau))
-                and self.time.method != Newmark()
-            ):
+            if self.time._custom_newmark:
                 raise ValueError(
                     "gsls attenuation requires average-acceleration Newmark, Gauss or Radau"
                 )
@@ -446,6 +1047,8 @@ class TransientJob(BaseJob):
                 "TimeIntegration(..., f_max=<Hz>) or mesh.set_adapt(..., f_adapt=<Hz>)"
             )
         projection = _transient_projection(sim)
+        if self.time.adapt is not None and projection:
+            raise ValueError("Wavefield adaptation does not support projected outputs")
         if angular_order and projection:
             raise ValueError(
                 "Azimuthal acoustic modes do not support Helmholtz projection"
@@ -463,9 +1066,15 @@ class TransientJob(BaseJob):
             payload = bc.to_fs()
             if any(c.startswith("pml") for c in payload.get("conditions", [])):
                 if (
-                    not isinstance(self.time.method, (Gauss, Radau))
-                    and self.time.method != Newmark()
+                    physics == "poroelastic"
+                    and not axisymmetric
+                    and method not in {"central_difference", "rk4", "imex4", "generalized_alpha"}
+                    and not self.time.uses_multiple_shifts
                 ):
+                    raise ValueError(
+                        "Transient poroelastic PML requires central_difference, RK4, IMEX4, or a higher-order collocation method"
+                    )
+                if self.time._custom_newmark:
                     raise ValueError(
                         "Transient PML requires average-acceleration Newmark, Gauss or Radau"
                     )
@@ -476,7 +1085,7 @@ class TransientJob(BaseJob):
             )
 
             validate_transient_acquisition(
-                acquisition, dt=cast(float, self.time.dt), project_path=sim.project_path
+                acquisition, dt=cast(float, time.dt), project_path=sim.project_path
             )
             if (
                 acquisition.source_signature is not None
@@ -495,21 +1104,16 @@ class TransientJob(BaseJob):
                     "All transient encoded sources must fit in one acquisition batch"
                 )
             geometry = acquisition.source_geometry
-            kinds = set()
-            if geometry is not None:
-                kinds.add(geometry.kind)
-                try:
-                    kinds.update(
-                        geometry.point(i).kind or geometry.kind
-                        for i in range(geometry.point_count or 0)
-                    )
-                except ValueError:
-                    pass  # External source catalogs are checked by Sauce after loading.
+            kinds = (
+                self._validate_source_signatures(geometry, physics)
+                if geometry is not None
+                else set()
+            )
             if (
                 acquisition.source_encoding is not None
                 and acquisition.source_encoding.filters is not None
                 and attenuation == "gsls"
-                and physics != "elastic"
+                and physics not in {"elastic", "poroelastic"}
                 and kinds & {"isotropic_moment", "monopole"}
             ):
                 raise ValueError(
@@ -526,26 +1130,6 @@ class TransientJob(BaseJob):
                 raise ValueError(
                     "Azimuthal acoustic modes require scalar or volume-injection sources"
                 )
-            if self.source.kind == "step" and (
-                "volume_injection" in kinds
-                or (physics != "elastic" and kinds & {"isotropic_moment", "monopole"})
-            ):
-                raise ValueError(
-                    "Acoustic moment and volume-injection sources require smooth time functions"
-                )
-            if self.restart is None:
-                if "volume_injection" in kinds:
-                    self.source.require_quiet_start(self.time.start)
-                    self.source.require_quiet_start(self.time.start, derivative=1)
-                if physics != "elastic" and kinds & {"isotropic_moment", "monopole"}:
-                    self.source.require_quiet_start(self.time.start, derivative=2)
-                if physics == "elastic" or kinds - {
-                    "isotropic_moment",
-                    "monopole",
-                    "volume_injection",
-                    None,
-                }:
-                    self.source.require_quiet_start(self.time.start)
             for group in acquisition.receiver_groups:
                 group.resolve_expressions(sim.export_context())
                 _validate_fields(
@@ -585,30 +1169,41 @@ class TransientJob(BaseJob):
             theta_0 = (
                 float(np.asarray(h5["theta_0"][()]).item()) if "theta_0" in h5 else 0.0
             )
+            theta_min = (
+                float(np.asarray(h5["theta_min"][()]).item())
+                if "theta_min" in h5
+                else theta_0
+            )
         if (
             layout.shape != (4,)
             or scheme.shape != (6,)
             or layout[0] != 2
             or layout[1] != 0
-            or layout[2]
-            != {"newmark": 2, "gauss": 3, "radau": 4}[cast(str, self.time.scheme)]
+            or layout[2] != _CHECKPOINT_METHOD_IDS[self.time.method_name]
         ):
             raise ValueError("Invalid time-integration restart manifest")
-        expected_theta = self.time.theta_0
+        time = self.resolved_time
+        expected_theta = time.theta_0
         if not np.isclose(
             theta_0, expected_theta, rtol=float(64 * np.finfo(float).eps), atol=0
         ):
             raise ValueError("Restart theta_0 differs from this job")
+        if not np.isclose(
+            theta_min,
+            time._theta_min,
+            rtol=float(64 * np.finfo(float).eps),
+            atol=0,
+        ):
+            raise ValueError("Restart lower fitting angle differs from this job")
         step = int(layout[3])
         expected = [
-            self.time.start + step * cast(float, self.time.dt),
-            self.time.start,
-            self.time.end,
-            cast(float, self.time.dt),
-            self.time.method.beta if isinstance(self.time.method, Newmark) else 0,
-            self.time.method.gamma if isinstance(self.time.method, Newmark) else 0,
+            time.start + step * cast(float, time.dt),
+            time.start,
+            time.actual_end,
+            cast(float, time.dt),
+            *time._checkpoint_coefficients(),
         ]
-        if not 0 <= step <= self.time.steps or not np.allclose(
+        if not 0 <= step <= time.steps or not np.allclose(
             scheme, expected, rtol=float(64 * np.finfo(float).eps), atol=0
         ):
             raise ValueError(
@@ -660,6 +1255,9 @@ class TransientJob(BaseJob):
             raise FileNotFoundError(restart_path)
         job = copy.copy(self)
         job.outputs = copy.deepcopy(self.outputs)
+        resolved = self.resolved_time
+        if resolved.dt != self.time.dt:
+            job.time = resolved
         job.restart = str(restart_path.resolve())
         if name is not None:
             job.name = name
@@ -781,12 +1379,10 @@ class TransientJob(BaseJob):
             if not expected_series.issubset({a.id for a in result.artifacts}):
                 return False
             expected_roles = set()
-            if (
-                self.outputs.traces is not None
-                and getattr(self.effective_simulation, "acquisition", None) is not None
-                and getattr(self.effective_simulation, "acquisition").receiver_groups
-            ):
-                expected_roles.add("simulated_traces")
+            if self.outputs.trace_enabled:
+                acquisition = self.effective_simulation.acquisition
+                if acquisition is not None and acquisition.receiver_groups:
+                    expected_roles.add("simulated_traces")
             if self.outputs.wavefields:
                 expected_roles.add("sampled_wavefield")
             actual_roles = {

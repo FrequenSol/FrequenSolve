@@ -35,7 +35,7 @@ from frequensolve.geometry.grids import CartesianGrid, Grid
 from frequensolve.seismic.convolution import ConvolutionFilters
 from frequensolve.seismic.source_signature import ReceiverTransferFunction
 from frequensolve.seismic.sparse_survey import ReceiverSampling
-from frequensolve.units import is_quantity, unit_expression, value_and_units_to_fs
+from frequensolve.units import _scalar_in_units, is_quantity, unit_expression, value_and_units_to_fs
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.fields import canonical_field
 from frequensolve.util.mixins import (
@@ -520,12 +520,21 @@ class ReceiverDevice(TypeTaggedMixin, ABC):
         components: Components defining measured quantities.
         transfer: Optional dimensionless ReceiverTransferFunction (export via a group).
         response: Reserved for reciprocal surveys; not used for calibration.
+        sampling_interval: Default physical sampling interval in transient jobs.
     """
 
     name: Optional[str] = None
     components: List[ReceiverComponent] = field(default_factory=list)
     transfer: Optional[ReceiverTransferFunction] = None
     response: Optional[Any] = dataclasses.field(default=None, repr=False)
+    sampling_interval: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.sampling_interval is not None:
+            interval = _scalar_in_units(self.sampling_interval, "s", "sampling_interval")
+            if interval <= 0:
+                raise ValueError("sampling_interval must be positive")
+            self.sampling_interval = interval
 
     def add_component(
         self,
@@ -592,6 +601,7 @@ class ReceiverDevice(TypeTaggedMixin, ABC):
         return {
             **({"name": self.name} if self.name is not None else {}),
             "components": [c.to_fs(ctx) for c in self.resolved_components(ctx)],
+            **({"sampling_interval": self.sampling_interval} if self.sampling_interval is not None else {}),
         }
 
     def output_components(self) -> Iterator[ReceiverComponent]:
@@ -632,6 +642,7 @@ class ReceiverArray(ReceiverDevice):
     reduction: Literal["none", "sum", "mean"] = "mean"
 
     def __post_init__(self) -> None:
+        super().__post_init__()
         system = None
         values = self.offsets
         if isinstance(values, CoordinateValue):
@@ -722,6 +733,7 @@ class ReceiverArray(ReceiverDevice):
             components=[ReceiverComponent.from_fs(c) for c in data["components"]],
             transfer=data.get("transfer"),
             response=data.get("response"),
+            sampling_interval=data.get("sampling_interval"),
             offsets=data["offsets"],
             offset_units=data.get("offset_units"),
             reduction=data.get("reduction", "mean"),
@@ -767,6 +779,7 @@ class EncodedReceiver(ReceiverDevice):
     )
 
     def __post_init__(self) -> None:
+        super().__post_init__()
         if isinstance(self.filters, Mapping):
             self.filters = ConvolutionFilters.from_fs(self.filters)
         if self.filters is not None:
@@ -1207,6 +1220,7 @@ class EncodedReceiver(ReceiverDevice):
             components=[ReceiverComponent.from_fs(c) for c in data["components"]],
             transfer=data.get("transfer"),
             response=data.get("response"),
+            sampling_interval=data.get("sampling_interval"),
             encoding_names=data.get("encoding_names"),
             encoding_count=data.get("encoding_count"),
             reduction=data.get("reduction", "sum"),
@@ -1246,6 +1260,7 @@ class ReceiverFiber(ReceiverDevice):
             unit-aware angular quantities are also accepted.
         transfer: Optional dimensionless ReceiverTransferFunction (export via a group).
         response: Reserved for reciprocal surveys; not used for calibration.
+        sampling_interval: Default physical sampling interval in transient jobs.
 
     Raises:
         ValueError: If ``gauge_length`` is omitted or ``points_per_gauge`` is
@@ -1276,6 +1291,7 @@ class ReceiverFiber(ReceiverDevice):
         angle: Optional[Any] = None,
         transfer: Optional[ReceiverTransferFunction] = None,
         response: Optional[Any] = None,
+        sampling_interval: float | None = None,
     ):
         if gauge_length is None:
             raise ValueError("ReceiverFiber requires gauge_length.")
@@ -1284,10 +1300,13 @@ class ReceiverFiber(ReceiverDevice):
             if points_per_gauge < 1:
                 raise ValueError("ReceiverFiber points_per_gauge must be positive.")
 
-        self.name = name
-        self.components = list(components) if components is not None else []
-        self.transfer = transfer
-        self.response = response
+        super().__init__(
+            name=name,
+            components=list(components) if components is not None else [],
+            transfer=transfer,
+            response=response,
+            sampling_interval=sampling_interval,
+        )
         self.gauge_length = gauge_length
         if coordinate_mode not in {"path", "gauge_centers"}:
             raise ValueError(
@@ -1305,7 +1324,9 @@ class ReceiverFiber(ReceiverDevice):
         self.channel_spacing = (
             None
             if coordinate_mode == "gauge_centers"
-            else channel_spacing if channel_spacing is not None else gauge_length
+            else channel_spacing
+            if channel_spacing is not None
+            else gauge_length
         )
         self.sample_spacing = sample_spacing
         self.points_per_gauge = points_per_gauge
@@ -1348,6 +1369,7 @@ class ReceiverFiber(ReceiverDevice):
             components=[ReceiverComponent.from_fs(c) for c in data["components"]],
             transfer=data.get("transfer"),
             response=data.get("response"),
+            sampling_interval=data.get("sampling_interval"),
             gauge_length=data.get("gauge_length"),
             channel_spacing=data.get("channel_spacing"),
             sample_spacing=data.get("sample_spacing"),
@@ -1393,6 +1415,7 @@ class ReceiverNodeArray(ReceiverArray):
             components=[ReceiverComponent.from_fs(c) for c in data["components"]],
             transfer=data.get("transfer"),
             response=data.get("response"),
+            sampling_interval=data.get("sampling_interval"),
             offsets=data["offsets"],
             offset_units=data.get("offset_units"),
             reduction=data.get("reduction", "mean"),
@@ -1418,6 +1441,7 @@ class ReceiverNode(ReceiverDevice):
             components=[ReceiverComponent.from_fs(c) for c in data["components"]],
             transfer=data.get("transfer"),
             response=data.get("response"),
+            sampling_interval=data.get("sampling_interval"),
         )
 
 
@@ -2436,6 +2460,8 @@ class ReceiverGroup(ExtraFieldsMixin):
         sampling: Optional sparse survey sampling reference.
         survey: Convenience sparse survey name/reference. Merged with
             ``sampling`` when both are supplied.
+        motion: Optional rigid ``Motion``. Its metre-valued path locates the first
+            receiver; other coordinates supply offsets rotated with the group.
         extra: Additional solver-facing receiver group fields.
         **kwargs: Additional solver-facing receiver group fields.
 
@@ -2449,6 +2475,7 @@ class ReceiverGroup(ExtraFieldsMixin):
     domain: Optional[Union[int, str]] = None
     coordinates: ReceiverCoords = field(default_factory=ReceiverCoords)
     sampling: Optional[ReceiverSampling] = None
+    motion: Any = None
     extra: Dict = field(default_factory=dict)
 
     @property
@@ -2481,6 +2508,8 @@ class ReceiverGroup(ExtraFieldsMixin):
         sampling: Optional[Union[str, Dict, ReceiverSampling]] = None,
         survey: Optional[Union[str, ReceiverSampling]] = None,
         extra: Optional[Dict] = None,
+        *,
+        motion: Any = None,
         **kwargs,
     ) -> None:
         deprecated_frame_keys = {"frame", "source_frame", "receiver_frame"} & set(
@@ -2497,6 +2526,11 @@ class ReceiverGroup(ExtraFieldsMixin):
             sampling_obj = survey_obj
         elif survey_obj is not None and sampling_obj.survey is None:
             sampling_obj.survey = survey_obj.survey
+        from frequensolve.simulation.source_motion import Motion
+
+        self.motion = Motion.from_fs(motion) if isinstance(motion, Mapping) else motion
+        if self.motion is not None and not isinstance(self.motion, Motion):
+            raise TypeError("ReceiverGroup.motion must be Motion")
         self.name = name
         self._expressions = None
         self._expression_dimension = None
@@ -2822,6 +2856,7 @@ class ReceiverGroup(ExtraFieldsMixin):
                 )
         payload = {
             "name": self.name,
+            **({"motion": self.motion.to_fs()} if self.motion is not None else {}),
             "device": device_payload,
             **({"domain": self.domain} if self.domain is not None else {}),
             **(

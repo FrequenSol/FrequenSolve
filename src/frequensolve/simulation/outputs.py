@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -39,6 +39,7 @@ from frequensolve.util.mixins import (
 
 if TYPE_CHECKING:
     from frequensolve.physics import ReceiverExpression
+    from frequensolve.simulation.time import TimeOutput
 
 __all__ = [
     "AxisAlignedPlane",
@@ -81,6 +82,21 @@ _OUTPUT_DIMENSIONS = {
     "efield",
     "bfield",
 }
+
+
+def _time_output(schedule: Any) -> TimeOutput | None:
+    from frequensolve.simulation.time import TimeOutput
+
+    if isinstance(schedule, Mapping):
+        schedule = TimeOutput.from_fs(schedule)
+    if schedule is not None and not isinstance(schedule, TimeOutput):
+        raise TypeError("schedule must be a TimeOutput")
+    if schedule is not None and schedule._legacy.write_initial is not None:
+        raise ValueError(
+            "write_initial belongs to legacy job-level schedules. "
+            "Use times to select specific samples."
+        )
+    return schedule
 
 
 def _relative_output_path(path: Union[str, Path], field: str = "path") -> str:
@@ -257,12 +273,14 @@ class Output(TypeTaggedMixin, ExtraFieldsMixin):
     Args:
         name: Output name.
         path: Output path relative to the job result directory.
+        schedule: Per-output sample cadence for direct transient jobs.
         extra: Additional solver-facing output fields.
     """
 
     name: str = ""
     path: Optional[Union[str, Path]] = None
     extra: Dict = field(default_factory=dict)
+    schedule: TimeOutput | None = None
 
     def to_fs(self, ctx=None) -> Dict:
         """Serialize the output request.
@@ -325,11 +343,17 @@ class TraceOutput(Output):
 
     path: Optional[Union[str, Path]] = None
     keep_history: bool = False
+    shard_samples: int | None = None
+    rate_operator: bool | None = None
 
     def __init__(
         self,
         path: Union[str, Path] = "traces",
         keep_history: bool = False,
+        *,
+        schedule: TimeOutput | None = None,
+        shard_samples: int | None = None,
+        rate_operator: bool | None = None,
         **kwargs,
     ):
         """Create a trace output request with a job-relative path."""
@@ -338,6 +362,23 @@ class TraceOutput(Output):
         if not isinstance(keep_history, bool):
             raise TypeError("keep_history must be a boolean")
         self.keep_history = keep_history
+        self.schedule = _time_output(schedule)
+        if self.schedule is not None:
+            legacy = self.schedule._legacy
+            if shard_samples is None:
+                shard_samples = legacy.shard_samples
+            if rate_operator is None:
+                rate_operator = legacy.rate_operator
+            if legacy.shard_samples is not None or legacy.rate_operator is not None:
+                self.schedule = replace(self.schedule)
+        if shard_samples is not None:
+            from frequensolve.simulation.time import _count
+
+            _count(shard_samples, "shard_samples", 1)
+        if rate_operator is not None and not isinstance(rate_operator, bool):
+            raise TypeError("rate_operator must be boolean")
+        self.shard_samples = shard_samples
+        self.rate_operator = rate_operator
         self._init_extra(None, **kwargs)
 
     def to_fs(self, ctx=None) -> Dict:
@@ -764,6 +805,7 @@ class VtkOutput(Output):
         target_coordinates: Optional[str] = None,
         writer: Optional[Mapping[str, Any]] = None,
         source: Optional[Mapping[str, Any]] = None,
+        schedule: TimeOutput | None = None,
         **kwargs,
     ):
         """Create a VTK/ParaView visualization output request.
@@ -772,6 +814,7 @@ class VtkOutput(Output):
         when you need per-item units/parts/basis metadata, and class helpers
         such as :meth:`surface` or :meth:`grid` for non-volume targets.
         """
+        self.schedule = _time_output(schedule)
         writer_payload = copy.deepcopy(dict(writer or {}))
         if writer_payload:
             requested_format = str(format).lower()
@@ -1316,6 +1359,7 @@ class WavefieldOutput(Output):
         units: Optional[str] = None,
         system: Optional[str] = None,
         sources: Optional[Iterable[int]] = None,
+        schedule: TimeOutput | None = None,
         **kwargs,
     ):
         """Create a grid-backed wavefield output request.
@@ -1329,6 +1373,7 @@ class WavefieldOutput(Output):
         if device is not None and (field is not None or fields is not None):
             raise ValueError("Pass either device or field/fields, not both")
         self.name = name
+        self.schedule = _time_output(schedule)
         self.path = _relative_output_path(path)
         self._single_field_key = field is not None
         self.device = _wavefield_device(device)
@@ -1667,8 +1712,8 @@ def _coord_data(coord: Any, *, field: str) -> Any:
 class JobOutputs:
     """Output requests owned by one simulation job.
 
-    Trace output is always present. Adding a ``TraceOutput`` only changes its
-    configuration, such as the output directory.
+    Trace output is enabled by default. Adding a ``TraceOutput`` enables it
+    and sets its configuration, such as the output directory.
 
     Args:
         outputs: Existing output object, sequence, or solver-style mapping to
@@ -1702,6 +1747,7 @@ class JobOutputs:
         """
 
         self.traces = traces or TraceOutput()
+        self.trace_enabled = True
         self.vtk = []
         self.wavefields = []
         self.units = _output_units(units)
@@ -1754,6 +1800,7 @@ class JobOutputs:
             return self
         if isinstance(output, JobOutputs):
             self.traces = output.traces
+            self.trace_enabled = output.trace_enabled
             self.vtk.extend(output.vtk)
             self.wavefields.extend(output.wavefields)
             self.units = output.units
@@ -1774,6 +1821,7 @@ class JobOutputs:
             return self.ensure_unique_names()
         if isinstance(output, TraceOutput):
             self.traces = output
+            self.trace_enabled = True
         elif isinstance(output, VtkOutput):
             self.vtk.append(output)
         elif isinstance(output, WavefieldOutput):
@@ -1813,7 +1861,7 @@ class JobOutputs:
         self.ensure_unique_names()
         payload = {
             "Units": self.units.to_fs(ctx) if self.units is not None else None,
-            "traces": self.traces.to_fs(ctx),
+            "traces": self.traces.to_fs(ctx) if self.trace_enabled else None,
             "ParaView": [vtk_out.to_fs(ctx) for vtk_out in self.vtk],
             "wavefields": [wf_out.to_fs(ctx) for wf_out in self.wavefields],
         }
