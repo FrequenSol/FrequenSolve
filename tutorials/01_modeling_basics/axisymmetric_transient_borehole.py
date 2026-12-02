@@ -24,7 +24,6 @@ def create_job(project_path: Path) -> fs.TransientJob:
         name="cased_borehole", physics="coupled_axisym", dimension=2
     )
     sim.axisymmetric = True
-    sim.f0 = 5000
     sim += fs.Discretization(method="Galerkin")
     sim += fs.SolverConfig(
         grids=2,
@@ -94,9 +93,6 @@ def create_job(project_path: Path) -> fs.TransientJob:
         sim,
         time=fs.TimeIntegration(start=-0.0004, end=0.0006, dt=0.000002),
         source=fs.TimeFunction.ricker(frequency=5000, delay=0.00024),
-        output_schedule=fs.TimeOutput(
-            times=[i * 0.00002 for i in range(31)], write_initial=False
-        ),
     )
     job += fs.OutputUnits(geometry="m", fields={field: "m/s" for field in FIELDS})
     job += fs.VtkOutput(
@@ -107,6 +103,7 @@ def create_job(project_path: Path) -> fs.TransientJob:
         target="volume",
         order=2,
         upscale=1,
+        schedule=fs.TimeOutput(times=[i * 0.00002 for i in range(31)], align="exact"),
     )
     return job
 

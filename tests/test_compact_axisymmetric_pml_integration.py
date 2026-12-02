@@ -106,7 +106,7 @@ def test_compact_pml_soft_axisymmetric_borehole_decays(tmp_path):
         "pulse",
         sim,
         time=fs.TimeIntegration(
-            -0.0125, 0.3125, 0.000125, method=fs.Radau(), f_max=200
+            -0.0125, 0.3125, 0.000125, scheme="radau", f_max=200
         ),
         source=fs.TimeFunction.ricker(80, delay=0.0125),
         trace_schedule=fs.TimeOutput(stride=8),

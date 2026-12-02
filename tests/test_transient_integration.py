@@ -30,6 +30,7 @@ def simulation(root, physics):
         if physics == "coupled"
         else [elastic if physics == "elastic" else acoustic]
     )
+
     depths = [0, 0.25, 0.5] if physics == "coupled" else [0, 0.5]
     return fs.SeismicSimulation.from_fs(
         {
@@ -77,13 +78,9 @@ def simulation(root, physics):
             ],
             "Solver": {
                 "grids": 1,
+                "solver": "mumps",
                 "tolerance": 1e-4,
                 "max_iter": 200,
-                "block_schur": {
-                    "enabled": physics == "coupled",
-                    "maximum_iterations": 32,
-                    "relative_tolerance": 1e-4,
-                },
             },
             "Discretization": {"method": "Galerkin"},
             "Acquisition": {
@@ -102,6 +99,94 @@ def simulation(root, physics):
             },
         }
     )
+
+
+@pytest.mark.parametrize("scheme", ["central_difference", "imex4", None])
+def test_independent_outputs_on_resolved_grid(tmp_path, scheme):
+    sim = simulation(tmp_path / "project", "acoustic")
+    for name, interval in (("fine", 0.02), ("coarse", 0.05)):
+        sim.acquisition.add_receiver_group(
+            name,
+            fs.ReceiverNode(
+                components=[fs.ReceiverComponent(name="p", field="pressure")],
+                sampling_interval=interval,
+            ),
+            coords=[[0.45, 0.23]],
+        )
+    time = (
+        fs.TimeIntegration.explicit(0, 0.1435, scheme=scheme, cfl=0.12)
+        if scheme is not None
+        else fs.TimeIntegration.implicit(0, 0.1435, dt=0.001)
+    )
+    job = fs.TransientJob(
+        "centered",
+        sim,
+        time=time,
+        source=fs.TimeFunction.ricker(20, delay=0.1),
+        outputs=[
+            fs.VtkOutput(
+                name="slices",
+                fields=["pressure"],
+                schedule=fs.TimeOutput(times=[0.07, 0.12]),
+            ),
+            fs.WavefieldOutput(
+                name="pressure",
+                field="pressure",
+                schedule=fs.TimeOutput(stride=7),
+                grid=fs.CartesianGrid(
+                    x0=[0.2, 0.1], x1=[0.8, 0.4], n=[5, 5], dims=["x", "z"], units="km"
+                ),
+            ),
+        ],
+    )
+    job.save()
+    command = [
+        os.environ["FS_TEST_TRANSIENT_EXECUTABLE"],
+        "-nthreads",
+        "1",
+        "--job",
+        str(job.job_file),
+        "--result-dir",
+        str(job._result_path),
+        "--tmp-directory",
+        str(tmp_path / "solver-tmp"),
+    ]
+    environment = {**os.environ, "OMPI_MCA_btl": "self", "VECLIB_MAXIMUM_THREADS": "1"}
+    for args in (["--init-no-size"], ["--task", "1"]):
+        run = subprocess.run(
+            command + args,
+            env=environment,
+            cwd=tmp_path,
+            text=True,
+            capture_output=True,
+        )
+        assert run.returncode == 0, run.stdout + run.stderr
+    resolved = job.result_time()
+    assert 0 < resolved.dt and resolved.actual_end <= job.time.end
+    if scheme is not None:
+        assert resolved.scheme == scheme
+        assert resolved.dt <= 0.12 * resolved.stability_bound
+        assert resolved.dt == pytest.approx(0.01)
+    else:
+        assert resolved.actual_end == pytest.approx(0.143)
+    traces = job.traces.open()
+    for name, interval in (("fine", 0.02), ("coarse", 0.05)):
+        data = traces.read(name)
+        np.testing.assert_array_equal(
+            data.step, fs.TimeOutput(interval=interval).steps(resolved)
+        )
+        assert np.isfinite(data).all() and np.max(np.abs(data)) > 0
+    assert traces.read("fine").sizes["time"] > traces.read("coarse").sizes["time"]
+    np.testing.assert_array_equal(
+        job.wavefields.open().read("pressure").step,
+        fs.TimeOutput(stride=7).steps(resolved),
+    )
+    collection = ET.parse(job._result_path / "ParaView" / "slices.pvd")
+    vtk_times = [
+        float(entry.attrib["timestep"]) for entry in collection.findall(".//DataSet")
+    ]
+    step_ids = fs.TimeOutput(times=[0.07, 0.12]).steps(resolved)
+    np.testing.assert_allclose(vtk_times, resolved.start + step_ids * resolved.dt)
 
 
 @pytest.mark.parametrize(
@@ -191,17 +276,17 @@ def test_local_native_wave_output_and_restart(tmp_path, physics, schedule):
     assert_paraview(restarted, [job.time.steps], field)
     np.testing.assert_allclose(resumed.values[0], values.values[-1], rtol=1e-4, atol=0)
     if physics == "acoustic":
-        assert_backend_rejects_invalid_paraview(job, tmp_path)
+        assert_backend_paraview_validation(job, tmp_path)
 
 
-def assert_backend_rejects_invalid_paraview(job, root):
+def assert_backend_paraview_validation(job, root):
     """Exercise native validation independently of SDK preflight."""
     invalid = [
         (
             {"fields": ["pressure", "nonexistent_field"]},
             "Unsupported transient ParaView field",
         ),
-        ({"fields": ["pressure"], "properties": ["Vp"]}, "accept fields only"),
+        ({"fields": ["pressure"], "properties": ["Vp"]}, None),
         ({"fields": ["pressure"], "post_process": True}, "do not support post_process"),
         (
             {"items": [{"kind": "field", "field": "pressure", "parts": ["im"]}]},
@@ -210,6 +295,9 @@ def assert_backend_rejects_invalid_paraview(job, root):
     ]
     for index, (request, message) in enumerate(invalid):
         payload = json.loads(job.job_file.read_text())
+        payload["simulation"]["relative_path"] = str(
+            (job.job_file.parent / payload["simulation"]["relative_path"]).resolve()
+        )
         payload["Outputs"]["ParaView"] = [{"name": "invalid", **request}]
         config = root / f"invalid_{index}.json"
         config.write_text(json.dumps(payload))
@@ -232,8 +320,18 @@ def assert_backend_rejects_invalid_paraview(job, root):
             text=True,
             timeout=60,
         )
-        assert run.returncode != 0
-        assert message in run.stdout + run.stderr
+        if message is not None:
+            assert run.returncode != 0
+            assert message in run.stdout + run.stderr
+        else:
+            assert run.returncode == 0, run.stdout + run.stderr
+            vtk = pytest.importorskip("vtk")
+            reader = vtk.vtkXMLUnstructuredGridReader()
+            reader.SetFileName(
+                str(root / f"invalid_results_{index}/ParaView/invalid_000000000000.vtu")
+            )
+            reader.Update()
+            assert reader.GetOutput().GetPointData().GetArray("Vp") is not None
 
 
 def assert_paraview(job, steps, field):
@@ -280,11 +378,13 @@ def assert_paraview(job, steps, field):
     assert len(includes) == len(times)
     with h5py.File(root / "shared.h5") as h5:
         assert len(h5) == len(times)
-        geometry_groups = [key for key in h5 if "geometry" in h5[key]]
-        assert geometry_groups == ["000000000000"]
+        # Each frame links the same datasets; group names alone do not prove reuse.
+        geometry = h5["000000000000/geometry"]
         for index, (entry, time) in enumerate(zip(includes, times)):
             step = h5[f"{index:012d}"]
-            assert set(step) == ({"geometry", "fields"} if index == 0 else {"fields"})
+            assert set(step) == {"geometry", "fields"}
+            for dataset in ("Coords", "Objects"):
+                assert step[f"geometry/{dataset}"].id == geometry[dataset].id
             assert set(step["fields"]) == {
                 f"{field}_{source}_re" for source in range(1, sources + 1)
             }
@@ -293,7 +393,9 @@ def assert_paraview(job, steps, field):
             geometry_refs = xml.findall(".//Geometry/DataItem") + xml.findall(
                 ".//Topology/DataItem"
             )
-            assert all("/000000000000/geometry/" in item.text for item in geometry_refs)
+            assert all(
+                f"/{index:012d}/geometry/" in item.text for item in geometry_refs
+            )
     reader = vtk.vtkXdmfReader()
     reader.SetFileName(str(root / "shared.xmf"))
     reader.UpdateInformation()

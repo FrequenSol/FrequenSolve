@@ -26,7 +26,6 @@ def create_job(project_path: Path) -> fs.TransientJob:
     """Excite separate P and S fronts with a vertical point force in a uniform solid."""
     project = fs.Project(name="elastic_demo", path=project_path)
     sim = project.new_simulation(name="elastic", physics="elastic", dimension=2)
-    sim.f0 = 8.0
     sim += fs.Discretization(method="Galerkin")
     sim += fs.SolverConfig(
         grids=2,
@@ -71,9 +70,6 @@ def create_job(project_path: Path) -> fs.TransientJob:
         sim,
         time=fs.TimeIntegration(start=-0.25, end=0.30, dt=0.0025),
         source=fs.TimeFunction.ricker(frequency=8, delay=0.15),
-        output_schedule=fs.TimeOutput(
-            times=np.linspace(0, 0.30, 31), write_initial=False
-        ),
     )
     job += fs.OutputUnits(geometry="m", fields={field: "m/s" for field in FIELDS})
     job += fs.VtkOutput(
@@ -84,6 +80,7 @@ def create_job(project_path: Path) -> fs.TransientJob:
         target="volume",
         order=2,
         upscale=1,
+        schedule=fs.TimeOutput(times=np.linspace(0, 0.30, 31), align="exact"),
     )
     return job
 

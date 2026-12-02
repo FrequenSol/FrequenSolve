@@ -53,7 +53,6 @@ def create_job(
     project = fs.Project(name="borehole_fractures", path=directory)
     sim = project.new_simulation(name=model_kind, physics="coupled_axisym", dimension=2)
     sim.axisymmetric = True
-    sim.extra["f0"] = 100
     sim += fs.Discretization(method="Galerkin")
     sim += fs.SolverConfig(
         grids=1,
@@ -174,10 +173,6 @@ def create_job(
         sim,
         time=fs.TimeIntegration(start=-0.015, end=end, dt=dt),
         source=fs.TimeFunction.ricker(frequency=100, delay=0.005),
-        output_schedule=fs.TimeOutput(
-            times=[i * 0.001 for i in range(round(end / 0.001) + 1)],
-            write_initial=False,
-        ),
     )
     fields = ["velocity", "pressure"]
     if model_kind in ("lower_dimensional_fluid", "lower_dimensional_viscous_fluid"):
@@ -191,6 +186,10 @@ def create_job(
         target="volume",
         order=2,
         upscale=1,
+        schedule=fs.TimeOutput(
+            times=[i * 0.001 for i in range(round(end / 0.001) + 1)],
+            align="exact",
+        ),
     )
     return job
 
