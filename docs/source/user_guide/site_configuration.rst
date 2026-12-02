@@ -738,8 +738,17 @@ The generated profile is equivalent to this minimal configuration:
        login node. Defaults to ``/tmp``, which ``storage`` does not change.
    * - ``modules``
      - Environment modules loaded from left to right before the solver starts.
-       A preset may supply a runtime stack; an explicit profile array replaces
-       it when a different solver build needs other modules.
+       A preset may supply a runtime stack, used for solver installations that
+       ship no runtime script (see ``solver_runtime``); an explicit profile
+       array replaces it and selects the runtime for every installation.
+   * - ``solver_runtime``
+     - Whether runs source the runtime script that the solver installation
+       ships next to ``FS_seismic`` (``runtime/env.sh``) when it exists, in
+       place of ``modules`` and the partitions' ``runtime_environment``. The
+       script is the toolchain environment the solver was built with, so a GCC
+       build runs with the GCC runtime and an Intel build with Intel's.
+       Defaults to ``true``, or to ``false`` when the profile lists its own
+       ``modules``.
    * - ``environment``
      - Non-secret environment variables exported for solver runs. Credential
        variables are rejected and must use the credential mechanisms below.
@@ -796,8 +805,10 @@ The generated profile is equivalent to this minimal configuration:
        devices, and ``gpu_memory_per_gpu`` (MiB per device) also bounds each
        rank's share of a task's memory estimate. A partition's
        ``environment`` table is exported by jobs on that partition; the site
-       ``environment`` overrides its values. The Stampede3 ``pvc`` preset uses
-       it to enable GPU-aware MPI.
+       ``environment`` overrides its values. Its ``runtime_environment`` table
+       completes the ``modules`` runtime on that partition and is exported
+       only with them. The Stampede3 ``pvc`` preset uses it to run the module
+       runtime with GPU-aware Intel MPI.
    * - ``nodes``
      - Requested nodes for submitted jobs.
    * - ``duration``
@@ -921,6 +932,15 @@ The generated setup is equivalent to:
 Only simple braced references such as ``${NAME}`` are expanded. This supports
 composition with variables created by module files while preventing profile
 values from becoming arbitrary shell commands.
+
+A solver installation built from a toolchain script ships that script as
+``runtime/env.sh`` next to ``FS_seismic``. When it exists, jobs and
+``frequensolve site check`` source it instead of loading ``modules`` and
+exporting the partition's ``runtime_environment``; installations without one
+keep using the modules. The site and partition ``environment`` tables apply
+either way. ``frequensolve site check`` reports which runtime the configured
+installation selects. Set ``solver_runtime = false`` to always use
+``modules``.
 
 The common resource settings can be passed directly when constructing a
 profile-based HPC site, without creating a ``SlurmRunConfig``:

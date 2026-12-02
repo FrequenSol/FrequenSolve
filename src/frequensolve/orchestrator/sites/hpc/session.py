@@ -797,7 +797,8 @@ class AllocationSession(BaseSite):
             raise ValueError("worker rank limits exceed the allocation")
         threads = shape.cores_per_node // per_node
         runtime_setup = site._runtime_setup_lines(
-            getattr(shape, "partition_environment", None)
+            getattr(shape, "partition_environment", None),
+            getattr(shape, "partition_runtime_environment", None),
         )
         planned = {
             "schema": "fs-allocation-session-1",

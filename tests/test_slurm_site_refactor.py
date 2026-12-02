@@ -2406,6 +2406,125 @@ def test_selected_dispatcher_exports_its_installation_after_modules(monkeypatch)
     assert lines.index(export) > lines.index("module load old/solver")
 
 
+def _runtime_site(monkeypatch, tmp_path, script=None, **kwargs):
+    """Return a site whose solver installation optionally ships runtime/env.sh."""
+
+    monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
+    install = tmp_path / "install"
+    install.mkdir()
+    if script is not None:
+        (install / "runtime").mkdir()
+        (install / "runtime" / "env.sh").write_text(script)
+    return DummySlurmSite(
+        "project/run",
+        solver=str(install / "FS_seismic"),
+        modules=["intel/25.1", "impi/21.15"],
+        environment={"SITE_VALUE": "site"},
+        **kwargs,
+    )
+
+
+def _run_runtime_setup(lines, tmp_path, *, chained=False):
+    """Run setup lines as a ``set -euo pipefail`` job or a login ``&&`` chain."""
+
+    modules_log = tmp_path / "modules.log"
+    report = (
+        'printf "%s|%s|%s|%s\\n" "${RUNTIME_MARK:-}" "${I_MPI_ROOT:-}" '
+        '"${KMP_BLOCKTIME:-}" "${SITE_VALUE:-}"'
+    )
+    nounset = '( : "$FS_NEVER_SET" ) 2>/dev/null && echo nounset=off || echo nounset=on'
+    stub = f'module() {{ printf "%s\\n" "$*" >> {modules_log}; }}'
+    if chained:
+        script = "\n".join([stub, " && ".join([*lines, report])])
+    else:
+        script = "\n".join(["set -euo pipefail", stub, *lines, report, nounset])
+    completed = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=False
+    )
+    loaded = modules_log.read_text().splitlines() if modules_log.exists() else []
+    return completed, loaded
+
+
+def test_solver_runtime_script_replaces_the_module_runtime(monkeypatch, tmp_path):
+    site = _runtime_site(
+        monkeypatch,
+        tmp_path,
+        # Toolchain scripts read unset variables (Lmod does too).
+        script='export RUNTIME_MARK="gnu${FS_RUNTIME_UNSET_PROBE}"\n',
+        solver_runtime=True,
+    )
+    lines = site._runtime_setup_lines({"KMP_BLOCKTIME": "0"}, {"I_MPI_ROOT": "/impi"})
+
+    completed, loaded = _run_runtime_setup(lines, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    # The partition and site environments still apply; the module runtime does not.
+    assert completed.stdout.splitlines() == ["gnu||0|site", "nounset=on"]
+    assert loaded == []
+    assert "FrequenSolve solver runtime:" in completed.stderr
+
+
+def test_installations_without_a_runtime_script_load_the_modules(monkeypatch, tmp_path):
+    site = _runtime_site(monkeypatch, tmp_path, solver_runtime=True)
+    lines = site._runtime_setup_lines({"KMP_BLOCKTIME": "0"}, {"I_MPI_ROOT": "/impi"})
+
+    completed, loaded = _run_runtime_setup(lines, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.splitlines() == ["|/impi|0|site", "nounset=on"]
+    assert loaded == ["load intel/25.1", "load impi/21.15", "list"]
+
+
+@pytest.mark.parametrize("chained", [False, True])
+def test_a_failing_runtime_script_stops_jobs_and_probes(monkeypatch, tmp_path, chained):
+    site = _runtime_site(
+        monkeypatch,
+        tmp_path,
+        script='echo "icpx not found" >&2\nreturn 1\n',
+        solver_runtime=True,
+    )
+
+    completed, loaded = _run_runtime_setup(
+        site._runtime_setup_lines(), tmp_path, chained=chained
+    )
+
+    assert completed.returncode != 0
+    assert completed.stdout == ""
+    assert "icpx not found" in completed.stderr
+    assert loaded == []
+
+
+def test_explicit_modules_ignore_a_runtime_script_by_default(monkeypatch, tmp_path):
+    site = _runtime_site(monkeypatch, tmp_path, script="export RUNTIME_MARK=gnu\n")
+
+    assert site.solver_runtime is False
+    completed, loaded = _run_runtime_setup(
+        site._runtime_setup_lines(None, {"I_MPI_ROOT": "/impi"}), tmp_path
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.splitlines()[0] == "|/impi|20ms|site"
+    assert loaded == ["load intel/25.1", "load impi/21.15", "list"]
+
+
+def test_stampede3_pvc_mpi_runtime_belongs_to_the_preset_modules(monkeypatch):
+    monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
+    monkeypatch.setattr(DummySlurmSite, "config_cls", Stampede3Config)
+    site = DummySlurmSite(config=Stampede3Config("pvc"), default_queue="pvc")
+
+    script = site._sweep_SLURM_script(
+        n_tasks=1, n_nodes=1, stdout="/scratch/user/logs", duration="00:10:00"
+    )
+    runtime = next(line for line in script.splitlines() if "runtime/env.sh" in line)
+
+    # The Intel MPI runtime override is part of the module fallback only.
+    assert "export I_MPI_ROOT=" in runtime
+    assert "export I_MPI_OFFLOAD=1" in runtime
+    assert not any(
+        line.startswith("export I_MPI_ROOT=") for line in script.splitlines()
+    )
+
+
 def test_dispatcher_backend_override_remains_explicit(monkeypatch):
     monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
     site = DummySlurmSite(

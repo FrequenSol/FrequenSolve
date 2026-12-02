@@ -15,6 +15,16 @@ prepared.
   element edges and faces, which lets their relief die out inside the element
   instead of being blended linearly across it. Unset, nothing is written and
   the solver keeps the linear blend.
+- SLURM sites run a solver installation with the runtime it was built with:
+  when the installation ships `runtime/env.sh` next to `FS_seismic`, jobs and
+  `frequensolve site check` source it instead of loading the site `modules`
+  and the partition's new `runtime_environment` table, so a GCC build of the
+  solver no longer runs under the preset's Intel modules. Installations
+  without the script keep the modules. `solver_runtime = false` always uses
+  the modules; a profile that lists its own `modules` keeps them unless it
+  sets `solver_runtime = true`. The Stampede3 `pvc` preset moves its Intel
+  MPI runtime settings to `runtime_environment`; `KMP_BLOCKTIME = "0"` stays
+  in its `environment`. `site check` prints the runtime in use.
 - `SolverConfig` follows the solver's single `Solver/solver` selector:
   `SolverConfig(solver="auto", *, mode=None, tolerance=None, max_iter=None,
   precision="single", cycle="auto", pre_smooth=1, post_smooth=1, **extra)`.

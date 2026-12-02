@@ -710,6 +710,49 @@ max_nodes = 8
     assert site.kwargs["run_config"].queue == "icx"
 
 
+@pytest.mark.parametrize(
+    "profile_lines, expected",
+    [
+        ([], True),
+        (["modules = []"], True),
+        (['modules = ["gcc/15.1.0", "impi/21.15"]'], False),
+        (['modules = ["gcc/15.1.0"]', "solver_runtime = true"], True),
+        (["solver_runtime = false"], False),
+    ],
+)
+def test_site_factory_selects_the_solver_runtime(
+    monkeypatch, tmp_path, profile_lines, expected
+):
+    """Preset modules are a fallback; a profile's own modules choose the runtime."""
+
+    install_fake_hpc_module(monkeypatch)
+    config_path = tmp_path / "runtime-site.toml"
+    config_path.write_text(
+        "\n".join(
+            [
+                'default = "tacc"',
+                "[sites.tacc]",
+                'type = "slurm"',
+                'preset = "stampede3"',
+                'username = "user"',
+                *profile_lines,
+            ]
+        )
+    )
+    monkeypatch.setattr(sites, "SlurmSite", FakeSite)
+
+    site = sites.Site(config_path=config_path)
+
+    assert site.kwargs["solver_runtime"] is expected
+    if not profile_lines:
+        assert site.kwargs["modules"] == [
+            "intel/25.1",
+            "impi/21.15",
+            "petsc/3.23",
+            "phdf5",
+        ]
+
+
 def test_site_factory_rejects_unknown_or_incompatible_presets(tmp_path):
     unknown = tmp_path / "unknown-preset.toml"
     unknown.write_text(

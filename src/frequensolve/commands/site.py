@@ -305,31 +305,50 @@ def check(profile: Optional[str], config_path: Optional[Path]) -> None:
         execution_site = _create_site(config_path=config_path, profile=profile)
         solver = str(execution_site.executable)
         marker = "frequensolve-solver-ready"
-        setup = [
-            f"module load {shlex.quote(str(module))}"
-            for module in execution_site.modules
-        ]
+        runtime_marker = "frequensolve-solver-runtime"
+        runtime_setup = getattr(execution_site, "_runtime_setup_lines", None)
+        if callable(runtime_setup):
+            # The same module, runtime-script, and environment setup as jobs.
+            setup = list(runtime_setup())
+        else:
+            setup = [
+                f"module load {shlex.quote(str(module))}"
+                for module in execution_site.modules
+            ]
+        runtime_lookup = getattr(execution_site, "_solver_runtime_script", None)
+        script = runtime_lookup() if callable(runtime_lookup) else None
+        probe = []
+        if script is not None:
+            probe.append(
+                f"if [ -r {shlex.quote(script)} ]; then "
+                f"printf '%s\\n' {shlex.quote(runtime_marker)}; fi"
+            )
         output = execution_site.run_login(
             "set -e\n"
             + "\n".join(
                 [
                     *setup,
                     f"test -x {shlex.quote(solver)}",
+                    *probe,
                     f"printf '%s\\n' {shlex.quote(marker)}",
                 ]
             )
         )
-        if marker not in output.splitlines():
+        lines = output.splitlines()
+        if marker not in lines:
             raise click.ClickException(
-                "The configured modules could not be loaded or the solver is "
-                f"missing or not executable: {solver}"
+                "The solver runtime or configured modules could not be loaded, "
+                f"or the solver is missing or not executable: {solver}"
             )
         hostname = getattr(execution_site.config, "hostname", "remote site")
         click.echo(f"Site profile is ready: {hostname}")
         click.echo(f"Remote work directory: {execution_site.work_dir}")
         click.echo(f"Solver: {solver}")
-        modules = ", ".join(execution_site.modules) or "none"
-        click.echo(f"Solver modules: {modules}")
+        if runtime_marker in lines:
+            click.echo(f"Solver runtime: {script} (shipped with the solver)")
+        else:
+            modules = ", ".join(execution_site.modules) or "none"
+            click.echo(f"Solver modules: {modules}")
         compatibility = execution_site.check_solver_compatibility()
         if compatibility.confirmed or compatibility.status == "off":
             click.echo(compatibility.message)
