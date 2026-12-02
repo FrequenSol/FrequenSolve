@@ -6,6 +6,7 @@ import copy
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from numpy.typing import NDArray
 
 if TYPE_CHECKING:
     from frequensolve.seismic.acquisition import Acquisition
@@ -107,7 +108,7 @@ def frequency_acquisition(
 
     breaks = motion.times
     nodes = np.array([-1, 1]) / np.sqrt(3)
-    gauss_weights = np.ones(2)
+    gauss_weights: NDArray[np.float64] = np.ones(2)
     if source.kind == "sampled":
         w = source.wavelet
         assert w is not None

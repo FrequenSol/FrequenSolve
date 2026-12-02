@@ -8,6 +8,7 @@ from typing import Any
 
 import h5py
 import numpy as np
+from numpy.typing import NDArray
 
 __all__ = ["TransientDataset"]
 
@@ -79,6 +80,7 @@ class TransientDataset:
                     raise ValueError("Expected a physical-time shard")
                 if job.n_modes is not None and _scalar(h5, "task_id") != task:
                     raise ValueError("Time shard belongs to a different angular task")
+                times: NDArray[np.float64]
                 if block:
                     steps = np.asarray(h5["time_step"][()]).reshape(-1)
                     times = np.asarray(h5["time"][()], dtype=float).reshape(-1)

@@ -2249,6 +2249,7 @@ class Property:
             or ``expr`` plus optional units, system, grid, and extra fields.
         """
 
+        payload: Dict[str, Any]
         if self.expression is not None:
             payload = {"expr": self.expression.to_fs(ctx)}
             depends_on = self.expression.depends_on()
