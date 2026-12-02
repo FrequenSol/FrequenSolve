@@ -152,8 +152,9 @@ class FrequencyDomainJob(BaseJob):
             workflow=workflow,
             f_list=frequencies.tolist(),
             outputs=JobOutputs(outputs),
-            k_list=None if k_list is None else list(k_list),
-            k_weights=None if k_weights is None else list(k_weights),
+            # BaseJob validates the original shape before normalizing to lists.
+            k_list=cast(Optional[List[float]], k_list),
+            k_weights=cast(Optional[List[float]], k_weights),
             k_units=k_units,
             preserve_task_outputs=preserve_task_outputs,
             simulation_overrides=(
