@@ -137,6 +137,42 @@ def test_ci_evidence_requires_exact_sha_workflow_and_stable_job():
     assert not has_required_job([{"name": "unit-test", "conclusion": "success"}])
 
 
+@pytest.mark.parametrize("include_exact_run", [True, False])
+def test_ci_discovery_when_filtered_actions_search_lags(monkeypatch, include_exact_run):
+    from scripts import verify_ci_evidence as verifier
+
+    run = {
+        "id": 17,
+        "head_sha": COMMIT,
+        "path": verifier.WORKFLOW_PATH,
+        "event": "workflow_dispatch",
+        "conclusion": "success",
+        "html_url": "https://github.com/example/sdk/actions/runs/17",
+    }
+    recent = [
+        {**run, "id": 20, "head_sha": "b" * 40},
+        {**run, "id": 19, "event": "pull_request"},
+        {**run, "id": 18, "conclusion": "failure"},
+    ]
+    if include_exact_run:
+        recent.append(run)
+
+    def api(endpoint):
+        if "head_sha=" in endpoint:
+            return {"workflow_runs": []}
+        if endpoint.endswith("runs?per_page=100"):
+            return {"workflow_runs": recent}
+        assert endpoint == "repos/example/sdk/actions/runs/17/jobs?per_page=100"
+        return {"jobs": [{"name": "Required CI", "conclusion": "success"}]}
+
+    monkeypatch.setattr(verifier, "gh_api", api)
+    if include_exact_run:
+        assert verifier.find_run("example/sdk", COMMIT)["runId"] == 17
+    else:
+        with pytest.raises(ValueError, match="no successful exact-SHA"):
+            verifier.find_run("example/sdk", COMMIT)
+
+
 def _release_evidence():
     docker_request_id = "frequensolve-rc-456-1-0123456789abcdef0123456789abcdef"
     docker_dispatch_evidence = {
