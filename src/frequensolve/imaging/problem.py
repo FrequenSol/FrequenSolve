@@ -2536,6 +2536,12 @@ class ImagingProblem:
         default; ``execution="native"`` retains acoustic native grouped fitting, where
         ``cache_mb`` controls incident-field storage. Reduced normal actions
         use SDK coordination in either mode.
+
+        The fit tolerance controls reflectivity stationarity. Wave solves use the
+        simulation's ``SolverConfig``. If a reduced-gradient or finite-difference
+        comparison depends on small differences between independent wave solves,
+        repeat it with double precision and check convergence as the wave
+        tolerance decreases.
         """
         from .rwi import RWIProblem
 

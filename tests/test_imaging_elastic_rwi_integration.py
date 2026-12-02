@@ -14,9 +14,17 @@ from frequensolve.model.layered import LayeredModel
 from frequensolve.project import Project
 from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
+from tests.native_solver_fixture import native_candidate_solver
 from tests.test_imaging_reflectivity_integration import _executable
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def identified_solver():
+    solver = _executable()
+    with native_candidate_solver(solver):
+        yield solver
 
 
 def _case(
@@ -27,6 +35,7 @@ def _case(
     *,
     zero_residual=False,
     wave_tolerance=1e-4,
+    precision="single",
     independent_mesh=True,
 ):
     project = Project(name="elastic_rwi", path=root / "project", load_if_exists=False)
@@ -107,6 +116,7 @@ def _case(
         sim += acquisition
         sim += Discretization(method="DPG", form_execution="compiled")
         sim += SolverConfig(
+            precision=precision,
             max_iter=600,
             tolerance=wave_tolerance,
             relaxed_assembly=False,
@@ -150,17 +160,22 @@ def _case(
 @pytest.mark.parametrize("anisotropy", ["iso", "tti"])
 @pytest.mark.parametrize("chart", ["vp_vs_ip", "ip_is_rho"])
 @pytest.mark.timeout(1800)
-def test_elastic_rwi_recovery_and_reduced_actions(tmp_path, anisotropy, chart):
+def test_elastic_rwi_recovery_and_reduced_actions(
+    tmp_path, anisotropy, chart, identified_solver
+):
     from frequensolve.orchestrator.sites.local import LocalSite
 
     site = LocalSite(
-        solver=_executable(),
+        solver=identified_solver,
         n_workers=1,
         threads_per_worker=4,
         shutdown_on_completion=False,
     )
     try:
-        problem, inner, expected = _case(tmp_path, site, anisotropy, chart)
+        # Resolve the reduced derivatives below the inner stationarity floor.
+        problem, inner, expected = _case(
+            tmp_path, site, anisotropy, chart, precision="double", wave_tolerance=1e-8
+        )
         rwi = problem.rwi(reflectivity=f"refl.{inner}", damping=1e-8)
         baseline = problem.linearize()
         fit = rwi.linearize()
@@ -252,12 +267,12 @@ def test_elastic_rwi_recovery_and_reduced_actions(tmp_path, anisotropy, chart):
 
 
 @pytest.mark.timeout(1800)
-def test_tti_all_fields_reduced_curvature_at_zero_residual(tmp_path):
+def test_tti_all_fields_reduced_curvature_at_zero_residual(tmp_path, identified_solver):
     """At zero residual the reduced gradient derivative equals the GN Schur action."""
     from frequensolve.orchestrator.sites.local import LocalSite
 
     site = LocalSite(
-        solver=_executable(),
+        solver=identified_solver,
         n_workers=1,
         threads_per_worker=4,
         shutdown_on_completion=False,
@@ -265,7 +280,13 @@ def test_tti_all_fields_reduced_curvature_at_zero_residual(tmp_path):
     try:
         # Resolve the native wave states below the inner stationarity floor.
         problem, _, _ = _case(
-            tmp_path, site, "tti", "ip_is_rho", zero_residual=True, wave_tolerance=2e-7
+            tmp_path,
+            site,
+            "tti",
+            "ip_is_rho",
+            zero_residual=True,
+            precision="double",
+            wave_tolerance=1e-8,
         )
         # An absolute floor is needed for fitting numerical noise at the exact
         # zero-residual solution; keep the normal production relative tolerance.

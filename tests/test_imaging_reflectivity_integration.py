@@ -43,6 +43,7 @@ from frequensolve.model.layered import LayeredModel
 from frequensolve.project import Project
 from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
+from tests.native_solver_fixture import native_candidate_solver
 
 pytestmark = pytest.mark.integration
 
@@ -183,12 +184,30 @@ def test_joint_reflectivity_linearizes_against_sauce(tmp_path, threads):
 
 
 @pytest.fixture(scope="module")
-def recovery_case(tmp_path_factory):
+def recovery_solver():
+    solver = _executable()
+    with native_candidate_solver(solver):
+        yield solver
+
+
+@pytest.fixture(scope="module")
+def recovery_case(tmp_path_factory, recovery_solver):
+    root = tmp_path_factory.mktemp("reflectivity_recovery")
+    yield from _recovery_case(root, recovery_solver, precision="single", tolerance=1e-4)
+
+
+@pytest.fixture(scope="module")
+def reference_recovery_case(tmp_path_factory, recovery_solver):
+    # Cache and implementation comparisons must resolve small gradient differences.
+    root = tmp_path_factory.mktemp("reflectivity_reference")
+    yield from _recovery_case(root, recovery_solver, precision="double", tolerance=1e-8)
+
+
+def _recovery_case(root, solver, *, precision, tolerance):
     """Independent nonlinear density truth with a fixed, correct velocity model."""
     from frequensolve.orchestrator.sites.local import LocalSite
 
-    root = tmp_path_factory.mktemp("reflectivity_recovery")
-    site = LocalSite(solver=_executable(), n_workers=1, threads_per_worker=4)
+    site = LocalSite(solver=solver, n_workers=1, threads_per_worker=4)
     project = Project(name="recovery", path=root / "project", load_if_exists=False)
     frequencies = [4.0, 6.0, 8.0]
     nodes = np.linspace(0.25, 0.6, VP_COUNT)
@@ -245,7 +264,8 @@ def recovery_case(tmp_path_factory):
         sim += Discretization(method="DPG", form_execution="compiled")
         sim += SolverConfig(
             max_iter=600,
-            tolerance=1.0e-4,
+            precision=precision,
+            tolerance=tolerance,
             relaxed_assembly=False,
             schur_precision="fp64",
         )
@@ -280,8 +300,8 @@ def recovery_case(tmp_path_factory):
 
 
 @pytest.mark.timeout(1800)
-def test_native_restrictions_preserve_nonzero_reflectivity(recovery_case):
-    root, problem, expected = recovery_case
+def test_native_restrictions_preserve_nonzero_reflectivity(reference_recovery_case):
+    root, problem, expected = reference_recovery_case
     baseline = problem.state
     point = baseline.with_update(
         problem.space.pack(
@@ -454,8 +474,8 @@ def test_native_rwi_shared_fit_and_reduced_gradient(recovery_case):
 
 
 @pytest.mark.timeout(600)
-def test_native_rwi_batched_storage_and_nonstationarity(recovery_case):
-    _, problem, _ = recovery_case
+def test_native_rwi_batched_storage_and_nonstationarity(reference_recovery_case):
+    _, problem, _ = reference_recovery_case
     simulation = problem.simulation
     previous = simulation.acquisition.max_batch
     simulation.acquisition.max_batch = 1
@@ -508,8 +528,8 @@ def test_native_rwi_batched_storage_and_nonstationarity(recovery_case):
 
 
 @pytest.mark.timeout(1800)
-def test_sdk_rwi_matches_native_shared_fit_and_reduced_normal(recovery_case):
-    root, problem, expected = recovery_case
+def test_sdk_rwi_matches_native_shared_fit_and_reduced_normal(reference_recovery_case):
+    root, problem, expected = reference_recovery_case
     view = problem.restrict(weights=[0.5, 1.0, 2.0])
     portable = view.rwi(reflectivity=["refl.ip"], damping=1e-8)
     fit = portable.linearize()
@@ -530,9 +550,7 @@ def test_sdk_rwi_matches_native_shared_fit_and_reduced_normal(recovery_case):
     hp, hq = fit.apply_normal_batch([p, q])
     assert p.dot(hp) > 0
     np.testing.assert_allclose(p.dot(hq), q.dot(hp), rtol=2e-3, atol=1e-10)
-    # At step=.01 the objective difference is comparable to the error from
-    # production-tolerance wave solves (1e-4). Use two resolvable steps without
-    # tightening production solver tolerances or relaxing the derivative check.
+    # Check the reference gradient against centered objective differences at two scales.
     differences = []
     for step in (0.1, 0.05):
         fd = (
