@@ -1641,12 +1641,14 @@ class PropertyMap(MutableMapping):
                 and not use_store
                 and not prop.is_constant
                 and prop.darr is not None
+                and "time" not in prop.darr.dims
             ):
                 file = file_factory(key, prop)
             if (
                 dataset_factory is not None
                 and not prop.is_constant
                 and prop.darr is not None
+                and "time" not in prop.darr.dims
             ):
                 dataset = dataset_factory(key, prop)
             payload[key] = prop.to_fs(
@@ -2256,6 +2258,22 @@ class Property:
                 payload["symbols"] = copy.deepcopy(self.expression_symbols)
         elif self.file_path is not None and self.darr is None:
             payload = self._file_payload(ctx)
+        elif self.darr is not None and "time" in self.darr.dims:
+            # The solver's temporal provider consumes inline, first-axis-fastest frames.
+            times = self.darr.coords.get("time")
+            if times is None:
+                raise ValueError("Temporal properties require explicit time coordinates")
+            samples = np.asarray(times.values, dtype=float)
+            if (
+                samples.size == 0
+                or not np.all(np.isfinite(samples))
+                or np.any(np.diff(samples) <= 0)
+            ):
+                raise ValueError(
+                    "Property time coordinates must be finite and strictly increasing"
+                )
+            payload = _inline_dataarray_coordinates_to_fs(self.darr)
+            payload["data"] = np.asarray(self.darr.values).ravel(order="F").tolist()
         elif self.is_constant:
             value = self.get()
             payload = {"value": value.tolist() if hasattr(value, "tolist") else value}
