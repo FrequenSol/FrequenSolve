@@ -1,13 +1,17 @@
 """Time scheme selection and harmonic-dispersion-controlled fixed steps."""
 
 import cmath
+import json
 import math
+from pathlib import Path
 
 import numpy as np
 import pint
 import pytest
 
 import frequensolve as fs
+
+_TIME_CONTRACTS = Path(__file__).parent / "contracts/sauce-time-domain-1/contracts"
 
 
 @pytest.mark.parametrize(
@@ -412,9 +416,6 @@ def test_wavefield_padding_controls(factor):
 
 @pytest.mark.parametrize("indicator", ["value", "rate"])
 def test_wavefield_bands_roundtrip_and_schema(indicator):
-    import json
-    from pathlib import Path
-
     import jsonschema
 
     bands = (fs.WavefieldBand(0.001, 4, 2 / 3), fs.WavefieldBand(0.01, 6))
@@ -430,10 +431,7 @@ def test_wavefield_bands_roundtrip_and_schema(indicator):
     time = fs.TimeIntegration(0, 1, 0.01, adapt=adapt)
     assert fs.TimeIntegration.from_fs(time.to_fs()) == time
     schema = json.loads(
-        (
-            Path(__file__).resolve().parents[2]
-            / "Sauce/trunk/contracts/inputs/fs-time-domain-1/schema.json"
-        ).read_text()
+        (_TIME_CONTRACTS / "inputs/fs-time-domain-1/schema.json").read_text()
     )
     jsonschema.Draft202012Validator(schema["properties"]["adapt"]).validate(
         adapt.to_fs()
@@ -442,23 +440,14 @@ def test_wavefield_bands_roundtrip_and_schema(indicator):
 
 
 def test_wavefield_checkpoint_schema_guard():
-    import json
-    from pathlib import Path
-
     import jsonschema
     from referencing import Registry, Resource
 
     schema = json.loads(
-        (
-            Path(__file__).resolve().parents[2]
-            / "Sauce/trunk/contracts/inputs/fs-time-domain-1/schema.json"
-        ).read_text()
+        (_TIME_CONTRACTS / "inputs/fs-time-domain-1/schema.json").read_text()
     )
     common = json.loads(
-        (
-            Path(__file__).resolve().parents[2]
-            / "Sauce/trunk/contracts/fragments/fs-common-defs.schema.json"
-        ).read_text()
+        (_TIME_CONTRACTS / "fragments/fs-common-defs.schema.json").read_text()
     )
     registry = Registry().with_resource(common["$id"], Resource.from_contents(common))
     validator = jsonschema.Draft202012Validator(schema, registry=registry)
