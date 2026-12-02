@@ -68,6 +68,7 @@ def _simulation(
     robust=False,
     source_kind="scalar",
     wave_tolerance: float = 1.0e-4,
+    schur_precision=None,
 ):
     simulation = project.new_simulation(name=name, physics="acoustic", dimension=2)
     if robust:
@@ -109,7 +110,10 @@ def _simulation(
     )
     simulation += acquisition
     simulation += Discretization()
-    simulation += SolverConfig(max_iter=300, tolerance=wave_tolerance)
+    solver = SolverConfig(max_iter=300, tolerance=wave_tolerance)
+    if schur_precision is not None:
+        solver.extra["schur_precision"] = schur_precision
+    simulation += solver
     simulation.save()
     return simulation
 
@@ -169,7 +173,9 @@ def test_imaging_problem_linearizes_against_sauce(tmp_path):
     assert np.isfinite(moved) and moved != lin.value
 
 
-def _multi_frequency_source_problem(tmp_path, source_kind, *, wave_tolerance=1.0e-4):
+def _multi_frequency_source_problem(
+    tmp_path, source_kind, *, wave_tolerance=1.0e-4, schur_precision=None
+):
     from frequensolve.orchestrator.sites.local import LocalSite
 
     site = LocalSite(solver=_executable(), n_workers=1, threads_per_worker=2)
@@ -181,6 +187,7 @@ def _multi_frequency_source_problem(tmp_path, source_kind, *, wave_tolerance=1.0
         robust=True,
         source_kind=source_kind,
         wave_tolerance=wave_tolerance,
+        schur_precision=schur_precision,
     )
     initial = _simulation(
         project,
@@ -189,6 +196,7 @@ def _multi_frequency_source_problem(tmp_path, source_kind, *, wave_tolerance=1.0
         robust=True,
         source_kind=source_kind,
         wave_tolerance=wave_tolerance,
+        schur_precision=schur_precision,
     )
     frequencies = [FREQUENCY - 1.0, FREQUENCY]
 
@@ -211,8 +219,11 @@ def _multi_frequency_source_problem(tmp_path, source_kind, *, wave_tolerance=1.0
 def test_multi_frequency_operators_and_source_baseline_against_sauce(tmp_path):
     """One job per action over two frequencies; mechanisms start at Sauce's baseline."""
 
-    # Opposite-signed VP terms amplify wave-solve error in the frequency sum.
-    problem = _multi_frequency_source_problem(tmp_path, "scalar", wave_tolerance=2.0e-7)
+    # The two VP contractions nearly cancel. Condense in FP64 so rounding
+    # in the Schur complement does not dominate the adjoint comparison.
+    problem = _multi_frequency_source_problem(
+        tmp_path, "scalar", wave_tolerance=2.0e-7, schur_precision="fp64"
+    )
     frequencies = [FREQUENCY - 1.0, FREQUENCY]
     assert problem.space.blocks == ("model.vp", "source.1.mechanism")
 
