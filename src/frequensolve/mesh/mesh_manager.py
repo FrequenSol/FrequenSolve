@@ -7,7 +7,7 @@ from pathlib import Path
 from shutil import copy2
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
-from frequensolve.units import value_and_units_to_fs
+from frequensolve.units import _scalar_in_units, is_quantity, value_and_units_to_fs
 from frequensolve.util.mixins import (
     ExportContext,
     ExtraFieldsMixin,
@@ -248,34 +248,6 @@ def _unwrap_hp_policy_literal(value: Any) -> Any:
     if isinstance(value, Mapping) and set(value) == {"value"}:
         return value["value"]
     return value
-
-
-def _resolve_f_low(
-    f_low: Optional[float] = None,
-    *,
-    f_adapt: Optional[float] = None,
-) -> Optional[float]:
-    values = [
-        (name, value)
-        for name, value in (
-            ("f_low", f_low),
-            ("f_adapt", f_adapt),
-        )
-        if value is not None
-    ]
-    if not values:
-        return None
-    if len(values) > 1:
-        names = ", ".join(name for name, _ in values)
-        raise ValueError(f"Specify only one of {names}")
-    return values[0][1]
-
-
-def _pop_f_low(payload: Dict[str, Any]) -> Optional[float]:
-    return _resolve_f_low(
-        payload.pop("f_low", None),
-        f_adapt=payload.pop("f_adapt", None),
-    )
 
 
 def _normalize_grade_mode(mode: str) -> str:
@@ -563,9 +535,16 @@ class MeshAdaptor(ExtraFieldsMixin):
         jump_factor: Multiplicative adaptation factor on jump elements.
         smooth_refs: Whether to add smoothing refinements around constrained
             degrees of freedom.
+        triangle_quad_refinement: Prefer a corner triangle plus a quad in 2D;
+            subsequent sizing passes refine children only as needed. Closure may
+            expand the split. Disabled by default.
+        aspect_limit: Baseline physical element aspect limit (native default 3).
+        guided_anisotropy: Use local guided-wave spacing anisotropy to relax
+            aspect closure (native default True); False restores physical closure.
         f_low: Low frequency used for adaptation.
         f_high: High frequency used for adaptation.
-        f_adapt: Alias for ``f_low``.
+        f_adapt: Explicit physical frequency in hertz or a Pint quantity.
+            Required and positive for transient wave simulations.
         adapt_order: Whether to adapt element order.
         source_grading: Optional distance grading around sources.
         receiver_grading: Optional distance grading around receivers.
@@ -575,8 +554,7 @@ class MeshAdaptor(ExtraFieldsMixin):
 
     Raises:
         TypeError: If no elements-per-wave argument is supplied.
-        ValueError: If multiple elements-per-wave aliases or low-frequency
-            aliases are supplied.
+        ValueError: If multiple elements-per-wave aliases are supplied.
     """
 
     elems_per_wave: Union[float, Dict[str, float]]
@@ -584,8 +562,12 @@ class MeshAdaptor(ExtraFieldsMixin):
     jump_tolerance: Optional[float] = None  # 0.2
     jump_factor: Optional[float] = None  # 1.0
     smooth_refs: Optional[bool] = None  # False
+    triangle_quad_refinement: Optional[bool] = None
+    aspect_limit: Optional[float] = None
+    guided_anisotropy: Optional[bool] = None
     f_low: Optional[float] = None
     f_high: Optional[float] = None
+    f_adapt: Optional[float] = None
     adapt_order: bool = False
     source_grading: Optional[DistanceGrading] = None
     receiver_grading: Optional[DistanceGrading] = None
@@ -602,6 +584,9 @@ class MeshAdaptor(ExtraFieldsMixin):
         jump_tolerance: Optional[float] = None,
         jump_factor: Optional[float] = None,
         smooth_refs: Optional[bool] = None,
+        triangle_quad_refinement: Optional[bool] = None,
+        aspect_limit: Optional[float] = None,
+        guided_anisotropy: Optional[bool] = None,
         f_low: Optional[float] = None,
         f_high: Optional[float] = None,
         f_adapt: Optional[float] = None,
@@ -626,8 +611,12 @@ class MeshAdaptor(ExtraFieldsMixin):
         self.jump_tolerance = jump_tolerance
         self.jump_factor = jump_factor
         self.smooth_refs = smooth_refs
-        self.f_low = _resolve_f_low(f_low, f_adapt=f_adapt)
+        self.triangle_quad_refinement = triangle_quad_refinement
+        self.aspect_limit = aspect_limit
+        self.guided_anisotropy = guided_anisotropy
+        self.f_low = f_low
         self.f_high = f_high
+        self.f_adapt = f_adapt
         self.adapt_order = adapt_order
         self.source_grading = source_grading
         self.receiver_grading = receiver_grading
@@ -637,6 +626,22 @@ class MeshAdaptor(ExtraFieldsMixin):
         self.__post_init__()
 
     def __post_init__(self):
+        if self.triangle_quad_refinement is not None and not isinstance(
+            self.triangle_quad_refinement, bool
+        ):
+            raise TypeError("triangle_quad_refinement must be a boolean")
+        if self.aspect_limit is not None:
+            import math
+
+            if isinstance(self.aspect_limit, bool):
+                raise ValueError("aspect_limit must be finite and at least one")
+            self.aspect_limit = float(self.aspect_limit)
+            if not math.isfinite(self.aspect_limit) or self.aspect_limit < 1:
+                raise ValueError("aspect_limit must be finite and at least one")
+        if self.guided_anisotropy is not None and not isinstance(
+            self.guided_anisotropy, bool
+        ):
+            raise TypeError("guided_anisotropy must be a boolean")
         self.source_grading = _coerce_distance_grading(self.source_grading)
         self.receiver_grading = _coerce_distance_grading(self.receiver_grading)
         self.surface_gradings = _coerce_surface_gradings(self.surface_gradings)
@@ -665,18 +670,6 @@ class MeshAdaptor(ExtraFieldsMixin):
 
         self.elems_per_wave = value
 
-    @property
-    def f_adapt(self) -> Optional[float]:
-        """Alias for the low adaptation frequency ``f_low``."""
-
-        return self.f_low
-
-    @f_adapt.setter
-    def f_adapt(self, value: Optional[float]) -> None:
-        """Set ``f_low`` through the ``f_adapt`` alias."""
-
-        self.f_low = value
-
     def to_fs(self, ctx=None) -> Dict:
         """Serialize mesh adaptivity settings for solver input.
 
@@ -693,8 +686,28 @@ class MeshAdaptor(ExtraFieldsMixin):
             **({"jump_tolerance": self.jump_tolerance} if self.jump_tolerance else {}),
             **({"jump_factor": self.jump_factor} if self.jump_factor else {}),
             **({"smooth_refs": self.smooth_refs} if self.smooth_refs else {}),
-            **({"f_low": self.f_low} if self.f_low is not None else {}),
-            **({"f_high": self.f_high} if self.f_high is not None else {}),
+            **(
+                {"triangle_quad_refinement": self.triangle_quad_refinement}
+                if self.triangle_quad_refinement is not None
+                else {}
+            ),
+            **(
+                {"aspect_limit": self.aspect_limit}
+                if self.aspect_limit is not None
+                else {}
+            ),
+            **(
+                {"guided_anisotropy": self.guided_anisotropy}
+                if self.guided_anisotropy is not None
+                else {}
+            ),
+            **{
+                name: (
+                    _scalar_in_units(value, "Hz", name) if is_quantity(value) else value
+                )
+                for name in ("f_low", "f_high", "f_adapt")
+                if (value := getattr(self, name)) is not None
+            },
             **({"adapt_order": self.adapt_order} if self.adapt_order else {}),
             **(
                 {"src_grading": self.source_grading.to_fs(ctx)}
@@ -740,8 +753,12 @@ class MeshAdaptor(ExtraFieldsMixin):
             jump_tolerance=data.pop("jump_tolerance", None),
             jump_factor=data.pop("jump_factor", None),
             smooth_refs=data.pop("smooth_refs", None),
-            f_low=_pop_f_low(data),
+            triangle_quad_refinement=data.pop("triangle_quad_refinement", None),
+            aspect_limit=data.pop("aspect_limit", None),
+            guided_anisotropy=data.pop("guided_anisotropy", None),
+            f_low=data.pop("f_low", None),
             f_high=data.pop("f_high", None),
+            f_adapt=data.pop("f_adapt", None),
             adapt_order=data.pop("adapt_order", False),
             source_grading=_pop_alias(data, "source_grading", "src_grading"),
             receiver_grading=_pop_alias(data, "receiver_grading", "rcv_grading"),
@@ -859,14 +876,33 @@ class MeshManager:
         format: Mesh file format understood by the solver.
         parallel: Optional mesh distribution settings.
         adapt: Optional mesh adaptivity settings.
+        blending_rate: Opt-in modal extension of curved element edges and
+            faces, in ``[0, 1]``. ``None`` leaves the setting out, so the
+            solver keeps its linear blend (the same as ``0``). A positive
+            rate lets each wave of an edge's or face's relief die out inside
+            the element over a distance set by its own wavelength; ``1`` is
+            one wavelength.
     """
 
     mesh: Optional[BaseMeshGenerator] = None
-    file: Optional[str] = None
+    file: Optional[Union[str, Path]] = None
     format: Optional[str] = None
     parallel: Optional[MeshParallelism] = None
     adapt: Optional[MeshAdaptor] = None
     root_patch: Optional["RootPatchDescriptor"] = None
+    blending_rate: Optional[float] = None
+
+    def _blending_rate_to_fs(self) -> Optional[float]:
+        """Return the validated blending rate, or ``None`` when it is unset."""
+
+        rate = self.blending_rate
+        if rate is None:
+            return None
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+            raise TypeError("blending_rate must be a number in [0, 1]")
+        if not 0.0 <= rate <= 1.0:
+            raise ValueError(f"blending_rate must be in [0, 1], got {rate}")
+        return float(rate)
 
     def set_adapt(
         self,
@@ -878,6 +914,9 @@ class MeshManager:
         jump_tolerance: Optional[float] = None,
         jump_factor: Optional[float] = None,
         smooth_refs: Optional[bool] = None,
+        triangle_quad_refinement: Optional[bool] = None,
+        aspect_limit: Optional[float] = None,
+        guided_anisotropy: Optional[bool] = None,
         f_low: Optional[float] = None,
         f_high: Optional[float] = None,
         f_adapt: Optional[float] = None,
@@ -905,9 +944,16 @@ class MeshManager:
             jump_factor: Multiplicative adaptation factor on jump elements.
             smooth_refs: Whether to add smoothing refinements around constrained
                 degrees of freedom.
+            triangle_quad_refinement: Prefer a corner triangle plus a quad in 2D;
+                subsequent sizing passes refine children only as needed. Closure may
+                expand the split. Disabled by default.
+            aspect_limit: Baseline physical element aspect limit (native default 3).
+            guided_anisotropy: Relax aspect closure using the local guided-wave
+                sizing ratio (native default True). False restores physical closure.
             f_low: Low frequency used for adaptation.
             f_high: High frequency used for adaptation.
-            f_adapt: Alias for ``f_low``.
+            f_adapt: Explicit physical frequency in hertz or a Pint quantity.
+                Required and positive for transient wave simulations.
             adapt_order: Whether to adapt element order.
             source_grading: Optional distance grading around sources.
             receiver_grading: Optional distance grading around receivers.
@@ -926,6 +972,9 @@ class MeshManager:
             jump_tolerance=jump_tolerance,
             jump_factor=jump_factor,
             smooth_refs=smooth_refs,
+            triangle_quad_refinement=triangle_quad_refinement,
+            aspect_limit=aspect_limit,
+            guided_anisotropy=guided_anisotropy,
             f_low=f_low,
             f_high=f_high,
             f_adapt=f_adapt,
@@ -1095,6 +1144,8 @@ class MeshManager:
         if "adapt" in data:
             manager.adapt = MeshAdaptor.from_fs(data["adapt"])
 
+        manager.blending_rate = data.get("blending_rate")
+
         return manager
 
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
@@ -1131,6 +1182,10 @@ class MeshManager:
 
         if self.parallel:
             mesh_dict["parallel"] = self.parallel.to_fs(ctx)
+
+        blending_rate = self._blending_rate_to_fs()
+        if blending_rate is not None:
+            mesh_dict["blending_rate"] = blending_rate
 
         # Mesh determined by file
         if self.mesh is None:

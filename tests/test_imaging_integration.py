@@ -13,6 +13,7 @@ The test needs a Sauce executable: ``FS_SAUCE_EXECUTABLE`` or
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -34,6 +35,7 @@ from frequensolve.project import Project
 from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
 from frequensolve.units import ureg as u
+from tests.native_solver_fixture import native_candidate_solver
 
 pytestmark = pytest.mark.integration
 
@@ -59,7 +61,16 @@ def _executable() -> Path:
     )
 
 
-def _simulation(project: Project, name: str, vp_lower: float, *, robust=False):
+def _simulation(
+    project: Project,
+    name: str,
+    vp_lower: float,
+    *,
+    robust=False,
+    source_kind="scalar",
+    wave_tolerance: float = 1.0e-4,
+    schur_precision=None,
+):
     simulation = project.new_simulation(name=name, physics="acoustic", dimension=2)
     if robust:
         # Robust runtime scaling derives its unit scales from the task
@@ -90,7 +101,7 @@ def _simulation(project: Project, name: str, vp_lower: float, *, robust=False):
         pml_constant=20.0,
     )
     acquisition = Acquisition()
-    acquisition.add_sources(kind="scalar", coords=[[0.5, 0.08]])
+    acquisition.add_sources(kind=source_kind, coords=[[0.5, 0.08]])
     hydrophone = ReceiverNode(name="hydrophone")
     hydrophone.add_component(name="p", field="pressure")
     acquisition.add_receiver_group(
@@ -100,8 +111,10 @@ def _simulation(project: Project, name: str, vp_lower: float, *, robust=False):
     )
     simulation += acquisition
     simulation += Discretization()
-    # Single-precision FS_MG stalls near 1e-5; the e2e acoustic fixture uses 1e-4.
-    simulation += SolverConfig(solve_on="final", max_iter=300, tolerance=1.0e-4)
+    solver = SolverConfig(max_iter=300, tolerance=wave_tolerance)
+    if schur_precision is not None:
+        solver.extra["schur_precision"] = schur_precision
+    simulation += solver
     simulation.save()
     return simulation
 
@@ -161,21 +174,39 @@ def test_imaging_problem_linearizes_against_sauce(tmp_path):
     assert np.isfinite(moved) and moved != lin.value
 
 
-def test_multi_frequency_operators_and_source_baseline_against_sauce(tmp_path):
-    """One job per action over two frequencies; mechanisms start at Sauce's baseline."""
-
+def _multi_frequency_source_problem(
+    tmp_path, source_kind, *, wave_tolerance=1.0e-4, schur_precision=None
+):
     from frequensolve.orchestrator.sites.local import LocalSite
 
-    site = LocalSite(solver=_executable(), n_workers=1)
+    solver = _executable()
+    site = LocalSite(solver=solver, n_workers=1, threads_per_worker=2)
     project = Project(name="multi", path=tmp_path / "project", load_if_exists=False)
-    truth = _simulation(project, "truth", TRUTH_VP, robust=True)
-    initial = _simulation(project, "initial", START_VP, robust=True)
+    truth = _simulation(
+        project,
+        "truth",
+        TRUTH_VP,
+        robust=True,
+        source_kind=source_kind,
+        wave_tolerance=wave_tolerance,
+        schur_precision=schur_precision,
+    )
+    initial = _simulation(
+        project,
+        "initial",
+        START_VP,
+        robust=True,
+        source_kind=source_kind,
+        wave_tolerance=wave_tolerance,
+        schur_precision=schur_precision,
+    )
     frequencies = [FREQUENCY - 1.0, FREQUENCY]
 
     observed_job = FrequencyDomainJob("observed", truth, frequencies)
-    assert site.run(observed_job, check=True).successful
+    with native_candidate_solver(solver):
+        assert site.run(observed_job, check=True).successful
 
-    problem = ImagingProblem(
+    return ImagingProblem(
         initial,
         controls=ControlSpace(
             vp=DepthProfile("vp", "layer_2", count=4),
@@ -186,6 +217,17 @@ def test_multi_frequency_operators_and_source_baseline_against_sauce(tmp_path):
         site=site,
         name="multi",
     )
+
+
+def test_multi_frequency_operators_and_source_baseline_against_sauce(tmp_path):
+    """One job per action over two frequencies; mechanisms start at Sauce's baseline."""
+
+    # The two VP contractions nearly cancel. Condense in FP64 so rounding
+    # in the Schur complement does not dominate the adjoint comparison.
+    problem = _multi_frequency_source_problem(
+        tmp_path, "scalar", wave_tolerance=2.0e-7, schur_precision="fp64"
+    )
+    frequencies = [FREQUENCY - 1.0, FREQUENCY]
     assert problem.space.blocks == ("model.vp", "source.1.mechanism")
 
     # the state is Sauce's baseline: a nonzero mechanism with its scaling
@@ -224,16 +266,16 @@ def test_multi_frequency_operators_and_source_baseline_against_sauce(tmp_path):
     assert staged.scaling == {"source.1.mechanism": state.scaling["source.1.mechanism"]}
     assert np.isfinite(moved.value) and moved.value != lin.value
 
-    # The mechanism gradient against a central difference of the objective.
-    # Each task stores the mechanism in its own nondimensional units
-    # (robust scaling depends on the task frequency), so the covector parts
-    # must be converted to the reference coordinate (s_ref = task 1's scale)
-    # before they are summed; the dot tests above cannot see a missing
-    # conversion.  The objective is quadratic in the (linear) source, so the
-    # central difference is exact up to single-precision noise.
+
+def test_multi_frequency_source_covector_uses_reference_scale(tmp_path):
+    # Volume injection has distinct physical mechanism scales at the two
+    # frequencies in this 2D fixture. Convert each task covector to the
+    # reference scale before comparing its sum to a central difference.
+    problem = _multi_frequency_source_problem(tmp_path, "volume_injection")
+    lin = problem.linearize()
     name = "source.1.mechanism"
     s_ref = problem.mechanism_scaling[name]
-    assert s_ref == state.scaling[name]
+    assert s_ref == problem.state.scaling[name]
     scales = [
         ControlStateFile.read(lin.job.state_output_file(task)).scaling[name]
         for task in (1, 2)
@@ -245,6 +287,7 @@ def test_multi_frequency_operators_and_source_baseline_against_sauce(tmp_path):
     e = np.zeros_like(x)
     e[index] = h
     fd = (problem.value(x + e) - problem.value(x - e)) / (2.0 * h)
+    assert np.isfinite(fd) and fd != 0.0
     converted = float(lin.gradient.values[index])
     # the pre-fix reduction: task parts summed in their own coordinates
     raw = sum(
@@ -318,7 +361,9 @@ def test_source_positions_are_metres_in_sauce_and_km_in_the_simulation(tmp_path)
 # ---------------------------------------------------------------------------
 
 
-def _extension_simulation(project: Project, name: str, vp_lower: float):
+def _extension_simulation(
+    project: Project, name: str, vp_lower: float, *, wave_tolerance: float = 1.0e-4
+):
     """Return the layered case configured for Sauce's extension actions.
 
     Mirrors ``test/e2e/model_extension_case.py`` (``control_sensitivity_case
@@ -329,9 +374,8 @@ def _extension_simulation(project: Project, name: str, vp_lower: float):
     simulation = _simulation(project, name, vp_lower)
     simulation += Discretization(form_execution="compiled")
     simulation += SolverConfig(
-        solve_on="final",
         max_iter=600,
-        tolerance=1.0e-4,
+        tolerance=wave_tolerance,
         relaxed_assembly=False,
         schur_precision="fp64",
     )
@@ -343,10 +387,10 @@ def _extension_simulation(project: Project, name: str, vp_lower: float):
 def test_extended_problem_solves_against_sauce(tmp_path):
     from frequensolve.orchestrator.sites.local import LocalSite
 
-    site = LocalSite(solver=_executable(), n_workers=1)
+    site = LocalSite(solver=_executable(), n_workers=1, threads_per_worker=2)
     project = Project(name="fwime", path=tmp_path / "project", load_if_exists=False)
     truth = _extension_simulation(project, "truth", TRUTH_VP)
-    initial = _extension_simulation(project, "initial", START_VP)
+    initial = _extension_simulation(project, "initial", START_VP, wave_tolerance=1.0e-6)
 
     observed_job = FrequencyDomainJob("observed", truth, [FREQUENCY])
     result = site.run(observed_job, check=True)
@@ -367,6 +411,8 @@ def test_extended_problem_solves_against_sauce(tmp_path):
             lag_scale=20 * u.ms,
             tolerance=1.0e-5,
             max_iterations=200,
+            # The Schur correction nearly cancels the direct model action.
+            reduced_normal={"relative_tolerance": 1.0e-6},
         )
     )
     report = xp.capabilities()
@@ -422,7 +468,7 @@ def test_extended_problem_solves_against_sauce(tmp_path):
 
 
 def test_named_terms_and_normalized_residual_on_two_mpi_ranks(tmp_path):
-    """Saved term rows feed VJP under the baseline MPI partition."""
+    """Saved term rows feed VJP on the linearization's and on another MPI rank count."""
     import shutil
 
     from frequensolve.imaging import Misfit, Normalization, ObjectiveTerm
@@ -455,10 +501,30 @@ def test_named_terms_and_normalized_residual_on_two_mpi_ranks(tmp_path):
     )
     lin = problem.linearize()
     assert lin.data_space.groups == ("amplitude", "energy")
-    assert lin.objective_states[0].n_ranks == 2
+    # Version-5 states record no partition: any rank count reloads them.
+    assert lin.objective_states[0].n_ranks is None
     residual = lin.objective_residual()
     np.testing.assert_allclose(0.5 * residual.dot(residual), lin.value, rtol=1e-5)
     np.testing.assert_allclose(
         lin.vjp(residual).values, lin.gradient.values, rtol=3e-3, atol=1e-6
     )
     assert lin.jacobian.dot_test(seed=3, tolerance=3e-3)["passed"]
+    # The site pins nothing, so a one-rank VJP reloads the two-rank state.
+    problem.backend.submit_options["procs_per_job"] = 1
+    reference = 2.0 * lin.vjp(residual).values
+    np.testing.assert_allclose(
+        lin.vjp(2.0 * residual).values,
+        reference,
+        rtol=1e-4,
+        atol=1e-5 * np.abs(reference).max(),
+    )
+    results = [
+        json.loads(path.read_text())
+        for path in tmp_path.rglob("_fs_run/tasks/task_*/result.json")
+    ]
+    ranks = {
+        result["execution"]["mpi_ranks"]
+        for result in results
+        if result["workflow"]["name"] == "fwi_operator"
+    }
+    assert ranks == {1, 2}, ranks

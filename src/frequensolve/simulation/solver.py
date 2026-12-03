@@ -1,7 +1,11 @@
 """Linear/nonlinear solver settings for simulations."""
 
 import copy
+import math
+import re
+import warnings
 from dataclasses import dataclass, field
+from numbers import Integral, Real
 from typing import Any, Dict, List, Literal, Mapping, Optional, Union
 
 from frequensolve.util.mixins import ExportContext, ExtraFieldsMixin, merge_extra
@@ -115,46 +119,154 @@ class SuperPatch(ExtraFieldsMixin):
         return merge_extra(payload, self.extra, "SuperPatch")
 
 
+_SOLVER_SELECTORS = ("auto", "mumps", "pcg", "gmres", "shifted_laplace", "mr")
+_GMRES_RESTART = re.compile(r"gmres\(([1-9][0-9]*)\)")
+_SOLVER_MODES = ("fast", "robust", "memory")
+_LEGACY_SOLVE_ON = ("final", "all")
+_SOLVE_ON_DEPRECATION = (
+    "SolverConfig solve_on is deprecated and ignored: the solver never read it "
+    "and it is no longer serialized."
+)
+
+
+def _validate_solver_selector(value: Any) -> str:
+    """Return a valid ``Solver/solver`` selector or raise ``ValueError``."""
+
+    if isinstance(value, str) and (
+        value in _SOLVER_SELECTORS or _GMRES_RESTART.fullmatch(value)
+    ):
+        return value
+    allowed = ", ".join(repr(name) for name in _SOLVER_SELECTORS)
+    raise ValueError(
+        f"SolverConfig solver must be one of {allowed} or 'gmres(N)' with "
+        f"integer N >= 1; got {value!r}"
+    )
+
+
 @dataclass
 class SolverConfig(ExtraFieldsMixin):
     """Linear/nonlinear solver settings for one simulation.
 
+    Only fields that were set are written to solver JSON, so unset fields use
+    the backend defaults.
+
     Args:
-        solve_on: Whether to solve only on the final adaptive mesh or on all
-            adaptive steps.
-        max_iter: Maximum Krylov/nonlinear iterations.
-        tolerance: Solver convergence tolerance.
-        precision: Floating-point precision used by the solver executable.
-        **kwargs: Additional solver-facing configuration fields.
+        solver: Linear solver selector. ``"auto"`` (default) lets the backend
+            choose and is omitted from solver JSON. Other values are
+            ``"mumps"``, ``"pcg"``, ``"gmres"`` (restart 5), ``"gmres(N)"``
+            with restart ``N >= 1``, ``"shifted_laplace"`` (pass backend
+            options such as ``laplace_shift`` as extras), and ``"mr"``
+            (transient).
+        mode: Optional solver preset: ``"fast"``, ``"robust"`` or
+            ``"memory"``. None uses the backend default.
+        tolerance: Solver convergence tolerance. None uses the backend default
+            (1e-3 for transient solves, 1e-4 for frequency-domain solves).
+        max_iter: Maximum iterations. None uses the backend default.
+        precision: Floating-point precision used by the solver executable;
+            always serialized.
+        cycle: Multigrid traversal or custom visits/anchor/coarse schedule.
+        pre_smooth: Smoothing sweeps before descending to the coarser grid.
+        post_smooth: Smoothing sweeps after applying the coarse correction.
+        **extra: Additional solver-facing fields passed through unchanged,
+            for example ``grids`` or ``relaxed_assembly``.
+
+    ``solve_on`` is deprecated: passing it, or the legacy first positional
+    ``"final"``/``"all"``, emits a ``DeprecationWarning`` and the value is
+    discarded. ``max_iter``, ``tolerance`` and ``precision`` are keyword-only;
+    the retired positional form ``SolverConfig(solve_on, max_iter, ...)``
+    raises ``TypeError``.
     """
 
-    solve_on: Literal["final", "all"] = "final"
-    max_iter: int = 300
-    tolerance: float = 1.0e-4
+    solver: str = "auto"
+    mode: Optional[str] = None
+    tolerance: Optional[float] = None
+    max_iter: Optional[int] = None
     precision: Literal["single", "double"] = "single"
+    cycle: Union[str, int, Mapping[str, Any]] = "auto"
+    pre_smooth: int = 1
+    post_smooth: int = 1
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
         self,
-        solve_on: Literal["final", "all"] = "final",
-        max_iter: int = 300,
-        tolerance: float = 1.0e-4,
+        solver: str = "auto",
+        *legacy_positional: Any,
+        mode: Optional[str] = None,
+        tolerance: Optional[float] = None,
+        max_iter: Optional[int] = None,
         precision: Literal["single", "double"] = "single",
+        cycle: Union[str, int, Mapping[str, Any]] = "auto",
+        pre_smooth: int = 1,
+        post_smooth: int = 1,
         **kwargs: Any,
     ) -> None:
-        """Create iterative solver settings."""
+        """Create solver settings."""
 
-        if precision not in {"single", "double"}:
-            raise ValueError("Solver precision must be 'single' or 'double'")
-        self.solve_on = solve_on
-        self.max_iter = max_iter
+        if legacy_positional:
+            raise TypeError(
+                "SolverConfig accepts only the solver selector positionally; "
+                "pass max_iter, tolerance and precision as keywords, e.g. "
+                "SolverConfig(max_iter=300, tolerance=1e-4). The positional "
+                "SolverConfig(solve_on, max_iter, tolerance, precision) form "
+                "was removed."
+            )
+        if "solve_on" in kwargs:
+            kwargs.pop("solve_on")
+            warnings.warn(_SOLVE_ON_DEPRECATION, DeprecationWarning, stacklevel=2)
+        if isinstance(solver, str) and solver in _LEGACY_SOLVE_ON:
+            warnings.warn(_SOLVE_ON_DEPRECATION, DeprecationWarning, stacklevel=2)
+            solver = "auto"
+        self.solver = solver
+        self.mode = mode
         self.tolerance = tolerance
+        self.max_iter = max_iter
         self.precision = precision
+        self.cycle = copy.deepcopy(dict(cycle)) if isinstance(cycle, Mapping) else cycle
+        self.pre_smooth = pre_smooth
+        self.post_smooth = post_smooth
+        self._validate()
+        self._multigrid_fields()
         self._init_extra(None, **kwargs)
+
+    def _validate(self) -> None:
+        """Validate the named fields; extras are opaque to the SDK."""
+
+        _validate_solver_selector(self.solver)
+        if self.mode is not None and self.mode not in _SOLVER_MODES:
+            raise ValueError(
+                "SolverConfig mode must be None, 'fast', 'robust' or 'memory'; "
+                f"got {self.mode!r}"
+            )
+        tolerance = self.tolerance
+        if tolerance is not None and (
+            isinstance(tolerance, bool)
+            or not isinstance(tolerance, Real)
+            or not math.isfinite(tolerance)
+            or tolerance <= 0
+        ):
+            raise ValueError(
+                f"SolverConfig tolerance must be None or a positive finite number; "
+                f"got {tolerance!r}"
+            )
+        max_iter = self.max_iter
+        if max_iter is not None and (
+            isinstance(max_iter, bool)
+            or not isinstance(max_iter, Integral)
+            or max_iter < 1
+        ):
+            raise ValueError(
+                f"SolverConfig max_iter must be None or a positive integer; "
+                f"got {max_iter!r}"
+            )
+        if self.precision not in {"single", "double"}:
+            raise ValueError("Solver precision must be 'single' or 'double'")
 
     @classmethod
     def from_fs(cls, data: Mapping[str, Any]) -> "SolverConfig":
         """Deserialize solver settings from solver JSON.
+
+        A legacy ``solve_on`` entry, written by earlier SDK versions and never
+        read by the solver, is dropped silently.
 
         Args:
             data: Serialized solver configuration mapping.
@@ -164,11 +276,16 @@ class SolverConfig(ExtraFieldsMixin):
         """
 
         payload = copy.deepcopy(dict(data))
+        payload.pop("solve_on", None)
         obj = cls(
-            solve_on=payload.pop("solve_on", "final"),
-            max_iter=payload.pop("max_iter", 300),
-            tolerance=payload.pop("tolerance", 1.0e-4),
+            solver=payload.pop("solver", "auto"),
+            mode=payload.pop("mode", None),
+            tolerance=payload.pop("tolerance", None),
+            max_iter=payload.pop("max_iter", None),
             precision=payload.pop("precision", "single"),
+            cycle=payload.pop("cycle", "auto"),
+            pre_smooth=payload.pop("pre_smooth", 1),
+            post_smooth=payload.pop("post_smooth", 1),
         )
         obj._init_extra(payload)
         return obj
@@ -192,6 +309,10 @@ class SolverConfig(ExtraFieldsMixin):
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict[str, Any]:
         """Serialize solver settings for solver input.
 
+        ``solver`` is omitted when ``"auto"``; ``mode``, ``tolerance`` and
+        ``max_iter`` are omitted when None; ``precision`` is always written.
+        Extras follow unchanged.
+
         Args:
             ctx: Optional export context accepted for API consistency.
 
@@ -199,14 +320,78 @@ class SolverConfig(ExtraFieldsMixin):
             JSON-compatible solver configuration.
         """
 
-        payload = {
-            "solve_on": self.solve_on,
-            "max_iter": self.max_iter,
-            "tolerance": self.tolerance,
-            "precision": self.precision,
-        }
+        self._validate()
+        payload: Dict[str, Any] = {}
+        if self.solver != "auto":
+            payload["solver"] = self.solver
+        if self.mode is not None:
+            payload["mode"] = self.mode
+        if self.tolerance is not None:
+            payload["tolerance"] = self.tolerance
+        if self.max_iter is not None:
+            payload["max_iter"] = int(self.max_iter)
+        payload["precision"] = self.precision
+        payload.update(self._multigrid_fields())
         return merge_extra(
             payload,
             _serialize_solver_extra(self.extra, ctx),
             "SolverConfig",
         )
+
+    def _multigrid_fields(self) -> Dict[str, Any]:
+        """Validate and serialize cycle controls, leaving automatic defaults unset."""
+        payload: Dict[str, Any] = {}
+        for name in ("pre_smooth", "post_smooth"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+            if value != 1:
+                payload[name] = int(value)
+        cycle = self.cycle
+        if isinstance(cycle, str):
+            if cycle.lower() not in {"auto", "v", "w", "log"}:
+                raise ValueError(
+                    "cycle must be auto, V, W, log, a visit count or a schedule"
+                )
+            if cycle.lower() != "auto":
+                payload["cycle"] = (
+                    cycle.upper() if cycle.lower() in {"v", "w"} else "log"
+                )
+        elif (
+            isinstance(cycle, Integral)
+            and not isinstance(cycle, bool)
+            and int(cycle) > 0
+        ):
+            payload["cycle"] = int(cycle)
+        elif isinstance(cycle, Mapping):
+            schedule = copy.deepcopy(dict(cycle))
+            if set(schedule) - {"visits", "anchor", "coarse"}:
+                raise ValueError(
+                    "cycle schedule accepts only visits, anchor and coarse"
+                )
+            if schedule.get("anchor", "fine") not in {"fine", "coarse"}:
+                raise ValueError("cycle anchor must be fine or coarse")
+            visits = schedule.get("visits", [1])
+            if not isinstance(visits, (list, tuple)) or not visits:
+                raise ValueError(
+                    "cycle visits must be a nonempty sequence of positive integers"
+                )
+            for value in [*visits, schedule.get("coarse", 1)]:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, Integral)
+                    or value < 1
+                ):
+                    raise ValueError(
+                        "cycle visits and coarse must be positive integers"
+                    )
+            if "visits" in schedule:
+                schedule["visits"] = [int(value) for value in visits]
+            if "coarse" in schedule:
+                schedule["coarse"] = int(schedule["coarse"])
+            payload["cycle"] = schedule
+        else:
+            raise ValueError(
+                "cycle must be auto, V, W, log, a visit count or a schedule"
+            )
+        return payload

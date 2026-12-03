@@ -46,24 +46,18 @@ domain = "app.frequensol.com"
 interactive = true
 verbose = true
 
-[sites.cloud-batch]
-type = "aws"
-domain = "app.frequensol.com"
-execution_backend = "batch"
-compute_mode = "auto"
-interactive = true
-verbose = true
-
 [sites.cloud-slurm]
 type = "aws"
 domain = "app.frequensol.com"
-execution_backend = "slurm"
-slurm_partition = "cpu-efa"
-slurm_nodes = 2
-slurm_ranks_per_node = 4
-slurm_wall_time = "00-00:30:00"
+# Omit cluster_id to use your personal Cloud default.
+# cluster_id = "research-cluster"
 interactive = true
 verbose = true
+
+[sites.cloud-slurm.execution_resources]
+nodes = 1
+mpi_ranks = 1
+wall_time_seconds = 1800
 
 [sites.local]
 type = "local"
@@ -83,6 +77,8 @@ ssh_key = "~/.ssh/id_ed25519"
 solver = "/remote/path/to/solver-installation/FS_seismic"
 # Compatibility policy: "warn" (default), "strict", or "off".
 solver_policy = "warn"
+# Remote paths may be absolute or start with one remote variable such as
+# $WORK or $SCRATCH, resolved once in the login shell.
 work_dir = "/remote/writable/directory/frequensolve"
 # Optional future location for models and other high-I/O data.
 scratch_dir = "/remote/scratch/directory/frequensolve"
@@ -90,6 +86,10 @@ tmp_dir = "/remote/tmp/directory"
 default_partition = "debug"
 account = "allocation"
 transfer_method = "rsync"
+# Stop a transfer after this many seconds without progress, and attempt each
+# upload/download this many times after a stall or SSH connection failure.
+# transfer_stall_timeout = 120
+# transfer_attempts = 3
 modules = []
 launcher_args = []
 verbose = true
@@ -103,7 +103,10 @@ max_nodes = 4
 cores_per_node = 64
 sockets_per_node = 2
 memory_per_node = 262144 # MiB
+# GPU partitions: devices (stacks) per node and one device's memory in MiB.
+# Runs there default to one MPI rank per device.
 gpus_per_node = 0
+gpu_memory_per_gpu = 0
 
 [sites.hpc.environment]
 # Values may reference module-defined variables with simple ${NAME} syntax.
@@ -115,7 +118,7 @@ duration = "00:30:00"
 ranks_per_node = 4
 ranks_per_task = 1
 poll_interval = 10
-scheduler_heartbeat_timeout = 60
+scheduler_heartbeat_timeout = 300
 # Optional full-rank solver MPI check before sizing, using a Slurm step limit.
 # mpi_health_check_timeout = "00:02:00"
 
@@ -127,13 +130,17 @@ username = "your-tacc-username"
 account = "your-tacc-allocation"
 # HPC launches route every solver phase through this executable.
 solver = "/remote/path/to/solver-installation/FS_seismic"
-# work_dir defaults to $WORK/frequensolve. It may point to any writable remote
-# filesystem; TOML does not expand $WORK or $SCRATCH.
-# work_dir = "/another/remote/path/frequensolve"
+# work_dir defaults to $WORK/frequensolve. If the work filesystem is slow,
+# storage = "scratch" moves it, with session, heartbeat, status and curvature
+# files, to $SCRATCH/frequensolve. $SCRATCH is not backed up and is purged:
+# fetch results you need to keep.
+# storage = "scratch"
+# Paths may also start with $WORK or $SCRATCH (resolved on the login node):
+# work_dir = "$SCRATCH/frequensolve"
 # Optional future location for models and other high-I/O data.
-# scratch_dir = "/scratch/your-tacc-username/frequensolve"
-# Remote transfer/provision staging. Use a concrete absolute path.
-# tmp_dir = "/scratch/your-tacc-username/frequensolve/tmp"
+# scratch_dir = "$SCRATCH/frequensolve"
+# Remote transfer/provision staging; defaults to /tmp on the login node.
+# tmp_dir = "$SCRATCH/frequensolve/tmp"
 default_partition = "skx-dev"
 transfer_method = "rsync"
 verbose = true
@@ -286,7 +293,32 @@ def Site(
                 "Managed Cloud execution settings may only be selected through "
                 "a named site.toml profile: " + ", ".join(forbidden_overrides)
             )
-        ManagedExecutionProfile.from_mapping(site_config)
+        connection_fields = {
+            "domain",
+            "email",
+            "password",
+            "interactive",
+            "verbose",
+            "force_login",
+        }
+        profile_kwargs = _site_kwargs(site_config, raw_site_type)
+        unknown = (
+            (profile_kwargs.keys() | overrides.keys())
+            - connection_fields
+            - MANAGED_EXECUTION_PROFILE_FIELDS
+        )
+        if unknown:
+            raise ValueError(
+                "Unsupported managed Cloud profile settings: "
+                + ", ".join(sorted(unknown))
+            )
+        ManagedExecutionProfile.from_mapping(
+            {
+                key: value
+                for key, value in profile_kwargs.items()
+                if key in MANAGED_EXECUTION_PROFILE_FIELDS
+            }
+        )
     site_config.update(overrides)
     resource_overrides = {
         name: value
@@ -471,7 +503,7 @@ def _resolve_site_preset(site_config: Mapping[str, Any]) -> dict[str, Any]:
     if preset_name is None and compatibility_alias:
         preset_name = "stampede3"
     if preset_name is None:
-        return profile
+        return _explicit_modules_runtime(profile, profile)
     if not isinstance(preset_name, str) or not preset_name.strip():
         raise ValueError("FrequenSolve site config preset must be a non-empty string")
 
@@ -496,7 +528,33 @@ def _resolve_site_preset(site_config: Mapping[str, Any]) -> dict[str, Any]:
             f"FrequenSolve site type {raw_type!r} is incompatible with "
             f"preset {preset_name!r} ({preset_type!r})"
         )
-    return _deep_merge(preset, profile)
+    return _explicit_modules_runtime(profile, _deep_merge(preset, profile))
+
+
+def _explicit_modules_runtime(
+    profile: Mapping[str, Any], resolved: dict[str, Any]
+) -> dict[str, Any]:
+    """Select the solver runtime of a SLURM profile that does not set one.
+
+    Solver installations may ship a runtime script that replaces the preset's
+    modules, which then serve only installations without one. A profile that
+    lists its own modules has chosen the runtime explicitly, so the script
+    lookup stays off unless the profile also sets ``solver_runtime``. An empty
+    list adds no modules and chooses nothing.
+    """
+
+    site_type = resolved.get("type")
+    slurm = isinstance(site_type, str) and _normalize_site_type(site_type) in {
+        "slurm",
+        "slurmsite",
+        "stampede3",
+        "stampede3site",
+        "tacc",
+    }
+    if slurm and "solver_runtime" not in profile:
+        resolved = dict(resolved)
+        resolved["solver_runtime"] = not profile.get("modules")
+    return resolved
 
 
 def _deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:

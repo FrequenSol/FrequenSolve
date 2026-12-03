@@ -136,6 +136,7 @@ simulations rather than the numerical accuracy of the results.
 import json
 import os
 import shutil
+import warnings
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -157,6 +158,8 @@ from frequensolve.simulation import (
     TimeDomainJob,
     VtkOutput,
 )
+from frequensolve.solver import SolverCompatibilityWarning, query_local_solver_identity
+from frequensolve.units import ureg as u
 
 # =============================================================================
 # Test Parameters
@@ -204,8 +207,9 @@ BOUNDARY_PARAMS = {
 
 ACQUISITION_PARAMS = {
     "source": {
-        "kind": "scalar",
+        "kind": "pressure_monopole",
         "coords": [[0.5, 0.05]],
+        "amplitude": 1.0 * u("m^3/s^2"),
     },
     "receivers": {
         "name": "surface_hydrophones",
@@ -218,7 +222,6 @@ ACQUISITION_PARAMS = {
 SIMULATION_PARAMS = {
     "discretization": {},
     "solver": {
-        "solve_on": "final",
         "max_iter": 300,
         "tolerance": 1.0e-4,
     },
@@ -499,7 +502,13 @@ def run_time_domain_simulation(project, simulation):
     """
     from frequensolve.orchestrator.sites.local import LocalSite
 
-    site = LocalSite(solver=_local_solver_from_environment())
+    solver = _local_solver_from_environment()
+    identity = query_local_solver_identity(solver)
+    if identity.identity is None:
+        raise RuntimeError(
+            f"Native acceptance requires a valid solver identity: {identity.error}"
+        )
+    site = LocalSite(solver=solver)
 
     # Define and submit a time-domain simulation
     td_job = TimeDomainJob(
@@ -509,8 +518,17 @@ def run_time_domain_simulation(project, simulation):
     # Capture stdout during job submission
     stdout_capture = StringIO()
     try:
-        with redirect_stdout(stdout_capture):
-            result = site.run(td_job)
+        # An exact candidate has no published compatibility pair yet. Preserve
+        # its warning while still rejecting unknown identities or other pairings.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", SolverCompatibilityWarning)
+            with redirect_stdout(stdout_capture):
+                result = site.run(td_job)
+        assert all(
+            "does not contain a released preferred Solver declaration."
+            in str(w.message)
+            for w in caught
+        )
     except Exception as exc:
         diagnostic_dir, diagnostic_error = _time_domain_failure_diagnostics(
             td_job, error=exc, stdout=stdout_capture.getvalue()
@@ -866,9 +884,8 @@ def test_simulation_setup(simulation):
     simulation += method
 
     # Add solver config with exact notebook parameters
-    solver = SolverConfig(solve_on="final", max_iter=300, tolerance=1.0e-4)
+    solver = SolverConfig(max_iter=300, tolerance=1.0e-4)
     simulation += solver
-    assert simulation.solver.solve_on == "final", "Should solve on final mesh"
     assert simulation.solver.max_iter == 300, "Maximum iterations should be 300"
     assert simulation.solver.tolerance == 1.0e-4, "Tolerance should be 1e-4"
 
@@ -955,6 +972,19 @@ def test_time_domain_simulation_basic(time_domain_results):
     assert td_results is not None, "Should have simulation results"
     assert td_results.groups, "Should have at least one receiver group"
 
+    group = ACQUISITION_PARAMS["receivers"]["name"]
+    pressure = td_results.fd(group, "p", source=1)
+    assert pressure.attrs["units"] == "Pa"
+    assert pressure.attrs["source_kind"] == "pressure_monopole"
+    assert pressure.attrs["source_strength_units"] == "m^3/s^2"
+    assert pressure.attrs["source_strength"] == 1.0
+    samples = pressure.values
+    assert np.isfinite(samples).all()
+    norm = np.linalg.norm(samples)
+    assert norm > 0.0
+    # The acquisition and layered model are mirrored about the source.
+    assert np.linalg.norm(samples - samples[:, ::-1]) < 1e-3 * norm
+
 
 # -----------------------------------------------------------------------------
 # Visualization Tests
@@ -993,8 +1023,6 @@ def test_model_plot(simulation):
 
 @pytest.mark.integration
 @pytest.mark.visual
-# Containerized solver builds produced an equivalent plot at RMS 2.098; keep
-# the threshold narrowly above that measured cross-runner variation.
 @pytest.mark.mpl_image_compare(tolerance=2.2)
 def test_time_domain_common_frequency_plot(time_domain_results):
     """Test the common frequency plot from time domain simulation.

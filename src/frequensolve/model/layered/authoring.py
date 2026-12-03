@@ -11,28 +11,49 @@ from __future__ import annotations
 import copy
 import warnings
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, TypeVar, Union
+from typing import (
+    Any,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+    TypeVar,
+    Union,
+    cast,
+    overload,
+)
 
 import numpy as np
 import xarray as xr
 from numpy.typing import ArrayLike
 
-from frequensolve.model.implicit_geometry import ImplicitSurface, RBFSurface
-from frequensolve.model.model import ModelSubdomain
+from frequensolve.model.implicit_geometry import (
+    ImplicitSurface,
+    RBFSurface,
+    is_implicit_surface_payload,
+)
+from frequensolve.model.model import ModelBase, ModelSubdomain
+from frequensolve.model.regions import ModelRegion
 from frequensolve.util.named_list import NamedList
 
 from ._utils import _convert_units, _property_units
 from .borehole import (
     Borehole,
     BoreholeAnnularPadding,
+    BoreholeGrading,
     BoreholeLayer,
     BoreholePart,
     BoreholePlug,
     BoreholeSurface,
+    _coerce_borehole_grading,
 )
 from .surfaces import Fracture, Layer, SimpleSurface
 
 _LayeredModelT = TypeVar("_LayeredModelT", bound="LayeredAuthoringMixin")
+_ImplicitSurface = Union[ImplicitSurface, RBFSurface]
+_DepthSurface = Union[float, str, Path, xr.DataArray, Mapping[str, Any]]
 
 
 class LayeredAuthoringMixin:
@@ -116,22 +137,46 @@ class LayeredAuthoringMixin:
         )
         self += layer
 
+    @overload
+    def add_surface(
+        self, *, surface: Union[_ImplicitSurface, Mapping[str, Any]]
+    ) -> _ImplicitSurface: ...
+
+    @overload
+    def add_surface(self, depth: _ImplicitSurface, /) -> _ImplicitSurface: ...
+
+    @overload
     def add_surface(
         self,
-        depth: Optional[Union[float, str, Path, xr.DataArray, Dict[str, Any]]] = None,
+        depth: Optional[_DepthSurface] = None,
         name: Optional[str] = None,
         grid: Optional[xr.DataArray] = None,
         scale: float = 1.0,
         units: Optional[Any] = None,
         system: Optional[str] = None,
         cutting: bool = False,
-        **kwargs,
-    ):
-        """Add a depth surface to the model.
+        **kwargs: Any,
+    ) -> Optional[_ImplicitSurface]: ...
+
+    def add_surface(
+        self,
+        depth: Optional[Union[_DepthSurface, _ImplicitSurface]] = None,
+        name: Optional[str] = None,
+        grid: Optional[xr.DataArray] = None,
+        scale: float = 1.0,
+        units: Optional[Any] = None,
+        system: Optional[str] = None,
+        cutting: bool = False,
+        *,
+        surface: Optional[Union[_ImplicitSurface, Mapping[str, Any]]] = None,
+        **kwargs: Any,
+    ) -> Optional[_ImplicitSurface]:
+        """Register an implicit surface or add an ordered depth surface.
 
         Args:
-            depth: Surface depth as a scalar, Pint quantity, path, serialized
-                property payload, or ``xarray.DataArray``.
+            depth: An implicit surface, or a depth supplied as a scalar, Pint
+                quantity, path, property payload, or ``xarray.DataArray``.
+            surface: A named implicit surface supplied by keyword.
             name: Optional surface name. If omitted or duplicated, the model
                 assigns a unique name.
             grid: Optional grid metadata for file-backed or ungridded depth
@@ -153,6 +198,27 @@ class LayeredAuthoringMixin:
             ValueError: If no depth is provided or coordinate-system aliases
                 conflict.
         """
+
+        if surface is None:
+            if isinstance(depth, (ImplicitSurface, RBFSurface)):
+                surface, depth = depth, None
+            elif isinstance(depth, Mapping) and is_implicit_surface_payload(depth):
+                surface, depth = depth, None
+        if surface is not None:
+            if (
+                depth is not None
+                or name is not None
+                or grid is not None
+                or scale != 1.0
+                or units is not None
+                or system is not None
+                or cutting
+                or kwargs
+            ):
+                raise TypeError(
+                    "Pass the implicit surface on its own, with parameters set on the object"
+                )
+            return ModelBase.add_surface(cast(ModelBase, self), surface)
 
         interface = len(self.surfaces) == 0
 
@@ -181,17 +247,18 @@ class LayeredAuthoringMixin:
         name = self._get_unique_name(name, self._surface_names)
         self._surface_names.add(name)
 
-        surface = SimpleSurface(
+        depth_surface = SimpleSurface(
             name=name,
             interface=interface,
-            depth=depth,
+            depth=cast(_DepthSurface, depth),
             grid=grid,
             scale=scale,
             units=units,
             system=system,
             cutting=cutting,
         )
-        self += surface
+        self += depth_surface
+        return None
 
     def truncate(
         self: _LayeredModelT,
@@ -265,6 +332,7 @@ class LayeredAuthoringMixin:
         annular_padding: Optional[
             Union[BoreholeAnnularPadding, Mapping[str, Any]]
         ] = None,
+        grading: Optional[Union[BoreholeGrading, Mapping[str, Any]]] = None,
         **kwargs,
     ) -> Borehole:
         """Add a vertical borehole and any declared material subdomains.
@@ -319,6 +387,13 @@ class LayeredAuthoringMixin:
             top = extent.get("top")
             bottom = extent.get("bottom")
         p_enrich = kwargs.pop("p_enrich", None)
+        borehole_adapt = kwargs.pop("adapt", None)
+        grading_extra = {
+            key: kwargs.pop(key)
+            for key in ("nearfield", "near_h0", "near_growth")
+            if key in kwargs
+        }
+        grading = _coerce_borehole_grading(grading, grading_extra)
         if kwargs:
             unexpected = ", ".join(sorted(kwargs))
             warnings.warn(
@@ -492,9 +567,19 @@ class LayeredAuthoringMixin:
             plugs=borehole_plugs,
             model=self,
             annular_padding=annular_padding_obj,
+            grading=grading,
+            **({"adapt": borehole_adapt} if borehole_adapt is not None else {}),
             **({"p_enrich": p_enrich} if p_enrich is not None else {}),
             **kwargs,
         )
+        for index, spec in enumerate(layers or []):
+            if isinstance(spec, BoreholeLayer) and spec.interface is not None:
+                wall = borehole.surfaces[borehole._outer_surface_index(index)]
+                if wall.interface is not None:
+                    raise ValueError(
+                        "Specify the interface on the layer or its outer surface"
+                    )
+                wall.interface = spec.interface
         self.boreholes.append(borehole)
         return borehole
 
@@ -515,9 +600,11 @@ class LayeredAuthoringMixin:
         property_units: Optional[Any] = None,
         property_system: Optional[str] = None,
         subdomain_name: Optional[str] = None,
+        fracture_model: str = "volumetric",
+        constitutive: Optional[Mapping[str, float]] = None,
         **kwargs,
     ) -> Fracture:
-        """Add a curve-based fracture opened by the layered mesh generator.
+        """Add a fracture represented as an opened volume or a closed interface.
 
         ``gap`` is the fracture aperture as a one-dimensional curve, usually an
         ``xarray.DataArray`` over the horizontal coordinate. ``depth`` locates
@@ -549,6 +636,11 @@ class LayeredAuthoringMixin:
             property_units: Default units for fracture material properties.
             property_system: Coordinate-system name for fracture material
                 property grids.
+            fracture_model: ``volumetric`` (default), ``fluid_filled``,
+                ``linear_slip``, ``lower_dimensional_fluid`` (acoustic waves),
+                ``lower_dimensional_viscous_fluid`` (viscous acoustic flow).
+                Reduced selectors
+                support Cartesian 2D/3D and axisymmetric 2D meshes.
             subdomain_name: Optional name for the generated material subdomain.
             **kwargs: Extra serialized fracture fields preserved on export.
 
@@ -584,6 +676,8 @@ class LayeredAuthoringMixin:
             property_units=property_units,
             property_system=property_system,
             subdomain_name=subdomain_name,
+            fracture_model=fracture_model,
+            constitutive=constitutive,
             **kwargs,
         )
         self += fracture
@@ -649,6 +743,8 @@ class LayeredAuthoringMixin:
 
                 self.layers[-1].lower = prev_upper
             self._last_added = "layer"
+        elif isinstance(other, ModelRegion):
+            self.add_region(other)
         elif isinstance(other, ModelSubdomain):
             self.add_subdomain(other)
         elif isinstance(other, Borehole):
@@ -658,13 +754,13 @@ class LayeredAuthoringMixin:
         elif isinstance(other, (RBFSurface, ImplicitSurface)):
             # Implicit surfaces live beside the ordered graph surfaces; they
             # never bound layers or count as interfaces.
-            self.add_implicit_surface(other)
+            self.add_surface(other)
         else:
             raise ValueError(f"Cannot add {type(other)} to LayeredModel")
         return self
 
     def _reserved_surface_names(self) -> set:
-        names = super()._reserved_surface_names()
+        names = ModelBase._reserved_surface_names(cast(ModelBase, self))
         names.update(surface.name for surface in self.surfaces)
         names.update(self._surface_names)
         return names

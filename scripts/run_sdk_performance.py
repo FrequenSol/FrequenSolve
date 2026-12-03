@@ -8,6 +8,7 @@ import gc
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import platform
 import statistics
@@ -393,48 +394,53 @@ def _validation_scenario(root: Path, size: str, coordinate_count: int) -> Scenar
 def _write_run_metadata(result_path: Path, artifact_count: int) -> None:
     run_dir = result_path / "_fs_run"
     run_dir.mkdir(parents=True)
-    strings = h5py.string_dtype("utf-8")
-    rows = np.arange(artifact_count, dtype=np.int64)
+    task_ids = np.arange(1, artifact_count + 1, dtype=np.int64)
+    strings = h5py.string_dtype(encoding="utf-8")
     with h5py.File(run_dir / "tasks.h5", "w") as h5:
         h5.attrs["schema"] = TASK_INDEX_VERSION
         tasks = h5.create_group("tasks")
         artifacts = h5.create_group("artifacts")
         dependencies = h5.create_group("dependencies")
-        tasks["task_id"] = rows + 1
+        tasks.create_dataset("task_id", data=task_ids)
         tasks.create_dataset("status", data=["success"] * artifact_count, dtype=strings)
-        tasks["frequency_real"] = rows.astype(np.float64) + 1
-        tasks["frequency_imag"] = np.zeros(artifact_count, dtype=np.float64)
-        for name, digit in [("job", "a"), ("simulation", "b"), ("outputs", "c")]:
+        tasks.create_dataset("frequency_real", data=task_ids.astype(np.float64))
+        tasks.create_dataset("frequency_imag", data=np.zeros(artifact_count))
+        for name, digit in (("job", "a"), ("simulation", "b"), ("outputs", "c")):
             tasks.create_dataset(
-                "fingerprint_" + name, data=[digit * 64] * artifact_count, dtype=strings
+                f"fingerprint_{name}", data=[digit * 64] * artifact_count, dtype=strings
             )
-        tasks["artifact_offset"] = rows
-        tasks["artifact_count"] = np.ones(artifact_count, dtype=np.int64)
-        tasks["iterations"] = np.zeros(artifact_count, dtype=np.int64)
-        tasks["residual"] = np.zeros(artifact_count, dtype=np.float64)
-        for name in [
+        tasks.create_dataset("artifact_offset", data=task_ids - 1)
+        tasks.create_dataset(
+            "artifact_count", data=np.ones(artifact_count, dtype=np.int64)
+        )
+        tasks.create_dataset("iterations", data=task_ids)
+        tasks.create_dataset("residual", data=np.zeros(artifact_count))
+        for name in (
             "mesh",
             "setup",
             "assembly",
             "solve_forward",
             "solve_adjoint",
             "imaging",
-        ]:
-            tasks["timing_" + name] = (rows.astype(np.float64) + 1) / 10
-        columns = {
-            "id": [f"vtk-{index}" for index in rows],
-            "role": ["vtk"] * artifact_count,
+        ):
+            tasks.create_dataset(
+                f"timing_{name}", data=task_ids.astype(np.float64) / 10
+            )
+        for name, values in {
+            "id": [f"vtk-{task}" for task in task_ids],
+            "role": ["visualization"] * artifact_count,
             "schema": ["fs-output-artifact-1"] * artifact_count,
             "representation": ["vtu"] * artifact_count,
-            "path": [f"ParaView/pv_{index:05d}.vtu" for index in rows],
+            "path": [f"ParaView/pv_{index:05d}.vtu" for index in range(artifact_count)],
             "retention": ["durable"] * artifact_count,
-            "generation": ["generation-1"] * artifact_count,
-        }
-        for name, values in columns.items():
+            "generation": ["performance-fixture"] * artifact_count,
+        }.items():
             artifacts.create_dataset(name, data=values, dtype=strings)
-        for name in ["bytes", "dependency_offset", "dependency_count"]:
-            artifacts[name] = np.zeros(artifact_count, dtype=np.int64)
-        dependencies.create_dataset("id", shape=(0,), dtype=strings)
+        for name in ("bytes", "dependency_offset", "dependency_count"):
+            artifacts.create_dataset(
+                name, data=np.zeros(artifact_count, dtype=np.int64)
+            )
+        dependencies.create_dataset("id", data=[], dtype=strings)
     (result_path / "_fs_python_run.json").write_text(
         json.dumps({"status": "completed"})
     )
@@ -455,7 +461,7 @@ def _result_metadata_scenario(
             raise RuntimeError("result metadata did not roundtrip expected artifacts")
         return {
             "artifacts": len(artifacts),
-            "timingRows": len(metadata.tasks),
+            "timingRows": sum(bool(task.timings) for task in metadata.tasks.values()),
         }
 
     return Scenario(
@@ -571,10 +577,28 @@ def validate_evidence(
         if not isinstance(samples, list) or not samples:
             raise ValueError(f"scenario {scenario.get('name')!r} has no measurements")
         for sample in samples:
-            if float(sample.get("wallTimeSeconds", 0.0)) <= 0.0:
+            if (
+                _finite_nonnegative_number(
+                    sample.get("wallTimeSeconds"), "measured wall-time sample"
+                )
+                == 0
+            ):
                 raise ValueError("scenario contains an empty wall-time measurement")
-            if int(sample.get("pythonHeapPeakBytes", 0)) <= 0:
-                raise ValueError("scenario contains an empty peak-memory measurement")
+            peak = sample.get("pythonHeapPeakBytes")
+            if type(peak) is not int or peak <= 0:
+                raise ValueError("peak-memory sample must be a positive integer")
+
+
+def _finite_nonnegative_number(value: Any, name: str) -> float:
+    if type(value) not in (int, float):
+        raise ValueError(f"{name} must be a finite nonnegative number")
+    try:
+        number = float(value)
+    except OverflowError as error:
+        raise ValueError(f"{name} must be a finite nonnegative number") from error
+    if not math.isfinite(number) or number < 0:
+        raise ValueError(f"{name} must be a finite nonnegative number")
+    return number
 
 
 def compare_to_baseline(
@@ -617,10 +641,20 @@ def compare_to_baseline(
         scenario = scenarios[str(name)]
         if not isinstance(limits, Mapping):
             raise ValueError(f"baseline thresholds for {name!r} are invalid")
-        wall_limit = float(limits["maxMedianWallTimeSeconds"])
-        memory_limit = int(limits["maxMedianPythonHeapBytes"])
-        wall = float(scenario["wallTimeSeconds"]["median"])
-        memory = int(scenario["pythonHeapPeakBytes"]["median"])
+        wall_limit = _finite_nonnegative_number(
+            limits.get("maxMedianWallTimeSeconds"), f"{name}: wall-time budget"
+        )
+        if wall_limit == 0:
+            raise ValueError(f"{name}: wall-time budget must be positive")
+        memory_limit = limits.get("maxMedianPythonHeapBytes")
+        if type(memory_limit) is not int or memory_limit <= 0:
+            raise ValueError(f"{name}: Python-heap budget must be a positive integer")
+        wall = _finite_nonnegative_number(
+            scenario["wallTimeSeconds"]["median"], f"{name}: measured wall time"
+        )
+        memory = _finite_nonnegative_number(
+            scenario["pythonHeapPeakBytes"]["median"], f"{name}: measured Python heap"
+        )
         if wall > wall_limit:
             violations.append(
                 f"{name}: median wall time {wall:.6f}s exceeds {wall_limit:.6f}s"

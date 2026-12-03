@@ -10,7 +10,7 @@ on:
       target_ref:
         description: Repository ref to release from
         required: true
-        default: v2
+        default: main
         type: string
       validation_profile:
         description: Release validation profile
@@ -21,17 +21,16 @@ on:
           - standard
           - solver-backed
       solver_release:
-        description: Immutable final solver release preferred by this package, such as v0.1.0 (or use the legacy alias below)
-        required: false
-        type: string
-      frequensolver_release:
-        description: Legacy alias for solver_release; solver_release takes precedence
-        required: false
+        description: Required immutable Sauce release for this package, such as v0.7.0
+        required: true
         type: string
       notes:
         description: Optional release candidate notes
         required: false
         type: string
+
+env:
+  REVIEWED_IMAGE_BUILDER: 21108e162caa4ae76b2b615f9ef6e45a6f19b2b4
 
 permissions:
   contents: write
@@ -73,7 +72,7 @@ jobs:
         id: prepare
         env:
           TARGET_REF: ${{ inputs.target_ref }}
-          FS_SOLVER_RELEASE: ${{ inputs.solver_release || inputs.frequensolver_release }}
+          FS_SOLVER_RELEASE: ${{ inputs.solver_release }}
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
         run: |
           set -euo pipefail
@@ -83,6 +82,8 @@ jobs:
           else
             target_sha="$(git rev-parse --verify "${TARGET_REF}^{commit}")"
           fi
+
+          git show "$target_sha:.github/workflows/release.yml" | ruby scripts/check_publisher_inputs.rb
 
           ci_evidence="$(
             python scripts/verify_ci_evidence.py \
@@ -164,7 +165,7 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ steps.resolve-token.outputs.token }}
-          DOCKER_WORKFLOW_COMMIT: 52393841faf6662ca85a7d8a976031fdc4625f07
+          DOCKER_WORKFLOW_COMMIT: ${{ env.REVIEWED_IMAGE_BUILDER }}
         run: |
           set -euo pipefail
           docker_main="$(
@@ -198,7 +199,7 @@ jobs:
           DOWNSTREAM_REPO: FrequenSol/FrequenSolveDockerImage
           DOWNSTREAM_WORKFLOW: cicd-workflow.yml
           DOWNSTREAM_REF: main
-          DOCKER_WORKFLOW_COMMIT: 52393841faf6662ca85a7d8a976031fdc4625f07
+          DOCKER_WORKFLOW_COMMIT: ${{ env.REVIEWED_IMAGE_BUILDER }}
           FS_SOLVER_RELEASE: ${{ needs.prepare-evidence.outputs.solver_release }}
           FS_MUMPS_COMMIT: ${{ steps.resolve.outputs.fs_mumps_commit }}
           FREQUENSOLVE_COMMIT: ${{ needs.prepare-evidence.outputs.target_sha }}
@@ -208,51 +209,36 @@ jobs:
           nonce="$(openssl rand -hex 16)"
           request_id="frequensolve-rc-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${nonce}"
           dispatch_started_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-          gh workflow run "$DOWNSTREAM_WORKFLOW" \
-            --repo "$DOWNSTREAM_REPO" \
-            --ref "$DOWNSTREAM_REF" \
-            -f SOURCE_REF="$DOWNSTREAM_REF" \
-            -f SOURCE_COMMIT="$DOCKER_WORKFLOW_COMMIT" \
-            -f REQUEST_ID="$request_id" \
-            -f SAUCE_REF="$FS_SOLVER_RELEASE" \
-            -f FS_MUMPS_REF="$FS_MUMPS_COMMIT" \
-            -f FREQUENSOLVE_BRANCH="$FREQUENSOLVE_COMMIT" \
-            -f FREQUENSOLVE_SOURCE=git \
-            -f DISABLE_PUSH=true
-
-          deadline=$((SECONDS + 1800))
-          run_id=""
-          while [ -z "$run_id" ] && [ "$SECONDS" -lt "$deadline" ]; do
-            gh api "repos/${DOWNSTREAM_REPO}/actions/workflows/${DOWNSTREAM_WORKFLOW}/runs" \
-              --method GET \
-              -f branch="$DOWNSTREAM_REF" \
-              -f event=workflow_dispatch \
-              -f actor="$DISPATCH_ACTOR" \
-              -f created=">=${dispatch_started_at}" \
-              -F per_page=20 > downstream-runs.json
-            set +e
-            run_id="$(
-              python scripts/select_docker_workflow_evidence.py run \
-                downstream-runs.json \
-                --request-id "$request_id" \
-                --actor "$DISPATCH_ACTOR" \
-                --head-sha "$DOCKER_WORKFLOW_COMMIT" \
-                --created-after "$dispatch_started_at" \
-                --allow-missing
-            )"
-            select_status=$?
-            set -e
-            case "$select_status" in
-              0) ;;
-              3) run_id=""; sleep 10 ;;
-              *) exit "$select_status" ;;
-            esac
-          done
-          if [ -z "$run_id" ]; then
-            echo "Timed out waiting for the exact DockerImage workflow run." >&2
+          run_id="$(
+            gh api --method POST \
+              -H 'X-GitHub-Api-Version: 2026-03-10' \
+              "repos/${DOWNSTREAM_REPO}/actions/workflows/${DOWNSTREAM_WORKFLOW}/dispatches" \
+              -f "ref=$DOWNSTREAM_REF" \
+              -f "inputs[SOURCE_REF]=$DOWNSTREAM_REF" \
+              -f "inputs[SOURCE_COMMIT]=$DOCKER_WORKFLOW_COMMIT" \
+              -f "inputs[REQUEST_ID]=$request_id" \
+              -f "inputs[SAUCE_REF]=$FS_SOLVER_RELEASE" \
+              -f "inputs[FS_MUMPS_REF]=$FS_MUMPS_COMMIT" \
+              -f "inputs[FREQUENSOLVE_BRANCH]=$FREQUENSOLVE_COMMIT" \
+              -f 'inputs[FREQUENSOLVE_SOURCE]=git' \
+              -F 'inputs[USE_DOCKER_BUILD_CLOUD]=false' \
+              -F 'inputs[DISABLE_PUSH]=true' \
+              --jq '.workflow_run_id'
+          )"
+          if ! [[ "$run_id" =~ ^[1-9][0-9]*$ ]]; then
+            echo "DockerImage dispatch did not return a valid run ID." >&2
             exit 1
           fi
-
+          gh api "repos/${DOWNSTREAM_REPO}/actions/runs/${run_id}" \
+            --jq '{workflow_runs: [.]}' > downstream-run.json
+          selected_id="$(
+            python scripts/select_docker_workflow_evidence.py run downstream-run.json \
+              --request-id "$request_id" \
+              --actor "$DISPATCH_ACTOR" \
+              --head-sha "$DOCKER_WORKFLOW_COMMIT" \
+              --created-after "$dispatch_started_at"
+          )"
+          test "$selected_id" = "$run_id"
           run_url="https://github.com/${DOWNSTREAM_REPO}/actions/runs/${run_id}"
           {
             echo "run_id=$run_id"
@@ -375,20 +361,15 @@ jobs:
           DOWNSTREAM_REPO: FrequenSol/FrequenSolveDockerImage
           DOWNSTREAM_WORKFLOW: cicd-workflow.yml
           DOWNSTREAM_REF: main
-          DOCKER_WORKFLOW_COMMIT: 52393841faf6662ca85a7d8a976031fdc4625f07
+          DOCKER_WORKFLOW_COMMIT: ${{ env.REVIEWED_IMAGE_BUILDER }}
           RUN_ID: ${{ steps.dispatch.outputs.run_id }}
           REQUEST_ID: ${{ steps.dispatch.outputs.request_id }}
           DISPATCH_ACTOR: ${{ steps.dispatch.outputs.actor }}
           DISPATCH_STARTED_AT: ${{ steps.dispatch.outputs.started_at }}
         run: |
           set -euo pipefail
-          gh api "repos/${DOWNSTREAM_REPO}/actions/workflows/${DOWNSTREAM_WORKFLOW}/runs" \
-            --method GET \
-            -f branch="$DOWNSTREAM_REF" \
-            -f event=workflow_dispatch \
-            -f actor="$DISPATCH_ACTOR" \
-            -f created=">=${DISPATCH_STARTED_AT}" \
-            -F per_page=100 > completed-downstream-runs.json
+          gh api "repos/${DOWNSTREAM_REPO}/actions/runs/${RUN_ID}" \
+            --jq '{workflow_runs: [.]}' > completed-downstream-runs.json
           selected_run_id="$(
             python scripts/select_docker_workflow_evidence.py run \
               completed-downstream-runs.json \
@@ -416,7 +397,7 @@ jobs:
           FS_SOLVER_RELEASE: ${{ needs.prepare-evidence.outputs.solver_release }}
           FS_SOLVER_EXPECTED_COMMIT: ${{ needs.prepare-evidence.outputs.solver_commit }}
           FS_MUMPS_COMMIT: ${{ steps.resolve.outputs.fs_mumps_commit }}
-          DOCKER_WORKFLOW_COMMIT: 52393841faf6662ca85a7d8a976031fdc4625f07
+          DOCKER_WORKFLOW_COMMIT: ${{ env.REVIEWED_IMAGE_BUILDER }}
           DOCKER_EVIDENCE_RUN_ID: ${{ steps.dispatch.outputs.run_id }}
           DOCKER_REQUEST_ID: ${{ steps.dispatch.outputs.request_id }}
         run: |
@@ -601,7 +582,7 @@ jobs:
           else
           test "$DOCKER_REF" = "$TARGET_SHA"
           test "$DOCKER_COMMIT" = "$TARGET_SHA"
-          test "$DOCKER_WORKFLOW_COMMIT" = 52393841faf6662ca85a7d8a976031fdc4625f07
+          test "$DOCKER_WORKFLOW_COMMIT" = "$REVIEWED_IMAGE_BUILDER"
           test "$DOCKER_MARKER" = "not cloud and not hpc and not interactive"
           test "$DOCKER_STATUS" = passed
           test "$DOCKER_ARTIFACT" = frequensolve-test-evidence
@@ -655,7 +636,7 @@ jobs:
             --arg ciRunUrl "$CI_RUN_URL" \
             --arg ciWorkflow ".github/workflows/cicd-workflow.yml" \
             --arg ciRequiredJob "Required CI" \
-            --arg dockerWorkflow "FrequenSol/FrequenSolveDockerImage/.github/workflows/cicd-workflow.yml@52393841faf6662ca85a7d8a976031fdc4625f07" \
+            --arg dockerWorkflow "FrequenSol/FrequenSolveDockerImage/.github/workflows/cicd-workflow.yml@${REVIEWED_IMAGE_BUILDER}" \
             --arg dockerWorkflowCommit "$DOCKER_WORKFLOW_COMMIT" \
             --argjson dockerCallerRunId "$GITHUB_RUN_ID" \
             --arg dockerCallerRunUrl "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
@@ -1023,7 +1004,8 @@ jobs:
           # skips existing distributions and replaces matching release assets.
           gh workflow run release.yml \
             --ref "$tag_name" \
-            -f "release_tag=$tag_name"
+            -f "release_tag=$tag_name" \
+            -f "solver_release=$solver_release"
 
           {
             echo "### Created release candidate"

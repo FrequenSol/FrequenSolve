@@ -124,9 +124,11 @@ _COMPONENTS_BY_PHYSICS = {
     "elastic_axisym_torsion": ElasticTorsionComponents,
     "coupled": ElasticComponents,
     "coupled_aep": CoupledAEPComponents,
+    "coupled_aep_axisym": CoupledAEPComponents,
     "coupled_axisym": ElasticComponents,
     "coupled_axisym_torsion": ElasticTorsionComponents,
     "poroelastic": PoroelasticComponents,
+    "poroelastic_axisym": PoroelasticComponents,
     "em": EMComponents,
 }
 

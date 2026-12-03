@@ -67,7 +67,7 @@ def make_simulation(project, name):
     )
     sim += acq
     sim += fs.Discretization()
-    sim += fs.SolverConfig(solve_on="final", max_iter=500, tolerance=1e-4)
+    sim += fs.SolverConfig(max_iter=500, tolerance=1e-4)
     return sim
 
 

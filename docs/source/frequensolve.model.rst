@@ -9,6 +9,13 @@ Model
    :show-inheritance:
    :noindex:
 
+Constructed volumes
+-------------------
+
+.. automodule:: frequensolve.model.builder
+   :members: ModelBuilder, Region
+   :noindex:
+
 Attenuation Configuration
 -------------------------
 

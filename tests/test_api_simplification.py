@@ -2021,15 +2021,30 @@ def test_project_new_simulation_accepts_coupled_aep_physics(tmp_path):
     assert components_for_physics("coupled_aep") is CoupledAEPComponents
 
 
-def test_axisymmetric_rejects_unsupported_physics(tmp_path):
-    with pytest.raises(ValueError, match="acoustic, elastic, and coupled"):
-        SeismicSimulation(
-            name="bad",
-            physics="poro",
-            dimension=2,
-            axisymmetric=True,
-            project_path=tmp_path,
-        )
+def test_axisymmetric_normalizes_poroelastic_alias(tmp_path):
+    sim = SeismicSimulation(
+        name="biot",
+        physics="poro",
+        dimension=2,
+        axisymmetric=True,
+        project_path=tmp_path,
+    )
+    assert sim.physics == sim.to_fs()["physics"] == "poroelastic_axisym"
+
+
+def test_coupled_biot_axisymmetry_can_be_disabled_and_reloaded(tmp_path):
+    sim = SeismicSimulation(
+        name="biot",
+        physics="coupled_aep",
+        dimension=2,
+        axisymmetric=True,
+        project_path=tmp_path,
+    )
+    assert sim.physics == "coupled_aep_axisym"
+    sim.axisymmetric = False
+    restored = type(sim).from_fs(sim.to_fs())
+    assert restored.physics == sim.physics == "coupled_aep"
+    assert not restored.axisymmetric
 
 
 def test_project_new_simulation_preserves_typed_and_extra_options(tmp_path):
@@ -2740,6 +2755,15 @@ def test_extra_fields_are_preserved_but_cannot_collide():
         subdomain.to_fs()
 
 
+def test_frequency_scale_is_opt_in_and_preserves_explicit_units():
+    assert UnitConfig().to_fs() == {}
+    assert UnitConfig(f0=8).to_fs() == {"f0": 8}
+    assert UnitConfig(f0=Q_(1, "MHz")).to_fs() == {
+        "f0": 1,
+        "Units": {"scales": {"f0": "MHz"}},
+    }
+
+
 def test_unit_config_round_trips_defaults_scales_and_extra():
     config = UnitConfig.from_fs(
         {
@@ -3104,7 +3128,7 @@ def test_mesh_adapt_uses_elems_per_wave_and_accepts_epw_alias():
     assert MeshAdaptor(elems_per_wave=2.0, f_adapt=5.0, f_high=30.0).to_fs() == {
         "elems_per_wave": 2.0,
         "order": 3,
-        "f_low": 5.0,
+        "f_adapt": 5.0,
         "f_high": 30.0,
     }
     assert MeshAdaptor.from_fs(
@@ -3112,14 +3136,34 @@ def test_mesh_adapt_uses_elems_per_wave_and_accepts_epw_alias():
     ).to_fs() == {
         "elems_per_wave": 2.0,
         "order": 3,
-        "f_low": 6.0,
+        "f_adapt": 6.0,
         "f_high": 20.0,
     }
 
     with pytest.raises(ValueError, match="Specify only one"):
         mesh.set_adapt(elems_per_wave=2.0, epw=3.0)
-    with pytest.raises(ValueError, match="Specify only one"):
-        mesh.set_adapt(elems_per_wave=2.0, f_low=5.0, f_adapt=6.0)
+
+
+@pytest.mark.parametrize("f_adapt", [0.0, 6.0])
+def test_mesh_adapt_roundtrip_keeps_explicit_frequency_separate_from_bounds(f_adapt):
+    mesh = MeshManager()
+    mesh.set_adapt(elems_per_wave=2.0, f_low=5.0, f_high=30.0, f_adapt=f_adapt)
+    payload = mesh.to_fs()
+    assert payload["adapt"] == {
+        "elems_per_wave": 2.0,
+        "order": 3,
+        "f_low": 5.0,
+        "f_high": 30.0,
+        "f_adapt": f_adapt,
+    }
+    restored = MeshManager.from_fs(payload)
+    assert restored.to_fs() == payload
+    restored.adapt.f_adapt = 8.0
+    assert restored.adapt.f_low == 5.0
+    restored.adapt.f_low = 4.0
+    assert restored.adapt.f_adapt == 8.0
+    restored.adapt.f_adapt = None
+    assert "f_adapt" not in restored.adapt.to_fs()
 
 
 def test_mesh_adapt_order_accepts_branch_expression():

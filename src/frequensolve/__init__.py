@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import importlib
 import threading
-from types import ModuleType
 from typing import Any
 
 from frequensolve._exports import unique_exports
@@ -72,18 +71,20 @@ def _load_public_api() -> None:
     with _PUBLIC_API_LOCK:
         if _PUBLIC_API_LOADED:
             return
-        modules: dict[str, ModuleType] = {}
+        exports = {}
         for module_name in _PUBLIC_MODULE_ORDER:
             module = importlib.import_module(f"frequensolve.{module_name}")
-            modules[module_name] = module
-            for export_name in module.__all__:
+            exports[module_name] = (
+                module._root_exports if module_name == "geometry" else module.__all__
+            )
+            for export_name in exports[module_name]:
                 globals()[export_name] = getattr(module, export_name)
 
         __all__ = [
             "__version__",
             "physics",
             *unique_exports(
-                *(modules[name].__all__ for name in _PUBLIC_EXPORT_ORDER),
+                *(exports[name] for name in _PUBLIC_EXPORT_ORDER),
                 _COLORMAP_EXPORTS,
             ),
         ]
@@ -94,7 +95,18 @@ def __getattr__(name: str) -> Any:
     if name == "physics":
         return importlib.import_module("frequensolve.physics")
     if name in _COLORMAP_EXPORTS:
-        colormaps = importlib.import_module("frequensolve.util.colormaps")
+        try:
+            colormaps = importlib.import_module("frequensolve.util.colormaps")
+        except ImportError as error:
+            cause = error.__cause__
+            if not (
+                isinstance(cause, ModuleNotFoundError)
+                and (cause.name or "").split(".")[0] == "matplotlib"
+            ):
+                raise
+            from frequensolve._optional import MissingOptionalValue
+
+            return MissingOptionalValue(name, error)
 
         return getattr(colormaps, name)
     _load_public_api()
