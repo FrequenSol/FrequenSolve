@@ -209,52 +209,36 @@ jobs:
           nonce="$(openssl rand -hex 16)"
           request_id="frequensolve-rc-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${nonce}"
           dispatch_started_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-          gh workflow run "$DOWNSTREAM_WORKFLOW" \
-            --repo "$DOWNSTREAM_REPO" \
-            --ref "$DOWNSTREAM_REF" \
-            -f SOURCE_REF="$DOWNSTREAM_REF" \
-            -f SOURCE_COMMIT="$DOCKER_WORKFLOW_COMMIT" \
-            -f REQUEST_ID="$request_id" \
-            -f SAUCE_REF="$FS_SOLVER_RELEASE" \
-            -f FS_MUMPS_REF="$FS_MUMPS_COMMIT" \
-            -f FREQUENSOLVE_BRANCH="$FREQUENSOLVE_COMMIT" \
-            -f FREQUENSOLVE_SOURCE=git \
-            -f USE_DOCKER_BUILD_CLOUD=false \
-            -f DISABLE_PUSH=true
-
-          deadline=$((SECONDS + 1800))
-          run_id=""
-          while [ -z "$run_id" ] && [ "$SECONDS" -lt "$deadline" ]; do
-            gh api "repos/${DOWNSTREAM_REPO}/actions/workflows/${DOWNSTREAM_WORKFLOW}/runs" \
-              --method GET \
-              -f branch="$DOWNSTREAM_REF" \
-              -f event=workflow_dispatch \
-              -f actor="$DISPATCH_ACTOR" \
-              -f created=">=${dispatch_started_at}" \
-              -F per_page=20 > downstream-runs.json
-            set +e
-            run_id="$(
-              python scripts/select_docker_workflow_evidence.py run \
-                downstream-runs.json \
-                --request-id "$request_id" \
-                --actor "$DISPATCH_ACTOR" \
-                --head-sha "$DOCKER_WORKFLOW_COMMIT" \
-                --created-after "$dispatch_started_at" \
-                --allow-missing
-            )"
-            select_status=$?
-            set -e
-            case "$select_status" in
-              0) ;;
-              3) run_id=""; sleep 10 ;;
-              *) exit "$select_status" ;;
-            esac
-          done
-          if [ -z "$run_id" ]; then
-            echo "Timed out waiting for the exact DockerImage workflow run." >&2
+          run_id="$(
+            gh api --method POST \
+              -H 'X-GitHub-Api-Version: 2026-03-10' \
+              "repos/${DOWNSTREAM_REPO}/actions/workflows/${DOWNSTREAM_WORKFLOW}/dispatches" \
+              -f "ref=$DOWNSTREAM_REF" \
+              -f "inputs[SOURCE_REF]=$DOWNSTREAM_REF" \
+              -f "inputs[SOURCE_COMMIT]=$DOCKER_WORKFLOW_COMMIT" \
+              -f "inputs[REQUEST_ID]=$request_id" \
+              -f "inputs[SAUCE_REF]=$FS_SOLVER_RELEASE" \
+              -f "inputs[FS_MUMPS_REF]=$FS_MUMPS_COMMIT" \
+              -f "inputs[FREQUENSOLVE_BRANCH]=$FREQUENSOLVE_COMMIT" \
+              -f 'inputs[FREQUENSOLVE_SOURCE]=git' \
+              -F 'inputs[USE_DOCKER_BUILD_CLOUD]=false' \
+              -F 'inputs[DISABLE_PUSH]=true' \
+              --jq '.workflow_run_id'
+          )"
+          if ! [[ "$run_id" =~ ^[1-9][0-9]*$ ]]; then
+            echo "DockerImage dispatch did not return a valid run ID." >&2
             exit 1
           fi
-
+          gh api "repos/${DOWNSTREAM_REPO}/actions/runs/${run_id}" \
+            --jq '{workflow_runs: [.]}' > downstream-run.json
+          selected_id="$(
+            python scripts/select_docker_workflow_evidence.py run downstream-run.json \
+              --request-id "$request_id" \
+              --actor "$DISPATCH_ACTOR" \
+              --head-sha "$DOCKER_WORKFLOW_COMMIT" \
+              --created-after "$dispatch_started_at"
+          )"
+          test "$selected_id" = "$run_id"
           run_url="https://github.com/${DOWNSTREAM_REPO}/actions/runs/${run_id}"
           {
             echo "run_id=$run_id"
@@ -384,13 +368,8 @@ jobs:
           DISPATCH_STARTED_AT: ${{ steps.dispatch.outputs.started_at }}
         run: |
           set -euo pipefail
-          gh api "repos/${DOWNSTREAM_REPO}/actions/workflows/${DOWNSTREAM_WORKFLOW}/runs" \
-            --method GET \
-            -f branch="$DOWNSTREAM_REF" \
-            -f event=workflow_dispatch \
-            -f actor="$DISPATCH_ACTOR" \
-            -f created=">=${DISPATCH_STARTED_AT}" \
-            -F per_page=100 > completed-downstream-runs.json
+          gh api "repos/${DOWNSTREAM_REPO}/actions/runs/${RUN_ID}" \
+            --jq '{workflow_runs: [.]}' > completed-downstream-runs.json
           selected_run_id="$(
             python scripts/select_docker_workflow_evidence.py run \
               completed-downstream-runs.json \
