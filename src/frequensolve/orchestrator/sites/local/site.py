@@ -1074,6 +1074,26 @@ class LocalSite(BaseSite):
         Returns:
             RunHandle for the submitted tasks
         """
+        if getattr(job, "_cloud_result_run_id", None) is not None:
+            raise ValueError("Use the authored job to submit a local run")
+        binding = getattr(job, "_cloud_result_binding", None)
+        if binding is None:
+            return self._submit_local_job(job, **kwargs)
+
+        # Local planning and reads must see the authored result directory. Keep
+        # the previous Cloud selection if the local submission is rejected.
+        previous_id = job._job_id
+        job._cloud_result_binding = None
+        if previous_id == binding[0]:
+            job._job_id = None
+        try:
+            return self._submit_local_job(job, **kwargs)
+        except Exception:
+            job._job_id = previous_id
+            job._cloud_result_binding = binding
+            raise
+
+    def _submit_local_job(self, job: BaseJob, **kwargs: Any) -> RunHandle:
         progress_not_before = int(time.time())
         check = bool(kwargs.pop("check", False))
         retry = kwargs.pop("retry", False)

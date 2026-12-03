@@ -1534,8 +1534,9 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
             raise RuntimeError("Authenticated GraphQL client is unavailable")
         details = self.graphql_client.get_simulation_status_details(simulation_id)
         project = Path(result.project_path).resolve()
+        project_prefix = getattr(result, "_cloud_project_prefix", project.name)
         prefix = (
-            f"{project.name}/{result._result_path.relative_to(project).as_posix()}/"
+            f"{project_prefix}/{result._result_path.relative_to(project).as_posix()}/"
         )
         expected = f"s3://{self.config.s3_bucket}/{prefix}"
         if (

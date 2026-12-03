@@ -982,8 +982,8 @@ def result_job(project_path, run_id="simulation-1"):
     return job
 
 
-def result_api(site, job):
-    prefix = f"{job.project_path.name}/{job._result_path.relative_to(job.project_path).as_posix()}"
+def result_api(site, job, project_prefix=None):
+    prefix = f"{project_prefix or job.project_path.name}/{job._result_path.relative_to(job.project_path).as_posix()}"
     fingerprint = "sha256:" + "a" * 64
     job._frozen_staged_provenance = {
         "AWSSite": {
@@ -1152,10 +1152,20 @@ def test_run_and_result_logs_remain_bound_when_the_job_is_resubmitted(tmp_path):
 
 
 @pytest.mark.parametrize("attach", [False, True])
+@pytest.mark.parametrize("immutable", [False, True])
 def test_rerun_handles_and_results_keep_their_own_downloads(
-    tmp_path, monkeypatch, attach
+    tmp_path, monkeypatch, attach, immutable
 ):
-    prefix = "project-a/jobs/simulation-a/job-a/results/runs/"
+    from frequensolve.project_identity import ProjectIdentity
+
+    project = tmp_path / "project-a"
+    project_prefix = project.name
+    if immutable:
+        project.mkdir()
+        identity = ProjectIdentity.new()
+        identity.save_new(project)
+        project_prefix = identity.storage_prefix
+    prefix = f"{project_prefix}/jobs/simulation-a/job-a/results/runs/"
     client = FakeS3Client(
         {
             prefix + "simulation-1/paraview/mesh.vtu": "first mesh",
@@ -1170,7 +1180,7 @@ def test_rerun_handles_and_results_keep_their_own_downloads(
     job = result_job(tmp_path / "project-a")
     job.outputs.paraview = [SimpleNamespace(path="paraview")]
     job.outputs.traces.path = "nested/traces"
-    result_api(site, job)
+    result_api(site, job, project_prefix)
     handle = site.handle if attach else site._make_run_handle
     first = handle(job, "simulation-1")
     job._job_id = "simulation-2"
@@ -1900,3 +1910,57 @@ def test_transient_fetch_uses_operation_without_frequency_tasks(tmp_path):
         f"{prefix}/field/step_000000000001.h5",
     ]
     assert not client.paginate_calls
+
+
+def test_immutable_cloud_run_rejects_output_under_legacy_folder(tmp_path):
+    from frequensolve.project_identity import ProjectIdentity
+
+    project = tmp_path / "project-a"
+    project.mkdir()
+    ProjectIdentity.new().save_new(project)
+    job = result_job(project)
+    site = make_site(FakeS3Client({}))
+    site.config = SimpleNamespace(s3_bucket="bucket")
+    result_api(site, job)
+    with pytest.raises(RuntimeError, match="Cloud result location"):
+        site.fetch_vtk(job)
+    assert site.s3_client.downloads == []
+
+
+@pytest.mark.parametrize("reject", [False, True])
+def test_local_rerun_selects_local_traces_and_preserves_cloud_handle(
+    tmp_path, monkeypatch, reject
+):
+    from frequensolve.imaging.data import _job_trace_stem
+    from frequensolve.orchestrator.sites.local.site import LocalSite
+
+    job = result_job(tmp_path / "project-a")
+    local_stem = _job_trace_stem(job)
+    cloud = AWSSite._snapshot_run_job(job, job._job_id)
+    cloud_stem = _job_trace_stem(cloud)
+    job._cloud_result_binding = cloud._cloud_result_binding
+    assert _job_trace_stem(job) == cloud_stem != local_stem
+
+    monkeypatch.setattr(LocalSite, "_get_solver_path", lambda self: "/bin/echo")
+    site = LocalSite(solver_policy="off")
+    monkeypatch.setattr(site, "prepare_job", lambda *args, **kwargs: None)
+
+    def submit_tasks(job, **kwargs):
+        assert _job_trace_stem(job) == local_stem
+        if reject:
+            raise ValueError("rejected local submission")
+        return []
+
+    monkeypatch.setattr(site, "_submit_local_tasks", submit_tasks)
+    if reject:
+        with pytest.raises(ValueError, match="rejected local submission"):
+            site.submit(job, force=True, pack=False, shutdown_on_completion=False)
+        assert _job_trace_stem(job) == cloud_stem
+    else:
+        handle = site.submit(job, force=True, pack=False)
+        assert _job_trace_stem(handle.job) == local_stem
+        assert job._job_id is None
+    assert _job_trace_stem(cloud) == cloud_stem
+    assert cloud._job_id == "simulation-1"
+    with pytest.raises(ValueError, match="authored job"):
+        site.submit(cloud)
