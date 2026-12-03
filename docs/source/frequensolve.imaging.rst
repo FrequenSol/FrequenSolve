@@ -1,5 +1,5 @@
-Imaging
-=======
+Imaging API
+===========
 
 ``frequensolve.imaging`` is the imaging and inversion authoring API built on
 the Sauce imaging contracts. Import it as ``from frequensolve import imaging

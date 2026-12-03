@@ -858,17 +858,18 @@ def test_validation_rejects_invalid_external_source_encoding_field_names(
 
 
 def test_validation_rejects_encoded_source_reference_outside_domain(tmp_path):
-    job = _simple_job(tmp_path)
-    job.simulation.acquisition.source_encoding = SourceEncoding.dense(
-        [[1.0]],
-        names=["outside"],
-        reference_coordinates=[[1.5, 0.25]],
-    )
+    with pytest.warns(DeprecationWarning, match="reference_coordinates is deprecated"):
+        job = _simple_job(tmp_path)
+        job.simulation.acquisition.source_encoding = SourceEncoding.dense(
+            [[1.0]],
+            names=["outside"],
+            reference_coordinates=[[1.5, 0.25]],
+        )
 
-    report = job.validate()
+        report = job.validate()
 
-    assert not report.ok
-    assert "coordinates.domain.outside" in _codes(report)
+        assert not report.ok
+        assert "coordinates.domain.outside" in _codes(report)
 
 
 def _job_with_layered_model(tmp_path):

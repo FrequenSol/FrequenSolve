@@ -170,15 +170,18 @@ def test_transient_coupled_velocity_cadence_and_restart(tmp_path):
         "s_projection": "complement",
     }
     fields = ["velocity", "p_velocity", "s_velocity"]
-    job = fs.TransientJob(
-        "dense",
-        sim,
-        time=fs.TimeIntegration(start=-0.4, end=0.25, dt=0.01),
-        source=fs.TimeFunction.ricker(frequency=8, delay=0.05),
-        output_schedule=fs.TimeOutput(stride=5, write_initial=False),
-        checkpoint=fs.CheckpointSchedule(stride=50),
-        outputs=[fs.VtkOutput(name="split", fields=fields, order=2)],
-    )
+    with pytest.warns(
+        DeprecationWarning, match="(?:TransientJob|TimeOutput) scheduling arguments"
+    ):
+        job = fs.TransientJob(
+            "dense",
+            sim,
+            time=fs.TimeIntegration(start=-0.4, end=0.25, dt=0.01),
+            source=fs.TimeFunction.ricker(frequency=8, delay=0.05),
+            output_schedule=fs.TimeOutput(stride=5, write_initial=False),
+            checkpoint=fs.CheckpointSchedule(stride=50),
+            outputs=[fs.VtkOutput(name="split", fields=fields, order=2)],
+        )
 
     def run(current):
         site = LocalSite(
@@ -201,17 +204,23 @@ def test_transient_coupled_velocity_cadence_and_restart(tmp_path):
     shutil.copytree(job._result_path / "checkpoints", checkpoint)
     resumed = job.with_restart(checkpoint, name="resumed")
     resumed.checkpoint = fs.CheckpointSchedule()
-    resumed.output_schedule = fs.TimeOutput(times=[0.2, 0.25], write_initial=False)
+    with pytest.warns(
+        DeprecationWarning, match="(?:TransientJob|TimeOutput) scheduling arguments"
+    ):
+        resumed.output_schedule = fs.TimeOutput(times=[0.2, 0.25], write_initial=False)
     resumed_fields = run(resumed)
     assert set(resumed_fields) == {0.25}  # final checkpoint is always retained
-    sparse = fs.TransientJob(
-        "sparse",
-        sim,
-        time=job.time,
-        source=job.source,
-        outputs=[fs.VtkOutput(name="split", fields=fields, order=2)],
-        output_schedule=fs.TimeOutput(times=[0.2, 0.25], write_initial=False),
-    )
+    with pytest.warns(
+        DeprecationWarning, match="(?:TransientJob|TimeOutput) scheduling arguments"
+    ):
+        sparse = fs.TransientJob(
+            "sparse",
+            sim,
+            time=job.time,
+            source=job.source,
+            outputs=[fs.VtkOutput(name="split", fields=fields, order=2)],
+            output_schedule=fs.TimeOutput(times=[0.2, 0.25], write_initial=False),
+        )
     sparse_fields = run(sparse)
     for time in (0.2, 0.25):
         reference = dense[time]

@@ -19,13 +19,19 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Protocol,
     Tuple,
     Union,
+    runtime_checkable,
 )
 
 from frequensolve.model.property import rsf_binary_path
 from frequensolve.simulation.overrides import expanded_simulation_hash
-from frequensolve.simulation.simulation import CustomJSONEncoder, _file_status
+from frequensolve.simulation.simulation import (
+    BaseSimulation,
+    CustomJSONEncoder,
+    _file_status,
+)
 from frequensolve.util.atomic import atomic_output_path
 from frequensolve.util.mixins import ExportContext
 from frequensolve.util.store import compact_hdf5_file
@@ -189,6 +195,13 @@ def _resident_output(
         return False
 
 
+@runtime_checkable
+class _SaveableSimulation(Protocol):
+    """Concrete simulations must support saving before a job can be staged."""
+
+    def save(self) -> Path: ...
+
+
 class JobRemoteMixin:
     """Save and stage job inputs for local and remote execution.
 
@@ -198,6 +211,45 @@ class JobRemoteMixin:
     """
 
     if TYPE_CHECKING:
+        name: str
+        simulation: BaseSimulation
+        _file: Optional[Path]
+        # Present only on execution-site snapshots. These declarations do not
+        # add dataclass fields or change persisted authoring state.
+        _frozen_staged_provenance: Dict[str, Dict[str, Any]]
+        _cloud_staged_job_payload: Dict[str, Any]
+        _cloud_saved_plan_inputs: bool
+        _cloud_result_run_id: str
+        _cloud_output_identity: str
+        _frozen_artifact_fingerprints: Optional[Dict[str, str]]
+        _frozen_task_fingerprints: Optional[Dict[str, str]]
+
+        @property
+        def _local_path(self) -> Path: ...
+
+        @property
+        def _result_path(self) -> Path: ...
+
+        @property
+        def project_path(self) -> Path: ...
+
+        preserve_task_outputs: bool
+
+        def to_fs(
+            self, ctx: Optional[ExportContext] = None, *, project_relative: bool = False
+        ) -> Dict[str, Any]: ...
+        def _refresh_external_input_fingerprint_for_save(self) -> None: ...
+        def _set_output_request_fingerprint(self, data: Dict[str, Any]) -> None: ...
+        def _serialized_artifact_metadata(self) -> Optional[Dict[str, Any]]: ...
+        @staticmethod
+        def _sha256_file(path: Path) -> str: ...
+        @staticmethod
+        def _compatibility_hash_payloads(
+            job_data: Dict[str, Any], simulation_data: Dict[str, Any]
+        ) -> str: ...
+
+        @staticmethod
+        def _write_json_file(path: Path, payload: Dict[str, Any]) -> None: ...
 
         @property
         def _result_path(self) -> Path: ...
@@ -216,8 +268,8 @@ class JobRemoteMixin:
         @staticmethod
         def _write_json_file(path: Path, payload: Dict[str, Any]) -> None: ...
 
-    def save(self):
-        """Save the project-relative job JSON and its simulation.
+    def save(self) -> Path:
+        """Save the simulation and project-relative job JSON to disk.
 
         Returns:
             Path to the saved local job JSON.
@@ -230,6 +282,8 @@ class JobRemoteMixin:
         from frequensolve.simulation.jobs.base import JobLayout
 
         JobLayout._layout_name(getattr(self, "name"), field="name")
+        if not isinstance(self.simulation, _SaveableSimulation):
+            raise TypeError("Job simulation must support saving before staging")
         self.simulation.save()
         self._refresh_external_input_fingerprint_for_save()
         file = self._local_path / f"{self.name}.json"
@@ -252,7 +306,13 @@ class JobRemoteMixin:
             compact_hdf5_file(ctx.store.path)
         return file
 
-    def save_for_remote(self, site: str, remote_project: Union[Path, str]):
+    def save_for_remote(
+        self,
+        site: str,
+        remote_project: Union[Path, str],
+        *,
+        include_job_id: bool = True,
+    ) -> tuple[Path, Path]:
         """Stage a remote job JSON without replacing the local definition.
 
         Project-rooted paths are mapped onto ``remote_project``; operation
@@ -263,6 +323,8 @@ class JobRemoteMixin:
         Args:
             site: Site name used to choose the local staging directory.
             remote_project: Project root visible on the remote site.
+            include_job_id: Include the previous execution id as descriptor metadata.
+                Disable when the transport owns immutable run identity separately.
 
         Returns:
             Tuple ``(staged_file, remote_job_file)`` where ``staged_file`` is
@@ -321,9 +383,15 @@ class JobRemoteMixin:
         for location, value in external:
             self._set_payload_value(data, location, value)
 
+        if not include_job_id:
+            data.pop("job_id", None)
         stage_dir = self._result_path / "_fs_run" / "remote" / site
         staged_file = stage_dir / Path(local_file).name
-        self._write_json_file(staged_file, data)
+        if include_job_id:
+            self._write_json_file(staged_file, data)
+        else:
+            staged_file.parent.mkdir(parents=True, exist_ok=True)
+            staged_file.write_text(json.dumps(data, sort_keys=True, indent=3))
         self._write_staged_provenance(
             site,
             {
@@ -334,7 +402,9 @@ class JobRemoteMixin:
         )
         return staged_file, remote_layout.job_file
 
-    def save_simulation_for_remote(self, site: str, remote_project: Union[Path, str]):
+    def save_simulation_for_remote(
+        self, site: str, remote_project: Union[Path, str]
+    ) -> tuple[Path, Path]:
         """Stage this job's simulation JSON for a remote project layout.
 
         Args:
@@ -474,7 +544,7 @@ class JobRemoteMixin:
             digest = self._read_staged_provenance(site).get("compatibility")
             if not self._valid_sha256_digest(digest):
                 return None
-            return {"compatibility": digest}
+            return {"compatibility": str(digest)}
         return self.staged_artifact_fingerprints(site)
 
     def downloaded_task_fingerprints(self) -> List[Dict[str, str]]:
@@ -568,6 +638,9 @@ class JobRemoteMixin:
         return self._result_path / "_fs_run" / "remote" / site / "provenance.json"
 
     def _read_staged_provenance(self, site: str) -> Dict[str, Any]:
+        frozen = getattr(self, "_frozen_staged_provenance", None)
+        if isinstance(frozen, Mapping) and site in frozen:
+            return dict(frozen[site])
         path = self._staged_provenance_path(site)
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -602,7 +675,9 @@ class JobRemoteMixin:
             data["compatibility"] = payload["compatibility"]
         self._write_json_file(self._staged_provenance_path(site), data)
 
-    def remote_input_files(self, remote_project: Union[Path, str]) -> List[tuple]:
+    def remote_input_files(
+        self, remote_project: Union[Path, str]
+    ) -> List[tuple[Path, Path]]:
         """Return local input files that must accompany remote job inputs.
 
         An objective state or vector that a job already wrote on this site
@@ -634,7 +709,7 @@ class JobRemoteMixin:
         )
         operations: set = set()
 
-        def add_pair(pair: Optional[tuple]) -> None:
+        def add_pair(pair: Optional[tuple[Path, Path]]) -> None:
             if pair is None:
                 return
             local, remote = pair
@@ -1119,11 +1194,10 @@ class JobRemoteMixin:
     def _saved_layout(self) -> JobLayout:
         from frequensolve.simulation.jobs.base import JobLayout
 
-        if self._file is None:
-            self.save()
-        with open(self._file, "r") as f:
+        job_file = self._file if self._file is not None else self.save()
+        with open(job_file, "r") as f:
             payload = json.load(f)
-        return JobLayout.from_payload(payload, job_file=self._file)
+        return JobLayout.from_payload(payload, job_file=job_file)
 
     @staticmethod
     def _iter_file_references(value: Any) -> Iterable[str]:
@@ -1226,7 +1300,7 @@ class JobRemoteMixin:
         return text
 
     @staticmethod
-    def _rsf_sidecar_references(pair: Optional[tuple]) -> Iterable[Path]:
+    def _rsf_sidecar_references(pair: Optional[tuple[Path, Path]]) -> Iterable[Path]:
         if pair is None:
             return []
         local, _remote = pair
@@ -1246,7 +1320,7 @@ class JobRemoteMixin:
         remote_project: Path,
         source_projects: Iterable[Path] = (),
         external_root: Optional[Path] = None,
-    ) -> Optional[tuple]:
+    ) -> Optional[tuple[Path, Path]]:
         path = Path(value)
         source_roots = self._unique_paths([source_project, *source_projects])
         relative: Optional[Path] = None

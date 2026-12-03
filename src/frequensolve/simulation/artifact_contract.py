@@ -577,7 +577,7 @@ class TaskResult:
                 f"unsupported Sauce task-result contract {schema!r}; "
                 f"expected {ARTIFACT_CONTRACT_VERSION!r}"
             )
-        partition = TaskPartition.from_fs(value.get("partition"))
+        partition = TaskPartition.from_fs(_mapping(value.get("partition"), "partition"))
         raw_fingerprints = _mapping(value.get("fingerprints"), "fingerprints")
         fingerprints = {
             name: _fingerprint(raw_fingerprints.get(name), f"fingerprints.{name}")

@@ -19,6 +19,7 @@ from typing import (
     Type,
     Union,
     cast,
+    overload,
 )
 
 import numpy as np
@@ -132,6 +133,14 @@ def _as_list(value: Any) -> List[Any]:
 
 def _drop_none(payload: Mapping[str, Any]) -> Dict[str, Any]:
     return {key: value for key, value in payload.items() if value is not None}
+
+
+@overload
+def _choice(value: str, choices: set[str], field: str) -> str: ...
+
+
+@overload
+def _choice(value: None, choices: set[str], field: str) -> None: ...
 
 
 def _choice(value: Optional[str], choices: set[str], field: str) -> Optional[str]:
@@ -1042,7 +1051,7 @@ class VtkOutput(Output):
                     "control_gradient exports its covector; do not specify physical fields or properties"
                 )
 
-        payload: dict[str, Any] = {
+        payload: Dict[str, Any] = {
             "_type": "ParaviewOutput",
             "name": self.name,
             "path": self.path,

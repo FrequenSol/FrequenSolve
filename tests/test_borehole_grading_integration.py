@@ -117,20 +117,23 @@ def wall_widths(tmp_path, solver, *, multigrid):
         amplitude=1 * u.N,
     )
     sim += survey
-    job = fs.TransientJob(
-        "pulse",
-        sim,
-        time=fs.TimeIntegration(
-            start=-0.00625,
-            end=-0.005,
-            dt=0.000625,
-            scheme="radau",
-            f_max=200,
-        ),
-        # Inspect the adapted mesh before the source becomes active.
-        source=fs.TimeFunction.ricker(frequency=80, delay=1.0),
-        output_schedule=fs.TimeOutput(times=[-0.00625], write_initial=True),
-    )
+    with pytest.warns(
+        DeprecationWarning, match="(?:TransientJob|TimeOutput) scheduling arguments"
+    ):
+        job = fs.TransientJob(
+            "pulse",
+            sim,
+            time=fs.TimeIntegration(
+                start=-0.00625,
+                end=-0.005,
+                dt=0.000625,
+                scheme="radau",
+                f_max=200,
+            ),
+            # Inspect the adapted mesh before the source becomes active.
+            source=fs.TimeFunction.ricker(frequency=80, delay=1.0),
+            output_schedule=fs.TimeOutput(times=[-0.00625], write_initial=True),
+        )
     job += fs.OutputUnits(geometry="m")
     job += fs.VtkOutput(name="mesh", fields=[], properties=["Vp"], order=1, upscale=1)
     job_file = job.save()

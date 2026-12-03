@@ -114,7 +114,6 @@ def test_radial_absorption_and_rotational_symmetry(tmp_path, physics):
         ),
         source=fs.TimeFunction.ricker(frequency=100_000, delay=25e-6),
         point_source="dirac",
-        output_schedule=fs.TimeOutput(stride=1),
     )
     site.submit(td).wait()
     pulse = td.traces.open().read("ring").squeeze()

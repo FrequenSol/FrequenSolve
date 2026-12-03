@@ -314,7 +314,8 @@ class SampledWavelet(TransferFunction):
         batch_bytes: int = 64 * 1024**2,
     ) -> np.ndarray:
         f, z = _coordinates(frequencies, laplace)
-        if np.any(f > 0.5 / self.dt):
+        nyquist = 0.5 / self.dt
+        if np.any(f > nyquist + 8 * np.finfo(float).eps * nyquist):
             raise ValueError("Requested frequency exceeds recording Nyquist")
         if not isinstance(batch_bytes, int) or batch_bytes <= 0:
             raise ValueError("batch_bytes must be a positive integer")
@@ -358,7 +359,8 @@ class SampledWavelet(TransferFunction):
         """Exact raw derivatives: the time moments sum x[n] (-2 pi i t[n])^k exp(-2 pi i z t[n])."""
         order = _jet_order(order)
         f, z = _coordinates(frequencies, laplace)
-        if np.any(f > 0.5 / self.dt):
+        nyquist = 0.5 / self.dt
+        if np.any(f > nyquist + 8 * np.finfo(float).eps * nyquist):
             raise ValueError("Requested frequency exceeds recording Nyquist")
         time = self.times
         work = np.array(

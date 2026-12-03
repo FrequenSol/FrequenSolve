@@ -74,7 +74,7 @@ class DummyJob:
 
 def make_site(monkeypatch):
     monkeypatch.setattr(LocalSite, "_get_solver_path", lambda self: "/bin/echo")
-    site = LocalSite()
+    site = LocalSite(solver_policy="off")
     closed = []
     site.close = lambda **kwargs: closed.append(kwargs)
     return site, closed
@@ -1107,6 +1107,15 @@ def test_local_submit_force_run_alias_bypasses_current_skip(monkeypatch):
     assert run.mode == "local"
     assert seen["kwargs"]["fresh_run"] is True
     assert run.backend["fresh"] is True
+
+
+@pytest.mark.parametrize("options", [{"retry": "true"}, {"retry": True, "force": True}])
+def test_local_retry_option_rejects_invalid_or_conflicting_requests(
+    monkeypatch, options
+):
+    site, _closed = make_site(monkeypatch)
+    with pytest.raises(ValueError, match="retry"):
+        site.submit(DummyJob(), **options)
 
 
 def test_submit_local_tasks_reports_init_log_on_failure(monkeypatch, tmp_path):

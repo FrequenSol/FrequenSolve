@@ -11,9 +11,12 @@
 {% endif %}
 #SBATCH -N {{ n_nodes }}
 #SBATCH -n {{ n_procs }}
-{% if cpus_per_task %}
+{% if cpus_per_task or (memory_mib_per_node and cpus_per_task is undefined) %}
 #SBATCH --ntasks-per-node={{ ranks_per_node }}
-#SBATCH --cpus-per-task={{ cpus_per_task }}
+#SBATCH --cpus-per-task={{ cpus_per_task or n_threads }}
+{% endif %}
+{% if memory_mib_per_node %}
+#SBATCH --mem={{ memory_mib_per_node }}M
 {% endif %}
 #SBATCH -p {{ queue }}
 {% if account %}
@@ -254,6 +257,10 @@ if [ "$sizing_rc" -ne 0 ]; then
         exit "$sizing_rc"
     fi
 fi
+
+{% if post_init_command_shell %}
+{{ post_init_command_shell }}
+{% endif %}
 
 begin_step tasks
 python3 {{ scheduler_runner }} \

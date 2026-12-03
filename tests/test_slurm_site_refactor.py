@@ -104,6 +104,12 @@ class DummySlurmSite(SlurmSite):
     default_queue = "debug"
     default_solver_executable = "/remote/bin/FS_seismic"
 
+    def __init__(self, *args, **kwargs):
+        # This transport fake has no solver. Compatibility policies are tested
+        # separately against explicit version/identity fixtures.
+        kwargs.setdefault("solver_policy", "off")
+        super().__init__(*args, **kwargs)
+
     def authenticate(self, host=None):
         return DummyRawClient()
 
@@ -656,6 +662,17 @@ def test_slurm_submit_overrides_site_run_config(monkeypatch):
     assert run.backend["scheduler_heartbeat_timeout"] == 17.0
 
 
+@pytest.mark.parametrize("options", [{"retry": "true"}, {"retry": True, "force": True}])
+def test_slurm_retry_option_rejects_invalid_or_conflicting_requests(
+    monkeypatch, options
+):
+    monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
+    monkeypatch.setattr(DummySlurmSite, "provisioned", property(lambda self: False))
+    site = DummySlurmSite("project/run")
+    with pytest.raises(ValueError, match="retry"):
+        site.submit(DummyJob(), **options)
+
+
 def test_slurm_submit_exposes_direct_resource_parameters():
     parameters = inspect.signature(SlurmSite.submit).parameters
 
@@ -815,6 +832,26 @@ def test_job_save_for_remote_writes_remote_absolute_result_path(tmp_path):
         remote_project / "jobs" / "simple" / "freq" / "results"
     )
     assert str(tmp_path) not in json.dumps(payload)
+
+
+def test_remote_staging_can_omit_run_identity_without_changing_authored_history(
+    tmp_path,
+):
+    project = Project(name="project", path=tmp_path / "project")
+    sim = project.new_simulation(name="simple", physics="acoustic", dimension=2)
+    sim.mesh = MeshManager(HexMeshGenerator(l_bound=[0, 0], u_bound=[1, 1], n=[1, 1]))
+    job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[10.0])
+    staged, _ = job.save_for_remote("Cloud", "project", include_job_id=False)
+    before = staged.read_bytes()
+    staged_sim, _ = job.save_simulation_for_remote("Cloud", "project")
+    simulation_before = staged_sim.read_bytes()
+    job._job_id = "completed-cloud-run"
+    staged, _ = job.save_for_remote("Cloud", "project", include_job_id=False)
+    assert staged.read_bytes() == before
+    assert json.loads(job.job_file.read_text())["job_id"] == "completed-cloud-run"
+    staged_sim, _ = job.save_simulation_for_remote("Cloud", "project")
+    assert staged_sim.read_bytes() == simulation_before
+    assert job.staged_artifact_fingerprints("Cloud") is not None
 
 
 def test_project_transfer_keeps_mesh_paths_remote_safe(tmp_path):

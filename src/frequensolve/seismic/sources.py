@@ -18,7 +18,9 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    SupportsFloat,
     Union,
+    cast,
 )
 
 import h5py
@@ -84,11 +86,13 @@ def _effective_source_kind(basis: Mapping[str, Any], default: str) -> str:
         "double_couple": "tensor",
         "clvd": "tensor",
         "microseismic": "tensor",
-    }.get((basis.get("mechanism") or {}).get("type"))
+    }.get((basis.get("mechanism") or {}).get("type", ""))
     return basis.get("kind", default) if kind is None else kind
 
 
-def _path_to_fs(path: Union[str, Path], ctx: Optional[ExportContext]) -> str:
+def _path_to_fs(path: Optional[Union[str, Path]], ctx: Optional[ExportContext]) -> str:
+    if path is None:
+        raise ValueError("File-backed sources require a path before export")
     if ctx is None:
         return str(path)
     return str(ctx.relative_to_project(Path(path)))
@@ -349,7 +353,7 @@ def _complex_to_fs(value: Any) -> Any:
         real = float(value.real)
         imag = float(value.imag)
     elif isinstance(value, Number) and not isinstance(value, (bool, np.bool_)):
-        real = float(value)
+        real = float(cast(SupportsFloat, value))
         imag = 0.0
     else:
         if isinstance(value, np.ndarray):
@@ -415,7 +419,7 @@ def _coefficient_abs(value: Any) -> float:
     if isinstance(value, complex):
         return abs(value)
     if isinstance(value, Number):
-        return abs(float(value))
+        return abs(float(cast(SupportsFloat, value)))
     if isinstance(value, np.ndarray):
         value = value.tolist()
     if isinstance(value, (list, tuple)) and len(value) == 2:
@@ -2661,7 +2665,7 @@ class SourceEncoding(ExtraFieldsMixin):
                 attrs={
                     "fs_kind": "source_encoding_coefficients",
                     "frequency_axis_hash": hashlib.sha256(
-                        memoryview(self.frequencies).cast("B")
+                        memoryview(self.frequencies.data).cast("B")
                     ).hexdigest(),
                 },
                 dims=("frequency", "field", "source", "complex"),
@@ -2916,7 +2920,8 @@ class SourceEncoding(ExtraFieldsMixin):
                 source_units = bulk_storage.units
                 source_system = bulk_storage.system
             else:
-                assert field_obj.coefficients is not None
+                if field_obj.coefficients is None:
+                    raise ValueError("Dense DistributedSource requires coefficients")
                 weights = np.asarray(
                     [_coefficient_abs(value) for value in field_obj.coefficients],
                     dtype=float,

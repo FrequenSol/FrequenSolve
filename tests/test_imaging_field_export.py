@@ -155,7 +155,10 @@ def test_mapping_launches_locally_once_never_through_remote_site(tmp_path, monke
     )
     monkeypatch.setattr(subprocess, "run", run)
     descriptor = dict(identity="basis-1", material=1)
-    path = field._sampling_map(block, descriptor, grid)
-    assert field._sampling_map(block, descriptor, grid) == path
-    assert len(calls) == 1
-    assert calls[0][:3] == ["/local/fs2d_s", "-nthreads", "1"]
+    try:
+        path = field._sampling_map(block, descriptor, grid)
+        assert field._sampling_map(block, descriptor, grid) == path
+        assert len(calls) == 1
+        assert calls[0][:3] == ["/local/fs2d_s", "-nthreads", "1"]
+    finally:
+        lin.problem._shared._field_export_workspace.cleanup()

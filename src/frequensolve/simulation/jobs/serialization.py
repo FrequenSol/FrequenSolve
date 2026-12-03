@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from os import PathLike
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -19,9 +20,9 @@ from typing import (
     Dict,
     Mapping,
     Optional,
+    Protocol,
     Tuple,
     Union,
-    cast,
 )
 
 import blake3
@@ -48,6 +49,14 @@ from frequensolve.util.mixins import ExportContext
 
 if TYPE_CHECKING:
     from frequensolve.simulation.jobs.base import BaseJob
+    from frequensolve.simulation.outputs import JobOutputs
+
+
+class JobFileSource(Protocol):
+    """A saved job-like object accepted by the public loader."""
+
+    @property
+    def job_file(self) -> Path: ...
 
 
 _ARTIFACT_METADATA_SCHEMA = "fs-job-artifact-metadata-1"
@@ -72,14 +81,30 @@ class JobSerializationMixin:
     from ``BaseJob``.
     """
 
+    # Concrete jobs supply these members. These declarations describe the
+    # existing mixin contract without adding runtime properties or defaults.
     if TYPE_CHECKING:
+        name: str
+        simulation: BaseSimulation
+        preserve_task_outputs: bool
+        _output_request_fingerprint_cache: Optional[Dict[str, str]]
+        workflow: str
+        f_list: list[Union[float, complex]]
+        outputs: JobOutputs
+        k_list: Optional[list[float]]
+        k_weights: Optional[list[float]]
+        k_units: Optional[str]
+        _job_id: Optional[str]
 
         @property
         def job_file(self) -> Path: ...
 
-        simulation: BaseSimulation
+        @property
+        def n_tasks(self) -> int: ...
 
         def validate_outputs(self) -> None: ...
+
+        def _project_path(self) -> Path: ...
 
         frequency_independent: ClassVar[bool]
         _simulation_overrides_payload: Callable[[], dict[str, Any]]
@@ -89,10 +114,10 @@ class JobSerializationMixin:
     @classmethod
     def load(
         cls,
-        path: Union[Path, str, "BaseJob"],
+        path: Union[PathLike[str], str, JobFileSource],
         *,
         project_path: Optional[Union[str, Path]] = None,
-    ):
+    ) -> "BaseJob":
         """Load a job from a JSON file, job directory, or existing job object.
 
         Args:
@@ -110,11 +135,8 @@ class JobSerializationMixin:
                 multiple ambiguous job JSON files.
         """
 
-        if not isinstance(path, (str, Path)) and hasattr(path, "job_file"):
-            path = path.job_file
-        if not isinstance(path, (str, Path)):
-            raise TypeError("Expected a job path or an object with job_file")
-        path = cls._job_file_from_path(path)
+        source_path = path if isinstance(path, (str, PathLike)) else path.job_file
+        path = cls._job_file_from_path(source_path)
         try:
             with open(path, "r") as f:
                 data = json.load(f)
@@ -200,7 +222,7 @@ class JobSerializationMixin:
 
         self.validate_outputs()
         f_list = None if self.frequency_independent else self._encoded_frequencies()
-        payload = {
+        payload: Dict[str, Any] = {
             "schema": "fs-job-1",
             "_type": self.__class__.__name__,
             "name": self.name,
@@ -341,7 +363,7 @@ class JobSerializationMixin:
         return self._hash_payload(self.task_fingerprint_payload(task))
 
     @staticmethod
-    def _job_file_from_path(path: Union[Path, str]) -> Path:
+    def _job_file_from_path(path: Union[PathLike[str], str]) -> Path:
         path = Path(path).expanduser().resolve()
         if path.is_file():
             return path
@@ -735,9 +757,8 @@ class JobSerializationMixin:
             name="output_request",
             schema=_OUTPUT_REQUEST_FINGERPRINT_SCHEMA,
         )
-        self._output_request_fingerprint_cache = dict(
-            cast(Mapping[str, str], output_request)
-        )
+        assert isinstance(output_request, dict)
+        self._output_request_fingerprint_cache = dict(output_request)
         inputs = value.get("external_inputs")
         if inputs is None:
             return

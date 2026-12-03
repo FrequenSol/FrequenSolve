@@ -389,6 +389,8 @@ class AdaptiveScheduler:
         status: str,
         rank_binding: str = "explicit",
     ):
+        if config.get("version", "adaptive-scheduler.v1") != "adaptive-scheduler.v1":
+            raise ValueError("Unsupported adaptive scheduler version")
         self.config = config
         self.job_file = job_file
         self.output = Path(output)

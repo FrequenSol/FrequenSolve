@@ -7,13 +7,14 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence, Union
 
 from frequensolve.simulation.artifact_catalog import CombinedArtifactCatalog
 from frequensolve.simulation.artifact_contract import (
     ArtifactContractError,
     ArtifactRecord,
 )
+from frequensolve.simulation.task_index import TaskIndex
 
 __all__ = [
     "TRACE_MANIFEST_VERSION",
@@ -181,29 +182,35 @@ class TracePackManifest:
     @classmethod
     def from_tasks(
         cls,
-        catalog: Any,
-        frequencies: Any,
+        catalog: CombinedArtifactCatalog,
+        frequencies: Sequence[Union[float, complex]],
         *,
-        family_id: Any = "traces",
-        fingerprints: Any = None,
-    ) -> Any:
+        family_id: str = "traces",
+        fingerprints: Optional[Mapping[str, str]] = None,
+    ) -> Optional["TracePackManifest"]:
         """Resolve packed datasets from authoritative per-task artifact records."""
-        segments = {}
+        segments: dict[str, TracePackSegment] = {}
         entries = []
         first = None
         for task, frequency in enumerate(frequencies, 1):
+            actual_frequency: Optional[complex]
             task_catalog = catalog.task_catalog
-            indexed = getattr(task_catalog, "tasks", None)
-            row = (indexed if indexed is not None else task_catalog.results).get(task)
-            if row is None or not row.successful:
-                return None
-            actual_frequency = (
-                row.frequency if indexed is not None else row.partition.frequency
-            )
+            if isinstance(task_catalog, TaskIndex):
+                entry = task_catalog.tasks.get(task)
+                if entry is None or not entry.successful:
+                    return None
+                actual_frequency = entry.frequency
+                actual_fingerprints = entry.fingerprints
+            else:
+                result = task_catalog.results.get(task)
+                if result is None or not result.successful:
+                    return None
+                actual_frequency = result.partition.frequency
+                actual_fingerprints = result.fingerprints
             if actual_frequency != complex(frequency):
                 return None
             if fingerprints is not None and any(
-                row.fingerprints.get(key) != value
+                actual_fingerprints.get(key) != value
                 for key, value in fingerprints.items()
             ):
                 return None

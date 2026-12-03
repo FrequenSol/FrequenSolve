@@ -186,6 +186,9 @@ class JobRunStateMixin:
 
     if TYPE_CHECKING:
 
+        @property
+        def n_tasks(self) -> int: ...
+
         def export_context(self) -> ExportContext: ...
 
         def _input_fingerprint_payload(self) -> Dict[str, Any]: ...
@@ -526,6 +529,9 @@ class JobRunStateMixin:
         this mapping once and pass it through the batch.
         """
 
+        frozen = getattr(self, "_frozen_artifact_fingerprints", None)
+        if frozen is not None:
+            return dict(frozen)
         job_file = getattr(self, "_file", None)
         simulation_file = getattr(self.simulation, "_file", None)
         if job_file is None or simulation_file is None:
@@ -601,6 +607,15 @@ class JobRunStateMixin:
             return None
         if result.partition.task != task:
             return None
+        if result.partition.frequency != complex(self.f_list[task - 1]):
+            return None
+        if result.partition.task_count not in (None, self.n_tasks):
+            return None
+        fingerprints = self._artifact_contract_fingerprints()
+        if fingerprints is not None and any(
+            result.fingerprints.get(key) != value for key, value in fingerprints.items()
+        ):
+            return None
         return result
 
     def _load_task_catalog(self, tasks: Iterable[int]) -> TaskCatalog:
@@ -614,7 +629,7 @@ class JobRunStateMixin:
                 results={},
             )
 
-    def _retry_compatibility_hash(self):
+    def _retry_compatibility_hash(self) -> Optional[str]:
         """Match Sauce's retry identity while retaining full producer hashes."""
 
         try:
@@ -625,7 +640,9 @@ class JobRunStateMixin:
         return self._compatibility_hash_payloads(job, simulation)
 
     @staticmethod
-    def _compatibility_hash_payloads(job, simulation):
+    def _compatibility_hash_payloads(
+        job: Dict[str, Any], simulation: Dict[str, Any]
+    ) -> str:
         """Hash solver-independent inputs using the native canonical JSON form."""
         import copy
         import hashlib
@@ -665,8 +682,11 @@ class JobRunStateMixin:
         ).encode()
         return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
-    def _task_reuse_fingerprints(self):
+    def _task_reuse_fingerprints(self) -> Optional[Mapping[str, str]]:
         """Select the explicitly requested retry policy for task consumers."""
+        frozen = getattr(self, "_frozen_task_fingerprints", None)
+        if frozen is not None:
+            return dict(frozen)
         if self.preserve_task_outputs:
             digest = self._retry_compatibility_hash()
             if digest is not None:

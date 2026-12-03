@@ -177,7 +177,8 @@ def test_selected_group_export_and_standalone_reexport(tmp_path):
         ]
         np.testing.assert_array_equal(h["laplace"][()], [-0.02, -0.02])
         np.testing.assert_array_equal(h["trace_data/surface/000002"][()], 2)
-    combined = TraceDataset.combine(
-        [reopened, TraceDataset.open(second)], duplicate="first"
-    )
+    with pytest.warns(RuntimeWarning, match="Duplicate trace frequencies"):
+        combined = TraceDataset.combine(
+            [reopened, TraceDataset.open(second)], duplicate="first"
+        )
     assert combined.manifest.pack is not None

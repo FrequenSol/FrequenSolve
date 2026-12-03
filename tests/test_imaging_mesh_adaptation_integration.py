@@ -9,6 +9,7 @@ from frequensolve import imaging as im
 from frequensolve.orchestrator.sites.local import LocalSite
 from frequensolve.project import Project
 from frequensolve.simulation import FrequencyDomainJob
+from tests.native_solver_fixture import native_candidate_solver
 from tests.test_imaging_integration import FREQUENCY, START_VP, _executable, _simulation
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(1800)]
@@ -30,21 +31,27 @@ def _artifact_roots(h5):
 
 @pytest.fixture
 def site():
-    with LocalSite(
-        solver=_executable(),
-        n_workers=1,
-        threads_per_worker=4,
-        shutdown_on_completion=False,
-        solver_policy="warn",
-    ) as local:
+    solver = _executable()
+    with (
+        native_candidate_solver(solver),
+        LocalSite(
+            solver=solver,
+            n_workers=1,
+            threads_per_worker=4,
+            shutdown_on_completion=False,
+            solver_policy="warn",
+        ) as local,
+    ):
         yield local
 
 
-def mesh_problem(tmp_path, site, *, fixed_geometry=False):
+def mesh_problem(tmp_path, site, *, fixed_geometry=False, mumps_precision=None):
     project = Project(
         name="mesh_stages", path=tmp_path / "project", load_if_exists=False
     )
     simulation = _simulation(project, "initial", START_VP)
+    if mumps_precision is not None:
+        simulation.solver.extra["mumps_precision"] = mumps_precision
     if fixed_geometry:
         # Explicit affine roots isolate transfer from the layered mesh generator.
         mesh = tmp_path / "roots.gmp"
@@ -214,7 +221,9 @@ def test_material_averaging_reduces_thin_slow_feature_refinement(tmp_path, site)
     assert selected
     coefficients[np.unique(selected).astype(int)] = np.log(0.3)
     problem.state = im.ControlState(initial.space, coefficients)
-    target = dataclasses.replace(spec, frequency=FREQUENCY, epw=2.0)
+    # At this resolution the localized and averaged fields select distinct
+    # dyadic refinement levels for the same thin feature.
+    target = dataclasses.replace(spec, frequency=FREQUENCY, epw=1.5)
     localized = problem.with_controls({"vp": target}, mesh_averaging_wavelengths=0.01)
     averaged = problem.with_controls({"vp": target})
     from frequensolve.imaging.property_mesh import read_reference_vertices
@@ -227,8 +236,7 @@ def test_material_averaging_reduces_thin_slow_feature_refinement(tmp_path, site)
                     spans.append(np.ptp(read_reference_vertices(root), axis=1).min())
         return min(spans)
 
-    # Averages suppress peak refinement; a broader sizing field need not use
-    # fewer coefficients overall, especially near dyadic refinement thresholds.
+    # In this fixture, averaging suppresses peak refinement and uses fewer controls.
     assert minimum_cell_span(averaged) > minimum_cell_span(localized)
     assert averaged.full_space.full_size < localized.full_space.full_size
     # Sizing smooths only the reference used to choose the basis, not the model.
@@ -500,7 +508,9 @@ def test_mesh_offset_halo_is_rank_invariant(tmp_path, site):
 
     if shutil.which("mpiexec") is None:
         pytest.skip("MPI launcher is not available")
-    problem, _ = mesh_problem(tmp_path, site, fixed_geometry=True)
+    problem, _ = mesh_problem(
+        tmp_path, site, fixed_geometry=True, mumps_precision="double"
+    )
     initial = problem.state
     problem.state = im.ControlState(
         initial.space, np.full(initial.space.full_size, np.log(0.9))

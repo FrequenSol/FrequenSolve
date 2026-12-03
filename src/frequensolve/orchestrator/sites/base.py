@@ -8,6 +8,7 @@ import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import (
     Any,
@@ -34,6 +35,8 @@ from frequensolve.solver import (
     require_held_control_support,
     solver_backend_selection,
 )
+
+from .execution import ExecutionDetails
 
 TERMINAL_STATES = {
     "completed",
@@ -583,6 +586,8 @@ class RunResult:
     trace_manifest: Any = None
     logs_path: Optional[Path] = None
     run_metadata: Any = None
+    execution: Optional[ExecutionDetails] = None
+    _logs_fn: Optional[Callable[..., Any]] = field(default=None, repr=False)
 
     @property
     def successful(self) -> bool:
@@ -663,8 +668,8 @@ class RunResult:
         Args:
             kind: Optional artifact kind filter.
             suffix: Optional filename suffix or suffixes to include.
-            base: Optional base directory used to resolve relative artifact
-                paths.
+            base: Optional output request name or filename stem to filter,
+                such as ``"pressure"`` for ``pressure_00000.vtu``.
             existing: If ``True``, return only files that currently exist.
             fetch_missing: If ``True`` and this run is remote-backed, ask the
                 site to fetch filesystem outputs when no matching files are
@@ -693,7 +698,8 @@ class RunResult:
             return files
 
         fetch_output_files(self.job, kind=kind, suffix=suffix)
-        metadata = self.run_metadata or getattr(self.job, "run_metadata", None)
+        metadata = getattr(self.job, "run_metadata", None) or self.run_metadata
+        self.run_metadata = metadata
         if metadata is None:
             result_path = getattr(self.job, "_result_path", None)
             if result_path is None:
@@ -726,14 +732,17 @@ class RunResult:
                 local_logs.is_dir() and next(local_logs.iterdir(), None) is not None
             ):
                 return self.logs_path
-        if self.site is not None:
+        if self._logs_fn is not None:
+            fetched = self._logs_fn(**kwargs)
+        elif self.site is not None:
             fetched = self.site.fetch_logs(self.job, **kwargs)
-            if not kwargs and isinstance(fetched, (str, Path)):
-                self.logs_path = Path(fetched)
-            return fetched
-        if hasattr(self.job, "_stdout_path"):
+        elif hasattr(self.job, "_stdout_path"):
             return self.job._stdout_path
-        return None
+        else:
+            return None
+        if not kwargs and isinstance(fetched, (str, Path)):
+            self.logs_path = Path(fetched)
+        return fetched
 
 
 class RunFailedError(RuntimeError):
@@ -785,6 +794,7 @@ class RunHandle:
     poll_interval: float = 5.0
     check: bool = True
     backend: Dict[str, Any] = field(default_factory=dict)
+    _logs_fn: Optional[Callable[..., Any]] = field(default=None, repr=False)
     _status_fn: Optional[Callable[["RunHandle"], JobStatus]] = None
     _wait_fn: Optional[
         Callable[["RunHandle", Optional[float], Optional[float]], RunResult]
@@ -799,6 +809,11 @@ class RunHandle:
     _pending_fetch_fn: Optional[Callable[["RunHandle"], Any]] = None
     _result: Optional[RunResult] = None
     _last_status: JobStatus = field(default_factory=JobStatus)
+
+    @property
+    def execution(self) -> ExecutionDetails:
+        """Return normalized execution details reported by the site."""
+        return ExecutionDetails.from_mapping(self.backend)
 
     @classmethod
     def skipped(
@@ -865,6 +880,10 @@ class RunHandle:
                 else getattr(self.job, "_stdout_path", None)
             ),
             run_metadata=getattr(self.job, "run_metadata", None),
+            execution=ExecutionDetails.from_mapping(self.backend),
+            _logs_fn=(
+                partial(self._logs_fn, self) if self._logs_fn is not None else None
+            ),
         )
 
     def status(self) -> JobStatus:
@@ -1000,6 +1019,10 @@ class RunHandle:
 
         Yields:
             ``JobStatus`` objects whenever the public state changes.
+
+        Successful completion consumes any submit-time output fetch before the
+        terminal status is yielded. A download failure can be retried by calling
+        ``watch()`` or ``wait()`` again on the same handle.
         """
 
         interval = self.poll_interval if poll_interval is None else poll_interval
@@ -1110,6 +1133,8 @@ class RunHandle:
             Path to logs, fetched log mapping, or ``None`` when unavailable.
         """
 
+        if self._logs_fn is not None:
+            return self._logs_fn(self, **kwargs)
         if self.site is not None:
             return self.site.fetch_logs(self.job, **kwargs)
         if hasattr(self.job, "_stdout_path"):

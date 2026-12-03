@@ -7,9 +7,9 @@ permissions:
 
 on:
   pull_request:
-    branches: [ "v2", "next" ]
+    branches: [ "v2", "next", "main" ]
   push:
-    branches: [ "v2", "next" ]
+    branches: [ "v2", "next", "main" ]
   workflow_dispatch:
     inputs:
       RUN_DOCKER_IMAGE_INTEGRATION:
@@ -58,6 +58,12 @@ jobs:
     - name: Validate optional-extra and approval-marker contracts
       if: matrix.python-version == '3.10'
       run: make validate-optional-extra-contracts
+
+    - name: Check release publisher and required solver test collection
+      if: matrix.python-version == '3.12'
+      run: |
+        ruby scripts/check_publisher_inputs.rb < .github/workflows/release.yml
+        python scripts/check_solver_collection.py
 
     - name: Run incremental strict type check
       if: matrix.python-version == '3.10'
@@ -202,9 +208,22 @@ jobs:
       env:
         CONTRACT: ${{ matrix.contract }}
       run: |
-        python scripts/check_optional_extra_contracts.py \
-          --run "$CONTRACT" \
-          --coverage-output "tests/output/optional-${CONTRACT}-coverage.json"
+        set -euo pipefail
+        command=(python scripts/check_optional_extra_contracts.py
+          --run "$CONTRACT"
+          --coverage-output "tests/output/optional-${CONTRACT}-coverage.json")
+        if [ "$CONTRACT" = visual ]; then
+          sudo apt-get update
+          sudo apt-get install --yes xvfb libgl1-mesa-dri libglx-mesa0
+          # Keep real screenshot assertions on a software-rendered X context.
+          # The runner's default EGL context can crash in VTK screenshot().
+          export PYVISTA_OFF_SCREEN=true
+          export VTK_DEFAULT_OPENGL_WINDOW=vtkXOpenGLRenderWindow
+          export LIBGL_ALWAYS_SOFTWARE=1
+          xvfb-run --auto-servernum "${command[@]}"
+        else
+          "${command[@]}"
+        fi
 
     - name: Upload optional contract coverage
       if: always()
@@ -409,8 +428,19 @@ jobs:
         for name in ("Project", "LayeredModel", "LocalSite", "AWSSite"):
             if getattr(fs, name, None) is None:
                 raise SystemExit(f"missing installed-package export: {name}")
+        from importlib.metadata import distribution
+        from frequensolve.adaptive import ENGINE_VERSION, scheduler_source
+
+        metadata = distribution("frequensolve")
+        assert "notebook" in metadata.metadata.get_all("Provides-Extra", [])
+        assert ENGINE_VERSION == "adaptive-scheduler.v1" and scheduler_source().is_file()
+        for name in ("frequensolve-workflow", "frequensolve-adaptive-scheduler"):
+            entry = metadata.entry_points.select(group="console_scripts", name=name)
+            assert callable(next(iter(entry)).load()), name
         print(fs.__version__)
         PY
+        python -m pip install "${package}[cloud]"
+        python -I -c 'from frequensolve.orchestrator.sites.aws.plans import PlanHandle'
         if [ "$DISTRIBUTION" = wheel ]; then
           python -m pip install "${package}[mcp]"
           frequensolve-mcp doctor

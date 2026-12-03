@@ -237,6 +237,7 @@ def test_modal_remote_catalog_fetches_tasks(tmp_path, backend):
         from frequensolve.orchestrator.sites.aws.aws import AWSSite
 
         site = AWSSite.__new__(AWSSite)
+        site._result_job = lambda job: job
         site._local_result_path = lambda job, project_path: job._result_path
         site._s3_result_prefix = lambda job: "results/"
         site._download_s3_files = transfer

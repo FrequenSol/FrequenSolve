@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from importlib.resources import as_file, files
+from importlib.resources import as_file
 from pathlib import Path, PurePosixPath
 from typing import (
     Any,
@@ -56,6 +56,11 @@ except ModuleNotFoundError as exc:
 
 from jinja2 import Environment, PackageLoader
 
+from frequensolve.adaptive import (
+    ENGINE_VERSION,
+    render_sweep,
+    scheduler_source,
+)
 from frequensolve.orchestrator.sites.base import (
     POSTPROCESS_ARTIFACT_ROLES,
     BaseSite,
@@ -1201,6 +1206,7 @@ class SlurmSite(BaseSite):
         duration: Optional[str] = None,
         mpi_async_progress: Optional[bool] = None,
         force: bool = False,
+        retry: bool = False,
         mode: Literal["auto", "attached", "batch"] = "auto",
         fetch: bool = False,
         check: bool = False,
@@ -1218,6 +1224,7 @@ class SlurmSite(BaseSite):
                 raises :class:`NotImplementedError` while asynchronous MPI
                 progress support is unavailable.
             force: Force a new run even when current results exist.
+            retry: Reuse completed work and run only unfinished tasks (the default).
             mode: Submission mode: ``"auto"``, ``"attached"``, or ``"batch"``.
             fetch: Whether to fetch outputs after completion.
             check: Whether the returned handle raises by default when waited
@@ -1282,6 +1289,8 @@ class SlurmSite(BaseSite):
             }
         )
         solver_policy = overrides.pop("solver_policy", self.solver_policy)
+        if type(retry) is not bool:
+            raise ValueError("retry must be a boolean")
         postprocess_only = bool(overrides.pop("postprocess_only", False)) or bool(
             getattr(job, "postprocess_only", False)
         )
@@ -1310,6 +1319,8 @@ class SlurmSite(BaseSite):
             else None
         )
         fresh_run = bool(fresh_run or skip_policy.force)
+        if retry and fresh_run:
+            raise ValueError("Choose retry=True or force=True, not both")
         validate = overrides.pop("validate", True)
         enterprise_hpc = getattr(self, "enterprise_hpc", None)
         if enterprise_hpc is None:
@@ -2555,7 +2566,7 @@ class SlurmSite(BaseSite):
         job: BaseJob,
         *,
         operations: tuple[str, ...] = (),
-    ):
+    ) -> Union[TaskIndex, ArtifactCatalog, CombinedArtifactCatalog]:
         """Fetch authoritative task metadata and named operation results."""
 
         postprocess_only = bool(getattr(job, "postprocess_only", False))
@@ -2682,7 +2693,12 @@ class SlurmSite(BaseSite):
         )
 
     def _validate_remote_catalog(
-        self, job, catalog, tasks, *, remote_root: Optional[Path] = None
+        self,
+        job: BaseJob,
+        catalog: Union[TaskIndex, ArtifactCatalog],
+        tasks: Sequence[int],
+        *,
+        remote_root: Optional[Path] = None,
     ) -> None:
         """Require exact task partitions and current staged provenance.
 
@@ -2698,7 +2714,7 @@ class SlurmSite(BaseSite):
             remote_root=remote_root,
         )
 
-    def _validate_remote_operation(self, job, result: OperationResult) -> None:
+    def _validate_remote_operation(self, job: BaseJob, result: OperationResult) -> None:
         """Require a successful operation from the current staged generation."""
 
         fingerprints = job.staged_artifact_fingerprints(self.__class__.__name__)
@@ -2820,10 +2836,10 @@ class SlurmSite(BaseSite):
 
         jobs, single = _image_jobs(job)
         images = {}
-        for job in jobs:
+        for image_job in jobs:
             try:
                 fetched = self.fetch_artifacts(
-                    job,
+                    image_job,
                     requests=(ArtifactRequest(role="image"),),
                     include_defaults=False,
                     operations=("smooth",),
@@ -2831,7 +2847,7 @@ class SlurmSite(BaseSite):
                 if not fetched:
                     raise FileNotFoundError("No image artifact was published")
 
-                images[job.name] = job.load_images()
+                images[image_job.name] = image_job.load_images()
 
             except Exception as e:
                 logger.exception("Error retrieving payload: %s", str(e))
@@ -3927,12 +3943,7 @@ class SlurmSite(BaseSite):
 
         logger.debug("Transferring job file to remote path: %s", remote_job)
         self.put(Path(local_job), Path(remote_job))
-        runner_resource = (
-            files("frequensolve.orchestrator.sites.hpc")
-            .joinpath("templates")
-            .joinpath("sweep")
-            .joinpath("adaptive_scheduler.py")
-        )
+        runner_resource = scheduler_source()
         with as_file(runner_resource) as local_runner:
             self.put(local_runner, remote_runner)
         self.run_login(
@@ -4154,6 +4165,7 @@ class SlurmSite(BaseSite):
                 ranks_per_node=ranks_per_node,
             )
         scheduler_config = {
+            "version": ENGINE_VERSION,
             "executable": str(self.executable),
             "mpi": str(self.mpi_cmd),
             "mpi_args": list(self.mpi_args),
@@ -4182,8 +4194,9 @@ class SlurmSite(BaseSite):
                 str(task): ranks for task, ranks in sorted(task_ranks.items())
             }
 
-        return self._render_template(
-            "sweep/adaptive_sweep.sh",
+        return render_sweep(
+            scheduler_version=ENGINE_VERSION,
+            memory_mib_per_node=config.memory_per_node,
             batch_job=True,
             name=name,
             dir_out=stdout,

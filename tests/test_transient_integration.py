@@ -194,7 +194,7 @@ def test_independent_outputs_on_resolved_grid(tmp_path, scheme):
     [
         ("acoustic", fs.TimeOutput(stride=10)),
         ("elastic", fs.TimeOutput(interval=0.025)),
-        ("coupled", fs.TimeOutput(times=[-0.2, -0.1, 0, 0.035], write_initial=False)),
+        ("coupled", fs.TimeOutput(times=[-0.1, 0, 0.035])),
     ],
 )
 def test_local_native_wave_output_and_restart(tmp_path, physics, schedule):
@@ -214,14 +214,17 @@ def test_local_native_wave_output_and_restart(tmp_path, physics, schedule):
         ),
         coords=[[0.4, 0.2], [0.6, 0.2]],
     )
-    job = fs.TransientJob(
-        "wave",
-        sim,
-        time=fs.TimeIntegration(-0.2, 0.05, 0.005),
-        source=fs.TimeFunction.ricker(8, delay=0.125),
-        output_schedule=schedule,
-        checkpoint=fs.CheckpointSchedule(stride=20),
-    )
+    with pytest.warns(
+        DeprecationWarning, match="(?:TransientJob|TimeOutput) scheduling arguments"
+    ):
+        job = fs.TransientJob(
+            "wave",
+            sim,
+            time=fs.TimeIntegration(-0.2, 0.05, 0.005),
+            source=fs.TimeFunction.ricker(8, delay=0.125),
+            output_schedule=schedule,
+            checkpoint=fs.CheckpointSchedule(stride=20),
+        )
     job += fs.WavefieldOutput(
         name="field",
         field=field,
@@ -424,13 +427,16 @@ def test_native_helmholtz_vtu_uses_current_time(tmp_path):
         "field": "velocity",
         "parts": ["p", "s"],
     }
-    job = fs.TransientJob(
-        "helmholtz",
-        sim,
-        time=fs.TimeIntegration(-0.2, 0.05, 0.005),
-        source=fs.TimeFunction.ricker(8, delay=0.125),
-        output_schedule=fs.TimeOutput(stride=10),
-    )
+    with pytest.warns(
+        DeprecationWarning, match="(?:TransientJob|TimeOutput) scheduling arguments"
+    ):
+        job = fs.TransientJob(
+            "helmholtz",
+            sim,
+            time=fs.TimeIntegration(-0.2, 0.05, 0.005),
+            source=fs.TimeFunction.ricker(8, delay=0.125),
+            output_schedule=fs.TimeOutput(stride=10),
+        )
     fields = ("velocity", "p_velocity", "s_velocity")
     job += fs.VtkOutput(name="decomposition", fields=fields)
     site = LocalSite(
@@ -444,7 +450,10 @@ def test_native_helmholtz_vtu_uses_current_time(tmp_path):
     assert site.run(job, check=True).successful
     root = job._result_path / "ParaView"
     entries = ET.parse(root / "decomposition.pvd").findall("./Collection/DataSet")
-    assert len(entries) == len(job.output_schedule.steps(job.time))
+    with pytest.warns(
+        DeprecationWarning, match="(?:TransientJob|TimeOutput) scheduling arguments"
+    ):
+        assert len(entries) == len(job.output_schedule.steps(job.time))
     energy = np.zeros(3)
     for entry in entries:
         reader = vtk.vtkXMLUnstructuredGridReader()
@@ -471,15 +480,18 @@ def test_local_angular_tasks_loading_and_restart(tmp_path):
     payload["BCs"][0]["boundaries"].remove("x_min")
     payload["BCs"].append(dict(name="axis", boundaries=["x_min"], conditions=["axis"]))
     sim = fs.SeismicSimulation.from_fs(payload)
-    job = fs.TransientJob(
-        "angular",
-        sim,
-        n_modes=3,
-        time=fs.TimeIntegration(0, 0.6, 0.005),
-        source=fs.TimeFunction.ricker(8, delay=0.2),
-        output_schedule=fs.TimeOutput(stride=10),
-        checkpoint=fs.CheckpointSchedule(stride=60),
-    )
+    with pytest.warns(
+        DeprecationWarning, match="(?:TransientJob|TimeOutput) scheduling arguments"
+    ):
+        job = fs.TransientJob(
+            "angular",
+            sim,
+            n_modes=3,
+            time=fs.TimeIntegration(0, 0.6, 0.005),
+            source=fs.TimeFunction.ricker(8, delay=0.2),
+            output_schedule=fs.TimeOutput(stride=10),
+            checkpoint=fs.CheckpointSchedule(stride=60),
+        )
     job += fs.WavefieldOutput(
         name="pressure",
         field="pressure",

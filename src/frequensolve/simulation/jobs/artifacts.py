@@ -29,6 +29,7 @@ import numpy as np
 from frequensolve.simulation.artifact_catalog import load_artifact_catalog
 from frequensolve.simulation.artifact_contract import (
     ARTIFACT_CONTRACT_VERSION,
+    ArtifactCatalog,
     ArtifactContractError,
     ArtifactRecord,
     ArtifactRequest,
@@ -62,7 +63,9 @@ class RunMetadata:
     tasks: Mapping[int, TaskIndexEntry] = field(default_factory=dict)
 
     @classmethod
-    def read(cls, result_path: Union[str, Path]) -> "RunMetadata":
+    def read(
+        cls, result_path: Union[str, Path], *, tasks: Iterable[int] = ()
+    ) -> "RunMetadata":
         """Read the fixed task index and Python state without discovery."""
 
         result_path = _as_path(result_path)
@@ -75,16 +78,27 @@ class RunMetadata:
             state = {}
         index_path = result_path / "_fs_run" / "tasks.h5"
         index = TaskIndex.read(result_path) if index_path.is_file() else None
+        if index is None:
+            catalog = ArtifactCatalog.read_task_results(result_path, tasks=tasks)
+            artifacts = tuple(
+                artifact
+                for result in catalog.results.values()
+                for artifact in result.artifacts
+            )
+            task_status = {
+                task: result.state for task, result in catalog.results.items()
+            }
+            indexed_tasks: Mapping[int, TaskIndexEntry] = {}
+        else:
+            artifacts = index.artifacts
+            task_status = {task: entry.status for task, entry in index.tasks.items()}
+            indexed_tasks = index.tasks
         return cls(
             state=dict(state),
             result_path=result_path,
-            artifacts=() if index is None else index.artifacts,
-            task_status=(
-                {}
-                if index is None
-                else {task: entry.status for task, entry in index.tasks.items()}
-            ),
-            tasks={} if index is None else index.tasks,
+            artifacts=artifacts,
+            task_status=task_status,
+            tasks=indexed_tasks,
         )
 
     @property
@@ -255,7 +269,7 @@ class TraceManifest:
             if receiver_output
             else None
         )
-        wavefield_packs = ()
+        wavefield_packs: tuple[TracePackManifest, ...] = ()
         if not receiver_output:
             wavefield_packs = cls._sampled_wavefield_packs(
                 result_path, output.frequencies, fingerprints=fingerprints
@@ -825,7 +839,12 @@ class TraceManifest:
         return [record.path for record in records], records
 
     @staticmethod
-    def _sampled_wavefield_packs(result_path, frequencies, *, fingerprints=None):
+    def _sampled_wavefield_packs(
+        result_path: Path,
+        frequencies: Sequence[Union[float, complex]],
+        *,
+        fingerprints: Optional[Mapping[str, str]] = None,
+    ) -> tuple[TracePackManifest, ...]:
         """Resolve every sampled wavefield family from explicit task/pack records."""
         from frequensolve.seismic.trace_pack import TracePackManifest
 
@@ -918,7 +937,7 @@ class TraceManifest:
 
     @staticmethod
     def _require_task_frequency(
-        catalog,
+        catalog: Union[TaskIndex, ArtifactCatalog],
         task: int,
         expected: Union[float, complex],
     ) -> None:
@@ -939,7 +958,7 @@ class TraceManifest:
 
     @staticmethod
     def _task_fingerprints_match(
-        catalog,
+        catalog: Union[TaskIndex, ArtifactCatalog],
         task: int,
         expected: Optional[Mapping[str, str]],
     ) -> bool:
@@ -1257,7 +1276,8 @@ class JobArtifactMixin:
         Returns:
             Path where receiver traces are expected.
         """
-        return self.trace_outputs.path
+        relative = self.trace_outputs.path.relative_to(self._result_path)
+        return self._result_read_path / relative
 
     @property
     def trace_outputs(self) -> TraceOutputSpec:

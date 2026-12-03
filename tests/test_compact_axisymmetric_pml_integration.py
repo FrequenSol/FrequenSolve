@@ -107,9 +107,8 @@ def test_compact_pml_soft_axisymmetric_borehole_decays(tmp_path):
         sim,
         time=fs.TimeIntegration(-0.0125, 0.3125, 0.000125, scheme="radau", f_max=200),
         source=fs.TimeFunction.ricker(80, delay=0.0125),
-        trace_schedule=fs.TimeOutput(stride=8),
     )
-    job += fs.TraceOutput()
+    job += fs.TraceOutput(schedule=fs.TimeOutput(stride=8))
     job += fs.OutputUnits(geometry="m", fields={"pressure": "kPa"})
     site = LocalSite(
         solver=os.environ["FS_TEST_TRANSIENT_EXECUTABLE"],

@@ -2,6 +2,7 @@
 
 import inspect
 import json
+from contextlib import nullcontext
 from pathlib import Path
 
 import h5py
@@ -18,15 +19,32 @@ def job_at(tmp_path, scheme=None, **kwargs):
     sim.discretization = fs.Discretization(method="Galerkin")
     sim.model.attenuation_model = "none"
     sim.mesh.set_adapt(elems_per_wave=1, f_adapt=20)
-    job = fs.TransientJob(
-        "pulse",
-        sim,
-        time=fs.TimeIntegration(0, 1, 0.1, scheme=scheme),
-        source=fs.TimeFunction.ricker(10, delay=0.3),
-        **kwargs,
+    legacy = {
+        "output_schedule",
+        "trace_schedule",
+        "output_stride",
+        "write_initial",
+    } & kwargs.keys()
+    warning = (
+        pytest.warns(DeprecationWarning, match="TransientJob scheduling arguments")
+        if legacy
+        else nullcontext()
     )
+    with warning:
+        job = fs.TransientJob(
+            "pulse",
+            sim,
+            time=fs.TimeIntegration(0, 1, 0.1, scheme=scheme),
+            source=fs.TimeFunction.ricker(10, delay=0.3),
+            **kwargs,
+        )
     job.save()
     return job
+
+
+def legacy_time_output(**options):
+    with pytest.warns(DeprecationWarning, match="TimeOutput scheduling arguments"):
+        return fs.TimeOutput(**options)
 
 
 def test_generalized_alpha_job_roundtrip(tmp_path):
@@ -46,12 +64,24 @@ def test_generalized_alpha_job_roundtrip(tmp_path):
     [
         (fs.TimeOutput(), list(range(11))),
         (fs.TimeOutput(stride=3), [0, 3, 6, 9]),
-        (fs.TimeOutput(interval=0.3, write_initial=False), [3, 6, 9, 10]),
-        (fs.TimeOutput(times=[0, 0.2, 0.7], write_initial=False), [0, 2, 7, 10]),
         (fs.TimeOutput(times=[0.2, 0.7]), [2, 7]),
     ],
 )
 def test_output_schedule(schedule, steps):
+    np.testing.assert_array_equal(schedule.steps(fs.TimeIntegration(0, 1, 0.1)), steps)
+    assert fs.TimeOutput.from_fs(schedule.to_fs()) == schedule
+
+
+@pytest.mark.parametrize(
+    "parameters,steps",
+    [
+        ({"interval": 0.3}, [3, 6, 9, 10]),
+        ({"times": [0, 0.2, 0.7]}, [0, 2, 7, 10]),
+    ],
+)
+def test_legacy_output_schedule(parameters, steps):
+    with pytest.warns(DeprecationWarning, match="write_initial"):
+        schedule = fs.TimeOutput(**parameters, write_initial=False)
     np.testing.assert_array_equal(schedule.steps(fs.TimeIntegration(0, 1, 0.1)), steps)
     assert fs.TimeOutput.from_fs(schedule.to_fs()) == schedule
 
@@ -70,8 +100,7 @@ def test_scheduling_legacy_arguments_warn_but_saved_jobs_reload_silently(tmp_pat
     with pytest.warns(DeprecationWarning, match="TimeOutput.*shard_samples") as warning:
         schedule = fs.TimeOutput(3, None, None, False, 16, False)
     assert warning[0].filename == __file__
-    with pytest.warns(DeprecationWarning, match="TransientJob.*trace_schedule"):
-        job = job_at(tmp_path, trace_schedule=schedule, output_stride=2)
+    job = job_at(tmp_path, trace_schedule=schedule, output_stride=2)
     time = job.to_fs()["Time"]
     assert time["trace_output"] == {
         "stride": 3,
@@ -281,7 +310,7 @@ def test_explicit_and_fixed_end_grid_roundtrip(scheme, order):
 )
 def test_invalid_schedule(kwargs):
     with pytest.raises((ValueError, TypeError)):
-        fs.TimeOutput(**kwargs)
+        (legacy_time_output if "write_initial" in kwargs else fs.TimeOutput)(**kwargs)
 
 
 @pytest.mark.parametrize(
@@ -346,7 +375,8 @@ def test_roundtrip_and_time_fingerprints(tmp_path):
     assert isinstance(restored, fs.TransientJob)
     assert restored.to_fs() == original
     before = job.task_fingerprint(1)
-    job.output_schedule = fs.TimeOutput(stride=2)
+    with pytest.warns(DeprecationWarning, match="TransientJob scheduling arguments"):
+        job.output_schedule = fs.TimeOutput(stride=2)
     assert job.task_fingerprint(1) != before
     before = job.task_fingerprint(1)
     job.time = fs.TimeIntegration(0, 1, 0.05)
@@ -547,7 +577,7 @@ def commit(
     with h5py.File(meta, "w") as h5:
         _text(h5, "survey/receiver_groups/_catalog/group_name", ["pressure"])
         _text(h5, "survey/receiver_groups/_catalog/dataset_path", ["/pressure"])
-        d = h5.create_dataset("pressure", shape=shape)
+        d = h5.create_dataset("pressure", shape=shape, dtype="f4")
         d.attrs["dims"] = np.array(
             ["trace"] if sparse else ["receiver", "component", "source"],
             dtype=h5py.string_dtype(),
@@ -573,7 +603,10 @@ def commit(
             bytes=meta.stat().st_size,
         )
     ]
-    schedule = job.trace_schedule or job.output_schedule
+    time_payload = job.to_fs()["Time"]
+    schedule = fs.TimeOutput.from_fs(
+        time_payload.get("trace_output", time_payload["output"])
+    )
     steps = [int(s) for s in schedule.steps(job.time) if s >= first_step]
     # block=None writes fs-time-step-1 shards; block=n groups n samples per fs-time-steps-1 shard.
     # layout lists explicit (steps, held) shards instead, e.g. a mixed family.
@@ -867,36 +900,41 @@ def test_trace_only_output_knobs_belong_on_the_trace_schedule(tmp_path):
         with pytest.raises(ValueError, match="set them on trace_schedule"):
             job_at(
                 tmp_path / name,
-                output_schedule=fs.TimeOutput(stride=2, **knobs),
+                output_schedule=legacy_time_output(stride=2, **knobs),
                 trace_schedule=fs.TimeOutput(stride=1),
             )
     job = job_at(
         tmp_path / "trace",
         outputs=fs.TraceOutput(),
         output_schedule=fs.TimeOutput(stride=2),
-        trace_schedule=fs.TimeOutput(stride=1, shard_samples=16, rate_operator=False),
+        trace_schedule=legacy_time_output(
+            stride=1, shard_samples=16, rate_operator=False
+        ),
     )
     payload = job.to_fs()["Time"]
     assert payload["trace_output"]["shard_samples"] == 16
     assert payload["trace_output"]["rate_operator"] is False
     assert "shard_samples" not in payload["output"]
     # Without a trace schedule the output schedule also drives the traces.
-    job.trace_schedule = None
-    job.output_schedule = fs.TimeOutput(stride=2, shard_samples=16)
+    with pytest.warns(DeprecationWarning, match="TransientJob scheduling arguments"):
+        job.trace_schedule = None
+    with pytest.warns(DeprecationWarning, match="TransientJob scheduling arguments"):
+        job.output_schedule = legacy_time_output(stride=2, shard_samples=16)
     job.validate_outputs()
-    job.trace_schedule = fs.TimeOutput(stride=1)
+    with pytest.warns(DeprecationWarning, match="TransientJob scheduling arguments"):
+        job.trace_schedule = fs.TimeOutput(stride=1)
     with pytest.raises(ValueError, match="shard_samples would be ignored"):
         job.validate_outputs()
 
 
 def test_time_output_shard_samples_roundtrip():
-    held = fs.TimeOutput(stride=2, shard_samples=32)
+    held = legacy_time_output(stride=2, shard_samples=32)
     assert held.to_fs()["shard_samples"] == 32
     assert fs.TimeOutput.from_fs(held.to_fs()) == held
     assert "shard_samples" not in fs.TimeOutput(stride=2).to_fs()
     with pytest.raises(ValueError):
-        fs.TimeOutput(shard_samples=0)
-    host = fs.TimeOutput(stride=1, rate_operator=False)
+        legacy_time_output(shard_samples=0)
+    host = legacy_time_output(stride=1, rate_operator=False)
     assert host.to_fs()["rate_operator"] is False
     assert fs.TimeOutput.from_fs(host.to_fs()) == host
 
@@ -991,15 +1029,21 @@ def test_export_matches_adopted_time_contract(tmp_path):
     validator = Draft202012Validator(schema, registry=registry)
     job = job_at(tmp_path, output_schedule=fs.TimeOutput(times=[0.2, 0.7]))
     validator.validate(job.to_fs()["Time"])
-    job.output_schedule = fs.TimeOutput(interval=0.2)
+    with pytest.warns(DeprecationWarning, match="TransientJob scheduling arguments"):
+        job.output_schedule = fs.TimeOutput(interval=0.2)
     validator.validate(job.to_fs()["Time"])
     # Receiver-trace knobs on the output schedule, then on a separate trace one.
-    job.output_schedule = fs.TimeOutput(
-        interval=0.2, shard_samples=8, rate_operator=False
-    )
+    with pytest.warns(DeprecationWarning, match="TransientJob scheduling arguments"):
+        job.output_schedule = legacy_time_output(
+            interval=0.2, shard_samples=8, rate_operator=False
+        )
     validator.validate(job.to_fs()["Time"])
-    job.output_schedule = fs.TimeOutput(interval=0.2)
-    job.trace_schedule = fs.TimeOutput(stride=1, shard_samples=1, rate_operator=True)
+    with pytest.warns(DeprecationWarning, match="TransientJob scheduling arguments"):
+        job.output_schedule = fs.TimeOutput(interval=0.2)
+    with pytest.warns(DeprecationWarning, match="TransientJob scheduling arguments"):
+        job.trace_schedule = legacy_time_output(
+            stride=1, shard_samples=1, rate_operator=True
+        )
     validator.validate(job.to_fs()["Time"])
 
 
@@ -1302,8 +1346,8 @@ def test_cased_borehole_transient_example(tmp_path):
     job.save()
     restored = fs.TransientJob.from_fs(json.loads(job.job_file.read_text()))
     np.testing.assert_array_equal(
-        restored.output_schedule.steps(restored.time),
-        job.output_schedule.steps(job.time),
+        fs.TimeOutput.from_fs(restored.to_fs()["Time"]["output"]).steps(restored.time),
+        fs.TimeOutput.from_fs(job.to_fs()["Time"]["output"]).steps(job.time),
     )
 
 
@@ -1464,17 +1508,21 @@ def test_independent_trace_schedule(tmp_path):
         tmp_path,
         outputs=fs.TraceOutput(),
         output_schedule=fs.TimeOutput(interval=0.5),
-        trace_schedule=fs.TimeOutput(interval=0.2, write_initial=False),
+        trace_schedule=legacy_time_output(interval=0.2, write_initial=False),
     )
     restored = fs.BaseJob.load(job.job_file)
     assert restored.to_fs() == job.to_fs()
-    np.testing.assert_array_equal(restored.output_schedule.steps(job.time), [0, 5, 10])
+    with pytest.warns(DeprecationWarning, match="TransientJob.*output_schedule"):
+        np.testing.assert_array_equal(
+            restored.output_schedule.steps(job.time), [0, 5, 10]
+        )
     commit(job)
     traces = restored.traces.open()
     np.testing.assert_array_equal(traces.steps, [2, 4, 6, 8, 10])
     np.testing.assert_allclose(traces.times, [0.2, 0.4, 0.6, 0.8, 1])
     before = job.task_fingerprint(1)
-    job.trace_schedule = fs.TimeOutput(stride=1)
+    with pytest.warns(DeprecationWarning, match="TransientJob scheduling arguments"):
+        job.trace_schedule = fs.TimeOutput(stride=1)
     assert job.task_fingerprint(1) != before
     with pytest.raises(ValueError, match="saved job inputs"):
         job.traces.open()

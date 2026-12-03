@@ -452,6 +452,9 @@ Residual weights, tapers, masks and receiver filters are
 :class:`~frequensolve.imaging.Preprocess` hooks attached to the
 :class:`~frequensolve.imaging.Misfit`.
 
+For a specific Cloud run, pass the dataset returned by
+``observed_result.traces()`` to retain its run directory and frequency metadata.
+
 Gradients and inversion results are control-space objects rather than
 grids: a :class:`~frequensolve.imaging.ControlVector` renders with
 ``to_xarray()`` and ``plot()``, and an :class:`~frequensolve.imaging.FWIResult`

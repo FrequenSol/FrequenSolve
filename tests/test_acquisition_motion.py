@@ -204,7 +204,7 @@ def test_job_roundtrip_cache_invalidation_and_stationary_fast_path(tmp_path, fre
             "moving",
             s,
             time=fs.TimeIntegration(0, 1, 0.01),
-            output_schedule=fs.TimeOutput(stride=25),
+            outputs=fs.TraceOutput(schedule=fs.TimeOutput(stride=25)),
             point_source="dirac",
         )
     j.save()
@@ -256,8 +256,7 @@ def test_transient_maps_only_trace_schedule(tmp_path):
         s,
         time=fs.TimeIntegration(0, 1, 0.01, f_max=20),
         point_source="dirac",
-        output_schedule=fs.TimeOutput(stride=1),
-        trace_schedule=fs.TimeOutput(stride=25, write_initial=False),
+        outputs=fs.TraceOutput(schedule=fs.TimeOutput(times=[0.25, 0.5, 0.75, 1.0])),
     )
     sampling = j._simulation_overrides_payload()["Acquisition"]["receiver_groups"][0][
         "motion_sampling"
@@ -312,7 +311,9 @@ def test_moving_receiver_trace_reads_each_frequency_once(tmp_path, monkeypatch):
     path = tmp_path / "consolidated.h5"
     with h5py.File(path, "w") as file:
         file["frequency"] = frequencies
-        samples = file.create_dataset("rover", shape=(len(frequencies), 1, 1, 6, 2))
+        samples = file.create_dataset(
+            "rover", shape=(len(frequencies), 1, 1, 6, 2), dtype="f4"
+        )
         samples.attrs["dims"] = ["source", "component", "receiver", "frequency"]
         samples.attrs["component"] = ["p"]
         samples[0, ..., 0] = 1.0
@@ -397,7 +398,7 @@ def test_trace_coordinates_follow_selected_recording_times(tmp_path):
         "moving",
         s,
         time=fs.TimeIntegration(0, 1, 0.01, f_max=20),
-        trace_schedule=fs.TimeOutput(stride=25),
+        outputs=fs.TraceOutput(schedule=fs.TimeOutput(stride=25)),
     )
     coords = receiver_trace_coordinates(j, "rover", [0.25, 1])
     assert coords["x"][0] == ("time", "receiver")

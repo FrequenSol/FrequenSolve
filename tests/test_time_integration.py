@@ -581,7 +581,7 @@ def test_higher_order_phase_matches_independent_pade(scheme, order, x):
 
 @pytest.mark.parametrize("scheme,order", [("gauss", 4), ("radau", 3), *HIGHER_ORDERS])
 def test_band_fit_versus_independent_rational_response(scheme, order):
-    from scipy.interpolate import pade
+    import mpmath as mp
 
     band = fs.TimeIntegration(
         0,
@@ -607,7 +607,13 @@ def test_band_fit_versus_independent_rational_response(scheme, order):
     stages = (order + 1) // 2
 
     def polynomials(m, n):
-        return pade([1 / math.factorial(k) for k in range(m + n + 1)], n)
+        numerator, denominator = mp.pade(
+            [1 / mp.factorial(k) for k in range(m + n + 1)], m, n
+        )
+        return tuple(
+            np.polynomial.Polynomial([float(c) for c in terms])
+            for terms in (numerator, denominator)
+        )
 
     p, q = polynomials(order - stages, stages)
     p0, q0 = polynomials(stages - 1, stages - 1)

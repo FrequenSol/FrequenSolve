@@ -1074,8 +1074,31 @@ class LocalSite(BaseSite):
         Returns:
             RunHandle for the submitted tasks
         """
+        if getattr(job, "_cloud_result_run_id", None) is not None:
+            raise ValueError("Use the authored job to submit a local run")
+        binding = getattr(job, "_cloud_result_binding", None)
+        if binding is None:
+            return self._submit_local_job(job, **kwargs)
+
+        # Local planning and reads must see the authored result directory. Keep
+        # the previous Cloud selection if the local submission is rejected.
+        previous_id = job._job_id
+        job._cloud_result_binding = None
+        if previous_id == binding[0]:
+            job._job_id = None
+        try:
+            return self._submit_local_job(job, **kwargs)
+        except Exception:
+            job._job_id = previous_id
+            job._cloud_result_binding = binding
+            raise
+
+    def _submit_local_job(self, job: BaseJob, **kwargs: Any) -> RunHandle:
         progress_not_before = int(time.time())
         check = bool(kwargs.pop("check", False))
+        retry = kwargs.pop("retry", False)
+        if type(retry) is not bool:
+            raise ValueError("retry must be a boolean")
         postprocess_only = bool(kwargs.pop("postprocess_only", False)) or bool(
             getattr(job, "postprocess_only", False)
         )
@@ -1105,6 +1128,8 @@ class LocalSite(BaseSite):
             else None
         )
         fresh_run = bool(fresh_run or skip_policy.force)
+        if retry and fresh_run:
+            raise ValueError("Choose retry=True or force=True, not both")
         validate = kwargs.pop("validate", True)
         pack = bool(kwargs.pop("pack", True)) and bool(
             getattr(job, "supports_trace_packing", True)
