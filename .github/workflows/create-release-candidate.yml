@@ -30,7 +30,7 @@ on:
         type: string
 
 env:
-  REVIEWED_IMAGE_BUILDER: 387ec8bd7b10bf65b04ab5ffa83bc03709051011
+  REVIEWED_IMAGE_BUILDER: 21108e162caa4ae76b2b615f9ef6e45a6f19b2b4
 
 permissions:
   contents: write
