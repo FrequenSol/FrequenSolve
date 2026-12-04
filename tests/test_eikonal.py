@@ -219,6 +219,24 @@ def test_eikonal_config_validates_contract_combinations(tmp_path):
     with pytest.raises(ValueError, match="acoustic"):
         EikonalJob("bad", sim)
 
+    _, sim, _ = _eikonal_job(tmp_path)
+    job = EikonalJob(
+        "receiver_batch",
+        sim,
+        receivers=EikonalReceivers.acquisition(["surface"]),
+        solver={"batch_size": 64},
+        products={"field": False, "characteristics": False},
+    )
+    assert job.max_ranks_per_task is None
+    assert job.eikonal.to_fs()["solver"]["batch_size"] == 64
+    job.eikonal = job.eikonal.with_updates(
+        products={"field": True, "characteristics": False}
+    )
+    assert job.max_ranks_per_task == 1
+    for size in (0, 65, True, 2.5):
+        with pytest.raises(ValueError, match="batch_size"):
+            EikonalConfig(solver={"batch_size": size})
+
 
 def test_eikonal_results_read_fields_receiver_times_and_characteristics(tmp_path):
     _project, _sim, job = _eikonal_job(tmp_path)

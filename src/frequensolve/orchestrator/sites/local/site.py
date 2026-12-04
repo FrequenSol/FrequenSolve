@@ -52,7 +52,9 @@ from frequensolve.orchestrator.utils.environment import (
 from frequensolve.seismic.traces import TraceDataset
 from frequensolve.simulation.artifact_contract import (
     ArtifactContractError,
+    OperationResult,
     TaskResult,
+    load_operation_result,
     task_result_path,
 )
 from frequensolve.simulation.jobs import BaseJob, SkipPolicy
@@ -150,14 +152,18 @@ def _job_task_frequency(job_file: Union[str, Path], task_id: int) -> Optional[co
         ) from exc
 
 
-def _read_task_result(job_file: Union[str, Path], task_id: int) -> Optional[TaskResult]:
-    """Read the fixed-path committed result for one local frequency task."""
+def _read_task_result(
+    job_file: Union[str, Path], task_id: int, *, operation: Optional[str] = None
+) -> Optional[Union[TaskResult, OperationResult]]:
+    """Read the fixed-path result appropriate to the launched job."""
 
     if task_id < 0:
         return None
     result_path = _job_result_path(job_file)
     if result_path is None:
         return None
+    if operation is not None:
+        return load_operation_result(result_path, operation)
     path = task_result_path(result_path, task_id + 1)
     task_result = TaskResult.read(path, result_path=result_path)
     if task_result.partition.task != task_id + 1:
@@ -179,14 +185,17 @@ def _read_task_result(job_file: Union[str, Path], task_id: int) -> Optional[Task
 
 def _attach_task_result(
     result: Dict[str, Any],
-    task_result: Optional[TaskResult],
+    task_result: Optional[Union[TaskResult, OperationResult]],
 ) -> None:
-    """Attach compact producer-authored task and artifact metadata."""
+    """Attach producer-authored task or operation metadata."""
 
     if task_result is None:
         return
-    result["task_result"] = str(task_result.path)
-    result["partition"] = task_result.partition.to_fs()
+    if isinstance(task_result, OperationResult):
+        result["operation_result"] = str(task_result.path)
+    else:
+        result["task_result"] = str(task_result.path)
+        result["partition"] = task_result.partition.to_fs()
     result["artifacts"] = [artifact.to_fs() for artifact in task_result.artifacts]
 
 
@@ -406,6 +415,8 @@ def run_task(
     n_threads: int = 1,
     stdout_dir: Optional[str] = None,
     fresh: bool = False,
+    mesh_only: bool = False,
+    operation: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run a single task and return its results.
 
@@ -418,6 +429,8 @@ def run_task(
         n_threads: Number of threads per rank
         stdout_dir: Directory to store task logs
         fresh: Pass --fresh to the solver to disable solver-side output reuse
+        mesh_only: Generate the mesh without frequency-task initialization
+        operation: Fixed-path operation result expected for a frequency-independent job
 
     Returns:
         Dict containing task results
@@ -450,7 +463,7 @@ def run_task(
     elif task_id == SMOOTH_TASK_ID:
         args += ["--smooth"]
     elif task_id == MESH_TASK_ID:
-        args += ["--init-no-size"]
+        args += ["--mesh" if mesh_only else "--init-no-size"]
     else:
         args += ["--task", f"{task_id + 1}"]
     command = shlex.join(args)
@@ -464,7 +477,7 @@ def run_task(
     started = time.perf_counter()
     manifest_path: Optional[Path] = None
     solver_convergence: Optional[Dict[str, object]] = None
-    task_result: Optional[TaskResult] = None
+    task_result: Optional[Union[TaskResult, OperationResult]] = None
     return_code: Optional[int] = None
     try:
         stdout_path = stdout_file if stdout_file else os.devnull
@@ -477,7 +490,7 @@ def run_task(
             )
             return_code = proc.wait()
 
-        task_result = _read_task_result(job_file, task_id)
+        task_result = _read_task_result(job_file, task_id, operation=operation)
         if return_code != 0:
             raise subprocess.CalledProcessError(return_code, args)
         if task_result is None:
@@ -530,7 +543,7 @@ def run_task(
     except Exception as e:
         if task_result is None:
             try:
-                task_result = _read_task_result(job_file, task_id)
+                task_result = _read_task_result(job_file, task_id, operation=operation)
             except (ArtifactContractError, OSError):
                 task_result = None
         if task_result is None and task_id < 0:
@@ -1490,7 +1503,9 @@ class LocalSite(BaseSite):
 
         futures = []
 
-        # Initialize the exact persisted job once before its frequency tasks.
+        # Frequency-independent jobs only need the generated mesh.
+        mesh_only = getattr(job, "frequency_independent", False)
+        operation = getattr(job, "workflow", None) if mesh_only else None
         init_threads = self._current_threads_per_worker()
         future = client.submit(
             run_task,
@@ -1502,6 +1517,7 @@ class LocalSite(BaseSite):
             n_threads=init_threads,
             stdout_dir=stdout_dir,
             fresh=fresh_run,
+            mesh_only=mesh_only,
             resources={"CPU": init_threads},
         )
         try:
@@ -1539,6 +1555,7 @@ class LocalSite(BaseSite):
                     n_threads=self._current_threads_per_worker(),
                     stdout_dir=stdout_dir,
                     fresh=fresh_run,
+                    operation=operation,
                     retries=0,
                     priority=i,
                     actor=False,

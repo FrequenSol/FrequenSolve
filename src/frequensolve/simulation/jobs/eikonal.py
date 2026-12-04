@@ -363,6 +363,7 @@ class EikonalConfig:
             "abs_tolerance",
             "rel_tolerance",
             "tie_tolerance",
+            "batch_size",
             "max_waves",
             "max_updates",
             "minimum_full_stencil_quality",
@@ -374,6 +375,10 @@ class EikonalConfig:
         for field in ("max_waves", "max_updates"):
             if field in data:
                 _integer(data[field], f"solver.{field}", minimum=1)
+        if "batch_size" in data:
+            size = _integer(data["batch_size"], "solver.batch_size", minimum=1)
+            if size > 64:
+                raise ValueError("solver.batch_size must be at most 64")
         if "minimum_full_stencil_quality" in data:
             if isinstance(data["minimum_full_stencil_quality"], bool) or not isinstance(
                 data["minimum_full_stencil_quality"], (int, float)
@@ -438,7 +443,17 @@ class EikonalJob(BaseJob):
 
     supports_trace_packing = False
     frequency_independent = True
-    max_ranks_per_task = 1
+
+    @property
+    def max_ranks_per_task(self) -> Optional[int]:
+        """Use domain decomposition only for receiver-only products."""
+        payload = self.eikonal.to_fs()
+        products = payload["products"]
+        if payload["receivers"]["enabled"] and not (
+            products["field"] or products["characteristics"]
+        ):
+            return None
+        return 1
 
     def __init__(
         self,

@@ -321,7 +321,8 @@ def test_run_task_supports_solver_pack_mode(monkeypatch, tmp_path):
     )
 
 
-def test_run_task_local_preparation_skips_sizing(monkeypatch, tmp_path):
+@pytest.mark.parametrize("mesh_only", [False, True])
+def test_run_task_local_preparation_skips_sizing(monkeypatch, tmp_path, mesh_only):
     captured = {}
 
     class FakeProcess:
@@ -342,6 +343,7 @@ def test_run_task_local_preparation_skips_sizing(monkeypatch, tmp_path):
         "/solver",
         {},
         stdout_dir=None,
+        mesh_only=mesh_only,
     )
 
     assert result["status"] == "success"
@@ -351,7 +353,7 @@ def test_run_task_local_preparation_skips_sizing(monkeypatch, tmp_path):
         "1",
         "--job",
         str(job_file),
-        "--init-no-size",
+        "--mesh" if mesh_only else "--init-no-size",
     ]
 
 
@@ -582,7 +584,10 @@ def test_run_task_rejects_task_result_for_different_exact_frequency(
     assert "reports frequency (2.5+0j), expected (2.5-0.05j)" in result["error"]
 
 
-def test_submit_local_tasks_captures_init_log(monkeypatch, tmp_path):
+@pytest.mark.parametrize("frequency_independent", [False, True])
+def test_submit_local_tasks_captures_init_log(
+    monkeypatch, tmp_path, frequency_independent
+):
     site, _closed = make_site(monkeypatch)
     site.executable = "/solver"
     site.threads_per_worker = 2
@@ -630,14 +635,21 @@ def test_submit_local_tasks_captures_init_log(monkeypatch, tmp_path):
     (tmp_path / "logs" / "init.log").write_text("stale init log")
     site._dask_client = FakeClient()
 
-    submission = site._submit_local_tasks(FakeJob())
+    job = FakeJob()
+    job.frequency_independent = frequency_independent
+    job.workflow = "eikonal"
+    submission = site._submit_local_tasks(job)
 
     assert isinstance(submission, local_module.LocalTaskSubmission)
     assert submissions[0]["task_id"] == local_module.MESH_TASK_ID
+    assert submissions[0]["kwargs"]["mesh_only"] is frequency_independent
     assert submissions[0]["kwargs"]["n_threads"] == 2
     assert submissions[0]["kwargs"]["resources"] == {"CPU": 2}
     assert submissions[0]["kwargs"]["stdout_dir"] == str(tmp_path / "logs")
     assert submissions[1]["task_id"] == 0
+    assert submissions[1]["kwargs"]["operation"] == (
+        "eikonal" if frequency_independent else None
+    )
     assert submissions[1]["kwargs"]["stdout_dir"] == str(tmp_path / "logs")
     assert not (tmp_path / "logs" / "init.log").exists()
 
