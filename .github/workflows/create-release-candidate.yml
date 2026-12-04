@@ -229,17 +229,39 @@ jobs:
             echo "DockerImage dispatch did not return a valid run ID." >&2
             exit 1
           fi
-          gh api "repos/${DOWNSTREAM_REPO}/actions/runs/${run_id}" \
-            --jq '{workflow_runs: [.]}' > downstream-run.json
-          selected_id="$(
-            python scripts/select_docker_workflow_evidence.py run downstream-run.json \
-              --request-id "$request_id" \
-              --actor "$DISPATCH_ACTOR" \
-              --head-sha "$DOCKER_WORKFLOW_COMMIT" \
-              --created-after "$dispatch_started_at"
-          )"
-          test "$selected_id" = "$run_id"
           run_url="https://github.com/${DOWNSTREAM_REPO}/actions/runs/${run_id}"
+          echo "GitHub accepted the builder dispatch: $run_url"
+
+          # GitHub can return the run ID before its correlated metadata is visible.
+          selected_id=''
+          for attempt in {1..30}; do
+            if gh api "repos/${DOWNSTREAM_REPO}/actions/runs/${run_id}" \
+              --jq '{workflow_runs: [.]}' > downstream-run.json; then
+              if selected_id="$(
+                python scripts/select_docker_workflow_evidence.py run downstream-run.json \
+                  --request-id "$request_id" \
+                  --actor "$DISPATCH_ACTOR" \
+                  --head-sha "$DOCKER_WORKFLOW_COMMIT" \
+                  --created-after "$dispatch_started_at" \
+                  --allow-missing
+              )"; then
+                break
+              else
+                selector_status=$?
+                if (( selector_status != 3 )); then
+                  exit "$selector_status"
+                fi
+              fi
+            fi
+            if (( attempt < 30 )); then
+              sleep 5
+            fi
+          done
+          if [[ "$selected_id" != "$run_id" ]]; then
+            echo "Could not confirm the exact builder dispatch at $run_url." >&2
+            exit 1
+          fi
+
           {
             echo "run_id=$run_id"
             echo "run_url=$run_url"
