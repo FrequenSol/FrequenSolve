@@ -86,6 +86,12 @@ def test_receiver_only_eikonal_matches_serial_on_two_mpi_ranks(
         sources = EikonalSources.explicit(_points("shot", shot_coords))
         receivers = EikonalReceivers.explicit(_points("receiver", receiver_coords))
     results = {}
+    variants = (
+        ("serial", 1, {}),
+        ("threaded", 1, {"batch_size": 4}),
+        ("mpi", 2, {"batch_size": 4}),
+        ("mpi_input", 2, {"batch_size": 2, "source_order": "input"}),
+    )
     with LocalSite(
         solver=solver,
         n_workers=1,
@@ -93,10 +99,8 @@ def test_receiver_only_eikonal_matches_serial_on_two_mpi_ranks(
         shutdown_on_completion=False,
         solver_policy="off",
     ) as site:
-        for name, ranks in (("serial", 1), ("threaded", 1), ("mpi", 2)):
-            controls = {"abs_tolerance": 1.0e-10, "rel_tolerance": 1.0e-9}
-            if name != "serial":
-                controls["batch_size"] = 4
+        for name, ranks, batching in variants:
+            controls = {"abs_tolerance": 1.0e-10, "rel_tolerance": 1.0e-9, **batching}
             job = EikonalJob(
                 name,
                 simulation,
@@ -117,6 +121,7 @@ def test_receiver_only_eikonal_matches_serial_on_two_mpi_ranks(
                 results[name] = {
                     key: data[key][()]
                     for key in (
+                        "sources/id",
                         "sources/name",
                         "receivers/name",
                         "receiver_times/status",
@@ -126,7 +131,7 @@ def test_receiver_only_eikonal_matches_serial_on_two_mpi_ranks(
                     )
                 }
 
-    for name in ("threaded", "mpi"):
+    for name, _, _ in variants[1:]:
         for key, expected in results["serial"].items():
             if key == "receiver_times/travel_time":
                 assert np.isfinite(expected).all()

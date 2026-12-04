@@ -426,7 +426,7 @@ def run_task(
         executable: Path to the solver executable
         env: Environment variables
         n_ranks: Number of MPI ranks
-        n_threads: Number of threads per rank
+        n_threads: Total thread budget for the task
         stdout_dir: Directory to store task logs
         fresh: Pass --fresh to the solver to disable solver-side output reuse
         mesh_only: Generate the mesh without frequency-task initialization

@@ -224,11 +224,12 @@ def test_eikonal_config_validates_contract_combinations(tmp_path):
         "receiver_batch",
         sim,
         receivers=EikonalReceivers.acquisition(["surface"]),
-        solver={"batch_size": 64},
+        solver={"batch_size": 64, "source_order": "input"},
         products={"field": False, "characteristics": False},
     )
     assert job.max_ranks_per_task is None
     assert job.eikonal.to_fs()["solver"]["batch_size"] == 64
+    assert job.eikonal.to_fs()["solver"]["source_order"] == "input"
     job.eikonal = job.eikonal.with_updates(
         products={"field": True, "characteristics": False}
     )
@@ -236,6 +237,16 @@ def test_eikonal_config_validates_contract_combinations(tmp_path):
     for size in (0, 65, True, 2.5):
         with pytest.raises(ValueError, match="batch_size"):
             EikonalConfig(solver={"batch_size": size})
+    with pytest.raises(ValueError, match="source_order"):
+        EikonalConfig(solver={"source_order": "reverse"})
+    for field in ("rel_tolerance", "tie_tolerance"):
+        with pytest.raises(ValueError, match=field):
+            EikonalConfig(solver={field: {"value": 1e-4, "units": "s"}})
+        with pytest.raises(ValueError, match=field):
+            EikonalConfig(solver={field: 10**1000})
+    for field in ("max_waves", "max_updates"):
+        with pytest.raises(ValueError, match=field):
+            EikonalConfig(solver={field: 2**31})
 
 
 def test_eikonal_results_read_fields_receiver_times_and_characteristics(tmp_path):

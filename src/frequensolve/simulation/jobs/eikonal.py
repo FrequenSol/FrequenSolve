@@ -2,8 +2,9 @@
 
 Sauce exposes the workflow as ``workflow: "eikonal"`` with an
 ``fs-eikonal-1`` configuration and an authoritative
-``fs-eikonal-output-1`` HDF5 result. Version 1 is a single real64 solver task
-on one MPI rank and does not use ``f_list`` or trace packing.
+``fs-eikonal-output-1`` HDF5 result. Version 1 runs one real64 solver task.
+Receiver-only jobs support multiple MPI ranks. Field and characteristic
+products use one rank. The workflow is frequency-independent.
 """
 
 from __future__ import annotations
@@ -60,14 +61,16 @@ def _choice(value: Any, choices: Iterable[str], name: str) -> str:
     return result
 
 
-def _integer(value: Any, name: str, *, minimum: int) -> int:
+def _integer(value: Any, name: str, *, minimum: int, maximum: int = 2**31 - 1) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise ValueError(f"{name} must be an integer >= {minimum}")
+    if value > maximum:
+        raise ValueError(f"{name} must be at most {maximum}")
     return int(value)
 
 
-def _positive(value: Any, name: str) -> None:
-    if isinstance(value, Mapping):
+def _positive(value: Any, name: str, *, allow_units: bool = False) -> None:
+    if allow_units and isinstance(value, Mapping):
         item = _mapping(value, name)
         _unknown(item, {"value", "units"}, name)
         _required(item, {"value", "units"}, name)
@@ -78,7 +81,7 @@ def _positive(value: Any, name: str) -> None:
         raise ValueError(f"{name} must be finite and positive")
     try:
         scalar = float(value)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         scalar = math.nan
     if not math.isfinite(scalar) or scalar <= 0.0:
         raise ValueError(f"{name} must be finite and positive")
@@ -364,21 +367,24 @@ class EikonalConfig:
             "rel_tolerance",
             "tie_tolerance",
             "batch_size",
+            "source_order",
             "max_waves",
             "max_updates",
             "minimum_full_stencil_quality",
         }
         _unknown(data, allowed, "solver")
-        for field in ("abs_tolerance", "rel_tolerance", "tie_tolerance"):
+        if "abs_tolerance" in data:
+            _positive(data["abs_tolerance"], "solver.abs_tolerance", allow_units=True)
+        for field in ("rel_tolerance", "tie_tolerance"):
             if field in data:
                 _positive(data[field], f"solver.{field}")
         for field in ("max_waves", "max_updates"):
             if field in data:
                 _integer(data[field], f"solver.{field}", minimum=1)
         if "batch_size" in data:
-            size = _integer(data["batch_size"], "solver.batch_size", minimum=1)
-            if size > 64:
-                raise ValueError("solver.batch_size must be at most 64")
+            _integer(data["batch_size"], "solver.batch_size", minimum=1, maximum=64)
+        if "source_order" in data:
+            _choice(data["source_order"], ("spatial", "input"), "solver.source_order")
         if "minimum_full_stencil_quality" in data:
             if isinstance(data["minimum_full_stencil_quality"], bool) or not isinstance(
                 data["minimum_full_stencil_quality"], (int, float)
