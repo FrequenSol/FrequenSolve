@@ -22,29 +22,26 @@ from tests.test_imaging_integration import _executable, _simulation
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(600)]
 
 
-@pytest.mark.parametrize("curved,meshed", [(False, False), (True, False), (True, True)])
-def test_hv_native_gradient_and_frequency_weight(
-    tmp_path, curved, meshed, record_property
-):
+def test_stock_solver_rejects_hv(tmp_path):
     solver = _executable()
+    with native_candidate_solver(solver):
+        _exercise_hv(tmp_path, False, False, solver, expect_rejection=True)
+
+
+@pytest.mark.parametrize("curved,meshed", [(False, False), (True, False), (True, True)])
+def test_hv_native_gradient_and_frequency_weight(tmp_path, curved, meshed):
     capable_path = os.environ.get("FREQUENSOLVE_HV_TEST_EXECUTABLE")
-    with native_candidate_solver(solver) as stock:
-        if not capable_path:
-            _exercise_hv(tmp_path, curved, meshed, solver)
-            return
-        capable = Path(capable_path)
-        with native_candidate_solver(capable) as hv:
-            assert (hv.version, hv.git_commit) == (stock.version, stock.git_commit)
-            assert hv.build_id != stock.build_id
-            if not curved and not meshed:
-                _exercise_hv(
-                    tmp_path / "stock", False, False, solver, expect_rejection=True
-                )
-                record_property("stock_hv_rejected", "true")
-            _exercise_hv(tmp_path, curved, meshed, capable)
-            record_property("stock_build_id", stock.build_id)
-            record_property("hv_build_id", hv.build_id)
-            record_property("hv_git_commit", hv.git_commit)
+    if not capable_path:
+        pytest.skip("Set FREQUENSOLVE_HV_TEST_EXECUTABLE to test the H/V prototype")
+
+    capable = Path(capable_path)
+    with (
+        native_candidate_solver(_executable()) as stock,
+        native_candidate_solver(capable) as hv,
+    ):
+        assert (hv.version, hv.git_commit) == (stock.version, stock.git_commit)
+        assert hv.build_id != stock.build_id
+        _exercise_hv(tmp_path, curved, meshed, capable)
 
 
 def _exercise_hv(tmp_path, curved, meshed, solver, *, expect_rejection=False):
