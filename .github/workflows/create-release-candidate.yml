@@ -123,9 +123,9 @@ jobs:
     needs: prepare-evidence
     if: ${{ inputs.validation_profile == 'solver-backed' }}
     runs-on: ubuntu-latest
-    # Allow the 30-minute dispatch-discovery window plus four bounded polling
-    # windows around the downstream workflow's 180-minute build timeout.
-    timeout-minutes: 260
+    # Six 50-minute windows allow the builder's 270-minute job plus queueing.
+    # Generate a fresh installation token for each window.
+    timeout-minutes: 330
     permissions:
       actions: read
       contents: read
@@ -361,10 +361,56 @@ jobs:
             --timeout-seconds 3000 \
             --github-output "$GITHUB_OUTPUT"
 
-      - name: Require downstream completion within bounded windows
-        if: ${{ steps.wait-1.outputs.completed != 'true' && steps.wait-2.outputs.completed != 'true' && steps.wait-3.outputs.completed != 'true' && steps.wait-4.outputs.completed != 'true' }}
+      - name: Generate fifth downstream wait token
+        if: ${{ steps.wait-4.outcome == 'success' && steps.wait-4.outputs.completed != 'true' }}
+        id: wait-token-5
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.FS_SOLVER_BUILDER_CLIENT_ID || secrets.FREQUENSOLVER_BUILDER_CLIENT_ID }}
+          private-key: ${{ secrets.FS_SOLVER_BUILDER_APP_PRIVATE_KEY || secrets.FREQUENSOLVER_BUILDER_APP_PRIVATE_KEY }}
+          owner: FrequenSol
+          repositories: FrequenSolveDockerImage
+          permission-actions: read
+
+      - name: Wait for downstream evidence (window 5)
+        if: ${{ steps.wait-4.outcome == 'success' && steps.wait-4.outputs.completed != 'true' }}
+        id: wait-5
+        env:
+          GH_TOKEN: ${{ steps.wait-token-5.outputs.token }}
+          RUN_ID: ${{ steps.dispatch.outputs.run_id }}
         run: |
-          echo "DockerImage evidence run did not complete within 200 minutes." >&2
+          python scripts/wait_for_docker_workflow_run.py \
+            --run-id "$RUN_ID" \
+            --timeout-seconds 3000 \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Generate sixth downstream wait token
+        if: ${{ steps.wait-5.outcome == 'success' && steps.wait-5.outputs.completed != 'true' }}
+        id: wait-token-6
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.FS_SOLVER_BUILDER_CLIENT_ID || secrets.FREQUENSOLVER_BUILDER_CLIENT_ID }}
+          private-key: ${{ secrets.FS_SOLVER_BUILDER_APP_PRIVATE_KEY || secrets.FREQUENSOLVER_BUILDER_APP_PRIVATE_KEY }}
+          owner: FrequenSol
+          repositories: FrequenSolveDockerImage
+          permission-actions: read
+
+      - name: Wait for downstream evidence (window 6)
+        if: ${{ steps.wait-5.outcome == 'success' && steps.wait-5.outputs.completed != 'true' }}
+        id: wait-6
+        env:
+          GH_TOKEN: ${{ steps.wait-token-6.outputs.token }}
+          RUN_ID: ${{ steps.dispatch.outputs.run_id }}
+        run: |
+          python scripts/wait_for_docker_workflow_run.py \
+            --run-id "$RUN_ID" \
+            --timeout-seconds 3000 \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Require downstream completion within bounded windows
+        if: ${{ steps.wait-6.outcome == 'success' && steps.wait-6.outputs.completed != 'true' }}
+        run: |
+          echo "DockerImage evidence run did not complete within 300 minutes." >&2
           exit 1
 
       - name: Generate downstream evidence token
