@@ -45,13 +45,14 @@ def site():
         yield local
 
 
-def mesh_problem(tmp_path, site, *, fixed_geometry=False, mumps_precision=None):
+def mesh_problem(tmp_path, site, *, fixed_geometry=False, solver_precision=None):
     project = Project(
         name="mesh_stages", path=tmp_path / "project", load_if_exists=False
     )
     simulation = _simulation(project, "initial", START_VP)
-    if mumps_precision is not None:
-        simulation.solver.extra["mumps_precision"] = mumps_precision
+    if solver_precision is not None:
+        simulation.solver.precision = solver_precision
+        simulation.solver.extra["mumps_precision"] = solver_precision
     if fixed_geometry:
         # Explicit affine roots isolate transfer from the layered mesh generator.
         mesh = tmp_path / "roots.gmp"
@@ -508,8 +509,10 @@ def test_mesh_offset_halo_is_rank_invariant(tmp_path, site):
 
     if shutil.which("mpiexec") is None:
         pytest.skip("MPI launcher is not available")
+    # Use double precision for the field solve and factorization so the
+    # rank comparison remains stable across BLAS kernels.
     problem, _ = mesh_problem(
-        tmp_path, site, fixed_geometry=True, mumps_precision="double"
+        tmp_path, site, fixed_geometry=True, solver_precision="double"
     )
     initial = problem.state
     problem.state = im.ControlState(
