@@ -2250,7 +2250,7 @@ class Property:
         self,
         grid: Optional[xr.DataArray] = None,
         coordinate_units: Optional[Mapping[str, str]] = None,
-    ):
+    ) -> Union[np.ndarray, xr.DataArray]:
         """Return ``get(grid)``, reading unitless data coordinates in given units."""
 
         if self.expression is not None:

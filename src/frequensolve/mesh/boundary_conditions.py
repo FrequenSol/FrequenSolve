@@ -162,7 +162,9 @@ class BoundaryCondition(ExtraFieldsMixin):
         _reject_removed_fields(extra_payload, "BoundaryCondition")
         self.name = name
         self.boundaries = [] if boundaries is None else boundaries
-        self.conditions = conditions
+        self.conditions = (
+            None if conditions is None else _normalize_conditions(conditions)
+        )
         self._init_extra(extra_payload, **kwargs)
         self.pml_advanced = _pml_options(pml_advanced, self.extra)
         self.__post_init__()
@@ -174,39 +176,39 @@ class BoundaryCondition(ExtraFieldsMixin):
         self.boundaries = _normalize_boundaries(self.boundaries)
 
     @property
-    def pml_wavelengths(self):
+    def pml_wavelengths(self) -> Any:
         """Return the legacy width view in reference wavelengths."""
         return self.pml_advanced.get("wavelengths", 0.5)
 
     @pml_wavelengths.setter
-    def pml_wavelengths(self, value):
+    def pml_wavelengths(self, value: Any) -> None:
         self.pml_advanced["wavelengths"] = value
 
     @property
-    def pml_exponent(self):
+    def pml_exponent(self) -> Any:
         """Return the legacy profile exponent view."""
         return self.pml_advanced.get("exponent", 3.0)
 
     @pml_exponent.setter
-    def pml_exponent(self, value):
+    def pml_exponent(self, value: Any) -> None:
         self.pml_advanced["exponent"] = value
 
     @property
-    def pml_reflectivity(self):
+    def pml_reflectivity(self) -> Any:
         """Return the legacy target reflection view."""
         return self.pml_advanced.get("reflectivity", _DEFAULT_PML_REFLECTIVITY)
 
     @pml_reflectivity.setter
-    def pml_reflectivity(self, value):
+    def pml_reflectivity(self, value: Any) -> None:
         self.pml_advanced["reflectivity"] = value
 
     @property
-    def pml_constant(self):
+    def pml_constant(self) -> Any:
         """Return the legacy explicit damping constant view."""
         return self.pml_advanced.get("constant")
 
     @pml_constant.setter
-    def pml_constant(self, value):
+    def pml_constant(self, value: Any) -> None:
         self.pml_advanced["constant"] = value
 
     @classmethod
@@ -254,7 +256,7 @@ class BoundaryCondition(ExtraFieldsMixin):
             ``True`` when the normalized condition is present.
         """
 
-        return _normalize_condition(condition) in self.conditions
+        return _normalize_condition(condition) in (self.conditions or ())
 
     def to_fs(self, ctx=None) -> Dict:
         """Serialize the assignment for solver input.
@@ -268,9 +270,10 @@ class BoundaryCondition(ExtraFieldsMixin):
 
         extra = dict(self.extra)
         advanced = _pml_options(self.pml_advanced, extra)
-        bc_dict = {"conditions": list(self.conditions), "boundaries": self.boundaries}
+        conditions = self.conditions or []
+        bc_dict = {"conditions": list(conditions), "boundaries": self.boundaries}
         if advanced and any(
-            c.split(":", 1)[0] in {"pml", "sponge"} for c in self.conditions
+            c.split(":", 1)[0] in {"pml", "sponge"} for c in conditions
         ):
             bc_dict["pml_advanced"] = advanced
         if self.name:
@@ -306,7 +309,7 @@ class PML(BoundaryCondition):
             raise ValueError("PML preset must be balanced, fast, or low_reflection")
         self._preset = preset
         self._max_thickness = None
-        options = dict(self._OPTIONS[preset])
+        options: Dict[str, Any] = dict(self._OPTIONS[preset])
         if max_thickness is not None:
             self._max_thickness = _scalar_in_units(max_thickness, "m", "max_thickness")
             if self._max_thickness <= 0:

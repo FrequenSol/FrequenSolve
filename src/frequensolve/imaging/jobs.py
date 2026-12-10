@@ -3882,11 +3882,12 @@ class ImageKernelJob(_ImagingJobBase):
                     path, project_relative=project_relative
                 )
             elif isinstance(group["observed"], Mapping):
-                ref = group["observed"]
+                ref = dict(group["observed"])
                 if ref.get("file") is not None:
                     ref["file"] = self._export_path(
                         ref["file"], project_relative=project_relative
                     )
+                group["observed"] = ref
             ordered.append(group)
         ordered.extend(by_name.values())
         misfit["receiver_groups"] = ordered
@@ -4377,7 +4378,10 @@ class MeshAdaptationJob(SmoothJob):
     This is a single-rank setup operation; subsequent stage solves may use MPI.
     """
 
-    max_ranks_per_task: ClassVar[int] = 1
+    @property
+    def max_ranks_per_task(self) -> Optional[int]:
+        """Build control meshes on one rank."""
+        return 1
 
     def __init__(
         self,

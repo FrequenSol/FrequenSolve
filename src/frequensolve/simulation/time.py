@@ -61,7 +61,7 @@ def _count(value: Any, name: str, minimum: int = 0) -> int:
     return int(value)
 
 
-def _path(value: str | Path, name: str) -> str:
+def _path(value: object, name: str) -> str:
     if not isinstance(value, (str, Path)) or not str(value).strip():
         raise ValueError(f"{name} must be a nonempty path")
     raw = str(value)

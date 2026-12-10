@@ -430,11 +430,13 @@ class BaseJob(
     frequency_independent: ClassVar[bool] = False
     """Whether the solver contract omits a physical frequency list."""
 
-    max_ranks_per_task: ClassVar[Optional[int]] = None
-    """Optional solver limit on MPI ranks used by one task."""
-
     postprocess_only: ClassVar[bool] = False
     """Whether sites run only the solver postprocess step and no frequency tasks."""
+
+    @property
+    def max_ranks_per_task(self) -> Optional[int]:
+        """Return the solver's limit on MPI ranks for one task, if any."""
+        return None
 
     def __post_init__(self) -> None:
         self.simulation_overrides = expand_simulation_override_paths(

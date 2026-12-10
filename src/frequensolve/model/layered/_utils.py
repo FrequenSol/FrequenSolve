@@ -26,7 +26,7 @@ def _property_units(prop: Property) -> Optional[str]:
     return None
 
 
-def _axis_units(units: Optional[Dict[str, Any]]) -> Dict[str, Optional[str]]:
+def _axis_units(units: Optional[Mapping[str, Any]]) -> Dict[str, Optional[str]]:
     units = dict(units or {})
     out: Dict[str, Optional[str]] = {"x": None, "y": None, "z": None}
     for key, value in units.items():
