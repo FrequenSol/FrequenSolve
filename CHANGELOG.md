@@ -28,6 +28,37 @@ prepared.
   with `/value_kind = "real"`, halving their size. `TransientDataset.read`
   follows `/value_kind` and still reads older shards with a zero imaginary
   plane; results are unchanged.
+- `traces.td(..., wavelet)` with a `SampledWavelet` treats the recording as
+  a continuous signal and moves its spectrum onto the synthesis clock
+  `1/(2*f_max)`, so trace amplitudes no longer depend on the wavelet's `dt`
+  or `normalization`. Before, a `"dft"` wavelet sampled at `dt` gave traces
+  `1/(2*f_max*dt)` times too large and an `"integral"` wavelet `2*f_max`
+  times too small. Drop hand-applied corrections such as multiplying by
+  `2*f_max*dt` (for example the `2*f_max*1e-3` factor for a 1 ms recording).
+  Analytical wavelets such as `RickerWavelet`, `GainDelay`, `traces.fd` and
+  exported source signatures are unchanged, as is a `"dft"` wavelet already
+  sampled at `1/(2*f_max)`.
+- `TimeFunction.sampled(wavelet, ..., taper=True)` tapers a recording whose
+  first or last sample exceeds `1e-4` of its peak magnitude and warns which
+  samples it changed; `taper=False` keeps the recording unchanged. The new
+  `SampledWavelet.tapered()` applies the same taper explicitly: the shortest
+  half-cosine ramp whose own slope and curvature stay within the
+  recording's, setting the end sample to exactly zero. Acoustic volume
+  injection and isotropic moments, which load the source's derivatives,
+  accept end samples within `1e-4` of the peak instead of requiring exact
+  zeros. Solvers without the matching change still require exact zeros, so
+  such a nearly quiet end fails there.
+- `LayeredModel` reads gridded surface and property coordinates that have no
+  `units` attribute in the model's units for that axis. Plots in other axes
+  units (kilometres by default) and `sample_uniform(axes_units=...)` place
+  them correctly; before, they were compared by value. The 3D surface and
+  borehole overlays also honour surface coordinates that carry units.
+- `LayeredModel.plot(acquisition=...)` draws sources and receivers in the
+  plot's `axes_units`, with surface-carpet receivers on their surface.
+- Gridded properties hold their edge values outside the data span in any
+  number of dimensions, as the solver does, so a 2D property in a
+  surface-relative coordinate system no longer fails in `sample_uniform` and
+  `plot`.
 - `MeshManager.blending_rate` (default `None`, a number in `[0, 1]`) writes
   the solver's opt-in `Mesh/blending_rate`: the modal extension of curved
   element edges and faces, which lets their relief die out inside the element

@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from frequensolve.model.layered import LayeredModel
 from frequensolve.plotting.analysis import compute_nrms, compute_timelag
 from frequensolve.plotting.animate import animate_gather, animate_wavefield
 from frequensolve.plotting.layered import _plot_acquisition
@@ -31,6 +32,8 @@ from frequensolve.seismic.receivers import ReceiverNode
 from frequensolve.seismic.sources import SourceGeometry
 from frequensolve.seismic.traces import TraceDataset
 from frequensolve.simulation.jobs.artifacts import TraceManifest
+from frequensolve.simulation.simulation import SeismicSimulation
+from frequensolve.units import ureg as u
 
 
 def _time_trace(n_time=64, n_receiver=8):
@@ -74,15 +77,71 @@ def test_plot_acquisition_skips_external_source_catalogs(geometry_type):
         coords=[[0.0, 0.0], [1.0, 0.0]],
     )
 
+    model = LayeredModel(dimension=2, x_limits=[0.0, 1.0])
+    model.add_surface(name="top", depth=0.0)
+    model.add_layer(name="layer", properties={"Vp": 1.0})
+    model.add_surface(name="bottom", depth=1.0)
+
     fig, ax = plt.subplots()
     try:
-        _plot_acquisition(None, acquisition, ax)
+        _plot_acquisition(model, acquisition, ax)
 
         assert [collection.get_label() for collection in ax.collections] == [
             "Receivers (line)"
         ]
     finally:
         plt.close(fig)
+
+
+@pytest.mark.parametrize("coordinate_attrs", [{"units": "m"}, {}])
+@pytest.mark.parametrize("receiver_count", [3, 201])
+def test_layered_plot_draws_acquisition_in_axes_units_on_its_surface(
+    tmp_path, receiver_count, coordinate_attrs
+):
+    # 201 receivers keep the compact surface carpet; 3 become explicit points.
+    # A surface coordinate without units is in the model's units (metres).
+    sim = SeismicSimulation(
+        name="overlay", physics="acoustic", dimension=2, project_path=tmp_path
+    )
+    model = LayeredModel(dimension=2, x_limits=[0.0, 2000.0] * u.m)
+    model.add_surface(name="sea_surface", depth=0.0 * u.m)
+    model.add_layer(name="water", properties={"Vp": 1500.0 * u.m / u.s})
+    seabed = xr.DataArray(
+        [100.0, 300.0],
+        dims=["x"],
+        coords={"x": ("x", [0.0, 2000.0], coordinate_attrs)},
+        attrs={"units": "m"},
+    )
+    model.add_surface(name="seabed", depth=seabed)
+    model.add_layer(name="rock", properties={"Vp": 2500.0 * u.m / u.s})
+    model.add_surface(name="bottom", depth=1000.0 * u.m)
+    sim += model
+
+    acquisition = Acquisition()
+    acquisition.add_sources(kind="scalar", coords=u.Quantity([[500.0, 10.0]], "m"))
+    acquisition.add_receiver_carpet(
+        "seabed_nodes",
+        ReceiverNode(name="hydrophone"),
+        surface=sim.model_surface("seabed"),
+        x=np.linspace(0.0, 2000.0, receiver_count),
+        units="m",
+    )
+    sim += acquisition
+
+    fig, ax = plt.subplots()
+    try:
+        model.plot("vp", resolution=[3, 3], ax=ax, acquisition=acquisition)
+        receivers, sources = (
+            np.asarray(collection.get_offsets()) for collection in ax.collections[-2:]
+        )
+    finally:
+        plt.close(fig)
+
+    # Default axes are in km, and receivers sit on the dipping seabed.
+    np.testing.assert_allclose(
+        receivers[[0, receiver_count // 2, -1]], [[0.0, 0.1], [1.0, 0.2], [2.0, 0.3]]
+    )
+    np.testing.assert_allclose(sources, [[0.5, 0.01]])
 
 
 def test_plot_gather_returns_figure_and_axis():

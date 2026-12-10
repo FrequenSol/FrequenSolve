@@ -501,9 +501,14 @@ The discrete transform is ``sum(x[n] * exp(-2*pi*i*(f+i*laplace)*t[n]))``.
 Default ``normalization="dft"`` matches trace-store extraction; the explicit
 ``"integral"`` option multiplies this sum by ``dt``. Choose the convention to
 match the data being compared: these differ in amplitude by the sample
-interval. DFT coefficients belong to their recording clock; changing the
-inverse-FFT length changes its amplitude normalization. No automatic
-sample-rate compensation is applied to an authored measured spectrum.
+interval. DFT coefficients belong to their recording clock: frequency-domain
+gathers (``traces.fd(..., wavelet)``) and exported source signatures use the
+recording's spectrum as given. Time synthesis (``traces.td(..., wavelet)``)
+treats the recording as a continuous signal and moves its spectrum onto the
+synthesis clock ``1/(2*f_max)``, so trace amplitudes do not depend on the
+recording's ``dt`` or ``normalization``. Traces that already include a source
+signature are reconstructed as stored: sample that signature on the
+synthesis clock for physical time-domain amplitudes.
 ``relative_to`` divides the sample amplitudes by a reference strength; it
 does not change the Fourier convention. Direct evaluation above recording
 Nyquist fails. Time reconstruction treats frequencies above that band as zero.

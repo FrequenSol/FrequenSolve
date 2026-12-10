@@ -554,9 +554,10 @@ sampled explicitly with ``wavelet.sample(times)``. For a measured wavelet:
    time = fs.TimeIntegration(start=-2.002, end=6.0, dt=0.002)
    job = fs.TransientJob("recorded", simulation, time=time, source=source)
 
-The recorded values and clock are preserved; Fourier ``normalization`` does
-not rescale physical-time samples. No filtering, taper, causal shift, or
-resampling is implicit. Samples must be dimensionless multipliers of the
+The recorded clock is preserved; Fourier ``normalization`` does not rescale
+physical-time samples. No filtering, causal shift, or resampling is implicit.
+The values are kept except at an end that is not quiet (see below). Samples
+must be dimensionless multipliers of the
 acquisition strengths; use ``recording.relative_to(strength, units=...)``
 explicitly for physical recordings. The job embeds the samples, so packaging
 and fingerprints include them without a separate file.
@@ -564,9 +565,15 @@ and fingerprints include them without a separate file.
 The backend and ``source.evaluate`` use a clamped quintic spline on the
 recording clock. The spline passes through every sample with continuous
 derivatives through fourth order at the interior knots. Endpoint slope
-and curvature are zero. Outside the record the multiplier is zero.
-Derivative loads require zero endpoint samples. Pad or taper the recording
-before using acoustic volume injection or isotropic moments if necessary.
+and curvature are zero. Outside the record the multiplier is zero, so an
+end sample that is not zero is a jump. End samples within ``1e-4`` of the peak
+magnitude are small enough for the stepper and are kept. ``TimeFunction.sampled``
+tapers a louder end with ``recording.tapered()`` and warns which samples it
+changed. The taper is a half-cosine ramp, the shortest one whose own slope and
+curvature stay within the recording's. ``TimeFunction.sampled(recording,
+taper=False)`` keeps the recording unchanged. Forces and elastic moments load
+its value and accept it. Acoustic volume injection and isotropic moments load its
+derivatives and reject it.
 Choose the integration step and mesh adaptation frequency for the recorded
 bandwidth. Sampled sources do not infer a PML frequency floor.
 

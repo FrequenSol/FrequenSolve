@@ -19,7 +19,9 @@ from frequensolve.model.model import ModelSubdomain
 from frequensolve.model.parameterization import MeshControl, ParameterizedProperty
 from frequensolve.model.property import (
     Property,
+    _coord_units,
     _coords_in_data_units,
+    _interp_holding_edges,
     canonical_property_name,
 )
 from frequensolve.units import is_quantity, unit_expression, ureg
@@ -680,9 +682,11 @@ class LayeredSamplingMixin:
             values.attrs["units"] = units
         return values
 
-    def _surface_relative_coordinate(
-        self, system: Any, samples: xr.DataArray, *, axis: Optional[Axis] = None
+    def _system_surface_depth(
+        self, system: Any, samples: xr.DataArray, units: Optional[str]
     ) -> xr.DataArray:
+        """Return the depth of a surface system's surface on ``samples``."""
+
         surface_ref = getattr(system, "surface_ref", None)
         if surface_ref is None:
             raise ValueError(
@@ -696,25 +700,129 @@ class LayeredSamplingMixin:
                 f"'{surface_ref}'"
             ) from exc
 
-        surface_grid = self._property_sample_grid(surface.depth, samples)
-        surface_depth = surface.depth.get(surface_grid).transpose(*samples.dims)
-        z = self._physical_coord(samples, "z").broadcast_like(samples)
-        units = z.attrs.get("units")
-        surface_depth = _convert_dataarray_units(
+        surface_depth = self._property_on_samples(surface.depth, samples).transpose(
+            *samples.dims
+        )
+        return _convert_dataarray_units(
             surface_depth, _property_units(surface.depth), units
         )
+
+    @staticmethod
+    def _surface_axis_points_down(system: Any, axis: Optional[Axis]) -> bool:
         positive = (
             axis.positive
             if axis is not None and axis.positive is not None
             else getattr(system, "normal", "up")
         )
-        if str(positive or "up").strip().lower() == "down":
+        return str(positive or "up").strip().lower() == "down"
+
+    def _surface_relative_coordinate(
+        self, system: Any, samples: xr.DataArray, *, axis: Optional[Axis] = None
+    ) -> xr.DataArray:
+        z = self._physical_coord(samples, "z").broadcast_like(samples)
+        units = z.attrs.get("units")
+        surface_depth = self._system_surface_depth(system, samples, units)
+        if self._surface_axis_points_down(system, axis):
             values = z - surface_depth
         else:
             values = surface_depth - z
         if units is not None:
             values.attrs["units"] = units
         return values
+
+    def _physical_points(
+        self,
+        points: ArrayLike,
+        *,
+        units: Optional[Any] = None,
+        system: Optional[str] = None,
+        axes_units: Optional[Mapping[str, Any]] = None,
+    ) -> np.ndarray:
+        """Return point coordinates as physical ``x[, y], z`` in ``axes_units``.
+
+        Args:
+            points: Point rows whose columns follow the physical axis order.
+            units: Length units of ``points``. Defaults to the model's own
+                axis units.
+            system: Optional coordinate-system name the points are given in.
+                Cartesian axis origins are added back, and the ``z`` value of a
+                surface system is measured from its surface.
+            axes_units: Optional output units keyed by physical axis, as for
+                :meth:`sample_uniform`.
+
+        Returns:
+            Array shaped ``(n_points, dimension)`` in the requested units.
+        """
+
+        axes = self._physical_sample_axes()
+        values = np.asarray(points, dtype=float)
+        if values.ndim == 1:
+            values = values.reshape(1, -1)
+        if values.ndim != 2 or values.shape[1] != len(axes):
+            raise ValueError(
+                f"Expected point rows with {len(axes)} columns {list(axes)}; "
+                f"got shape {values.shape}"
+            )
+        requested = _axis_units(axes_units)
+        source_units = unit_expression(units) if units is not None else None
+        target_units: Dict[str, Optional[str]] = {}
+        physical = np.empty_like(values)
+        for column, name in enumerate(axes):
+            spec = _SampleAxis(name, name)
+            target_units[name] = self._axis_units_for_sample(requested, spec)
+            native = source_units or self._axis_units_for_sample({}, spec)
+            physical[:, column] = _convert_units(
+                values[:, column], native, target_units[name]
+            )
+
+        if system is None or system == "global":
+            return physical
+        frame = self._coordinate_system(system)
+        if frame is None:
+            raise ValueError(
+                f"Points reference coordinate system {system!r}, which is not "
+                "bound to this model. Add the model to its simulation first."
+            )
+        frame_axes = {
+            self._axis_direction(axis): axis
+            for axis in self._coordinate_system_axes(frame)
+        }
+        on_surface = getattr(frame, "type", None) == "surface"
+        for column, name in enumerate(axes):
+            axis = frame_axes.get(name)
+            if axis is None or (on_surface and name == "z"):
+                continue
+            physical[:, column] += self._axis_origin_value(
+                axis, units=target_units[name]
+            )
+        if not on_surface:
+            return physical
+
+        z_column = axes.index("z")
+        index = np.arange(physical.shape[0])
+        coords: Dict[str, Any] = {"point": index}
+        for column, name in enumerate(axes):
+            if name != "z":
+                coords[name] = xr.DataArray(
+                    physical[:, column],
+                    dims=["point"],
+                    attrs=(
+                        {"units": target_units[name]}
+                        if target_units[name] is not None
+                        else {}
+                    ),
+                )
+        lateral = xr.DataArray(np.zeros(index.size), dims=["point"], coords=coords)
+        depth = np.asarray(
+            self._system_surface_depth(frame, lateral, target_units["z"]).values,
+            dtype=float,
+        )
+        offset = physical[:, z_column]
+        if self._surface_axis_points_down(frame, frame_axes.get("z")):
+            physical[:, z_column] = depth + offset
+        else:
+            physical[:, z_column] = depth - offset
+        return physical
 
     def _coordinate_system_samples(self, system: Any, samples: xr.DataArray):
         coords = {
@@ -725,11 +833,47 @@ class LayeredSamplingMixin:
             coords["up"] = self._surface_relative_coordinate(system, samples)
         return samples.assign_coords(**coords)
 
-    def _property_sample_grid(self, prop: Property, samples: xr.DataArray):
+    def _data_coordinate_units(
+        self, prop: Property, system: Optional[Any]
+    ) -> Dict[str, str]:
+        """Return the model units of data coordinates that carry no units.
+
+        Gridded data whose coordinate has no units attribute are in the model's
+        units for that axis, so samples in other units, such as plot axes in
+        kilometres, are converted before interpolation.
+        """
+
+        data = prop.data
+        if data is None or prop.is_constant:
+            return {}
+        units = {}
+        for dim in data.dims:
+            if dim not in data.coords or _coord_units(data.coords[dim]) is not None:
+                continue
+            axis = None if system is None else self._axis_for_dimension(system, dim)
+            if axis is not None:
+                spec = _SampleAxis(str(dim), self._axis_direction(axis), axis)
+            elif dim in ("x", "y", "z"):
+                spec = _SampleAxis(str(dim), str(dim))
+            else:
+                continue
+            axis_units = self._axis_units_for_sample({}, spec)
+            if axis_units is not None:
+                units[str(dim)] = axis_units
+        return units
+
+    def _property_on_samples(self, prop: Property, samples: xr.DataArray):
+        """Evaluate in-memory ``prop`` on ``samples`` in its coordinate system."""
+
         system = self._property_coordinate_system(prop)
-        if system is None:
-            return samples
-        return self._coordinate_system_samples(system, samples)
+        grid = (
+            samples
+            if system is None
+            else self._coordinate_system_samples(system, samples)
+        )
+        units = self._data_coordinate_units(prop, system)
+        # Subclasses may override get(); only unitless gridded data need units.
+        return prop._get(grid, units) if units else prop.get(grid)
 
     @staticmethod
     def _expression_operand(data: xr.DataArray) -> Any:
@@ -953,7 +1097,7 @@ class LayeredSamplingMixin:
     ) -> xr.DataArray:
         data = prop.data
         if data is None:
-            return prop.get(self._property_sample_grid(prop, samples))
+            return self._property_on_samples(prop, samples)
 
         coords = {}
         for dim in data.dims:
@@ -969,16 +1113,13 @@ class LayeredSamplingMixin:
                     samples=samples,
                 )
 
-        coords = _coords_in_data_units(coords, data.coords, data.dims)
-        out = data.interp(coords=coords, method="linear")
-        if np.isnan(out.values).any():
-            nearest = data.interp(
-                coords=coords,
-                method="nearest",
-                kwargs={"fill_value": "extrapolate"},
-            )
-            nan_mask = np.isnan(out.values)
-            out.values[nan_mask] = nearest.values[nan_mask]
+        coords = _coords_in_data_units(
+            coords,
+            data.coords,
+            data.dims,
+            self._data_coordinate_units(prop, system),
+        )
+        out = _interp_holding_edges(data, coords)
         if set(out.dims) != set(samples.dims):
             out = out.broadcast_like(samples)
         return out
@@ -1011,7 +1152,7 @@ class LayeredSamplingMixin:
         system = self._property_coordinate_system(prop)
         if system is not None and getattr(system, "type", None) == "surface":
             return self._surface_relative_property_values(prop, system, samples)
-        return prop.get(self._property_sample_grid(prop, samples))
+        return self._property_on_samples(prop, samples)
 
     @staticmethod
     def _physical_coord(samples: xr.DataArray, axis: str) -> xr.DataArray:
@@ -1077,7 +1218,7 @@ class LayeredSamplingMixin:
         units: Optional[str],
     ) -> float:
         coords = xr.DataArray(dims=["x"], coords={"x": [x]})
-        depth = surface.depth.get(self._property_sample_grid(surface.depth, coords))
+        depth = self._property_on_samples(surface.depth, coords)
         value = float(np.asarray(depth.values).reshape(-1)[0])
         return float(_convert_units(value, _property_units(surface.depth), units))
 
@@ -1204,15 +1345,13 @@ class LayeredSamplingMixin:
             coords_query = self._lateral_query(samples)
 
         z_units = zgrid.attrs.get("units")
-        upper_grid = self._property_sample_grid(upper.depth, coords_query)
-        lower_grid = self._property_sample_grid(lower.depth, coords_query)
         limits["z_min"] = _convert_surface_depth(
-            upper.depth.get(upper_grid),
+            self._property_on_samples(upper.depth, coords_query),
             upper,
             z_units,
         )
         limits["z_max"] = _convert_surface_depth(
-            lower.depth.get(lower_grid),
+            self._property_on_samples(lower.depth, coords_query),
             lower,
             z_units,
         )

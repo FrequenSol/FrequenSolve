@@ -114,7 +114,9 @@ def test_sampled_knots_are_integrated_even_with_large_dt(frequencies):
 
 
 def test_equal_sampling_intervals_do_not_subdivide_on_roundoff():
-    source = fs.TimeFunction.sampled(fs.SampledWavelet(np.ones(101), dt=0.002))
+    source = fs.TimeFunction.sampled(
+        fs.SampledWavelet(np.ones(101), dt=0.002), taper=False
+    )
     result = fs.SourceMotion([0, 0.2], [[0, 0], [1, 0]]).frequency_acquisition(
         acquisition(), source=source, frequencies=[0], dt=0.002
     )

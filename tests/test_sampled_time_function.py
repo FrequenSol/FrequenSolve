@@ -50,17 +50,53 @@ def test_sample_values_scaling_and_fourier_normalization():
     assert f.evaluate(0.01) == 1
 
 
-def test_zero_extension_does_not_silently_taper_recording():
+def test_taper_false_keeps_a_loud_recording_for_value_loads():
     w = fs.SampledWavelet([0.1, 1, -0.1], dt=0.01, t0=-0.02)
-    f = fs.TimeFunction.sampled(w)
+    f = fs.TimeFunction.sampled(w, taper=False)
+    assert f.wavelet is w
     np.testing.assert_allclose(f.evaluate(w.times), w.samples)
     assert f.evaluate(-0.03) == f.evaluate(0.01) == 0
     for derivative in (1, 2):
-        with pytest.raises(ValueError, match="zero endpoint"):
+        with pytest.raises(ValueError, match="end samples within 0.0001"):
             f.evaluate(-1, derivative=derivative)
     f.require_quiet_start(-0.03)
     with pytest.raises(ValueError, match="initially quiet"):
         f.require_quiet_start(-0.02)
+
+
+def test_loud_recording_start_is_tapered_briefly_with_a_warning():
+    t = np.arange(301) * 0.001
+    argument = (np.pi * 10 * (t - 0.05)) ** 2
+    # A 10 Hz Ricker cut where it is a third of its peak.
+    samples = (1 - 2 * argument) * np.exp(-argument)
+    w = fs.SampledWavelet(samples, dt=0.001)
+    with pytest.warns(UserWarning, match=r"tapered the first \d+ samples"):
+        f = fs.TimeFunction.sampled(w)
+    tapered = f.wavelet.samples
+    end = np.flatnonzero(tapered != samples).max() + 1
+    # Well under a quarter of the 100 ms period; the rest is the recording.
+    assert tapered[0] == 0 and end < 25
+    np.testing.assert_array_equal(tapered[end:], samples[end:])
+    for order in (1, 2):
+        assert (
+            np.abs(np.diff(tapered, order)).max()
+            <= 2 * np.abs(np.diff(samples, order)).max()
+        )
+    assert np.isfinite(f.evaluate(t, derivative=2)).all()
+    np.testing.assert_array_equal(w.tapered().samples, tapered)
+    assert fs.TimeFunction.from_fs(f.to_fs()) == f
+
+
+def test_only_ends_above_the_tolerance_are_tapered():
+    w = fs.SampledWavelet([5e-5, 0.3, 1, 0.3, 2e-4], dt=0.01)
+    with pytest.warns(UserWarning, match="tapered the last sample") as record:
+        f = fs.TimeFunction.sampled(w)
+    assert "first" not in str(record[0].message)
+    np.testing.assert_array_equal(f.wavelet.samples, [5e-5, 0.3, 1, 0.3, 0])
+    assert np.isfinite(f.evaluate(0.005, derivative=2))
+    quiet = f.wavelet
+    assert quiet.tapered() is quiet
+    assert fs.TimeFunction.sampled(quiet).wavelet is quiet
 
 
 @pytest.mark.parametrize(
