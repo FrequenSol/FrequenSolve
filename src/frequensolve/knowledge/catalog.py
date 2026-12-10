@@ -108,7 +108,11 @@ _POROELASTIC_MATERIAL = (
 _EXPECTED_MATERIAL_REQUIREMENTS = {
     "acoustic": ("cataloged", "acoustic", ("vp", "rho")),
     "acoustic_axisym": ("cataloged", "acoustic", ("vp", "rho")),
-    "anisotropic_acoustic": ("not-cataloged", None, ()),
+    "anisotropic_acoustic": (
+        "cataloged",
+        "anisotropic_acoustic:vti",
+        ("vp", "rho", "epsilon", "delta"),
+    ),
     "elastic": ("cataloged", "elastic:iso", ("vp", "vs", "rho")),
     "elastic_axisym": ("cataloged", "elastic:iso", ("vp", "vs", "rho")),
     "elastic_axisym_torsion": (

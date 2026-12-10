@@ -837,12 +837,18 @@
       "aliases": [
         "anisotropic_acoustic"
       ],
-      "summary": "Transversely isotropic acoustic pressure waves in 2D Cartesian models.",
+      "summary": "Pseudo-acoustic pressure waves in VTI media (Thomsen epsilon and delta) in 2D Cartesian models; add a tilt theta for TTI.",
       "supported_dimensions": [
         2
       ],
-      "property_requirements": "not-cataloged",
-      "required_properties": [],
+      "property_requirements": "cataloged",
+      "material_profile": "anisotropic_acoustic:vti",
+      "required_properties": [
+        "vp",
+        "rho",
+        "epsilon",
+        "delta"
+      ],
       "output_components": [
         "normal_stress",
         "pressure_horizontal",
