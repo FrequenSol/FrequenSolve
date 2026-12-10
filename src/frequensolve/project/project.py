@@ -23,7 +23,12 @@ import frequensolve as _fs
 from frequensolve._version import get_versions
 from frequensolve.project_identity import COPY_RECOVERY, ProjectIdentity, local_identity
 from frequensolve.simulation.simulation import BaseSimulation, SeismicSimulation
-from frequensolve.units import UnitConfig
+from frequensolve.units import (
+    MISSING_UNITS_DEFAULT,
+    MissingUnits,
+    UnitConfig,
+    missing_units_policy,
+)
 from frequensolve.util.atomic import atomic_write_json
 from frequensolve.util.encoders import CustomJSONEncoder
 from frequensolve.util.named_list import NamedList
@@ -67,6 +72,11 @@ class Project:
         path: Project root directory. ``~`` is expanded and the result is
             resolved during initialization.
         version: FrequenSolve SDK version that saved the project.
+        missing_units: What submitting a job does with dimensional inputs
+            given as bare numbers: ``"warn"`` (default) warns with a table of
+            those inputs and the units assumed for them, ``"error"`` raises
+            ``MissingUnitsError`` with the table, and ``"assume"`` accepts the
+            assumed units.
         log_level: FrequenSolve logger level.
         log_file: Optional file path for FrequenSolve logs.
         log_to_console: Whether to emit FrequenSolve logs to the console.
@@ -84,6 +94,7 @@ class Project:
     pretty_name: Optional[str] = None
     path: Union[str, Path]
     version: str = field(default_factory=_current_sdk_version)
+    missing_units: MissingUnits = MISSING_UNITS_DEFAULT
     log_level: Union[int, str] = logging.INFO
     log_file: Optional[Union[str, Path]] = None
     log_to_console: bool = False
@@ -97,13 +108,16 @@ class Project:
     def __post_init__(self) -> None:
         self.path = Path(self.path).expanduser().resolve()
         self.version = str(self.version)
+        self.missing_units = missing_units_policy(self.missing_units)
         logging_options = self._logging_options()
 
         if self.load_if_exists:
             project_file = self._project_file(self.path, self.name)
             if project_file.exists():
+                missing_units = self.missing_units
                 loaded = type(self).load(project_file)
                 self.__dict__.update(loaded.__dict__)
+                self.missing_units = missing_units
                 self._restore_logging_options(logging_options)
                 self._configure_logging()
                 return
@@ -176,6 +190,7 @@ class Project:
                 project_id=data.get("project_id"),
                 path=project_file.parent,
                 version=str(version),
+                missing_units=data.get("missing_units", MISSING_UNITS_DEFAULT),
                 log_level=logging_config.get("level", logging.INFO),
                 log_file=logging_config.get("file"),
                 log_to_console=logging_config.get("console", False),
@@ -306,6 +321,8 @@ class Project:
             **({"pretty_name": self.pretty_name} if self.pretty_name else {}),
             "version": str(self.version),
         }
+        if self.missing_units != MISSING_UNITS_DEFAULT:
+            payload["missing_units"] = self.missing_units
         logging_payload = self._logging_payload()
         if logging_payload:
             payload["logging"] = logging_payload

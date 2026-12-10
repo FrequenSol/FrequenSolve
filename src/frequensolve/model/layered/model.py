@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import (
     Any,
     Dict,
+    Iterator,
     List,
     Literal,
     Mapping,
@@ -34,7 +35,7 @@ from frequensolve.model.model import ModelBase, ModelSubdomain
 from frequensolve.model.property import (
     canonical_property_name,
 )
-from frequensolve.units import unit_expression, value_and_units_to_fs
+from frequensolve.units import _is_unitless, unit_expression, value_and_units_to_fs
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import (
     ExportContext,
@@ -147,6 +148,15 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
             raise ValueError('borehole_reduction must be "tube" or None')
         if self.dimension != 3:
             raise ValueError('borehole_reduction="tube" requires a 3D model')
+
+    def _unitless_inputs(
+        self, defaults: Mapping[str, Any]
+    ) -> Iterator[Tuple[str, str, Any]]:
+        yield from super()._unitless_inputs(defaults)
+        for name, units in (("x_limits", self._x_units), ("y_limits", self._y_units)):
+            value = getattr(self, name)
+            if units is None and _is_unitless(value):
+                yield name, "km", value
 
     def _normalize_domain_limits(self) -> None:
         x_units = self._x_units

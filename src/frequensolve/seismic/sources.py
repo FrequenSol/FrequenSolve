@@ -19,6 +19,7 @@ from typing import (
     Optional,
     Sequence,
     SupportsFloat,
+    Tuple,
     Union,
     cast,
 )
@@ -35,6 +36,8 @@ from frequensolve.geometry.frame import (
 )
 from frequensolve.seismic.convolution import ConvolutionFilters
 from frequensolve.units import (
+    UnitInputs,
+    _is_unitless,
     _scalar_in_units,
     is_quantity,
     unit_expression,
@@ -624,7 +627,7 @@ class GaussianSupport:
 
 
 @dataclass(init=False)
-class PointSource(ExtraFieldsMixin):
+class PointSource(UnitInputs, ExtraFieldsMixin):
     """One physical emitter, with optional acquisition-owned motion and waveform.
 
     ``motion`` is a Cartesian metre/second ``Motion``. ``time_function`` sets this
@@ -633,6 +636,8 @@ class PointSource(ExtraFieldsMixin):
     and ``quadrature_dt`` in seconds or as Pint quantities. Sampled waveforms
     can use their recording interval for quadrature.
     """
+
+    _unit_inputs = {"coordinates": "km", "emission_window": "s", "quadrature_dt": "s"}
 
     coordinates: Any
     name: Optional[str] = None
@@ -878,7 +883,7 @@ SourceGeometryStorage = Union[
 
 
 @dataclass(init=False)
-class SourceGeometry(ExtraFieldsMixin):
+class SourceGeometry(UnitInputs, ExtraFieldsMixin):
     """Physical source catalog with one concrete storage representation."""
 
     kind: str
@@ -887,6 +892,21 @@ class SourceGeometry(ExtraFieldsMixin):
     defaults: Dict[str, Any]
     extra: Dict[str, Any]
     _storage: SourceGeometryStorage
+
+    def _unitless_inputs(
+        self, defaults: Mapping[str, Any]
+    ) -> Iterator[Tuple[str, str, Any]]:
+        storage = self._storage
+        if (
+            isinstance(storage, _BulkSourceGeometry)
+            and storage.units is None
+            and _is_unitless(storage.coordinates)
+        ):
+            yield "coordinates", "km", storage.coordinates
+
+    def _unit_children(self) -> Iterator[Tuple[str, Any]]:
+        if isinstance(self._storage, _InlineSourceGeometry):
+            yield "sources", self._storage.sources
 
     def __init__(
         self,

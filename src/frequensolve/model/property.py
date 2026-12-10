@@ -6,18 +6,28 @@ import copy
 import shlex
 from collections.abc import MutableMapping, Sequence
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple, Union
 
 import numpy as np
 import xarray as xr
 from numpy.typing import ArrayLike
 
 from frequensolve._property_names import (
+    PROPERTY_UNITS,
+)
+from frequensolve._property_names import (
     canonical_property_name as _canonical_property_name,
 )
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.model.dispersion import DispersionScaling
-from frequensolve.units import is_quantity, quantity_to_fs, unit_expression, ureg
+from frequensolve.units import (
+    UnitInputs,
+    _is_unitless,
+    is_quantity,
+    quantity_to_fs,
+    unit_expression,
+    ureg,
+)
 from frequensolve.util.mixins import ExportContext, merge_extra
 from frequensolve.util.stochastic_fields import von_karman_stochastic_field
 
@@ -1521,7 +1531,7 @@ def _normalize_expression_symbol_binding(name: str, binding: Any) -> Dict[str, A
     return payload
 
 
-class PropertyMap(MutableMapping):
+class PropertyMap(UnitInputs, MutableMapping):
     """Mutable mapping of names to ``Property`` objects.
 
     Args:
@@ -1563,6 +1573,16 @@ class PropertyMap(MutableMapping):
         self.canonicalize_keys = bool(canonicalize_keys)
         if values:
             self.update(values)
+
+    def _unitless_inputs(
+        self, defaults: Mapping[str, Any]
+    ) -> Iterator[Tuple[str, str, Any]]:
+        if not self.canonicalize_keys:
+            return
+        for name, prop in self.items():
+            units = PROPERTY_UNITS.get(name)
+            if units and prop.units is None and _is_unitless(prop.darr):
+                yield f"[{name!r}]", units, prop.darr
 
     def __getitem__(self, key: str) -> "Property":
         """Return a property by its configured key normalization.

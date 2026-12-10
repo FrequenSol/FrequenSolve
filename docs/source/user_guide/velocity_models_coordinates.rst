@@ -30,8 +30,9 @@ the information needed to inspect the model later.
      - Best use
      - Unit behavior
    * - Number
-     - Small examples in the simulation unit system.
-     - Interpreted through the simulation's active unit configuration.
+     - Dimensionless properties such as ``Qp``.
+     - Read in the solver's units for that property (``km/s``, ``g/cm^3``,
+       ``GPa``, ...); submitting reports it (see `Missing Units`_).
    * - :term:`Pint` quantity
      - Explicit dimensional values in tutorial and production scripts.
      - Serialized with ``value`` and ``units``.
@@ -65,6 +66,57 @@ New examples should prefer explicit units for dimensional values:
 :term:`Simulation <simulation>` unit defaults are useful for compact examples, but explicit Pint
 quantities make notebooks more robust when copied into projects with different
 unit systems.
+
+Missing Units
+-------------
+
+A dimensional input given as a bare number is read in fixed units: material
+properties in the solver's units for that property (``vp`` in ``km/s``,
+``rho`` in ``g/cm^3``, moduli in ``GPa``), frequencies in ``Hz``, times in
+``s``, and lengths in ``km``. Simulation ``units`` defaults apply only to
+receiver coordinates, so ``"rho": 2000.0`` is read as 2000 g/cm^3 and a bare
+surface depth of ``500`` as 500 km even when the rest of the model is in
+metres.
+
+Submitting a job lists every bare dimensional input with the units it will be
+read in. Items of one list share a row, so bare coordinates on 300 sources
+appear once as ``sources[*].coordinates`` with their range:
+
+.. code-block:: text
+
+   2 inputs have no units (missing_units="warn"):
+     path                                                  expected   assumed  values
+     simulation.model.subdomains['sed'].properties['rho']  density    g/cm^3   2000
+     simulation.mesh.adapt.f_low                           frequency  Hz       5
+   Give them units, e.g. 1500 * u.m / u.s with `from frequensolve.units import ureg as u`, or attrs['units'] on a DataArray.
+   Project(missing_units="assume") accepts the assumed units.
+
+The project's ``missing_units`` setting decides what happens next:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Setting
+     - On submit
+   * - ``"warn"`` (default)
+     - Issues a ``MissingUnitsWarning`` with the table and submits.
+   * - ``"error"``
+     - Raises ``MissingUnitsError`` with the table; nothing is saved or run.
+   * - ``"assume"``
+     - Submits without a report.
+
+.. code-block:: python
+
+   project = fs.Project(name="survey", path="./survey", missing_units="error")
+
+``simulation.check_units()`` and ``job.check_units()`` return the same report
+before submitting; print it to see the table, or iterate over it for each
+input's ``path``, ``dimension``, ``assumed`` units and ``value``. Zero is never
+reported, since it reads the same in every unit. Values the SDK converted to
+solver units when saving, such as frequencies and time steps, are trusted when
+a project is loaded again; bare material properties and coordinates are
+reported again until they are given units.
 
 Coordinate Systems
 ------------------

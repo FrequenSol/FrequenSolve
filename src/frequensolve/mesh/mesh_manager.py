@@ -7,7 +7,13 @@ from pathlib import Path
 from shutil import copy2
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
-from frequensolve.units import _scalar_in_units, is_quantity, value_and_units_to_fs
+from frequensolve.units import (
+    UnitInputs,
+    _known,
+    _scalar_in_units,
+    is_quantity,
+    value_and_units_to_fs,
+)
 from frequensolve.util.mixins import (
     ExportContext,
     ExtraFieldsMixin,
@@ -520,7 +526,7 @@ def _coerce_surface_gradings(
 
 
 @dataclass(init=False)
-class MeshAdaptor(ExtraFieldsMixin):
+class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
     """Mesh adaptivity and grading options.
 
     Args:
@@ -556,6 +562,8 @@ class MeshAdaptor(ExtraFieldsMixin):
         TypeError: If no elements-per-wave argument is supplied.
         ValueError: If multiple elements-per-wave aliases are supplied.
     """
+
+    _unit_inputs = {"f_low": "Hz", "f_high": "Hz", "f_adapt": "Hz"}
 
     elems_per_wave: Union[float, Dict[str, float]]
     order: Any = 3
@@ -756,9 +764,10 @@ class MeshAdaptor(ExtraFieldsMixin):
             triangle_quad_refinement=data.pop("triangle_quad_refinement", None),
             aspect_limit=data.pop("aspect_limit", None),
             guided_anisotropy=data.pop("guided_anisotropy", None),
-            f_low=data.pop("f_low", None),
-            f_high=data.pop("f_high", None),
-            f_adapt=data.pop("f_adapt", None),
+            # Saved payloads hold these in Hz.
+            f_low=_known(data.pop("f_low", None)),
+            f_high=_known(data.pop("f_high", None)),
+            f_adapt=_known(data.pop("f_adapt", None)),
             adapt_order=data.pop("adapt_order", False),
             source_grading=_pop_alias(data, "source_grading", "src_grading"),
             receiver_grading=_pop_alias(data, "receiver_grading", "rcv_grading"),

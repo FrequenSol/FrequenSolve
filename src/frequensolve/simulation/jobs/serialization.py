@@ -43,6 +43,7 @@ from frequensolve.simulation.simulation import (
     _file_status,
 )
 from frequensolve.simulation.task_index import TASK_INDEX_VERSION
+from frequensolve.units import reading_solver_input
 from frequensolve.util.atomic import atomic_write_json
 from frequensolve.util.class_registry import class_registry
 from frequensolve.util.mixins import ExportContext
@@ -112,6 +113,7 @@ class JobSerializationMixin:
         def export_context(self) -> ExportContext: ...
 
     @classmethod
+    @reading_solver_input()
     def load(
         cls,
         path: Union[PathLike[str], str, JobFileSource],
@@ -162,6 +164,7 @@ class JobSerializationMixin:
         return self.__class__.load(self.job_file)
 
     @classmethod
+    @reading_solver_input()
     def from_fs(
         cls,
         d: dict,

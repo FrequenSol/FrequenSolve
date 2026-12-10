@@ -23,7 +23,7 @@ from frequensolve.simulation._transient_compat import (
     _LegacyTimeOutputAPI,
     _LegacyTimeOutputOptions,
 )
-from frequensolve.units import _scalar_in_units, is_quantity
+from frequensolve.units import UnitInputs, _scalar_in_units, is_quantity
 from frequensolve.util.mixins import ExtraFieldsMixin
 
 if TYPE_CHECKING:
@@ -444,7 +444,7 @@ class RegionalTimeStepping:
 
 
 @dataclass(frozen=True)
-class TimeIntegration:
+class TimeIntegration(UnitInputs):
     """Fixed physical-time integration, using seconds and hertz.
 
     Orders 3 and 4 default to third-order Radau IIA. Order 4 is a compatibility
@@ -473,6 +473,16 @@ class TimeIntegration:
     ``pml_frequency`` selects the absorbing-layer sizing frequency in Hz;
     omit it (or use zero) to size from the source-band floor.
     """
+
+    _unit_inputs = {
+        "start": "s",
+        "end": "s",
+        "dt": "s",
+        "f_0": "Hz",
+        "fit_band": "Hz",
+        "f_max": "Hz",
+        "pml_frequency": "Hz",
+    }
 
     start: float
     end: float
@@ -1070,7 +1080,7 @@ class TimeIntegration:
 
 
 @dataclass(frozen=True)
-class TimeFunction:
+class TimeFunction(UnitInputs):
     """Shared source multiplier evaluated in physical seconds.
 
     ``delay`` accepts seconds or a time quantity and shifts the function on the
@@ -1083,6 +1093,8 @@ class TimeFunction:
     The clamped quintic spline has continuous interior derivatives through fourth
     order, zero endpoint slope and curvature, and zero values outside the record. Derivative loads require zero endpoint samples to avoid impulses.
     """
+
+    _unit_inputs = {"delay": "s", "frequency": "Hz", "width": "s"}
 
     kind: str
     amplitude: float = 1.0
@@ -1370,7 +1382,7 @@ class CheckpointSchedule:
 
 
 @dataclass(frozen=True, init=False)
-class TimeOutput(_LegacyTimeOutputAPI):
+class TimeOutput(UnitInputs, _LegacyTimeOutputAPI):
     """Output at selected physical times, a physical interval, or step stride.
 
     Specify at most one of ``times``, ``interval`` and ``stride``. Intervals
@@ -1378,6 +1390,8 @@ class TimeOutput(_LegacyTimeOutputAPI):
     samples. Automatic alignment uses the nearest step or regular stride;
     ``align="exact"`` requires the requested physical cadence.
     """
+
+    _unit_inputs = {"interval": "s", "times": "s"}
 
     stride: int | None = None
     interval: float | None = None

@@ -31,7 +31,13 @@ from frequensolve.simulation.overrides import (
     simulation_reference_path,
 )
 from frequensolve.simulation.simulation import BaseSimulation
-from frequensolve.units import _frequencies_in_hz, ureg
+from frequensolve.units import (
+    UnitInputs,
+    UnitReport,
+    _frequencies_in_hz,
+    check_units,
+    ureg,
+)
 from frequensolve.util.mixins import ExportContext
 from frequensolve.util.store import SimulationStore
 
@@ -367,6 +373,7 @@ class JobRecord:
 
 @dataclass
 class BaseJob(
+    UnitInputs,
     JobSerializationMixin,
     JobRecordMixin,
     JobArtifactMixin,
@@ -395,6 +402,8 @@ class BaseJob(
     Raises:
         ValueError: If the name, simulation, or frequency list is invalid.
     """
+
+    _unit_inputs = {"f_list": "Hz"}
 
     name: str
     simulation: BaseSimulation
@@ -438,9 +447,9 @@ class BaseJob(
         if self.simulation is None:
             raise ValueError("BaseJob requires a simulation")
         frequencies = _frequencies_in_hz(self.f_list)
-        if frequencies.size == 0 and not self.frequency_independent:
+        if not frequencies and not self.frequency_independent:
             raise ValueError("BaseJob requires at least one frequency")
-        self.f_list = frequencies.tolist()
+        self.f_list = frequencies
         self.k_list = self._normalize_optional_real_list(self.k_list, "k_list")
         self.k_weights = self._normalize_optional_real_list(self.k_weights, "k_weights")
         if self.k_weights is not None:
@@ -691,6 +700,19 @@ class BaseJob(
 
         self += wavefield(*args, **kwargs)
         return self
+
+    def check_units(self) -> UnitReport:
+        """Find inputs of this job and its simulation given as bare numbers.
+
+        Submitting the job applies the project's ``missing_units`` setting to
+        this report.
+
+        Returns:
+            Report of each dimensional input without units and the units
+            assumed for it. Print it to see a table.
+        """
+
+        return check_units(self)
 
     def validate(
         self,
