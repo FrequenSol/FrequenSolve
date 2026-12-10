@@ -20,6 +20,7 @@ from frequensolve.model.parameterization import MeshControl, ParameterizedProper
 from frequensolve.model.property import (
     Property,
     _coords_in_data_units,
+    _interp_holding_edges,
     canonical_property_name,
 )
 from frequensolve.units import is_quantity, unit_expression, ureg
@@ -970,15 +971,7 @@ class LayeredSamplingMixin:
                 )
 
         coords = _coords_in_data_units(coords, data.coords, data.dims)
-        out = data.interp(coords=coords, method="linear")
-        if np.isnan(out.values).any():
-            nearest = data.interp(
-                coords=coords,
-                method="nearest",
-                kwargs={"fill_value": "extrapolate"},
-            )
-            nan_mask = np.isnan(out.values)
-            out.values[nan_mask] = nearest.values[nan_mask]
+        out = _interp_holding_edges(data, coords)
         if set(out.dims) != set(samples.dims):
             out = out.broadcast_like(samples)
         return out

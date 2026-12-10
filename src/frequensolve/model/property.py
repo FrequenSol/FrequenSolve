@@ -351,6 +351,41 @@ def _coords_in_data_units(
     return out
 
 
+def _interp_holding_edges(
+    data: xr.DataArray,
+    coords: Mapping[str, Any],
+) -> xr.DataArray:
+    """Interpolate linearly, holding the edge values outside the data span.
+
+    Each query coordinate is clamped into the data's coordinate span, as the
+    solver does when it evaluates gridded data, so points outside the data take
+    the multilinear value on the nearest edge. This works the same for one- and
+    multi-dimensional interpolation. Points that are still undefined because
+    the data hold NaNs take the nearest data value.
+    """
+
+    out = data.interp(coords=coords, method="linear")
+    if not np.isnan(out.values).any():
+        return out
+    clamped = {}
+    for dim, coord in coords.items():
+        if dim not in data.coords:
+            clamped[dim] = coord
+            continue
+        span = np.asarray(data.coords[dim].values)
+        lower, upper = span.min(), span.max()
+        if isinstance(coord, xr.DataArray):
+            clamped[dim] = coord.clip(lower, upper)
+        else:
+            clamped[dim] = np.clip(np.asarray(coord), lower, upper)
+    out.values[...] = data.interp(coords=clamped, method="linear").values
+    nan_mask = np.isnan(out.values)
+    if nan_mask.any():
+        nearest = data.interp(coords=clamped, method="nearest")
+        out.values[nan_mask] = nearest.values[nan_mask]
+    return out
+
+
 def _normalize_system_alias(payload: Dict[str, Any]) -> None:
     coordinate_system = payload.pop("coordinate_system", None)
     if coordinate_system is None:
@@ -2208,15 +2243,7 @@ class Property:
                     self.darr.coords,
                     self.darr.dims,
                 )
-                out = self.darr.interp(coords=coords2, method="linear")
-                if np.isnan(out.values).any():
-                    nearest_interp = self.darr.interp(
-                        coords=coords2,
-                        method="nearest",
-                        kwargs={"fill_value": "extrapolate"},
-                    )
-                    nan_mask = np.isnan(out.values)
-                    out.values[nan_mask] = nearest_interp.values[nan_mask]
+                out = _interp_holding_edges(self.darr, coords2)
                 if len(coords.keys()) != len(out.coords.keys()):
                     out = out.broadcast_like(grid)
                 result = out

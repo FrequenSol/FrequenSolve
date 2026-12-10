@@ -1376,6 +1376,52 @@ def test_layered_model_samples_surface_relative_property_grid(tmp_path):
     )
 
 
+def test_layered_model_samples_2d_property_below_a_dipping_surface(tmp_path):
+    sim = SeismicSimulation(
+        name="simple",
+        physics="elastic",
+        dimension=2,
+        project_path=tmp_path,
+    )
+    sim += SurfaceCoordinateSystem(
+        name="below_seabed",
+        surface="seabed",
+        axes=[Axis("below", direction="z", positive="down")],
+    )
+    # Linear in both axes, so interpolation is exact; the data stop at
+    # below=0.5 and x=1 and hold their edge values beyond.
+    below, x = np.meshgrid([0.0, 0.5], [0.0, 0.5, 1.0], indexing="ij")
+    vp = xr.DataArray(
+        1.0 + 2.0 * below + x,
+        dims=["below", "x"],
+        coords={"below": [0.0, 0.5], "x": [0.0, 0.5, 1.0]},
+    )
+    seabed = xr.DataArray([0.2, 0.4], dims=["x"], coords={"x": [0.0, 1.0]})
+
+    model = LayeredModel(dimension=2, x_limits=[0.0, 1.5])
+    model.add_surface(name="top", depth=0.0)
+    model.add_layer(name="water", properties={"Vp": 0.5})
+    model.add_surface(name="seabed", depth=seabed)
+    model.add_layer(
+        name="sediment",
+        properties={"Vp": {"value": vp, "coordinate_system": "below_seabed"}},
+    )
+    model.add_surface(name="bottom", depth=1.0)
+    sim += model
+
+    sampled = model.sample_uniform([4, 5])
+
+    np.testing.assert_allclose(
+        sampled["vp"].transpose("x", "z").values,
+        [
+            [0.5, 1.1, 1.6, 2.0, 2.0],
+            [0.5, 0.5, 1.9, 2.4, 2.5],
+            [0.5, 0.5, 2.2, 2.7, 3.0],
+            [0.5, 0.5, 2.2, 2.7, 3.0],
+        ],
+    )
+
+
 def test_layered_model_samples_property_in_cartesian_coordinate_system(tmp_path):
     sim = SeismicSimulation(
         name="simple",
