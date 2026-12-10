@@ -9,6 +9,7 @@ import xarray as xr
 
 from frequensolve._optional import optional_dependency_error
 from frequensolve.model.property import canonical_property_name
+from frequensolve.units import unit_expression
 
 __all__ = ["plot_layered_model"]
 
@@ -317,7 +318,9 @@ def _plot_layered_model_2d(model: Any, property: str, resolution: List[int], **k
         _plot_boreholes(model, ax, axes_units=axes_units, **borehole_kwargs)
 
     if acquisition is not None:
-        _plot_acquisition(model, acquisition, ax, **scatter_kwargs)
+        _plot_acquisition(
+            model, acquisition, ax, axes_units=axes_units, **scatter_kwargs
+        )
     if aspect == "equal":
         ax.set_aspect("equal")
     if origin == "upper":
@@ -531,7 +534,59 @@ def _annotate_samples(
             samples.coords["z"].attrs["units"] = axes_units["z"]
 
 
-def _plot_acquisition(model: Any, acquisition: Any, ax, **kwargs) -> None:
+def _receiver_points(
+    model: Any, group: Any, axes_units: Dict[str, str] | None
+) -> np.ndarray:
+    """Return a receiver group's coordinates as physical plot coordinates."""
+
+    coords = group.coordinates
+    grid = getattr(coords, "grid", None)
+    units = getattr(coords, "units", None) or getattr(grid, "units", None)
+    system = getattr(coords, "system", None) or getattr(grid, "system", None)
+    return model._physical_points(
+        coords.get(), units=units, system=system, axes_units=axes_units
+    )
+
+
+def _source_points(
+    model: Any, acquisition: Any, axes_units: Dict[str, str] | None
+) -> np.ndarray:
+    """Return inline source points as physical plot coordinates."""
+
+    from frequensolve.seismic.receivers import coordinate_array_metadata
+
+    geometry = acquisition.source_geometry
+    if geometry is None:
+        return np.empty((0, 0), dtype=float)
+    rows: Dict[tuple, List[int]] = {}
+    batches: Dict[tuple, tuple] = {}
+    values = []
+    for index, coordinates in enumerate(geometry.coordinate_values()):
+        row, units, system = coordinate_array_metadata(coordinates)
+        key = (unit_expression(units) if units is not None else None, system)
+        rows.setdefault(key, []).append(index)
+        batches[key] = (units, system)
+        values.append(row.reshape(-1))
+    if not values:
+        return np.empty((0, 0), dtype=float)
+    stacked = np.asarray(values, dtype=float)
+    points = np.empty_like(stacked)
+    for key, indices in rows.items():
+        units, system = batches[key]
+        points[indices] = model._physical_points(
+            stacked[indices], units=units, system=system, axes_units=axes_units
+        )
+    return points
+
+
+def _plot_acquisition(
+    model: Any,
+    acquisition: Any,
+    ax,
+    *,
+    axes_units: Dict[str, str] | None = None,
+    **kwargs,
+) -> None:
     colors = ["b", "g", "orange", "y", "c", "m"]
 
     plot_sources = kwargs.pop("plot_sources", True)
@@ -540,7 +595,7 @@ def _plot_acquisition(model: Any, acquisition: Any, ax, **kwargs) -> None:
         groups = acquisition.receiver_groups
 
     for igrp, group in enumerate(groups):
-        coords = group.coordinates.get()
+        coords = _receiver_points(model, group, axes_units)
 
         ax.scatter(
             coords[:, 0],
@@ -559,7 +614,7 @@ def _plot_acquisition(model: Any, acquisition: Any, ax, **kwargs) -> None:
     if acquisition.known_source_point_count() is None:
         return
 
-    coords = acquisition.source_point_coords()
+    coords = _source_points(model, acquisition, axes_units)
     if coords.size:
         ax.scatter(
             coords[:, 0],
