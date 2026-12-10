@@ -6278,12 +6278,19 @@ def test_pml_rejects_unknown_preset():
 def test_pml_fast_mesh_grading_round_trip(tmp_path):
     from frequensolve import PML
 
-    simulation = SeismicSimulation(name="absorber", physics="elastic", dimension=2,
-                                   project_path=tmp_path, mesh=MeshManager())
+    simulation = SeismicSimulation(
+        name="absorber",
+        physics="elastic",
+        dimension=2,
+        project_path=tmp_path,
+        mesh=MeshManager(),
+    )
     simulation.mesh.set_adapt(elems_per_wave=1.5, order=4, f_adapt=160)
     simulation += PML(["x_min", "x_max"], preset="fast")
     saved = simulation.to_fs()
-    assert saved["Mesh"]["adapt"]["absorbing_resolution"] == {"outer_frequency_ratio": 0.5}
+    assert saved["Mesh"]["adapt"]["absorbing_resolution"] == {
+        "outer_frequency_ratio": 0.5
+    }
     assert "absorbing_resolution" not in simulation.mesh.adapt.extra
 
     restored = SeismicSimulation.from_fs(saved)
@@ -6294,7 +6301,9 @@ def test_pml_fast_mesh_grading_round_trip(tmp_path):
 
     simulation.mesh.adapt.extra["absorbing_resolution"] = {"outer_frequency_ratio": 0.7}
     manual = SeismicSimulation.from_fs(simulation.to_fs())
-    assert manual.to_fs()["Mesh"]["adapt"]["absorbing_resolution"] == {"outer_frequency_ratio": 0.7}
+    assert manual.to_fs()["Mesh"]["adapt"]["absorbing_resolution"] == {
+        "outer_frequency_ratio": 0.7
+    }
     simulation.mesh.adapt.extra.pop("absorbing_resolution")
     simulation += BoundaryCondition(boundaries="z_max", conditions="sponge")
     assert "absorbing_resolution" not in simulation.to_fs()["Mesh"]["adapt"]

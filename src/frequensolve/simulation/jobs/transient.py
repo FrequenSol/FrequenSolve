@@ -673,7 +673,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         }
         damping = self.mass_damping
         if isinstance(damping, bool) or not np.isfinite(damping) or damping < 0:
-            raise ValueError("mass_damping must be a finite nonnegative rate in inverse seconds")
+            raise ValueError(
+                "mass_damping must be a finite nonnegative rate in inverse seconds"
+            )
         if damping:
             payload["mass_damping"] = float(damping)
         if self._trace_schedule is not None:
@@ -1194,8 +1196,12 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         if (
             physics
             not in {
-                "acoustic", "anisotropic_acoustic", "elastic",
-                "poroelastic", "coupled", "coupled_aep",
+                "acoustic",
+                "anisotropic_acoustic",
+                "elastic",
+                "poroelastic",
+                "coupled",
+                "coupled_aep",
             }
             or sim.dimension not in {2, 3}
             or (axisymmetric and sim.dimension != 2)
@@ -1309,9 +1315,13 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         if physics == "poroelastic" and attenuation != "none":
             raise ValueError("Transient poroelastic frame attenuation is unavailable")
         if attenuation == "gsls":
-            if physics != "anisotropic_acoustic" and self.time.uses_multiple_shifts and (
-                method not in {"radau5", "gauss6", "radau7", "gauss8"}
-                or physics not in {"acoustic", "elastic", "coupled"}
+            if (
+                physics != "anisotropic_acoustic"
+                and self.time.uses_multiple_shifts
+                and (
+                    method not in {"radau5", "gauss6", "radau7", "gauss8"}
+                    or physics not in {"acoustic", "elastic", "coupled"}
+                )
             ):
                 raise ValueError(
                     "Multi-shift gsls requires Radau-5/7 or Gauss-6/8 with "

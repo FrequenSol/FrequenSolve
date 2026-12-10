@@ -35,9 +35,9 @@ from frequensolve.solver import (
     require_held_control_support,
     solver_backend_selection,
 )
-from frequensolve.units import MISSING_UNITS_DEFAULT
 from frequensolve.solver_warnings import SolverWarning
 from frequensolve.solver_warnings import warn as warn_solver_warnings
+from frequensolve.units import MISSING_UNITS_DEFAULT
 
 from .execution import ExecutionDetails
 

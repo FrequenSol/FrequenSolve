@@ -17,7 +17,10 @@ _TIME_CONTRACTS = Path(__file__).parent / "contracts/sauce-time-domain-1/contrac
 @pytest.mark.parametrize("strategy", ["local_explicit", "local_implicit"])
 def test_explicit_generalized_alpha_regional_roundtrip(strategy):
     step = fs.TimeIntegration.explicit(
-        0, 1, scheme="explicit_generalized_alpha", rho_b=0.25,
+        0,
+        1,
+        scheme="explicit_generalized_alpha",
+        rho_b=0.25,
         regional=fs.RegionalTimeStepping(strategy),
     )
     assert step.order == 2

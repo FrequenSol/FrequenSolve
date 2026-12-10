@@ -411,7 +411,8 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         if sim.mesh and sim.mesh.adapt:
             adapt_extra = sim.mesh.adapt.extra
             if adapt_extra.pop("_pml_preset_resolution", False) and (
-                adapt_extra.get("absorbing_resolution") == sim.BCs._preset_absorbing_resolution()
+                adapt_extra.get("absorbing_resolution")
+                == sim.BCs._preset_absorbing_resolution()
             ):
                 adapt_extra.pop("absorbing_resolution", None)
         if "Solver" in data:

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from dataclasses import InitVar, KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, InitVar, dataclass, field
 from fractions import Fraction
 from functools import cached_property
 from numbers import Integral, Real
@@ -607,7 +607,9 @@ class TimeIntegration(UnitInputs):
                     raise ValueError("Duplicate PML sizing frequency")
                 pml_frequency = advanced["sizing_frequency"]
         if pml_frequency is not None:
-            pml_frequency = _scalar_in_units(pml_frequency, "Hz", "PML sizing frequency")
+            pml_frequency = _scalar_in_units(
+                pml_frequency, "Hz", "PML sizing frequency"
+            )
             if not math.isfinite(pml_frequency) or pml_frequency < 0:
                 raise ValueError("pml_frequency must be finite and nonnegative")
             object.__setattr__(self, "pml_frequency", pml_frequency)
@@ -1088,7 +1090,10 @@ class TimeIntegration(UnitInputs):
             raise ValueError(
                 "Only generalized-alpha accepts generalized_alpha coefficients"
             )
-        if name != "explicit_generalized_alpha" and "explicit_generalized_alpha" in data:
+        if (
+            name != "explicit_generalized_alpha"
+            and "explicit_generalized_alpha" in data
+        ):
             raise ValueError(
                 "Only explicit generalized-alpha accepts explicit_generalized_alpha coefficients"
             )

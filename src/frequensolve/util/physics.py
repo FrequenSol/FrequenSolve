@@ -173,7 +173,11 @@ def normalize_simulation_physics(
     if axisymmetric and dimension is not None and canonical_dimension(dimension) != 2:
         raise ValueError("axisymmetric simulations require dimension=2")
 
-    if canonical == "anisotropic_acoustic" and dimension is not None and canonical_dimension(dimension) != 2:
+    if (
+        canonical == "anisotropic_acoustic"
+        and dimension is not None
+        and canonical_dimension(dimension) != 2
+    ):
         raise ValueError("anisotropic_acoustic requires Cartesian dimension=2")
 
     return canonical, axisymmetric

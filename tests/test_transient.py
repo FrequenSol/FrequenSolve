@@ -1678,7 +1678,9 @@ def test_higher_order_pml_checkpoint_requires_exact_method(
     job.simulation.model.attenuation_model = "gsls"
     job.simulation.model._attenuation_extra = {"frequency_min": 1, "frequency_max": 10}
     job.validate_outputs()
-    assert job.to_fs()["Time"]["method"] == ("radau" if order % 2 else "gauss") + str(order)
+    assert job.to_fs()["Time"]["method"] == ("radau" if order % 2 else "gauss") + str(
+        order
+    )
 
 
 @pytest.mark.parametrize("order,method_id", [(6, 8), (7, 6)])
@@ -1901,7 +1903,12 @@ def test_explicit_pml_frequency_units_roundtrip_and_replacement(tmp_path):
     assert expert.to_fs()["pml_advanced"] == {"sizing_frequency": 90}
     with pytest.raises(ValueError, match="Duplicate PML sizing frequency"):
         expert.replace(pml_frequency=80, pml_advanced={"sizing_frequency": 90})
-    assert restored.time.replace(pml_frequency=0).to_fs()["pml_advanced"]["sizing_frequency"] == 0
+    assert (
+        restored.time.replace(pml_frequency=0).to_fs()["pml_advanced"][
+            "sizing_frequency"
+        ]
+        == 0
+    )
     assert "pml_advanced" not in restored.time.replace(pml_frequency=None).to_fs()
     for frequency in (-1, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="pml_frequency|PML sizing frequency"):

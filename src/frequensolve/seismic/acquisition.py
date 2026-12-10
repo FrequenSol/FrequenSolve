@@ -748,7 +748,11 @@ class Acquisition(ExtraFieldsMixin):
                     if not isinstance(wave, Mapping):
                         return None
                     rhs = wave.get("rhs", index)
-                    if isinstance(rhs, bool) or not isinstance(rhs, Integral) or rhs < 1:
+                    if (
+                        isinstance(rhs, bool)
+                        or not isinstance(rhs, Integral)
+                        or rhs < 1
+                    ):
                         return None
                     rhs_ids.add(int(rhs))
                 if max(rhs_ids) == len(rhs_ids):

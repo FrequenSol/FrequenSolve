@@ -19,26 +19,46 @@ _REMOVED_BOUNDARY_CONDITION_FIELDS = {"kind"}
 
 _LEGACY_PML_OPTIONS = {
     **{
-        f"pml_{key}": key for key in (
-            "wavelengths", "exponent", "constant", "reflectivity", "max_stretch",
-            "stretch_guard", "cfs_frequency", "multiaxial", "damping", "grading", "radial",
+        f"pml_{key}": key
+        for key in (
+            "wavelengths",
+            "exponent",
+            "constant",
+            "reflectivity",
+            "max_stretch",
+            "stretch_guard",
+            "cfs_frequency",
+            "multiaxial",
+            "damping",
+            "grading",
+            "radial",
         )
     },
     "pml_reflection": "reflectivity",
     **{
-        key: key for key in (
-            "stretch_limit", "size_limit", "domain_extension",
-            "max_volume_ratio", "weaken_when_clipped",
+        key: key
+        for key in (
+            "stretch_limit",
+            "size_limit",
+            "domain_extension",
+            "max_volume_ratio",
+            "weaken_when_clipped",
         )
     },
 }
 
 
-def _pml_options(advanced: Optional[Mapping[str, Any]], extra: Dict[str, Any]) -> Dict[str, Any]:
+def _pml_options(
+    advanced: Optional[Mapping[str, Any]], extra: Dict[str, Any]
+) -> Dict[str, Any]:
     """Collect explicit advanced settings and consume legacy flat aliases."""
     if advanced is not None and not isinstance(advanced, Mapping):
         raise TypeError("pml_advanced must be a mapping")
-    values = {key: copy.deepcopy(value) for key, value in (advanced or {}).items() if value is not None}
+    values = {
+        key: copy.deepcopy(value)
+        for key, value in (advanced or {}).items()
+        if value is not None
+    }
     unknown = values.keys() - set(_LEGACY_PML_OPTIONS.values())
     if unknown:
         raise ValueError(f"Unknown pml_advanced options: {', '.join(sorted(unknown))}")
@@ -50,7 +70,9 @@ def _pml_options(advanced: Optional[Mapping[str, Any]], extra: Dict[str, Any]) -
             continue
         if key in values:
             if legacy == "pml_reflection":
-                raise ValueError("Specify only one of pml_reflectivity or pml_reflection, or use pml_advanced.reflectivity")
+                raise ValueError(
+                    "Specify only one of pml_reflectivity or pml_reflection, or use pml_advanced.reflectivity"
+                )
             raise ValueError(f"Duplicate PML option {key!r}; use pml_advanced")
         values[key] = value
     return values
@@ -119,11 +141,19 @@ class BoundaryCondition(ExtraFieldsMixin):
         **kwargs: Any,
     ) -> None:
         if legacy_pml:
-            names = ("pml_wavelengths", "pml_exponent", "pml_reflectivity", "pml_constant", "extra")
+            names = (
+                "pml_wavelengths",
+                "pml_exponent",
+                "pml_reflectivity",
+                "pml_constant",
+                "extra",
+            )
             if len(legacy_pml) > len(names):
                 raise TypeError("Too many positional arguments for BoundaryCondition")
             positional = dict(zip(names, legacy_pml))
-            if positional.keys() & kwargs.keys() or ("extra" in positional and extra is not None):
+            if positional.keys() & kwargs.keys() or (
+                "extra" in positional and extra is not None
+            ):
                 raise TypeError("Duplicate arguments for BoundaryCondition")
             extra = positional.pop("extra", extra)
             kwargs.update(positional)
@@ -239,7 +269,9 @@ class BoundaryCondition(ExtraFieldsMixin):
         extra = dict(self.extra)
         advanced = _pml_options(self.pml_advanced, extra)
         bc_dict = {"conditions": list(self.conditions), "boundaries": self.boundaries}
-        if advanced and any(c.split(":", 1)[0] in {"pml", "sponge"} for c in self.conditions):
+        if advanced and any(
+            c.split(":", 1)[0] in {"pml", "sponge"} for c in self.conditions
+        ):
             bc_dict["pml_advanced"] = advanced
         if self.name:
             bc_dict["name"] = self.name
@@ -305,10 +337,16 @@ class PML(BoundaryCondition):
         """Restore the shortcut when saved settings still match its preset."""
         preset = data.get("preset")
         advanced = data.get("pml_advanced", {})
-        if isinstance(preset, str) and preset in cls._OPTIONS and isinstance(advanced, Mapping):
+        if (
+            isinstance(preset, str)
+            and preset in cls._OPTIONS
+            and isinstance(advanced, Mapping)
+        ):
             try:
                 authored = cls(
-                    data["boundaries"], preset=preset, max_thickness=advanced.get("size_limit")
+                    data["boundaries"],
+                    preset=preset,
+                    max_thickness=advanced.get("size_limit"),
                 )
             except (TypeError, ValueError):
                 pass
@@ -476,10 +514,16 @@ class BoundaryConditions(NamedList):
     def _preset_absorbing_resolution(self) -> Optional[Dict[str, float]]:
         """Apply fast depth grading when every absorber selects the fast preset."""
         absorbers = [
-            bc for bc in self
-            if any(condition.split(":", 1)[0] in {"pml", "sponge"} for condition in bc.conditions)
+            bc
+            for bc in self
+            if any(
+                condition.split(":", 1)[0] in {"pml", "sponge"}
+                for condition in bc.conditions
+            )
         ]
-        if absorbers and all(isinstance(bc, PML) and bc.preset == "fast" for bc in absorbers):
+        if absorbers and all(
+            isinstance(bc, PML) and bc.preset == "fast" for bc in absorbers
+        ):
             return {"outer_frequency_ratio": 0.5}
         return None
 
