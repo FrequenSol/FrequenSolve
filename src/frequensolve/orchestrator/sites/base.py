@@ -35,6 +35,7 @@ from frequensolve.solver import (
     require_held_control_support,
     solver_backend_selection,
 )
+from frequensolve.units import MISSING_UNITS_DEFAULT
 
 from .execution import ExecutionDetails
 
@@ -1290,10 +1291,14 @@ class BaseSite:
                 **self._job_validation_options(job),
             )
             self._emit_validation_warnings(job, report)
+        project = getattr(getattr(job, "simulation", None), "_project", None)
+        if validate and hasattr(job, "check_units"):
+            job.check_units().enforce(
+                getattr(project, "missing_units", MISSING_UNITS_DEFAULT)
+            )
         if hasattr(job, "save"):
             job.save()
             self._require_solver_features(job)
-        project = getattr(getattr(job, "simulation", None), "_project", None)
         if sync_project and project is not None and hasattr(self, "sync"):
             self.sync(project)
         return job

@@ -5,6 +5,15 @@ prepared.
 
 ## Unreleased
 
+- Submitting a job reports dimensional inputs given as bare numbers, such as
+  a material density, an adaptivity frequency or a source position, with the
+  units the solver will read each one in. `Project(missing_units=...)` picks
+  what happens: `"warn"` (default) issues a `MissingUnitsWarning` with the
+  table, `"error"` raises `MissingUnitsError` before anything is saved, and
+  `"assume"` accepts the assumed units. `simulation.check_units()` and
+  `job.check_units()` return the report ahead of time. The setting is saved
+  with the project only when it is not the default; solver inputs and task
+  fingerprints are unchanged.
 - Native transient shards (`fs-time-step-1`, `fs-time-steps-1`) from current
   solvers store real float32 samples without the real/imaginary axis and say so
   with `/value_kind = "real"`, halving their size. `TransientDataset.read`

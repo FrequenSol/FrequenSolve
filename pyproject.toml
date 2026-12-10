@@ -179,6 +179,8 @@ timeout = 300
 junit_family = "xunit1"
 filterwarnings = [
     "error",
+    # Most tests use bare numbers for brevity; test_missing_units covers the warning.
+    "ignore::frequensolve.units.MissingUnitsWarning",
 ]
 markers = [
     "cloud: requires AWS/Cognito/S3 or the FrequenSol cloud control plane",
