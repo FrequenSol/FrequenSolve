@@ -42,7 +42,7 @@ a class by task, start here:
      - :doc:`frequensolve.imaging` (``Jacobian``, ``Normal``, ``Tikhonov``,
        ``TV``, ``Smoothing``, ``Diagonal``)
    * - Model extension (FWIME) and reflectivity
-     - :doc:`frequensolve.imaging` (``Extension``, ``Lags``, ``HalfOffsets``,
+     - :doc:`frequensolve.imaging` (``Extension``, ``HalfLags``, ``HalfOffsets``,
        ``ReflectivityParameters``)
    * - Author low-level Sauce imaging jobs and read their artifacts
      - :doc:`frequensolve.imaging` (``FWIOperatorJob``, ``ControlGradientJob``,
