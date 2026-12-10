@@ -404,8 +404,8 @@ standard capitalization.
       by ``sensitivity_kernel`` and returned as an ``ImageSet``.
 
    extension
-      Auxiliary model extension (FWIME): a tap space of time lags or spatial
-      half-offsets attached to material control blocks, with its own
+      Auxiliary model extension (FWIME): a tap space of symmetric half time
+      lags or spatial half-offsets attached to material control blocks, with its own
       regularized inner solve. ``problem.extend(...)`` returns an extended
       problem that ``FWI`` accepts unchanged.
 
