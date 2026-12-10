@@ -6179,9 +6179,9 @@ def test_boundary_condition_serializes_pml_reflectivity():
     )
 
     assert bc.pml_reflectivity == 1e-2
-    assert bc.to_fs()["pml_reflectivity"] == 1e-2
+    assert bc.to_fs()["pml_advanced"]["reflectivity"] == 1e-2
     assert "pml_reflection" not in bc.to_fs()
-    assert from_fs.to_fs()["pml_reflectivity"] == 1e-3
+    assert from_fs.to_fs()["pml_advanced"]["reflectivity"] == 1e-3
     with pytest.raises(ValueError, match="pml_reflectivity or pml_reflection"):
         BoundaryCondition(
             conditions=["pml"],
@@ -6208,10 +6208,106 @@ def test_boundary_condition_accepts_legacy_pml_reflection_quietly():
 
     assert "pml_reflection" not in signature.parameters
     assert bc.pml_reflectivity == 2.5e-4
-    assert bc.to_fs()["pml_reflectivity"] == 2.5e-4
+    assert bc.to_fs()["pml_advanced"]["reflectivity"] == 2.5e-4
     assert "pml_reflection" not in bc.to_fs()
-    assert from_fs.to_fs()["pml_reflectivity"] == 3.5e-4
+    assert from_fs.to_fs()["pml_advanced"]["reflectivity"] == 3.5e-4
     assert "pml_reflection" not in from_fs.to_fs()
+
+
+def test_boundary_condition_advanced_group_round_trip():
+    bc = BoundaryCondition(
+        boundaries="x_min",
+        conditions="pml",
+        pml_advanced={"grading": False, "size_limit": {"value": 10, "units": "m"}},
+        pml_multiaxial=0.1,
+    )
+    payload = bc.to_fs()
+    assert payload == {
+        "boundaries": ["x_min"],
+        "conditions": ["pml"],
+        "pml_advanced": {
+            "grading": False,
+            "size_limit": {"value": 10, "units": "m"},
+            "multiaxial": 0.1,
+        },
+    }
+    assert BoundaryCondition.from_fs(payload).to_fs() == payload
+    with pytest.raises(ValueError, match="Duplicate PML option"):
+        BoundaryCondition(
+            boundaries="x_min",
+            conditions="pml",
+            pml_advanced={"multiaxial": 0.1},
+            pml_multiaxial=0.0,
+        )
+
+
+@pytest.mark.parametrize("preset", ["fast", "balanced", "low_reflection"])
+def test_pml_preset_round_trip_as_boundary_condition(preset):
+    from frequensolve import PML
+
+    default = PML("x_min")
+    assert default.preset == "balanced"
+    assert "pml_advanced" not in default.to_fs()
+    pml = PML(["x_min", "x_max"], preset=preset, max_thickness=Q_(0.005, "km"))
+    assert isinstance(pml, BoundaryCondition)
+    assert pml.has_condition("pml")
+    payload = pml.to_fs()
+    assert payload["pml_advanced"]["size_limit"] == {"value": 5, "units": "m"}
+    restored = BoundaryCondition.from_fs(payload)
+    assert isinstance(restored, PML)
+    assert restored.preset == preset
+    assert restored.max_thickness == 5
+    assert restored.to_fs() == payload
+
+
+@pytest.mark.parametrize("thickness", [0, -1, True, float("nan"), Q_(5, "s")])
+def test_pml_rejects_invalid_max_thickness(thickness):
+    from frequensolve import PML
+
+    with pytest.raises(ValueError, match="max_thickness"):
+        PML("x_min", max_thickness=thickness)
+
+
+def test_pml_rejects_unknown_preset():
+    from frequensolve import PML
+
+    with pytest.raises(ValueError, match="PML preset"):
+        PML("x_min", preset="unknown")
+
+
+def test_pml_fast_mesh_grading_round_trip(tmp_path):
+    from frequensolve import PML
+
+    simulation = SeismicSimulation(name="absorber", physics="elastic", dimension=2,
+                                   project_path=tmp_path, mesh=MeshManager())
+    simulation.mesh.set_adapt(elems_per_wave=1.5, order=4, f_adapt=160)
+    simulation += PML(["x_min", "x_max"], preset="fast")
+    saved = simulation.to_fs()
+    assert saved["Mesh"]["adapt"]["absorbing_resolution"] == {"outer_frequency_ratio": 0.5}
+    assert "absorbing_resolution" not in simulation.mesh.adapt.extra
+
+    restored = SeismicSimulation.from_fs(saved)
+    assert isinstance(restored.BCs[0], PML)
+    assert restored.to_fs()["Mesh"]["adapt"] == saved["Mesh"]["adapt"]
+    restored.BCs[0] = PML(["x_min", "x_max"])
+    assert "absorbing_resolution" not in restored.to_fs()["Mesh"]["adapt"]
+
+    simulation.mesh.adapt.extra["absorbing_resolution"] = {"outer_frequency_ratio": 0.7}
+    manual = SeismicSimulation.from_fs(simulation.to_fs())
+    assert manual.to_fs()["Mesh"]["adapt"]["absorbing_resolution"] == {"outer_frequency_ratio": 0.7}
+    simulation.mesh.adapt.extra.pop("absorbing_resolution")
+    simulation += BoundaryCondition(boundaries="z_max", conditions="sponge")
+    assert "absorbing_resolution" not in simulation.to_fs()["Mesh"]["adapt"]
+
+
+def test_pml_load_preserves_edited_expert_options():
+    from frequensolve import PML
+
+    saved = PML("x_min", preset="fast").to_fs()
+    saved["pml_advanced"]["reflectivity"] = 0.05
+    restored = BoundaryCondition.from_fs(saved)
+    assert type(restored) is BoundaryCondition
+    assert restored.to_fs()["pml_advanced"]["reflectivity"] == 0.05
 
 
 def test_boundary_conditions_collection_allows_shared_boundary_conditions():
@@ -6289,9 +6385,6 @@ def test_simulation_accepts_boundary_conditions_directly(tmp_path):
         {
             "conditions": ["pml"],
             "boundaries": ["x_min"],
-            "pml_wavelengths": 0.5,
-            "pml_exponent": 3.0,
-            "pml_reflectivity": 0.01,
             "name": "pml_xmin",
         },
     ]

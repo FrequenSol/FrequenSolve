@@ -1786,8 +1786,6 @@ class FWIOperatorJob(_ImagingJobBase):
         elif action == "wri":
             if self.wri is None:
                 raise ValueError("action wri requires wri options with a penalty")
-            if self.covector is None and not self.wri.get("normalization_only", False):
-                raise ValueError("wri requires a covector (model_covector) output")
             if self.wri.get("normalization_only", False) and self.smoothing is not None:
                 raise ValueError("WRI normalization_only has no covector to smooth")
             if "curvature" in self.wri:
@@ -1804,6 +1802,14 @@ class FWIOperatorJob(_ImagingJobBase):
                     "metric_frozen"
                     if self.wri.get("formulation", "centered") == "centered"
                     else "joint_schur"
+                )
+            if "curvature" in self.wri and self.covector is None:
+                raise ValueError(
+                    "wri curvature requires a covector (model_covector) output"
+                )
+            if "diagonal" in self.wri and self.covector is None:
+                raise ValueError(
+                    "wri diagonal requires a covector (model_covector) output"
                 )
             if self.balance is not None:
                 raise ValueError("balance is only written by calibrate")
@@ -2592,9 +2598,9 @@ class FWIOperatorJob(_ImagingJobBase):
             op["reduced_normal"] = dict(self.reduced_normal)
         payload["fwi_operator"] = op
 
-        if self._uses_control_sensitivities() or self.action == "wri":
-            # WRI always carries control_sensitivities: Sauce reads its material
-            # subspace there and rejects curvature requests without the block.
+        if self._uses_control_sensitivities() or (
+            self.action == "wri" and self.covector is not None
+        ):
             sensitivities: Dict[str, Any] = {}
             if self.control_active is not None:
                 sensitivities["active"] = list(self.control_active)
@@ -3872,6 +3878,12 @@ class ImageKernelJob(_ImagingJobBase):
                 group["observed"] = self._export_path(
                     path, project_relative=project_relative
                 )
+            elif isinstance(group["observed"], Mapping):
+                ref = group["observed"]
+                if ref.get("file") is not None:
+                    ref["file"] = self._export_path(
+                        ref["file"], project_relative=project_relative
+                    )
             ordered.append(group)
         ordered.extend(by_name.values())
         misfit["receiver_groups"] = ordered
@@ -3982,13 +3994,17 @@ class ImageKernelJob(_ImagingJobBase):
             raise KeyError("ImageKernelJob data must include an 'Imaging' section")
         misfit = imaging.pop("misfit", None) or {}
         groups = misfit.get("receiver_groups") or []
-        observed = {
-            str(group["name"]): path
-            for group in groups
-            if (path := resolve(group.get("observed"))) is not None
-        }
+        observed = {}
         for group in groups:
-            group.pop("observed", None)
+            ref = group.get("observed")
+            if isinstance(ref, Mapping):
+                path = resolve(ref["file"])
+                group["observed"] = {**ref, "file": str(path)}
+            else:
+                group.pop("observed", None)
+                path = resolve(ref)
+            if path is not None:
+                observed[str(group["name"])] = path
         images = {
             image["name"]: ImageSpec(
                 image.get("IC", "up_down"), image.get("property"), image.get("sources")

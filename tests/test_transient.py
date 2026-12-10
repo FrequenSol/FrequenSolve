@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 import frequensolve as fs
+from frequensolve.imaging.misfit import Loss
 from frequensolve.orchestrator.sites.local.site import _read_task_result
 
 
@@ -39,6 +40,44 @@ def test_generalized_alpha_job_roundtrip(tmp_path):
     assert restored.time == job.time
     assert restored.to_fs()["Time"]["generalized_alpha"] == {"rho_infinity": 0.4}
     assert "newmark" not in restored.to_fs()["Time"]
+
+
+@pytest.mark.parametrize(
+    ("comparison", "objective"),
+    [("waveform", {"objective": Loss.huber(2.5)}), ("wasserstein", {})],
+)
+def test_native_transient_misfit_roundtrip(tmp_path, comparison, objective):
+    misfit = {
+        "comparison": comparison,
+        **objective,
+        "band_hz": (1, 4),
+        "windows": [{"start": 0.2, "end": 0.8, "taper": 0.1}],
+    }
+    job = job_at(
+        tmp_path,
+        point_source="dirac",
+        control_sensitivities={"observed": "observed.h5", "misfit": misfit},
+    )
+    payload = job.to_fs()["control_sensitivities"]["misfit"]
+    assert payload == {
+        "comparison": comparison,
+        **({"objective": objective["objective"].to_fs()} if objective else {}),
+        "band_hz": [1.0, 4.0],
+        "windows": [{"start": 0.2, "end": 0.8, "taper": 0.1}],
+    }
+    restored = fs.TransientJob.load(job.job_file)
+    assert restored.to_fs()["control_sensitivities"]["misfit"] == payload
+
+
+def test_native_transient_misfit_rejects_an_overlapping_edge_taper(tmp_path):
+    with pytest.raises(ValueError, match="contain both tapers"):
+        job_at(
+            tmp_path,
+            control_sensitivities={
+                "observed": "observed.h5",
+                "misfit": {"windows": [{"start": 0.1, "end": 0.4, "taper": 0.2}]},
+            },
+        )
 
 
 @pytest.mark.parametrize(
@@ -386,6 +425,8 @@ def test_supported_physics_validation(tmp_path, change, match):
         ("central_difference", "elastic", 2),
         ("central_difference", "elastic", 3),
         ("central_difference4", "acoustic", 2),
+        ("central_difference4", "poroelastic_axisym", 2),
+        ("rk4", "coupled_aep_axisym", 2),
         ("imex4", "acoustic", 2),
         ("imex4", "poroelastic", 3),
     ],
@@ -406,6 +447,22 @@ def test_explicit_wave_job_roundtrip(tmp_path, scheme, physics, dimension):
     restored = fs.TransientJob.load(job.job_file)
     assert restored.time == job.time
     assert restored.simulation.physics == physics
+
+
+def test_explicit_checkpoint_resume_job(tmp_path):
+    job = job_at(tmp_path)
+    job.time = fs.TimeIntegration.explicit(0, 1, dt=0.1, scheme="rk4")
+    job.checkpoint = fs.CheckpointSchedule(stride=2)
+    checkpoint = tmp_path / "explicit-checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "explicit_latest").write_text("FS_EXPLICIT_1 123 4 1\n")
+    (checkpoint / "explicit_123_R0.bin").write_bytes(b"wave state")
+    resumed = job.with_restart(checkpoint, name="explicit-resumed")
+    assert resumed.restart_step() == 4
+    assert resumed.to_fs()["Time"]["checkpoint"]["stride"] == 2
+    (checkpoint / "explicit_latest").write_text("FS_EXPLICIT_1 123 11 1\n")
+    with pytest.raises(ValueError, match="Invalid explicit restart manifest"):
+        resumed.restart_step()
 
 
 @pytest.mark.parametrize("scheme", ["central_difference", "rk4"])
@@ -449,6 +506,24 @@ def test_regional_mesh_output_job_roundtrip(tmp_path):
     )
     job.save()
     assert fs.TransientJob.load(job.job_file).time == integration
+
+
+@pytest.mark.parametrize("boundary", ["fixed", "pml:impedance"])
+def test_axisymmetric_coupled_biot_regional_job_roundtrip(tmp_path, boundary):
+    project = fs.Project(name="regional_biot", path=tmp_path / "regional_biot")
+    sim = project.new_simulation(name="wave", physics="coupled_aep_axisym", dimension=2)
+    sim.model.attenuation_model = "none"
+    sim += fs.BoundaryCondition(boundaries=["x_max"], conditions=boundary)
+    time = fs.TimeIntegration.explicit(
+        0, 1, f_max=20, regional=fs.RegionalTimeStepping("local_explicit")
+    )
+    job = fs.TransientJob(
+        "pulse", sim, time=time, source=fs.TimeFunction.ricker(10, delay=0.3)
+    )
+    job.save()
+    restored = fs.TransientJob.load(job.job_file)
+    assert restored.time == time
+    assert restored.simulation.physics == "coupled_aep_axisym"
 
 
 @pytest.mark.parametrize("regional", [False, True])
@@ -1554,11 +1629,8 @@ def test_higher_order_pml_checkpoint_requires_exact_method(
         resumed.restart_step()
     job.simulation.model.attenuation_model = "gsls"
     job.simulation.model._attenuation_extra = {"frequency_min": 1, "frequency_max": 10}
-    if order in {7, 8}:
-        job.validate_outputs()
-    else:
-        with pytest.raises(ValueError, match="gsls"):
-            job.validate_outputs()
+    job.validate_outputs()
+    assert job.to_fs()["Time"]["method"] == ("radau" if order % 2 else "gauss") + str(order)
 
 
 @pytest.mark.parametrize("order,method_id", [(6, 8), (7, 6)])
@@ -1775,12 +1847,16 @@ def test_explicit_pml_frequency_units_roundtrip_and_replacement(tmp_path):
     job.save()
     restored = fs.BaseJob.load(job.job_file)
     assert restored.time.pml_frequency == 80
-    assert restored.to_fs()["Time"]["pml_frequency"] == 80
+    assert restored.to_fs()["Time"]["pml_advanced"]["sizing_frequency"] == 80
     assert restored.time.with_dt(0.05).pml_frequency == 80
-    assert restored.time.replace(pml_frequency=0).to_fs()["pml_frequency"] == 0
-    assert "pml_frequency" not in restored.time.replace(pml_frequency=None).to_fs()
+    expert = restored.time.replace(pml_advanced={"sizing_frequency": 90 * fs.ureg.Hz})
+    assert expert.to_fs()["pml_advanced"] == {"sizing_frequency": 90}
+    with pytest.raises(ValueError, match="Duplicate PML sizing frequency"):
+        expert.replace(pml_frequency=80, pml_advanced={"sizing_frequency": 90})
+    assert restored.time.replace(pml_frequency=0).to_fs()["pml_advanced"]["sizing_frequency"] == 0
+    assert "pml_advanced" not in restored.time.replace(pml_frequency=None).to_fs()
     for frequency in (-1, float("nan"), float("inf")):
-        with pytest.raises(ValueError, match="pml_frequency"):
+        with pytest.raises(ValueError, match="pml_frequency|PML sizing frequency"):
             restored.time.replace(pml_frequency=frequency)
 
 

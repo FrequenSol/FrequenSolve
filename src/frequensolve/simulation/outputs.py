@@ -341,6 +341,10 @@ class TraceOutput(Output):
             Immutable generation producers retain superseded manifests and
             segments in their original generation directories when enabled.
         **kwargs: Additional solver-facing trace output fields.
+            For a transient job, set ``frequencies_hz`` for a spectral comb.
+            ``spectra_only`` defaults to true when a comb is given. Set
+            ``frequency_derivative_order`` and ``laplace_derivative_order``
+            to save derivatives through that order in the same spectra file.
 
     Raises:
         ValueError: If ``path`` is absolute.
@@ -1339,6 +1343,10 @@ class WavefieldOutput(Output):
         system: Coordinate-system name for the grid coordinates.
         sources: Optional one-based source ids to sample.
         **kwargs: Additional solver-facing wavefield output fields.
+            For a transient job, set ``frequencies_hz`` for a spectral comb.
+            ``spectra_only`` defaults to true when a comb is given. Set
+            ``frequency_derivative_order`` and ``laplace_derivative_order``
+            to save derivatives through that order in the same spectra file.
 
     Raises:
         ValueError: If mutually exclusive field/device options are combined, if

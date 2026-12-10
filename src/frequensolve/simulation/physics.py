@@ -82,6 +82,13 @@ class AcousticComponents(ValidComponents):
     secondary = list(family_components("acoustic")[1])
 
 
+class AnisotropicAcousticComponents(ValidComponents):
+    """Pressure and principal normal-stress outputs for acoustic TI."""
+
+    primary = ["normal_stress", "pressure_horizontal", "pressure_axial"]
+    secondary = ["pressure"]
+
+
 class EMComponents(ValidComponents):
     """Valid output components for electromagnetic simulations."""
 
@@ -119,6 +126,7 @@ class CoupledAEPComponents(ValidComponents):
 _COMPONENTS_BY_PHYSICS = {
     "acoustic": AcousticComponents,
     "acoustic_axisym": AcousticComponents,
+    "anisotropic_acoustic": AnisotropicAcousticComponents,
     "elastic": ElasticComponents,
     "elastic_axisym": ElasticComponents,
     "elastic_axisym_torsion": ElasticTorsionComponents,

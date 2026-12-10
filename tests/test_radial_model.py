@@ -189,8 +189,8 @@ def test_radial_pml_carries_physical_geometry():
     model.add_layer(name="bath", radius=20, properties=WATER)
     payload = model.pml(pml_wavelengths=0.75).to_fs()
     assert payload["boundaries"] == ["radial_outer"]
-    assert payload["pml_radial"]["center_x"] == {"value": 10, "units": "mm"}
-    assert payload["pml_radial"]["radius"] == {"value": 20, "units": "mm"}
+    assert payload["pml_advanced"]["radial"]["center_x"] == {"value": 10, "units": "mm"}
+    assert payload["pml_advanced"]["radial"]["radius"] == {"value": 20, "units": "mm"}
     with pytest.raises(ValueError, match="circular exterior"):
         pipe().pml()
 

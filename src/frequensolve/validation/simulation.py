@@ -121,6 +121,8 @@ def _validate_formulation(
         "coupled",
         "coupled_axisym",
     }
+    if workflow in {None, "mesh", "transient", "forward"}:
+        supported.add("anisotropic_acoustic")
     if workflow in {None, "mesh", "transient"}:
         supported |= {
             "poroelastic",
@@ -192,11 +194,15 @@ def _validate_model(model: Any, ctx: _ValidationContext) -> None:
         isinstance(attenuation, str)
         and attenuation.strip().casefold() == "gsls"
         and ctx.workflow not in {None, "mesh", "transient"}
+        and not (
+            ctx.workflow == "forward"
+            and getattr(ctx.simulation, "physics", None) == "anisotropic_acoustic"
+        )
     ):
         ctx.report.error(
             "model.attenuation.gsls.unsupported",
-            "gsls attenuation is transient-only; use kjartansson for "
-            "frequency-domain workflows.",
+            "For this workflow and physics, gsls is transient-only; use kjartansson "
+            "for frequency-domain workflows.",
             path="model.attenuation_model",
             hint="Use TransientJob for gsls, or set attenuation_model='kjartansson'.",
         )
@@ -1145,6 +1151,14 @@ def _validate_source_kind(
     kind: Any, path: str, report: ValidationReport, *, physics: Any
 ) -> None:
     value = str(kind).strip().lower()
+    if physics == "anisotropic_acoustic":
+        if value not in {"pressure_monopole", "volume_injection", "scalar"}:
+            report.error(
+                "acquisition.source.kind.unsupported",
+                "Anisotropic acoustics accepts pressure_monopole and volume_injection sources.",
+                path=path,
+            )
+        return
     if value in {"volume_injection", "pressure_monopole"} and physics not in {
         "acoustic",
         "coupled",
