@@ -833,6 +833,24 @@
       ]
     },
     {
+      "id": "anisotropic_acoustic",
+      "aliases": [
+        "anisotropic_acoustic"
+      ],
+      "summary": "Transversely isotropic acoustic pressure waves in 2D Cartesian models.",
+      "supported_dimensions": [
+        2
+      ],
+      "property_requirements": "not-cataloged",
+      "required_properties": [],
+      "output_components": [
+        "normal_stress",
+        "pressure_horizontal",
+        "pressure_axial",
+        "pressure"
+      ]
+    },
+    {
       "id": "elastic",
       "aliases": [
         "elastic"
