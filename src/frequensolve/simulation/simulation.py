@@ -26,7 +26,12 @@ from frequensolve.seismic.receivers import CoordsArray
 from frequensolve.simulation.config import SimulationConfig
 from frequensolve.simulation.discretization import Discretization
 from frequensolve.simulation.solver import SolverConfig
-from frequensolve.units import UnitConfig
+from frequensolve.units import (
+    UnitConfig,
+    UnitReport,
+    check_units,
+    reading_solver_input,
+)
 from frequensolve.util.atomic import atomic_write_json
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.encoders import CustomJSONEncoder
@@ -150,6 +155,7 @@ class BaseSimulation(SimulationConfig):
             self.discretization = Discretization.from_fs(self.discretization)
 
     @classmethod
+    @reading_solver_input()
     def from_fs(cls, data: Dict) -> "BaseSimulation":
         """Dispatch a solver simulation payload to its registered Python class.
 
@@ -167,6 +173,7 @@ class BaseSimulation(SimulationConfig):
         raise ValueError(f"Unknown simulation class: {class_name}")
 
     @classmethod
+    @reading_solver_input()
     def load(cls, path: Union[str, Path], **kwargs) -> "SeismicSimulation":
         """Load a simulation JSON file and dispatch by its ``_type`` field.
 
@@ -333,6 +340,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         ]
 
     @classmethod
+    @reading_solver_input()
     def from_fs(cls, data: Dict) -> "SeismicSimulation":
         """Build a seismic simulation from an ``fs-simulation-1`` payload.
 
@@ -744,6 +752,16 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         """Return whether the simulation passes SDK validation."""
 
         return self.validate().ok
+
+    def check_units(self) -> UnitReport:
+        """Find dimensional inputs of this simulation given as bare numbers.
+
+        Returns:
+            Report of each input without units and the units assumed for it.
+            Print it to see a table.
+        """
+
+        return check_units(self)
 
     def validate(
         self,

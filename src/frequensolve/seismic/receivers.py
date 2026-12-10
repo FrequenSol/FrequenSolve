@@ -36,6 +36,7 @@ from frequensolve.seismic.convolution import ConvolutionFilters
 from frequensolve.seismic.source_signature import ReceiverTransferFunction
 from frequensolve.seismic.sparse_survey import ReceiverSampling
 from frequensolve.units import (
+    UnitInputs,
     _scalar_in_units,
     is_quantity,
     unit_expression,
@@ -517,7 +518,7 @@ def _receiver_fiber_angle_to_fs(angle: Any) -> Any:
 
 @register_class
 @dataclass(kw_only=True)
-class ReceiverDevice(TypeTaggedMixin, ABC):
+class ReceiverDevice(UnitInputs, TypeTaggedMixin, ABC):
     """Abstract base class for a receiver device with measured components.
 
     Args:
@@ -532,6 +533,8 @@ class ReceiverDevice(TypeTaggedMixin, ABC):
     components: List[ReceiverComponent] = field(default_factory=list)
     transfer: Optional[ReceiverTransferFunction] = None
     response: Optional[Any] = dataclasses.field(default=None, repr=False)
+    _unit_inputs = {"sampling_interval": "s"}
+
     sampling_interval: float | None = None
 
     def __post_init__(self) -> None:
@@ -2188,7 +2191,7 @@ class CoordsSurfaceCarpet(ReceiverCoords):
 
 @register_class
 @dataclass(kw_only=True)
-class CoordsArray(ReceiverCoords):
+class CoordsArray(UnitInputs, ReceiverCoords):
     """Receiver coordinates stored as an xarray/numpy array.
 
     Args:
@@ -2201,6 +2204,9 @@ class CoordsArray(ReceiverCoords):
         ValueError: If a NumPy coordinate array is not two-dimensional with two
             or three coordinate columns.
     """
+
+    _unit_inputs = {"coordinates": "km"}
+    _honors_default_units = True
 
     coordinates: Union[xr.DataArray, np.ndarray]
     units: Optional[str] = None

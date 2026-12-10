@@ -18,6 +18,7 @@ from frequensolve.model.implicit_geometry import (
 from frequensolve.model.parameterization import MeshPropertySpace
 from frequensolve.model.property import Property, PropertyMap
 from frequensolve.model.regions import ModelRegion
+from frequensolve.units import UnitInputs
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.mixins import (
     ExportContext,
@@ -267,7 +268,7 @@ class ModelSubdomain(ExtraFieldsMixin):
 
 @register_class
 @dataclass(kw_only=True)
-class ModelBase(ExtraFieldsMixin):
+class ModelBase(UnitInputs, ExtraFieldsMixin):
     """Base class for serializable simulation models.
 
     Args:
@@ -292,6 +293,8 @@ class ModelBase(ExtraFieldsMixin):
         Concrete model types are registered in ``class_registry`` and are
         dispatched by ``from_fs`` when the payload ``_type`` names a subclass.
     """
+
+    _unit_inputs = {"reference_frequency": "Hz"}
 
     name: str = "model"
     dimension: Union[Literal[0], int, float, str] = 0  # 0 is used as an invalid value.

@@ -37,7 +37,7 @@ import numpy as np
 from frequensolve.simulation.jobs.base import BaseJob
 from frequensolve.simulation.outputs import JobOutputs, Output
 from frequensolve.simulation.simulation import BaseSimulation
-from frequensolve.units import _frequencies_in_hz
+from frequensolve.units import _carry_units, _frequencies_in_hz
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import ExportContext
 
@@ -144,13 +144,15 @@ class FrequencyDomainJob(BaseJob):
 
         workflow = "forward_df" if phase_derivatives else "forward"
         frequencies = _frequencies_in_hz(f_list)
-        if np.iscomplexobj(frequencies):
-            frequencies = np.asarray([f.real - 1j * abs(f.imag) for f in frequencies])
+        if any(isinstance(f, complex) for f in frequencies):
+            frequencies = [
+                _carry_units(f, complex(f.real, -abs(f.imag))) for f in frequencies
+            ]
         super().__init__(
             name=name,
             simulation=simulation,
             workflow=workflow,
-            f_list=frequencies.tolist(),
+            f_list=frequencies,
             outputs=JobOutputs(outputs),
             # BaseJob validates the original shape before normalizing to lists.
             k_list=cast(Optional[List[float]], k_list),

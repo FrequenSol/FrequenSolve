@@ -11,7 +11,7 @@ import copy
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple, Union, cast
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple, Union, cast
 
 import numpy as np
 import xarray as xr
@@ -20,7 +20,7 @@ from numpy.typing import ArrayLike
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.model.model import ModelSubdomain
 from frequensolve.model.property import Property
-from frequensolve.units import is_quantity, unit_expression
+from frequensolve.units import UnitInputs, _is_unitless, is_quantity, unit_expression
 from frequensolve.util.mixins import ExportContext, merge_extra
 
 from ._utils import (
@@ -253,7 +253,7 @@ def dipping_plane_3d(
 
 
 @dataclass(kw_only=True)
-class SimpleSurface:
+class SimpleSurface(UnitInputs):
     """Depth surface used to bound layered-model intervals.
 
     Args:
@@ -281,6 +281,15 @@ class SimpleSurface:
     interface: bool = True
     cutting: bool = False
     depth: Property = field(default_factory=Property)
+
+    def _unitless_inputs(
+        self, defaults: Mapping[str, Any]
+    ) -> Iterator[Tuple[str, str, Any]]:
+        for name in ("depth", "gap"):
+            prop = getattr(self, name, None)
+            if isinstance(prop, Property) and prop.units is None:
+                if _is_unitless(prop.darr):
+                    yield name, "km", prop.darr
 
     def __init__(
         self,

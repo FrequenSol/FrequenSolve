@@ -8,7 +8,13 @@ from typing import Any, Dict, List, Mapping, Optional, Union
 import numpy as np
 from numpy.typing import NDArray
 
-from frequensolve.units import is_quantity, unit_expression, ureg, value_and_units_to_fs
+from frequensolve.units import (
+    UnitInputs,
+    is_quantity,
+    unit_expression,
+    ureg,
+    value_and_units_to_fs,
+)
 
 from ..util.class_registry import class_registry, register_class
 from ..util.mixins import ExportContext, TypeTaggedMixin, merge_extra
@@ -77,7 +83,7 @@ def _mesh_bounds_and_units(
 
 @register_class
 @dataclass
-class BaseMeshGenerator(TypeTaggedMixin, ABC):
+class BaseMeshGenerator(UnitInputs, TypeTaggedMixin, ABC):
     """Base class for type-tagged mesh generator configurations."""
 
     @classmethod
@@ -103,6 +109,14 @@ class BlockMeshGenerator(BaseMeshGenerator):
     default). ``spacing`` and ``far_spacing`` control the native surface
     discretization. The solver labels exposed faces with their surface names.
     """
+
+    _unit_inputs = {
+        "x_limits": "km",
+        "y_limits": "km",
+        "z_limits": "km",
+        "spacing": "km",
+        "far_spacing": "km",
+    }
 
     x_limits: Any
     y_limits: Any
@@ -355,6 +369,8 @@ class HexMeshGenerator(BaseMeshGenerator):
         horizontal_spacing: Optional layered-mesh horizontal spacing policy.
         core_type: Borehole core cells, "prism" (default) or "hex" in 3D.
     """
+
+    _unit_inputs = {"l_bound": "km", "u_bound": "km"}
 
     l_bound: Optional[List[float]] = None
     u_bound: Optional[List[float]] = None
