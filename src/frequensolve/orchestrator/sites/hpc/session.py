@@ -1583,6 +1583,9 @@ class AllocationSession(BaseSite):
     def fetch_logs(self, job: Any, **options: Any) -> Any:
         return self.base_site.fetch_logs(job, **options)
 
+    def _solver_warnings(self, job: Any) -> Any:
+        return self.base_site._solver_warnings(job)
+
     def fetch_wavefields(self, job: Any, **options: Any) -> Any:
         return self.base_site.fetch_wavefields(job, **options)
 

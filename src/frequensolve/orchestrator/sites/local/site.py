@@ -78,6 +78,7 @@ from frequensolve.solver import (
     resolve_solver_policy,
     solver_backend_name,
 )
+from frequensolve.solver_warnings import SolverWarning, read_solver_warnings
 
 logger = logging.getLogger(__name__)
 
@@ -912,6 +913,11 @@ class LocalSite(BaseSite):
     supports_curvature = True
     # Results stay in place; consumers run each task on its producer's ranks.
     supports_background_reuse = True
+
+    def _solver_warnings(self, job: Any) -> tuple[SolverWarning, ...]:
+        """Read the solver's warning files from ``job``'s local result directory."""
+
+        return read_solver_warnings(job._result_path)
 
     def remove_result_files(self, job: Any, relative_paths: Iterable[str]) -> None:
         """Unlink files below ``job``'s local result directory.

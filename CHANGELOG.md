@@ -14,6 +14,15 @@ prepared.
   `job.check_units()` return the report ahead of time. The setting is saved
   with the project only when it is not the default; solver inputs and task
   fingerprints are unchanged.
+- Solver warnings reach Python. When a run finishes, every site (local, SLURM,
+  cloud) reads the warning files the solver writes under `results/_fs_run` and
+  emits each distinct message once as the new `fs.SolverWarning` category,
+  with its count and the tasks or operations that reported it, e.g.
+  `... in layer: sediment (8 times in tasks 1-8)`. The same objects are kept
+  as `RunResult.solver_warnings` (`message`, `code`, `count`, `sources`).
+  Warnings left by an earlier attempt of a task are ignored; skipped and
+  timed-out runs report none; failed runs report theirs before
+  `RunFailedError`. Task fingerprints and output reuse are unchanged.
 - Native transient shards (`fs-time-step-1`, `fs-time-steps-1`) from current
   solvers store real float32 samples without the real/imaginary axis and say so
   with `/value_kind = "real"`, halving their size. `TransientDataset.read`

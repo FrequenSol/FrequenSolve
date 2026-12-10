@@ -36,6 +36,8 @@ from frequensolve.solver import (
     solver_backend_selection,
 )
 from frequensolve.units import MISSING_UNITS_DEFAULT
+from frequensolve.solver_warnings import SolverWarning
+from frequensolve.solver_warnings import warn as warn_solver_warnings
 
 from .execution import ExecutionDetails
 
@@ -53,6 +55,9 @@ SUCCESS_STATES = {
     "complete",
     "skipped",
 }
+
+# Terminal states reached by a run in which the solver executed.
+_SOLVER_RUN_STATES = TERMINAL_STATES - {"skipped", "timeout"}
 
 STATUS_COLORS = {
     "pending": "\033[38;5;27m",
@@ -578,6 +583,10 @@ class RunResult:
         trace_manifest: Optional resolved trace manifest.
         logs_path: Optional path to run logs.
         run_metadata: Optional persisted run metadata.
+        execution: Optional execution details reported by the site.
+        solver_warnings: Warnings the solver reported during the run, one
+            :class:`~frequensolve.solver_warnings.SolverWarning` per distinct
+            message. Empty for skipped and timed-out runs.
     """
 
     job: Any
@@ -588,6 +597,7 @@ class RunResult:
     logs_path: Optional[Path] = None
     run_metadata: Any = None
     execution: Optional[ExecutionDetails] = None
+    solver_warnings: tuple[SolverWarning, ...] = ()
     _logs_fn: Optional[Callable[..., Any]] = field(default=None, repr=False)
 
     @property
@@ -916,7 +926,28 @@ class RunHandle:
         from frequensolve.orchestrator.utils.transient_progress import update_progress
 
         update_progress(self, self._result.status)
+        self._report_solver_warnings()
         return self._result
+
+    def _report_solver_warnings(self) -> None:
+        """Attach the finished run's solver warnings to its result and emit them."""
+
+        result = self._result
+        collect = getattr(self.site, "_solver_warnings", None)
+        if (
+            result is None
+            or result.status.state not in _SOLVER_RUN_STATES
+            or not callable(collect)
+        ):
+            return
+        try:
+            result.solver_warnings = tuple(collect(self.job))
+        except Exception as exc:
+            logging.getLogger(__name__).debug(
+                "Could not collect solver warnings for run %s: %s", self.id, exc
+            )
+            return
+        warn_solver_warnings(result.solver_warnings)
 
     def _run_record_finalizer(
         self,
@@ -954,6 +985,7 @@ class RunHandle:
             return self._result
         if not self._generic_wait and self._wait_fn is not None:
             self._result = self._wait_fn(self, timeout, poll_interval)
+            self._report_solver_warnings()
             if effective_check:
                 self._result.raise_for_status()
             self._fetch_pending_outputs()
@@ -996,6 +1028,7 @@ class RunHandle:
             return self._result
         if not self._generic_wait and self._wait_async_fn is not None:
             self._result = await self._wait_async_fn(self, timeout, poll_interval)
+            self._report_solver_warnings()
             if effective_check:
                 self._result.raise_for_status()
             await asyncio.to_thread(self._fetch_pending_outputs)
@@ -1200,6 +1233,16 @@ class BaseSite:
             f"{type(self).__name__} does not run Sauce curvature operations; "
             "use LocalSite or a SLURM site"
         )
+
+    def _solver_warnings(self, job: Any) -> tuple[SolverWarning, ...]:
+        """Return the warnings the solver recorded for ``job``'s finished run.
+
+        Called once when a run in which the solver executed finishes. Sites
+        read the warning files of the result directory where they keep it;
+        this base implementation knows no result directory and returns none.
+        """
+
+        return ()
 
     def remove_result_files(self, job: Any, relative_paths: Iterable[str]) -> None:
         """Delete files below ``job``'s result directory where this site keeps it.

@@ -40,6 +40,8 @@ from typing import (
     Union,
 )
 
+from frequensolve.solver_warnings import SolverWarning
+
 LEGACY_COMPATIBILITY_SCHEMA = "frequensolve-solver-compatibility/v1"
 COMPATIBILITY_SCHEMA = "frequensolve-solver-compatibility/v2"
 IDENTITY_SCHEMA = "fs-solver-identity-1"
@@ -86,6 +88,7 @@ __all__ = [
     "SolverFeatureError",
     "SolverIdentity",
     "SolverIdentityQuery",
+    "SolverWarning",
     "PreferredSolver",
     "check_solver_compatibility",
     "held_control_maps",
