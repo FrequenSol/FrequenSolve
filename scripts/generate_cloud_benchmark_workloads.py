@@ -67,8 +67,27 @@ def _behavior_sha256(payload: str) -> str:
         and tree.body[0].value.value.startswith("Generated Cloud benchmark workload.")
     ):
         tree.body.pop(0)
-    canonical = ast.dump(tree, annotate_fields=True, include_attributes=False)
+    canonical = _canonical_ast(tree)
     return _sha256(canonical.encode())
+
+
+def _canonical_ast(value: Any) -> str:
+    """Keep the original Python 3.10 AST spelling across interpreter versions.
+
+    Newer Python versions add empty type parameters and omit empty lists in
+    ast.dump. Neither changes a workload. Nonempty new syntax remains hashed.
+    """
+    if isinstance(value, ast.AST):
+        fields = [
+            f"{name}={_canonical_ast(child)}"
+            for name, child in ast.iter_fields(value)
+            if not (child is None and getattr(type(value), name, ...) is None)
+            and not (name == "type_params" and child == [])
+        ]
+        return f"{type(value).__name__}({', '.join(fields)})"
+    if isinstance(value, list):
+        return f"[{', '.join(_canonical_ast(child) for child in value)}]"
+    return repr(value)
 
 
 class _Calls(ast.NodeVisitor):
@@ -144,6 +163,9 @@ def generate(source_root: Path, output_root: Path) -> dict[str, Any]:
         raise RuntimeError("Refusing to replace a symlinked benchmark output directory")
     source_root = source_root.resolve()
     output_root = output_root.resolve()
+    sources = sorted(source_root.rglob("*.ipynb"))
+    if not sources:
+        raise RuntimeError(f"No tutorial notebooks found under {source_root}")
     if output_root.exists():
         if not (output_root / GENERATED_MARKER).is_file():
             raise RuntimeError(
@@ -157,7 +179,7 @@ def generate(source_root: Path, output_root: Path) -> dict[str, Any]:
         encoding="utf-8",
     )
     cases = []
-    for source in sorted(source_root.rglob("*.ipynb")):
+    for source in sources:
         notebook_bytes = source.read_bytes()
         notebook = json.loads(notebook_bytes)
         relative = source.relative_to(source_root)
@@ -223,7 +245,7 @@ def main() -> int:
     parser.add_argument(
         "--source",
         type=Path,
-        default=Path("examples/tutorials"),
+        default=Path("tutorials"),
     )
     parser.add_argument(
         "--output",

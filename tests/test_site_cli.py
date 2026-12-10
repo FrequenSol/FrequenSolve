@@ -501,6 +501,47 @@ def test_check_reports_resolved_site_defaults_and_closes(monkeypatch):
     assert fake_site.closed is True
 
 
+def test_check_reports_the_runtime_shipped_with_the_solver(monkeypatch):
+    class FakeSite:
+        config = SimpleNamespace(hostname="stampede3.tacc.utexas.edu")
+        executable = "/work/shared/FS_seismic"
+        work_dir = Path("/work/student/frequensolve")
+        modules = ["intel/25.1"]
+        closed = False
+
+        def _runtime_setup_lines(self):
+            return ["source-the-job-runtime"]
+
+        def _solver_runtime_script(self):
+            return "/work/shared/runtime/env.sh"
+
+        def run_login(self, command):
+            # The check runs the jobs' runtime setup, not the bare module list.
+            assert "source-the-job-runtime" in command
+            assert "module load intel/25.1" not in command
+            assert "[ -r /work/shared/runtime/env.sh ]" in command
+            return "frequensolve-solver-runtime\nfrequensolve-solver-ready"
+
+        def check_solver_compatibility(self):
+            return SimpleNamespace(confirmed=True, status="compatible", message="ok")
+
+        def close(self):
+            self.closed = True
+
+    fake_site = FakeSite()
+    monkeypatch.setattr(site_commands, "_create_site", lambda **kwargs: fake_site)
+
+    result = CliRunner().invoke(main, ["site", "check"])
+
+    assert result.exit_code == 0, result.output
+    assert (
+        "Solver runtime: /work/shared/runtime/env.sh (shipped with the solver)"
+        in result.output
+    )
+    assert "Solver modules" not in result.output
+    assert fake_site.closed is True
+
+
 def test_check_fails_when_modules_or_remote_solver_are_unavailable(monkeypatch):
     class FakeSite:
         executable = "/work/shared/FS_seismic"
@@ -519,7 +560,7 @@ def test_check_fails_when_modules_or_remote_solver_are_unavailable(monkeypatch):
     result = CliRunner().invoke(main, ["site", "check"])
 
     assert result.exit_code != 0
-    assert "modules could not be loaded or the solver is missing" in result.output
+    assert "modules could not be loaded, or the solver is missing" in result.output
     assert fake_site.closed is True
 
 

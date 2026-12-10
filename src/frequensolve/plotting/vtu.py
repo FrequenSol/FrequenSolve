@@ -61,6 +61,36 @@ def _as_vtu_mesh(vtu):
     return vtu
 
 
+def _rasterize_planar_field(mesh, scalar: str, resolution: int = 600):
+    """Sample cell shape functions at pixel centres before applying a colormap.
+
+    Rendering a quad directly triangulates it, changing a bilinear scalar into
+    two linear pieces. Cell-coloured pixels retain the original interpolant at
+    every displayed sample without interpolating vertex colours across leaves.
+    """
+    if not isinstance(resolution, (int, np.integer)) or resolution < 2:
+        raise ValueError("resolution must be an integer of at least 2")
+    lower = mesh.points.min(axis=0)
+    span = np.ptp(mesh.points, axis=0)
+    axes = np.flatnonzero(span > 0)
+    if len(axes) != 2:
+        raise ValueError("Expected an axis-aligned planar mesh")
+    counts = np.ones(3, dtype=int)
+    counts[axes] = np.maximum(1, np.ceil(resolution * span[axes] / span.max())).astype(
+        int
+    )
+    dimensions = np.ones(3, dtype=int)
+    dimensions[axes] = counts[axes] + 1
+    spacing = np.ones(3)
+    spacing[axes] = span[axes] / counts[axes]
+    raster = _pyvista().ImageData(dimensions=dimensions, spacing=spacing, origin=lower)
+    sampled = raster.cell_centers().sample(mesh)
+    values = np.array(sampled.point_data[scalar], dtype=float, copy=True)
+    values[sampled["vtkValidPointMask"] == 0] = np.nan
+    raster.cell_data[scalar] = values
+    return raster
+
+
 def _attach_vtu_metadata(mesh, metadata: Mapping[str, Any] | None):
     try:
         mesh._frequensolve_vtu_metadata = dict(metadata or {})
@@ -451,11 +481,18 @@ def _vtu_scalar_label(
     units: Any,
 ) -> str:
     base = label or _default_vtu_label(field)
+    unit_label = _vtu_units(field, units)
+    if unit_label:
+        # Native headers may include the unit in both display_name and units.
+        # Normalize only an exact trailing copy; preserve meaningful label text.
+        for suffix in (f"[{unit_label}]", f"({unit_label})"):
+            if base.rstrip().endswith(suffix):
+                base = base.rstrip()[: -len(suffix)].rstrip()
+                break
     if component is not None:
         base = f"{base} {str(component).upper()}"
     if include_part:
         base = f"{base} ({_vtu_part_label(part)})"
-    unit_label = _vtu_units(field, units)
     if unit_label:
         base = f"{base} [{unit_label}]"
     return base
@@ -820,6 +857,8 @@ def plot_vtu(
         show_edges: If true, overlay edges from ``extract_all_edges()`` on the
             scalar plot. This is useful for inspecting higher-order quad/hex
             topology without relying on VTK/PyVista's rendered surface edges.
+            Line-only interfaces remain scalar-colored when there are no
+            additional edges to overlay.
         edge_color: Color used when ``show_edges=True``.
         edge_width: Line width used when ``show_edges=True``.
         scalar_bar: Whether to show a scalar bar, or scalar-bar keyword
@@ -894,12 +933,14 @@ def plot_vtu(
 
     if show_edges:
         edge_mesh = display_mesh.extract_all_edges()
-        mesh_kwargs = {
-            "color": edge_color,
-            "line_width": edge_width,
-            **add_mesh_kwargs,
-        }
-        plotter.add_mesh(edge_mesh, **mesh_kwargs)
+        # VTK extracts no additional edges from valid 1D interface cells.
+        if edge_mesh.n_points and edge_mesh.n_cells:
+            mesh_kwargs = {
+                "color": edge_color,
+                "line_width": edge_width,
+                **add_mesh_kwargs,
+            }
+            plotter.add_mesh(edge_mesh, **mesh_kwargs)
 
     if zoom is not None:
         if zoom <= 0:

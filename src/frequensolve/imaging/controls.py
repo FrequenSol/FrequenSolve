@@ -30,11 +30,13 @@ from __future__ import annotations
 import copy
 import itertools
 import math
-from dataclasses import dataclass, field, replace
+import warnings
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import (
     Any,
+    Callable,
     Dict,
     Iterator,
     List,
@@ -52,6 +54,7 @@ from scipy.sparse.linalg import lsqr
 
 from frequensolve._optional import optional_dependency_error
 from frequensolve.imaging._artifacts import (
+    WORKSPACE_DEPRECATION,
     ControlRegistryManifest,
     ControlStateFile,
     ControlVectorFile,
@@ -60,16 +63,23 @@ from frequensolve.imaging._artifacts import (
 )
 from frequensolve.model.implicit_geometry import ImplicitSurfaceControl, RBFSurface
 from frequensolve.model.parameterization import (
+    _TENSOR_BSPLINE_MAX_DEGREE,
+    CONTROL_EXTRAPOLATIONS,
     CONTROL_TRANSFORMS,
     BSplineControl,
     HatControl,
     MeshControl,
     MeshPropertySpace,
     ParameterizedProperty,
+    TensorBSplineControl,
     TensorHatControl,
 )
 from frequensolve.model.property import Property, canonical_property_name
-from frequensolve.model.representation import ControlRepresentation, EvaluationContext
+from frequensolve.model.representation import (
+    ControlRepresentation,
+    EvaluationContext,
+    TensorControlRepresentation,
+)
 from frequensolve.units import is_quantity, unit_expression
 
 __all__ = [
@@ -101,6 +111,10 @@ _DEFAULT_LENGTH_UNITS = "km"  # Sauce's default model coordinate unit
 # varying reference property along the iso-lines of profile nodes.
 _LATERAL_SAMPLES = {2: 33, 3: 9}
 _DEPTH_SAMPLES = 33
+# Tensor-product material controls behind ``GridParameters`` blocks.
+_TENSOR_CONTROLS = (TensorHatControl, TensorBSplineControl)
+# ``GridParameters`` fields added for tensor B-splines; left out of the repr at their defaults.
+_GRID_SPLINE_FIELDS = frozenset({"nodes", "degree", "coordinate_system", "pin_zero"})
 
 
 def source_metres_per_unit(simulation: Any) -> Optional[np.ndarray]:
@@ -163,6 +177,16 @@ def _validate_transform(transform: str) -> str:
         raise ValueError(
             f"transform must be one of {', '.join(CONTROL_TRANSFORMS)}; "
             f"got {transform!r}"
+        )
+    return text
+
+
+def _validate_extrapolate(policy: str) -> str:
+    text = str(policy).strip().lower()
+    if text not in CONTROL_EXTRAPOLATIONS:
+        raise ValueError(
+            f"extrapolate must be one of {', '.join(CONTROL_EXTRAPOLATIONS)}; "
+            f"got {policy!r}"
         )
     return text
 
@@ -342,11 +366,6 @@ def _constant_value(prop: Property) -> Optional[float]:
     return low if low == high else None
 
 
-def _surface_extrema(surface: Any) -> Tuple[float, float]:
-    low, high = surface.extrema
-    return float(np.asarray(low)), float(np.asarray(high))
-
-
 def _fit_uniform(extent: Tuple[float, float], spacing: float) -> Tuple[int, float]:
     """Return ``(count, spacing)`` for uniform nodes ending exactly at the extent.
 
@@ -390,7 +409,13 @@ def _open_uniform_knots(
 
 def _mechanism_components(kind: str, dimension: int) -> int:
     kind = str(kind).strip().lower()
-    if kind in {"scalar", "monopole"}:
+    if kind in {
+        "scalar",
+        "monopole",
+        "volume_injection",
+        "pressure_monopole",
+        "isotropic_moment",
+    }:
         return 1
     if kind in {"vector", "dipole"}:
         return int(dimension)
@@ -452,6 +477,22 @@ def _material_bounds(
     return _node_bounds(block, transform, limits, extrema, units)
 
 
+def _pin_bounds(
+    lower: Any, upper: Any, pinned: np.ndarray, size: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return per-DOF optimizer bounds with ``lower = upper = 0`` at pinned DOFs.
+
+    A pinned coefficient keeps the reference property at its node, so pins
+    replace the limit bounds there.
+    """
+
+    low = np.array(np.broadcast_to(np.asarray(lower, dtype=np.float64), (size,)))
+    high = np.array(np.broadcast_to(np.asarray(upper, dtype=np.float64), (size,)))
+    low[pinned] = 0.0
+    high[pinned] = 0.0
+    return low, high
+
+
 # ---------------------------------------------------------------------------
 # resolved blocks
 # ---------------------------------------------------------------------------
@@ -511,6 +552,7 @@ class ResolvedBlock:
     subdomain: Optional[str] = None
     axis_label: Optional[str] = None
     downward: bool = True
+    basis_identity: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", qualified_block_name(self.name))
@@ -665,9 +707,14 @@ class _BindContext:
             limits = self.model.z_limits
             return float(limits[0]), float(limits[1])
         layer = self.layer(subdomain)
-        top = _surface_extrema(layer.upper)[0]
-        bottom = _surface_extrema(layer.lower)[1]
+        top = self._surface_extrema(layer.upper)[0]
+        bottom = self._surface_extrema(layer.lower)[1]
         return top, bottom
+
+    def _surface_extrema(self, surface: Any) -> Tuple[float, float]:
+        """Read local saved horizon data without mutating the authored surface."""
+        low, high = self._loaded_reference(surface.depth).extrema
+        return float(np.asarray(low)), float(np.asarray(high))
 
     def is_global(self, name: str) -> bool:
         """Return whether ``name`` is the global Cartesian system."""
@@ -793,15 +840,15 @@ class _BindContext:
         """Return the subdomain's span in the datum frame."""
 
         layer = self.layer(subdomain)
-        upper = _surface_extrema(layer.upper)
-        lower = _surface_extrema(layer.lower)
+        upper = self._surface_extrema(layer.upper)
+        lower = self._surface_extrema(layer.lower)
         if datum.surface is None:
             # global (or a Cartesian system sharing the global vertical axis)
             return (upper[0], lower[1])
         if datum.surface is layer.upper or datum.surface.name == layer.upper.name:
             if datum.positive == "down":
                 return (0.0, lower[1] - upper[0])
-        ref = _surface_extrema(datum.surface)
+        ref = self._surface_extrema(datum.surface)
         if datum.positive == "down":
             return (upper[0] - ref[1], lower[1] - ref[0])
         return (ref[0] - lower[1], ref[1] - upper[0])
@@ -858,15 +905,16 @@ class _BindContext:
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Return per-coefficient ``(min, max)`` of ``reference`` at the nodes.
 
-        A tensor-hat coefficient stands for its lattice node.  A profile
-        coefficient stands for the iso-line of its node coordinate (hat node
-        or B-spline Greville abscissa) through the subdomain: the line is
-        sampled laterally (or in depth for a lateral axis) and points outside
-        the subdomain are dropped.
+        A tensor coefficient stands for its node: the lattice node of a
+        tensor hat, the tensor product of the per-axis Greville abscissae of
+        a tensor B-spline.  A profile coefficient stands for the iso-line of
+        its node coordinate (hat node or B-spline Greville abscissa) through
+        the subdomain: the line is sampled laterally (or in depth for a
+        lateral axis) and points outside the subdomain are dropped.
         """
 
         reference = self._loaded_reference(reference)
-        if isinstance(control, TensorHatControl):
+        if isinstance(control, _TENSOR_CONTROLS):
             values = self._lattice_reference(subdomain, prop, reference, control)
             return values, values
         if isinstance(control, (HatControl, BSplineControl)):
@@ -921,21 +969,110 @@ class _BindContext:
     def _lattice_reference(
         self, subdomain: str, prop: str, reference: Property, control: Any
     ) -> np.ndarray:
-        system = control.coordinate_system or "global"
-        if not self.is_global(system):
-            raise ValueError(
-                f"lattice nodes in coordinate system {system!r} cannot be located "
-                "(global lattices only)"
-            )
+        """Return the reference at every tensor node, first axis fastest.
+
+        Global lattices sample their node grid directly.  In a named system
+        every axis must follow one physical direction: lateral axes depend on
+        their own direction only, and a vertical axis is affine in ``z`` at a
+        fixed lateral position (a surface-relative depth), so each lateral
+        node column is located separately (see :meth:`_axis_positions`).
+        """
+
+        name = control.coordinate_system or "global"
         physical = _axis_names(self.dimension)
         axes = tuple(control.axes)
-        if sorted(axes) != sorted(physical):
-            raise ValueError(f"lattice axes {axes} do not span {physical}")
         coords = dict(zip(axes, control.axis_coordinates))
-        samples = _sample_grid({axis: coords[axis] for axis in physical})
-        values = self._reference_on(samples, subdomain, prop, reference)
-        order = [physical.index(axis) for axis in axes]
-        return np.transpose(values, order).reshape(-1, order="F")
+        if self.is_global(name):
+            if sorted(axes) != sorted(physical):
+                raise ValueError(f"lattice axes {axes} do not span {physical}")
+            samples = _sample_grid({axis: coords[axis] for axis in physical})
+            values = self._reference_on(samples, subdomain, prop, reference)
+            order = [physical.index(axis) for axis in axes]
+            return np.transpose(values, order).reshape(-1, order="F")
+        try:
+            system = self.coordinate_system(name)
+        except KeyError as exc:
+            raise ValueError(
+                f"lattice nodes in coordinate system {name!r} cannot be located: "
+                f"{exc}"
+            ) from exc
+        directions = tuple(self._axis_direction(system, axis) for axis in axes)
+        if sorted(directions) != sorted(physical):
+            raise ValueError(
+                f"lattice axes {axes} of coordinate system {name!r} follow the "
+                f"directions {directions}, which do not span {physical}"
+            )
+        axis_of = dict(zip(directions, axes))
+        lateral = [d for d in physical if d != "z"]
+        positions: Dict[str, np.ndarray] = {}
+        for direction in lateral:
+            fixed = {other: 0.0 for other in physical if other != direction}
+            locate = self._axis_positions(system, axis_of[direction], direction, fixed)
+            positions[direction] = locate(coords[axis_of[direction]])
+        values = np.empty(tuple(coords[axis].size for axis in axes))
+        for index in itertools.product(*(range(positions[d].size) for d in lateral)):
+            fixed = {d: float(positions[d][i]) for d, i in zip(lateral, index)}
+            depth = self._axis_positions(system, axis_of["z"], "z", fixed)(
+                coords[axis_of["z"]]
+            )
+            line = _sample_grid(
+                {
+                    d: depth if d == "z" else np.array([fixed[d]], dtype=np.float64)
+                    for d in physical
+                }
+            )
+            slot: List[Any] = [slice(None)] * len(axes)
+            for d, i in zip(lateral, index):
+                slot[axes.index(axis_of[d])] = i
+            values[tuple(slot)] = self._reference_on(
+                line, subdomain, prop, reference
+            ).reshape(-1)
+        return values.reshape(-1, order="F")
+
+    def lattice_box(
+        self, subdomain: Optional[str], control: Any
+    ) -> Dict[str, Tuple[float, float]]:
+        """Return the subdomain's extent along every axis of a tensor control.
+
+        Global lattices use :meth:`bounding_box`.  In a named system a lateral
+        axis spans the model's lateral extent mapped into the system, and the
+        vertical axis spans the subdomain measured in that system as a
+        :class:`DepthProfile` datum would (:meth:`profile_extent`).
+        """
+
+        name = control.coordinate_system or "global"
+        if self.is_global(name):
+            return self.bounding_box(subdomain)
+        system = self.coordinate_system(name)
+        physical = _axis_names(self.dimension)
+        box: Dict[str, Tuple[float, float]] = {}
+        for axis in control.axes:
+            direction = self._axis_direction(system, axis)
+            if direction not in physical:
+                raise ValueError(
+                    f"lattice axis {axis!r} of {name!r} has no physical direction "
+                    f"in {self.dimension}D"
+                )
+            if direction == "z":
+                if subdomain is None:
+                    raise ValueError(
+                        f"the vertical extent in {name!r} needs a subdomain"
+                    )
+                datum = self.resolve_datum(subdomain, name)
+                if datum.axis != axis:
+                    raise ValueError(
+                        f"lattice axis {axis!r} is not the vertical axis of {name!r}"
+                    )
+                box[axis] = self.profile_extent(subdomain, datum)
+                continue
+            fixed = {other: 0.0 for other in physical if other != direction}
+            # ``locate`` maps the (affine) system coordinate to the physical one.
+            p0, p1 = self._axis_positions(system, axis, direction, fixed)(
+                np.array([0.0, 1.0])
+            )
+            ends = (np.asarray(self.lateral_extent(direction)) - p0) / (p1 - p0)
+            box[axis] = (float(ends.min()), float(ends.max()))
+        return box
 
     def _profile_reference(
         self, subdomain: str, prop: str, reference: Property, control: Any
@@ -1264,6 +1401,10 @@ class DepthProfile(_BlockSpec):
             approximately.
         degree: B-spline degree; ``None`` selects the compact ``hat`` map.
         id: Block id (``model.<id>``); defaults to the space key.
+        extrapolate: Behaviour outside the profile's node span: ``"zero"``
+            (default) leaves the reference property there; ``"hold"``
+            continues the first and last values outward, so explicit
+            ``nodes`` covering part of the subdomain still update all of it.
     """
 
     prop: str
@@ -1276,6 +1417,7 @@ class DepthProfile(_BlockSpec):
     limits: Any = None
     degree: Optional[int] = None
     id: Optional[str] = None
+    extrapolate: str = "zero"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "prop", str(self.prop).strip())
@@ -1326,6 +1468,7 @@ class DepthProfile(_BlockSpec):
             object.__setattr__(self, "degree", degree)
         if self.id is not None:
             object.__setattr__(self, "id", _hdf5_safe_id(self.id, "block id"))
+        object.__setattr__(self, "extrapolate", _validate_extrapolate(self.extrapolate))
 
     @classmethod
     def bspline(cls, prop: str, subdomain: str, *, degree: int = 3, **kwargs: Any):
@@ -1381,6 +1524,7 @@ class DepthProfile(_BlockSpec):
                     coefficients=np.zeros(nodes.size),
                     coordinate_system=datum.system,
                     units=units,
+                    extrapolate=self.extrapolate,
                 )
             else:
                 degree = self.degree
@@ -1394,6 +1538,7 @@ class DepthProfile(_BlockSpec):
                     coefficients=np.zeros(knots.size - degree - 1),
                     coordinate_system=datum.system,
                     units=units,
+                    extrapolate=self.extrapolate,
                 )
             return control, datum, extent
         if ctx is None:
@@ -1426,6 +1571,7 @@ class DepthProfile(_BlockSpec):
                 coefficients=np.zeros(count),
                 coordinate_system=datum.system,
                 units=units,
+                extrapolate=self.extrapolate,
             )
         else:
             control = BSplineControl(
@@ -1435,6 +1581,7 @@ class DepthProfile(_BlockSpec):
                 coefficients=np.zeros(count),
                 coordinate_system=datum.system,
                 units=units,
+                extrapolate=self.extrapolate,
             )
         return control, datum, extent
 
@@ -1486,23 +1633,130 @@ class DepthProfile(_BlockSpec):
         ]
 
 
+def _grid_degree(value: Any) -> int:
+    integral = isinstance(value, (int, np.integer)) and not isinstance(value, bool)
+    if not integral or not 1 <= int(value) <= _TENSOR_BSPLINE_MAX_DEGREE:
+        raise ValueError(
+            "GridParameters degree must be an integer between 1 and "
+            f"{_TENSOR_BSPLINE_MAX_DEGREE}; got {value!r}"
+        )
+    return int(value)
+
+
+def _axis_mapping(value: Any, label: str) -> Dict[str, Any]:
+    """Return a ``{axis: value}`` copy with stripped, distinct axis names."""
+
+    if not isinstance(value, Mapping) or not value:
+        raise ValueError(
+            f"GridParameters {label} must be a non-empty mapping of axis names"
+        )
+    mapping: Dict[str, Any] = {}
+    for axis, item in value.items():
+        name = str(axis).strip()
+        if not name:
+            raise ValueError(f"GridParameters {label} axis names cannot be empty")
+        if name in mapping:
+            raise ValueError(f"GridParameters {label} repeats axis {name!r}")
+        mapping[name] = item
+    return mapping
+
+
+def _axis_coordinates(values: Any, label: str, *, breakpoints: bool) -> Any:
+    """Validate per-axis coordinates; plain numbers become a float tuple.
+
+    Pint lengths are kept (as a 1-D quantity) and converted when the space
+    binds.  ``breakpoints`` requires at least two strictly increasing values.
+    """
+
+    quantity = is_quantity(values)
+    magnitude = values.magnitude if quantity else values
+    array = np.atleast_1d(np.asarray(magnitude, dtype=np.float64))
+    if array.ndim != 1 or array.size < (2 if breakpoints else 1):
+        size = "at least two values" if breakpoints else "at least one value"
+        raise ValueError(f"GridParameters {label} need a 1-D array of {size}")
+    if not np.all(np.isfinite(array)):
+        raise ValueError(f"GridParameters {label} must be finite")
+    if breakpoints and np.any(np.diff(array) <= 0.0):
+        raise ValueError(f"GridParameters {label} must be strictly increasing")
+    if quantity:
+        from frequensolve.units import Q_
+
+        return Q_(array, values.units)
+    return tuple(float(v) for v in array)
+
+
 @dataclass(frozen=True)
 class GridParameters(_BlockSpec):
-    """Tensor-product hat lattice over a subdomain's bounding box.
+    """Tensor-product hat or B-spline control over a subdomain.
+
+    Every axis has its own one-dimensional basis and the control is their
+    tensor product, independent of the simulation mesh; coefficients are
+    stored with the first axis fastest.  The ``spacing``, ``shape`` and
+    ``grid`` layouts place uniform nodes over the subdomain's bounding box
+    along the global axes ``x, [y,] z`` (or over the grid); with every
+    ``degree`` one that is the compact tensor-hat lattice
+    (:class:`~frequensolve.model.parameterization.TensorHatControl`, at most
+    two coefficients per axis contribute at a point), and a degree above one
+    on any axis turns the same uniform nodes into the breakpoints of a
+    :class:`~frequensolve.model.parameterization.TensorBSplineControl`.
+    Explicit ``nodes`` name the axes of ``coordinate_system`` in coefficient
+    storage order and always give a tensor B-spline with open knots on the
+    (possibly nonuniform) breakpoints: degree ``p`` on ``m`` breakpoints has
+    ``m + p - 1`` coefficients, and degree one is the hat basis on them.  For
+    example ``nodes={"x": anchors, "z": depths}, degree={"z": 3}`` blends a
+    smooth cubic depth profile linearly between lateral anchors.
+
+    The node coordinate of a coefficient is its hat node, or along a B-spline
+    axis its Greville abscissa (coefficient ``i`` sits at the mean of knots
+    ``i + 1 .. i + degree``); with open knots the first and last abscissae are
+    the end breakpoints.  Limits
+    against a varying reference are evaluated at these tensor nodes (in a
+    named system located through it: every axis must follow one physical
+    direction, e.g. a lateral ``x`` and a depth below a surface), so for
+    degree above one they bound the coefficients and the field between
+    nodes only approximately.
+
+    ``pin_zero`` fixes coefficients at zero (lower = upper = 0, replacing the
+    limit bounds there): every coefficient whose node coordinate along a
+    listed axis matches one of the listed values.  With ``extrapolate="hold"`` a
+    pinned edge column makes the update taper to zero at it and stay zero
+    beyond it, and a pinned bottom row confines the update to the depths
+    above it.
 
     Args:
         props: One property name or a list of names; one block per property.
         subdomain: Subdomain whose bounding box the lattice covers; ``None``
             covers the whole model.
         spacing: Maximum spacing per axis (``x, [y,] z``) or one scalar.
-        shape: Node count per axis.
-        grid: Explicit :class:`~frequensolve.geometry.grids.CartesianGrid`.
+        shape: Node (breakpoint) count per axis.
+        grid: Explicit :class:`~frequensolve.geometry.grids.CartesianGrid`;
+            its own coordinate system and units are used.
         transform: Sauce control transform shared by every property.
         limits: Optional ``(lower, upper)`` physical limits (all properties);
-            with a varying reference property the bounds are per lattice node
-            (see :class:`DepthProfile`).
+            with a varying reference property the bounds are per tensor node
+            (see :class:`DepthProfile` and above).
         id: Block id prefix; blocks are ``model.<id>`` for one property and
             ``model.<id>_<prop>`` for several.
+        extrapolate: Behaviour outside the knot spans along every axis:
+            ``"zero"`` (default) leaves the reference property there;
+            ``"hold"`` continues the boundary rows and columns outward, so an
+            explicit ``grid`` or ``nodes`` over part of the subdomain (a few
+            columns over a receiver stretch, say) still reaches the domain
+            edges without extra nodes.
+        nodes: Mapping of axis name to strictly increasing breakpoints (at
+            least two) in ``coordinate_system``, as numbers in the model's
+            coordinate units or Pint lengths; the mapping order is the
+            coefficient storage order.  Exclusive with ``spacing``, ``shape``
+            and ``grid``.
+        degree: B-spline degree of every axis, or a mapping of axis name to
+            degree (missing axes default to 1); 1 to 7.
+        coordinate_system: Frame of the ``nodes`` axes (default
+            ``"global"``), e.g. a surface-relative system with the lateral
+            axis ``x`` and the depth ``z`` below a seabed.  Only meaningful
+            with ``nodes``; a ``grid`` carries its own system.
+        pin_zero: Mapping of axis name to node coordinates (in the control's
+            coordinate units, or Pint lengths) whose coefficients are fixed at
+            zero.  A value that is not a node coordinate of that axis raises.
     """
 
     props: Any
@@ -1513,6 +1767,11 @@ class GridParameters(_BlockSpec):
     transform: str = "identity"
     limits: Any = None
     id: Optional[str] = None
+    extrapolate: str = "zero"
+    nodes: Any = None
+    degree: Any = 1
+    coordinate_system: Optional[str] = None
+    pin_zero: Any = None
 
     def __post_init__(self) -> None:
         props = self.props
@@ -1532,11 +1791,59 @@ class GridParameters(_BlockSpec):
                 ("spacing", self.spacing),
                 ("shape", self.shape),
                 ("grid", self.grid),
+                ("nodes", self.nodes),
             )
             if value is not None
         ]
         if len(given) != 1:
-            raise ValueError("GridParameters needs exactly one of spacing, shape, grid")
+            raise ValueError(
+                "GridParameters needs exactly one of spacing, shape, grid, nodes"
+            )
+        if self.nodes is not None:
+            nodes = {
+                axis: _axis_coordinates(
+                    values, f"nodes of axis {axis!r}", breakpoints=True
+                )
+                for axis, values in _axis_mapping(self.nodes, "nodes").items()
+            }
+            if len(nodes) not in (2, 3):
+                raise ValueError("GridParameters nodes need two or three axes")
+            object.__setattr__(self, "nodes", nodes)
+        if isinstance(self.degree, Mapping):
+            degree: Any = {
+                axis: _grid_degree(value)
+                for axis, value in _axis_mapping(self.degree, "degree").items()
+            }
+        else:
+            degree = _grid_degree(self.degree)
+        object.__setattr__(self, "degree", degree)
+        if self.coordinate_system is not None:
+            system = str(self.coordinate_system).strip()
+            if not system:
+                raise ValueError("GridParameters coordinate_system cannot be empty")
+            object.__setattr__(self, "coordinate_system", system)
+            if self.grid is not None:
+                own = getattr(self.grid, "system", None) or "global"
+                if system != own:
+                    raise ValueError(
+                        f"GridParameters coordinate_system {system!r} conflicts "
+                        f"with the grid's own system {own!r}; a grid carries its "
+                        "own coordinate system"
+                    )
+            elif self.nodes is None and system != "global":
+                raise ValueError(
+                    f"GridParameters coordinate_system {system!r} applies to "
+                    "explicit nodes; spacing and shape lattices cover the global "
+                    "bounding box"
+                )
+        if self.pin_zero is not None:
+            pins = {
+                axis: _axis_coordinates(
+                    values, f"pin_zero of axis {axis!r}", breakpoints=False
+                )
+                for axis, values in _axis_mapping(self.pin_zero, "pin_zero").items()
+            }
+            object.__setattr__(self, "pin_zero", pins)
         if self.shape is not None:
             shape = tuple(int(n) for n in np.asarray(self.shape).reshape(-1))
             if len(shape) not in (2, 3) or any(n < 2 for n in shape):
@@ -1558,6 +1865,18 @@ class GridParameters(_BlockSpec):
         object.__setattr__(self, "limits", _validate_limits(self.limits))
         if self.id is not None:
             object.__setattr__(self, "id", _hdf5_safe_id(self.id, "block id"))
+        object.__setattr__(self, "extrapolate", _validate_extrapolate(self.extrapolate))
+
+    def __repr__(self) -> str:
+        # The repr keys layout fingerprints (``ImagingProblem.with_controls``);
+        # default spline fields stay out so tensor-hat specs keep their keys.
+        parts = [
+            f"{item.name}={getattr(self, item.name)!r}"
+            for item in fields(self)
+            if item.name not in _GRID_SPLINE_FIELDS
+            or getattr(self, item.name) != item.default
+        ]
+        return f"{type(self).__qualname__}({', '.join(parts)})"
 
     def default_key(self) -> str:
         if self.id:
@@ -1570,8 +1889,126 @@ class GridParameters(_BlockSpec):
             return {self.props[0]: base}
         return {prop: f"{base}_{prop}" for prop in self.props}
 
-    def build_control(self, ctx: Optional[_BindContext]) -> TensorHatControl:
-        """Return the shared lattice with zero coefficients."""
+    def build_control(
+        self, ctx: Optional[_BindContext]
+    ) -> Union[TensorHatControl, TensorBSplineControl]:
+        """Return the shared tensor control with zero coefficients.
+
+        Explicit ``nodes`` give a tensor B-spline; the uniform layouts give a
+        tensor-hat lattice when every degree is one and otherwise a tensor
+        B-spline whose breakpoints are the lattice nodes.
+        """
+
+        if self.nodes is not None:
+            return self._node_control(ctx)
+        lattice = self._lattice(ctx)
+        degrees = self._axis_degrees(lattice.axes)
+        if all(degree == 1 for degree in degrees):
+            return lattice
+        return TensorBSplineControl.from_nodes(
+            lattice.axes,
+            lattice.axis_coordinates,
+            degree=degrees,
+            coordinate_system=lattice.coordinate_system,
+            units=lattice.units,
+            extrapolate=lattice.extrapolate,
+        )
+
+    def _axis_degrees(self, axes: Sequence[str]) -> Tuple[int, ...]:
+        if not isinstance(self.degree, Mapping):
+            return (int(self.degree),) * len(axes)
+        unknown = [axis for axis in self.degree if axis not in axes]
+        if unknown:
+            raise ValueError(
+                f"GridParameters degree names axes {unknown} that are not lattice "
+                f"axes {list(axes)}"
+            )
+        return tuple(int(self.degree.get(axis, 1)) for axis in axes)
+
+    def _node_control(self, ctx: Optional[_BindContext]) -> TensorBSplineControl:
+        """Return the tensor B-spline with open knots on the explicit nodes."""
+
+        system = self.coordinate_system or "global"
+        axes = tuple(self.nodes)
+        breakpoints: List[np.ndarray] = []
+        units: Optional[str] = None
+        for axis in axes:
+            values = self.nodes[axis]
+            if is_quantity(values):
+                if ctx is None:
+                    raise UnresolvedControlError("unit-bearing nodes need a simulation")
+                values = [ctx.length(value)[0] for value in values]
+                units = ctx.length_units or _DEFAULT_LENGTH_UNITS
+            breakpoints.append(np.asarray(values, dtype=np.float64))
+        if ctx is not None:
+            if system == "global":
+                physical = _axis_names(ctx.dimension)
+                unknown = [axis for axis in axes if axis not in physical]
+                if unknown:
+                    raise ValueError(
+                        f"GridParameters nodes axes {unknown} are not global axes "
+                        f"{list(physical)}"
+                    )
+            elif not ctx.is_global(system):
+                try:
+                    frame = ctx.coordinate_system(system)
+                except KeyError:
+                    known = [s.name for s in ctx.simulation.coordinate_systems]
+                    raise ValueError(
+                        f"GridParameters coordinate_system {system!r} is not "
+                        f"registered on the simulation; known: {known}"
+                    ) from None
+                for axis in axes:
+                    ctx._axis_direction(frame, axis)
+        return TensorBSplineControl.from_nodes(
+            axes,
+            breakpoints,
+            degree=self._axis_degrees(axes),
+            coordinate_system=system,
+            units=units,
+            extrapolate=self.extrapolate,
+        )
+
+    def _pinned(self, control: Any, ctx: Optional[_BindContext]) -> np.ndarray:
+        """Return the coefficients ``pin_zero`` fixes (first axis fastest)."""
+
+        axes = tuple(control.axes)
+        nodes = control.axis_coordinates
+        index = np.unravel_index(
+            np.arange(control.size), tuple(n.size for n in nodes), order="F"
+        )
+        pinned = np.zeros(control.size, dtype=bool)
+        for axis, values in self.pin_zero.items():
+            if axis not in axes:
+                raise ValueError(
+                    f"GridParameters pin_zero axis {axis!r} is not a lattice axis "
+                    f"{list(axes)}"
+                )
+            k = axes.index(axis)
+            if is_quantity(values):
+                if control.units is not None:
+                    values = values.to(control.units).magnitude
+                elif ctx is None:
+                    raise UnresolvedControlError(
+                        "unit-bearing pin_zero coordinates need a simulation"
+                    )
+                else:
+                    values = [ctx.length(value)[0] for value in values]
+            coordinates = np.asarray(nodes[k], dtype=np.float64)
+            tolerance = 1e-9 * float(coordinates[-1] - coordinates[0])
+            for value in np.atleast_1d(np.asarray(values, dtype=np.float64)):
+                hit = np.isclose(coordinates, value, rtol=0.0, atol=tolerance)
+                if not hit.any():
+                    raise ValueError(
+                        f"GridParameters pin_zero {axis}={value:g} is not a node "
+                        f"coordinate of lattice axis {axis!r}; available: "
+                        f"{np.round(coordinates, 12).tolist()}"
+                    )
+                pinned |= hit[index[k]]
+        return pinned
+
+    def _lattice(self, ctx: Optional[_BindContext]) -> TensorHatControl:
+        """Return the uniform tensor-hat lattice of the spacing/shape/grid layout."""
 
         if self.grid is not None:
             grid = self.grid
@@ -1584,6 +2021,7 @@ class GridParameters(_BlockSpec):
                 coefficients=np.zeros(int(np.prod(grid.n))),
                 coordinate_system=grid.system or "global",
                 units=unit_expression(grid.units) if grid.units else None,
+                extrapolate=self.extrapolate,
             )
         if ctx is None:
             raise UnresolvedControlError(
@@ -1625,6 +2063,7 @@ class GridParameters(_BlockSpec):
             coefficients=np.zeros(int(np.prod(shape))),
             coordinate_system="global",
             units=units,
+            extrapolate=self.extrapolate,
         )
 
     def resolve(self, key: str, ctx: Optional[_BindContext]) -> List[ResolvedBlock]:
@@ -1639,6 +2078,7 @@ class GridParameters(_BlockSpec):
             axis: np.asarray(values, dtype=np.float64)
             for axis, values in zip(control.axes, control.axis_coordinates)
         }
+        pinned = None if self.pin_zero is None else self._pinned(control, ctx)
         for prop, block_id in ids.items():
             lower: Any = -math.inf
             upper: Any = math.inf
@@ -1682,6 +2122,8 @@ class GridParameters(_BlockSpec):
                     self.limits,
                     control,
                 )
+            if pinned is not None:
+                lower, upper = _pin_bounds(lower, upper, pinned, control.size)
             blocks.append(
                 ResolvedBlock(
                     name=f"model.{block_id}",
@@ -2107,7 +2549,8 @@ class ReflectivityParameters(_BlockSpec):
     Args:
         parameterization: ``vp_ip``, ``vp_vs_ip`` or ``ip_is_rho``.
         fields: Non-empty sequence of :class:`ReflectivityField`.
-        workspace_mb: Optional per-rank workspace budget.
+        workspace_mb: Deprecated and ignored; the retained joint source-batch
+            workspace is indivisible.
     """
 
     parameterization: str = "vp_ip"
@@ -2140,10 +2583,7 @@ class ReflectivityParameters(_BlockSpec):
                 )
         object.__setattr__(self, "fields", fields)
         if self.workspace_mb is not None:
-            workspace = float(self.workspace_mb)
-            if not math.isfinite(workspace) or workspace <= 0.0:
-                raise ValueError("reflectivity workspace_mb must be positive")
-            object.__setattr__(self, "workspace_mb", workspace)
+            warnings.warn(WORKSPACE_DEPRECATION, DeprecationWarning, stacklevel=3)
 
     def default_key(self) -> str:
         return "reflectivity"
@@ -2159,8 +2599,6 @@ class ReflectivityParameters(_BlockSpec):
             "parameterization": self.parameterization,
             "fields": [f.to_fs(ctx) for f in self.fields],
         }
-        if self.workspace_mb is not None:
-            payload["workspace_mb"] = self.workspace_mb
         return payload
 
     def resolve(self, key: str, ctx: Optional[_BindContext]) -> List[ResolvedBlock]:
@@ -2204,7 +2642,7 @@ class ReflectivityParameters(_BlockSpec):
                     label, downward = datum.label, datum.downward
                 dims = (dim,)
                 coords = {dim: np.asarray(control.coordinates, dtype=np.float64)}
-            elif isinstance(control, TensorHatControl):
+            elif isinstance(control, _TENSOR_CONTROLS):
                 dims = tuple(control.axes)
                 coords = {
                     axis: np.asarray(v, dtype=np.float64)
@@ -2435,6 +2873,7 @@ class ControlSpace:
                     source_id=source_id,
                     quantity=quantity,
                     components=tuple(block.components),
+                    basis_identity=block.basis_identity,
                 )
             )
         space = object.__new__(cls)
@@ -2460,9 +2899,23 @@ class ControlSpace:
             if registered is None:
                 raise ValueError(f"manifest does not register block {block.name!r}")
             if block.kind == "mesh":
+                # Native MPI manifests describe rank-local slots, whereas
+                # exported states/covectors use global material coefficient IDs.
+                size = (
+                    registered.global_dofs
+                    if registered.distributed
+                    else registered.size
+                )
+                if size is None or size < 1:
+                    raise ValueError(
+                        f"mesh block {block.name!r} lacks a global DOF count"
+                    )
                 blocks.append(
                     replace(
-                        block, size=registered.size, baseline=np.zeros(registered.size)
+                        block,
+                        size=size,
+                        baseline=np.zeros(size),
+                        basis_identity=registered.basis_identity,
                     )
                 )
                 continue
@@ -2887,7 +3340,11 @@ class ControlSpace:
         return {name: np.array(mask, copy=True) for name, mask in self._support.items()}
 
     def equivalent(self, other: "ControlSpace") -> bool:
-        """Return whether two spaces share layout, order and support."""
+        """Return whether two spaces share bases, block order and support.
+
+        Authored coefficient values and optimizer bounds do not define a
+        basis; coordinates, transforms and physical block identities do.
+        """
 
         if not isinstance(other, ControlSpace):
             return False
@@ -2901,7 +3358,7 @@ class ControlSpace:
         ]:
             return False
         return all(
-            np.array_equal(self._mask_of(a), other._mask_of(b))
+            _same_basis(a, b) and np.array_equal(self._mask_of(a), other._mask_of(b))
             for a, b in zip(mine, theirs)
         )
 
@@ -2921,17 +3378,18 @@ class ControlSpace:
         my_slices = self.full_slices
         their_slices = other.full_slices
         mine_by_key: Dict[Tuple[str, str], ResolvedBlock] = {}
+        mine_by_name = {block.name: block for block in self._resolved()}
         for block in self._resolved():
             mine_by_key[(block.key, block.address)] = block
         for target in other._resolved():
-            source = mine_by_key.get((target.key, target.address))
+            # A SourceParameters family shares key/address across sources.
+            # Qualified names identify the physical source, including when
+            # the target reorders or restricts that family.
+            source = mine_by_name.get(target.name)
+            if source is None and target.kind != "source":
+                source = mine_by_key.get((target.key, target.address))
             if source is None:
-                candidates = [b for b in self._resolved() if b.name == target.name]
-                if not candidates:
-                    raise ValueError(
-                        f"source space has no block matching {target.name!r}"
-                    )
-                source = candidates[0]
+                raise ValueError(f"source space has no block matching {target.name!r}")
             values = full[my_slices[source.name]]
             if (
                 source.size == target.size
@@ -2940,6 +3398,15 @@ class ControlSpace:
             ):
                 out[their_slices[target.name]] = values
                 continue
+            if (source.transform, source.prop, source.subdomain) != (
+                target.transform,
+                target.prop,
+                target.subdomain,
+            ):
+                raise ValueError(
+                    f"cannot transfer block {source.name!r} to {target.name!r} "
+                    "with a different transform, property or subdomain"
+                )
             if source.kind in {"profile", "reflectivity"} and target.kind in {
                 "profile",
                 "reflectivity",
@@ -2969,11 +3436,48 @@ class ControlSpace:
         return f"ControlSpace(blocks={list(self.blocks)}, size={size})"
 
 
+def _check_artifact_basis(file: Any, space: ControlSpace) -> None:
+    identities = {qualified_block_name(n): v for n, v in file.control_spaces.items()}
+    for block in space.resolved_blocks:
+        identity = identities.get(block.name)
+        if identity and block.basis_identity and identity != block.basis_identity:
+            raise ValueError(f"block {block.name!r} has a different control basis")
+
+
 def _same_basis(a: ResolvedBlock, b: ResolvedBlock) -> bool:
+    """Compare coefficient meaning independently of authored values/bounds."""
+
+    if a.basis_identity and b.basis_identity and a.basis_identity != b.basis_identity:
+        return False
+
+    fields = (
+        "kind",
+        "transform",
+        "dims",
+        "units",
+        "coordinate_system",
+        "source_id",
+        "quantity",
+        "components",
+        "prop",
+        "subdomain",
+    )
+    if any(getattr(a, field) != getattr(b, field) for field in fields):
+        return False
+    ac, bc = a.coords or {}, b.coords or {}
+    if ac.keys() != bc.keys() or any(
+        not np.array_equal(ac[key], bc[key]) for key in ac
+    ):
+        return False
     if a.control is None or b.control is None:
-        return True
+        return a.control is None and b.control is None
     try:
-        return a.control.to_fs() == b.control.to_fs()
+        left, right = dict(a.control.to_fs()), dict(b.control.to_fs())
+        for payload in (left, right):
+            payload.pop("coefficients", None)
+            # RBF displacement limits constrain optimization, not the map.
+            payload.pop("control", None)
+        return left == right
     except Exception:
         return False
 
@@ -3006,92 +3510,87 @@ def _transfer_profile(
 
 
 class _LatticeRepresentation:
-    """Separable multilinear evaluation of a tensor-hat lattice."""
+    """Point sampling of a tensor-hat or tensor B-spline control.
 
-    def __init__(self, control: TensorHatControl):
+    A thin adapter of
+    :class:`~frequensolve.model.representation.TensorControlRepresentation`
+    that takes the sample coordinates as a ``{axis: values}`` mapping.
+    """
+
+    def __init__(self, control: Union[TensorHatControl, TensorBSplineControl]):
         self.control = control
-        self.axes_1d = [
-            ControlRepresentation(
-                HatControl(
-                    axis=axis,
-                    spacing=float(control.spacing[k]),
-                    origin=float(control.origin[k]),
-                    coefficients=np.zeros(control.shape[k]),
-                    coordinate_system=control.coordinate_system,
-                )
-            )
-            for k, axis in enumerate(control.axes)
-        ]
+        self._tensor = TensorControlRepresentation(control)
+        self.axes_1d = self._tensor.axes_1d
 
     @property
     def size(self) -> int:
         return self.control.size
 
     def sampling_operator(self, points: Mapping[str, np.ndarray]) -> csr_matrix:
-        """Return the point-sampling operator (row-wise Khatri-Rao of 1-D hats).
+        """Return the point-sampling operator (row-wise Khatri-Rao of 1-D maps).
 
         Coefficients follow the Sauce ordering with the first axis fastest,
         so the flat column index is ``i_0 + n_0 * (i_1 + n_1 * i_2)``.
         """
 
-        n_points = int(np.asarray(next(iter(points.values()))).size)
-        result: Optional[csr_matrix] = None
-        stride = 1
-        for k, rep in enumerate(self.axes_1d):
-            axis = self.control.axes[k]
-            context = EvaluationContext(
-                {axis: points[axis]}, coordinate_system=self.control.coordinate_system
-            )
-            op = rep.sampling_operator(context).tocsr()
-            if result is None:
-                result = op
-            else:
-                prev = result.tocsr()
-                prev_rows = np.repeat(np.arange(n_points), np.diff(prev.indptr))
-                repeats = np.diff(op.indptr)[prev_rows]
-                prev_index = np.repeat(np.arange(prev.nnz), repeats)
-                starts = np.repeat(op.indptr[prev_rows], repeats)
-                offsets = np.arange(prev_index.size) - np.repeat(
-                    np.cumsum(repeats) - repeats, repeats
-                )
-                op_index = starts + offsets
-                result = csr_matrix(
-                    (
-                        prev.data[prev_index] * op.data[op_index],
-                        (
-                            prev_rows[prev_index],
-                            prev.indices[prev_index] + stride * op.indices[op_index],
-                        ),
-                    ),
-                    shape=(n_points, stride * rep.size),
-                )
-            stride *= rep.size
-        assert result is not None
-        return result
+        context = EvaluationContext(
+            {axis: points[axis] for axis in self.control.axes},
+            coordinate_system=self.control.coordinate_system,
+        )
+        return self._tensor.sampling_operator(context)
+
+
+def _span_samples(rep: ControlRepresentation, lo: float, hi: float) -> np.ndarray:
+    """Return ``degree + 1`` interior samples of every knot span in ``[lo, hi]``.
+
+    Uniform samples alone can miss narrow spans of a nonuniform knot vector;
+    these keep the least-squares transfer full rank on every basis function.
+    """
+
+    breaks = np.unique(rep.knots)
+    edges = np.unique(np.concatenate(([lo, hi], breaks[(breaks > lo) & (breaks < hi)])))
+    fractions = (np.arange(rep.degree + 1) + 0.5) / (rep.degree + 1)
+    return (edges[:-1, None] + np.diff(edges)[:, None] * fractions).reshape(-1)
 
 
 def _transfer_lattice(
     source: ResolvedBlock, target: ResolvedBlock, values: np.ndarray
 ) -> np.ndarray:
-    if not isinstance(source.control, TensorHatControl) or not isinstance(
-        target.control, TensorHatControl
+    """Least-squares transfer between tensor-hat and tensor B-spline blocks.
+
+    The source field is sampled on a tensor grid over the overlap of both
+    knot-span boxes (axis by axis) and projected into the target basis.
+    """
+
+    if not isinstance(source.control, _TENSOR_CONTROLS) or not isinstance(
+        target.control, _TENSOR_CONTROLS
     ):
-        raise ValueError("lattice transfer requires tensor-hat controls")
+        raise ValueError(
+            "lattice transfer requires tensor-hat or tensor B-spline controls"
+        )
     if tuple(source.control.axes) != tuple(target.control.axes):
         raise ValueError("lattice transfer requires the same axes")
+    if source.control.coordinate_system != target.control.coordinate_system:
+        raise ValueError("lattice transfer requires the same coordinate system")
     src = _LatticeRepresentation(source.control)
     dst = _LatticeRepresentation(target.control)
+    splines = isinstance(source.control, TensorBSplineControl) or isinstance(
+        target.control, TensorBSplineControl
+    )
     axes_points: List[np.ndarray] = []
-    for k, axis in enumerate(target.control.axes):
-        s_coords = source.control.axis_coordinates[k]
-        t_coords = target.control.axis_coordinates[k]
-        lo = max(s_coords[0], t_coords[0])
-        hi = min(s_coords[-1], t_coords[-1])
+    for s_rep, t_rep in zip(src.axes_1d, dst.axes_1d):
+        lo = max(s_rep.knots[s_rep.degree], t_rep.knots[t_rep.degree])
+        hi = min(s_rep.knots[s_rep.size], t_rep.knots[t_rep.size])
         if not hi > lo:
             raise ValueError("lattice transfer requires overlapping extents")
-        axes_points.append(
-            np.linspace(lo, hi, 4 * max(s_coords.size, t_coords.size) + 1)
-        )
+        along = np.linspace(lo, hi, 4 * max(s_rep.size, t_rep.size) + 1)
+        if splines:
+            along = np.unique(
+                np.concatenate(
+                    [along] + [_span_samples(rep, lo, hi) for rep in (s_rep, t_rep)]
+                )
+            )
+        axes_points.append(along)
     mesh = np.meshgrid(*axes_points, indexing="ij")
     points = {axis: grid.reshape(-1) for axis, grid in zip(target.control.axes, mesh)}
     samples = src.sampling_operator(points) @ values
@@ -3187,9 +3686,6 @@ class BoundControlSpace(ControlSpace):
             "parameterization": parameterizations.pop(),
             "fields": copy.deepcopy(fields),
         }
-        workspaces = [p["workspace_mb"] for p in payloads if "workspace_mb" in p]
-        if workspaces:
-            payload["workspace_mb"] = max(workspaces)
         return payload
 
     def source_controls_payload(self) -> Optional[Dict[str, Any]]:
@@ -3212,9 +3708,10 @@ class BoundControlSpace(ControlSpace):
 
         A profile coefficient is supported when the open support of its basis
         function meets the open extent of its subdomain along the profile
-        axis; lattice nodes are supported when their hat support meets the
-        subdomain's bounding box.  Only blocks with at least one frozen DOF
-        are returned.
+        axis; tensor coefficients are supported when their basis support meets
+        the subdomain's bounding box in the control's frame
+        (:meth:`_BindContext.lattice_box`) along every axis.  Only blocks with
+        at least one frozen DOF are returned.
         """
 
         ctx = _BindContext(self.simulation)
@@ -3231,7 +3728,7 @@ class BoundControlSpace(ControlSpace):
                 mask = _profile_support(block.control, extent)
             elif block.kind == "grid" and isinstance(spec, GridParameters):
                 try:
-                    box = ctx.bounding_box(spec.subdomain)
+                    box = ctx.lattice_box(spec.subdomain, block.control)
                 except (UnresolvedControlError, KeyError, ValueError):
                     continue
                 mask = _lattice_support(block.control, box)
@@ -3273,9 +3770,41 @@ def _profile_support(
 
 
 def _lattice_support(
-    control: TensorHatControl, box: Mapping[str, Tuple[float, float]]
+    control: Union[TensorHatControl, TensorBSplineControl],
+    box: Mapping[str, Tuple[float, float]],
 ) -> np.ndarray:
+    """Return the coefficients whose basis support meets ``box`` on every axis.
+
+    A tensor-hat node is supported on ``node +/- spacing``.  B-spline
+    coefficient ``i`` along an axis is supported on
+    ``[knots[i], knots[i + degree + 1]]``; with ``extrapolate="hold"`` the
+    coefficients that are nonzero at an end of the active interval continue
+    outward without bound.
+    """
+
     mask = np.ones(control.size, dtype=bool)
+    if isinstance(control, TensorBSplineControl):
+        from scipy.interpolate import BSpline
+
+        index = np.unravel_index(np.arange(control.size), control.shape, order="F")
+        for k, axis in enumerate(control.axes):
+            lo, hi = box[axis]
+            knots = np.asarray(control.knots[k], dtype=np.float64)
+            degree, count = control.degree[k], control.shape[k]
+            starts = np.array(knots[:count], copy=True)
+            ends = np.array(knots[degree + 1 : degree + 1 + count], copy=True)
+            if control.extrapolate == "hold":
+                held = (
+                    BSpline.design_matrix(
+                        np.array([knots[degree], knots[count]]), knots, degree
+                    ).toarray()
+                    != 0.0
+                )
+                starts[held[0]] = -math.inf
+                ends[held[1]] = math.inf
+            supported = (np.minimum(ends, hi) - np.maximum(starts, lo)) > 0.0
+            mask &= supported[index[k]]
+        return mask
     coordinates = control.coordinates
     for k, axis in enumerate(control.axes):
         lo, hi = box[axis]
@@ -3350,7 +3879,12 @@ def _plot_mesh_block(
     vector: "ControlVector", block: ResolvedBlock, **kwargs: Any
 ) -> Any:
     pv = _pyvista()
-    grid = vector.to_mesh(kwargs.pop("mesh", None), block.address)
+    grid = vector.to_mesh(
+        kwargs.pop("mesh", None),
+        block.address,
+        material=kwargs.pop("material", None),
+        units=kwargs.pop("units", "m"),
+    )
     plotter = kwargs.pop("plotter", None) or pv.Plotter(
         window_size=kwargs.pop("window_size", None),
         notebook=kwargs.pop("notebook", True),
@@ -3358,7 +3892,31 @@ def _plot_mesh_block(
     show = kwargs.pop("show", True)
     plotter.set_background(kwargs.pop("background", "white"))
     kwargs.setdefault("cmap", "RdBu_r")
-    plotter.add_mesh(grid, scalars=list(grid.point_data.keys())[0], **kwargs)
+    scalar = block.prop or block.address
+    finite = np.asarray(grid[scalar])[np.isfinite(grid[scalar])]
+    if finite.size and finite.min() < 0 < finite.max():
+        limit = float(np.max(np.abs(finite)))
+        kwargs.setdefault("clim", (-limit, limit))
+    display = grid
+    resolution = kwargs.pop("resolution", 600)
+    if (
+        grid.n_cells
+        and grid.get_cell(0).dimension == 2
+        and np.count_nonzero(np.ptp(grid.points, axis=0)) == 2
+    ):
+        from frequensolve.plotting.vtu import _rasterize_planar_field
+
+        display = _rasterize_planar_field(grid, scalar, resolution)
+        kwargs.setdefault("nan_opacity", 0)
+        kwargs.setdefault("lighting", False)
+        if kwargs.pop("show_edges", False):
+            plotter.add_mesh(
+                grid.extract_all_edges(), color=kwargs.pop("edge_color", "black")
+            )
+    plotter.add_mesh(display, scalars=scalar, **kwargs)
+    if np.ptp(grid.points[:, 1]) == 0 and np.ptp(grid.points[:, 2]) > 0:
+        plotter.view_vector((0, 1, 0), viewup=(0, 0, -1))
+        plotter.enable_parallel_projection()
     if show:
         plotter.show()
     return plotter
@@ -3525,6 +4083,7 @@ class ControlVector:
             )
         self._values = array
         self.space = space
+        self._field_factory: Optional[Callable[..., Any]] = None
 
     # -- ndarray protocol -----------------------------------------------------
 
@@ -3554,7 +4113,9 @@ class ControlVector:
     def copy(self) -> "ControlVector":
         """Return a deep copy of the values on the same space."""
 
-        return ControlVector(np.array(self._values, copy=True), self.space)
+        result = ControlVector(np.array(self._values, copy=True), self.space)
+        result._field_factory = self._field_factory
+        return result
 
     def _other(self, other: Any) -> Any:
         if isinstance(other, ControlVector):
@@ -3569,26 +4130,44 @@ class ControlVector:
         return array
 
     def __add__(self, other: Any) -> "ControlVector":
-        return ControlVector(self._values + self._other(other), self.space)
+        result = ControlVector(self._values + self._other(other), self.space)
+        if (
+            isinstance(other, ControlVector)
+            and self._field_factory == other._field_factory
+        ):
+            result._field_factory = self._field_factory
+        return result
 
     __radd__ = __add__
 
     def __sub__(self, other: Any) -> "ControlVector":
-        return ControlVector(self._values - self._other(other), self.space)
+        result = ControlVector(self._values - self._other(other), self.space)
+        if (
+            isinstance(other, ControlVector)
+            and self._field_factory == other._field_factory
+        ):
+            result._field_factory = self._field_factory
+        return result
 
     def __rsub__(self, other: Any) -> "ControlVector":
         return ControlVector(self._other(other) - self._values, self.space)
 
     def __mul__(self, other: Any) -> "ControlVector":
-        return ControlVector(self._values * self._other(other), self.space)
+        result = ControlVector(self._values * self._other(other), self.space)
+        if np.ndim(other) == 0:
+            result._field_factory = self._field_factory
+        return result
 
     __rmul__ = __mul__
 
     def __truediv__(self, other: Any) -> "ControlVector":
-        return ControlVector(self._values / self._other(other), self.space)
+        result = ControlVector(self._values / self._other(other), self.space)
+        if np.ndim(other) == 0:
+            result._field_factory = self._field_factory
+        return result
 
     def __neg__(self) -> "ControlVector":
-        return ControlVector(-self._values, self.space)
+        return self * -1.0
 
     def __pos__(self) -> "ControlVector":
         return self.copy()
@@ -3722,11 +4301,191 @@ class ControlVector:
         values[~self.space._mask_of(block)] = frozen
         return values
 
-    def to_mesh(self, mesh: Any = None, key: Optional[str] = None) -> Any:
+    def _grid_sampling(
+        self,
+        grid: Any,
+        key: str,
+        *,
+        context: Optional[EvaluationContext] = None,
+    ) -> Tuple[xr.DataArray, csr_matrix, np.ndarray]:
+        """Prepare the shared rendering and metric-pullback sampling map.
+
+        This evaluates the basis rather than joining coefficients. Bound
+        layered models resolve surface-relative depth and mask other layers.
+        Grid units are converted to model units when declared. An explicit
+        ``context`` can supply other maps in control units, in grid storage
+        order. The returned validity mask excludes points outside the material
+        domain but leaves frozen-column handling to the caller.
+        """
+        from frequensolve.geometry.grids import CartesianGrid
+        from frequensolve.units import ureg
+
+        if not isinstance(grid, CartesianGrid):
+            raise TypeError("to_grid requires a CartesianGrid")
+        block = self.space.block(key)
+        control = block.control
+        if not isinstance(control, (HatControl, BSplineControl) + _TENSOR_CONTROLS):
+            raise NotImplementedError(
+                "to_grid supports hat, B-spline, tensor-hat and tensor B-spline blocks"
+            )
+        dims = tuple(grid.dims[::-1])
+        coords = {
+            dim: np.linspace(grid.x0[i], grid.x1[i], grid.n[i])
+            for i, dim in enumerate(grid.dims)
+        }
+        result = xr.DataArray(
+            np.zeros(grid.shape), dims=dims, coords=coords, name=block.address
+        )
+        simulation = getattr(self.space, "simulation", None)
+        binding = None if simulation is None else _BindContext(simulation)
+        units = block.units or (binding.length_units if binding else None)
+        factor = 1.0
+        if grid.units and units:
+            factor = float((1.0 * ureg(grid.units)).to(units).magnitude)
+        samples = result.assign_coords(
+            {dim: values * factor for dim, values in coords.items()}
+        )
+        for dim in dims:
+            if grid.units or units:
+                result.coords[dim].attrs["units"] = grid.units or units
+            if units:
+                samples.coords[dim].attrs["units"] = units
+        axes = (
+            control.axes if isinstance(control, _TENSOR_CONTROLS) else (control.axis,)
+        )
+        system_name = control.coordinate_system
+        if context is None:
+            if (grid.system or "global") != "global":
+                raise ValueError(
+                    "non-global grids require an explicit EvaluationContext"
+                )
+            if system_name == "global" or (binding and binding.is_global(system_name)):
+                coordinate_values = {
+                    axis: samples.coords[axis].broadcast_like(samples).values
+                    for axis in axes
+                }
+            elif binding is not None and binding.is_layered:
+                system = binding.coordinate_system(system_name)
+                coordinate_values = {}
+                for name in axes:
+                    axis = binding.model._axis_for_dimension(system, name)
+                    if axis is None:
+                        raise ValueError(
+                            f"coordinate system {system_name!r} has no axis {name!r}"
+                        )
+                    coordinate_values[name] = (
+                        binding.model._axis_coordinate(system, axis, samples)
+                        .broadcast_like(samples)
+                        .values
+                    )
+            else:
+                raise ValueError(
+                    "this coordinate system requires an explicit EvaluationContext"
+                )
+            context = EvaluationContext(
+                coordinate_values,
+                coordinate_system=system_name,
+                shape=grid.shape,
+                dims=dims,
+            )
+        if context.shape != tuple(grid.shape) or (
+            context.dims and context.dims != dims
+        ):
+            raise ValueError(
+                "evaluation context must follow the grid's shape and dimension order"
+            )
+        if isinstance(control, _TENSOR_CONTROLS):
+            operator = _LatticeRepresentation(control).sampling_operator(
+                {axis: context.coordinate(axis, system_name) for axis in axes}
+            )
+        else:
+            operator = ControlRepresentation(control).sampling_operator(context)
+        valid = np.asarray(abs(operator).sum(axis=1)).ravel() > 0
+        valid = valid.reshape(grid.shape)
+        if (
+            binding
+            and binding.is_layered
+            and block.subdomain
+            and (grid.system or "global") == "global"
+        ):
+            valid &= (
+                binding.model._get_layer_mask(
+                    binding.subdomain(block.subdomain), samples
+                )
+                .transpose(*dims)
+                .values
+            )
+            for axis, limits in (
+                ("x", binding.model.x_limits),
+                ("y", binding.model.y_limits),
+            ):
+                if limits is not None and axis in samples.coords:
+                    coord = samples.coords[axis].broadcast_like(samples).values
+                    valid &= (coord >= limits[0]) & (coord <= limits[1])
+        return result, operator, valid
+
+    def to_grid(
+        self,
+        grid: Any,
+        key: str,
+        *,
+        context: Optional[EvaluationContext] = None,
+        frozen: Any = np.nan,
+    ) -> xr.DataArray:
+        """Evaluate a field on a grid.
+
+        Mesh gradients returned by a native linearization are converted by
+        Sauce with constrained lumped mass before sampling. Other vectors are
+        treated as primal coefficients. Use ``lin.field(v, input_role='dual')``
+        to convert an independently loaded mesh covector explicitly.
+
+        Coordinates, units and material masks follow the bound simulation.
+        Values precede the material reference/transform. Samples outside the
+        block or influenced by frozen coefficients receive ``frozen``.
+        """
+
+        if self._field_factory is not None and self.space.block(key).kind == "mesh":
+            return self._field_factory(self).to_grid(
+                grid, key, context=context, frozen=frozen
+            )
+        result, operator, valid = self._grid_sampling(grid, key, context=context)
+        block = self.space.block(key)
+        mask = self.space._mask_of(block)
+        if not mask.all():
+            valid &= (
+                np.asarray(abs(operator[:, ~mask]).sum(axis=1)).reshape(grid.shape) == 0
+            )
+        values = self.space.to_sauce_vector(self)[self.space.full_slices[block.name]]
+        sampled = np.asarray(operator @ values).reshape(grid.shape)
+        result.data = np.where(valid, sampled, frozen)
+        result.attrs.update(
+            block=block.name,
+            transform=block.transform,
+            representation="sampled_control_coefficients",
+        )
+        return result
+
+    def to_mesh(
+        self,
+        mesh: Any = None,
+        key: Optional[str] = None,
+        *,
+        material: Optional[int] = None,
+        units: str = "m",
+    ) -> Any:
         """Render mesh blocks as point data on a PyVista dataset.
 
-        Mesh blocks carry one coefficient per node of the property space Sauce
-        freezes in its artifact, so the node geometry must come from outside
+        Bound native gradients first use Sauce's lumped-mass field conversion;
+        ordinary vectors and already-preconditioned updates are interpolated as
+        primal coefficients. Numeric vector values are never changed.
+
+        Pass a :class:`~frequensolve.imaging.PropertyMesh` or its ``.h5``
+        artifact to reconstruct adapted leaf cells and apply hanging-node
+        constraints. ``material`` is a one-based material group; when omitted
+        it is inferred from the bound block's subdomain. ``units`` selects the
+        displayed geometry units for this artifact path.
+
+        For an explicitly supplied PyVista dataset, node geometry comes from outside
         the vector: ``mesh`` is a PyVista dataset (or a path PyVista can read)
         whose points follow the property-space node order.  When ``mesh`` is
         omitted the bound simulation's ``mesh`` attribute is used if it is a
@@ -3746,6 +4505,10 @@ class ControlVector:
             DOFs are ``NaN``.
         """
 
+        if self._field_factory is not None:
+            return self._field_factory(self).to_mesh(
+                mesh, key, material=material, units=units
+            )
         blocks = [
             b
             for b in (
@@ -3761,6 +4524,38 @@ class ControlVector:
                 if key is None
                 else f"{key!r} does not address a mesh block"
             )
+        from frequensolve.imaging.property_mesh import PropertyMesh
+
+        if isinstance(mesh, (str, Path)) and Path(mesh).suffix.lower() in {
+            ".h5",
+            ".hdf5",
+        }:
+            if len(blocks) != 1:
+                raise ValueError(
+                    "Select one mesh block when reading a property-space artifact"
+                )
+            if material is None:
+                model = getattr(getattr(self.space, "simulation", None), "model", None)
+                names = [layer.name for layer in getattr(model, "subdomains", [])]
+                if blocks[0].subdomain not in names:
+                    raise ValueError(
+                        "Pass material= for an unbound property-space artifact"
+                    )
+                material = names.index(blocks[0].subdomain) + 1
+            mesh = PropertyMesh.read(mesh, material=material)
+        if isinstance(mesh, PropertyMesh):
+            if len(blocks) != 1:
+                raise ValueError("Select one mesh block for a PropertyMesh")
+            block = blocks[0]
+            if block.basis_identity and block.basis_identity != mesh.control_identity(
+                block.transform
+            ):
+                raise ValueError(
+                    "PropertyMesh identity does not match the control basis"
+                )
+            return mesh.to_mesh(
+                self._block_values(block), name=block.prop or block.address, units=units
+            )
         dataset = _resolve_mesh_dataset(mesh, self.space, blocks)
         grid = dataset.copy(deep=True)
         props = [b.prop or b.address for b in blocks]
@@ -3775,6 +4570,12 @@ class ControlVector:
             grid.point_data[name] = self._block_values(block)
         return grid
 
+    def to_property(self, grid: Any, key: str, *, frozen: Any = np.nan) -> Any:
+        """Sample a field for model-property use; bound mesh gradients use native lumped mass."""
+        from frequensolve.model.property import Property
+
+        return Property(self.to_grid(grid, key, frozen=frozen))
+
     def plot(self, key: Optional[str] = None, ax: Any = None, **kwargs: Any) -> Any:
         """Plot blocks with matplotlib (PyVista for mesh blocks).
 
@@ -3786,8 +4587,15 @@ class ControlVector:
         plane); interface blocks as coefficients against the center index;
         source blocks as grouped bars per source id (real and imaginary parts
         for complex quantities); mesh blocks through :meth:`to_mesh` on a
-        PyVista plotter (``mesh=`` and ``plotter=`` keywords).  Frozen DOFs
-        appear as gaps.
+        PyVista plotter (``mesh=`` and ``plotter=`` keywords). Axis-aligned
+        2D meshes evaluate original cell shape functions at display pixels
+        (``resolution=600`` along the longer axis), avoiding diagonal
+        interpolation artifacts in quads. Frozen DOFs appear as gaps.
+
+        With ``grid=CartesianGrid(...)``, evaluate one profile or tensor-hat
+        block as a 2D image through :meth:`to_grid`. This renders the basis
+        field before material transforms; raw covectors remain coefficient
+        derivatives, not physical gradient densities.
 
         Args:
             key: Block key, address or qualified name; ``None`` draws every
@@ -3801,6 +4609,27 @@ class ControlVector:
             of axes (several blocks), or the PyVista plotter (mesh blocks).
         """
 
+        grid = kwargs.pop("grid", None)
+        if grid is not None:
+            if key is None:
+                raise ValueError("plot(grid=...) requires one block key")
+            sampled = self.to_grid(grid, key, context=kwargs.pop("context", None))
+            if sampled.ndim != 2:
+                raise ValueError(
+                    "plot(grid=...) requires a 2D grid; slice to_grid() for 3D"
+                )
+            if ax is None:
+                _, ax = _matplotlib().subplots()
+            vertical, horizontal = sampled.dims
+            sampled.plot.pcolormesh(
+                ax=ax,
+                x=horizontal,
+                y=vertical,
+                yincrease=vertical not in _VERTICAL_AXES,
+                **kwargs,
+            )
+            ax.set_title(f"{sampled.name}: sampled coefficient field")
+            return ax
         if key is None:
             blocks = [b for b in self.space.resolved_blocks if b.kind != "mesh"]
             if not blocks:
@@ -3853,6 +4682,11 @@ class ControlVector:
             state_fingerprint=state_fingerprint,
             control_registry_fingerprint=registry_fingerprint,
             native=native,
+            control_spaces={
+                b.name: b.basis_identity
+                for b in self.space.resolved_blocks
+                if b.basis_identity
+            },
             support=self.space.support_masks(),
             support_min_support=self.space.min_support,
         )
@@ -3871,6 +4705,7 @@ class ControlVector:
 
         if not isinstance(file, ControlVectorFile):
             file = ControlVectorFile.read(file)
+        _check_artifact_basis(file, space)
         if file.support and not space.support_masks():
             space = space.with_support(
                 {n: m for n, m in file.support.items() if n in space.blocks},
@@ -4040,6 +4875,7 @@ class ControlState:
 
         if not isinstance(file, ControlStateFile):
             file = ControlStateFile.read(file)
+        _check_artifact_basis(file, space)
         if file.support and not space.support_masks():
             space = space.with_support(
                 {n: m for n, m in file.support.items() if n in space.blocks},
@@ -4079,6 +4915,11 @@ class ControlState:
             support_min_support=self.space.min_support,
             scaling=dict(self.scaling),
             scaling_units=dict(self.scaling_units),
+            control_spaces={
+                b.name: b.basis_identity
+                for b in self.space.resolved_blocks
+                if b.basis_identity
+            },
         )
 
     def save(self, path: Union[str, Path]) -> Path:
@@ -4122,6 +4963,8 @@ class ControlState:
                 raise ValueError(f"state has no block {name!r}")
             if mine[name].stop - mine[name].start != sl.stop - sl.start:
                 raise ValueError(f"block {name!r} differs in size between spaces")
+            if not _same_basis(self.space.block(name), subspace.block(name)):
+                raise ValueError(f"block {name!r} differs in basis between spaces")
             full[sl] = self._values[mine[name]]
         return subspace.from_sauce_vector(full)
 
@@ -4157,6 +5000,10 @@ class ControlState:
             target = mine[block.name]
             if target.stop - target.start != block.size:
                 raise ValueError(f"block {block.name!r} differs in size between spaces")
+            if not _same_basis(self.space.block(block.name), block):
+                raise ValueError(
+                    f"block {block.name!r} differs in basis between spaces"
+                )
             mask = sub._mask_of(block)
             segment = values[target]
             segment[mask] = full[sl][mask]
@@ -4167,6 +5014,18 @@ class ControlState:
         """Render material blocks as xarray (see :meth:`ControlVector.to_xarray`)."""
 
         return self.vector(self.space.without_support()).to_xarray(key)
+
+    def to_grid(self, grid: Any, key: str, **kwargs: Any) -> xr.DataArray:
+        """Evaluate the baseline; see :meth:`ControlVector.to_grid`."""
+
+        return self.vector(self.space.without_support()).to_grid(grid, key, **kwargs)
+
+    def to_mesh(
+        self, mesh: Any = None, key: Optional[str] = None, **kwargs: Any
+    ) -> Any:
+        """Render the baseline on its property mesh, including frozen values."""
+
+        return self.vector(self.space.without_support()).to_mesh(mesh, key, **kwargs)
 
     def plot(self, key: Optional[str] = None, ax: Any = None, **kwargs: Any) -> Any:
         """Plot the baseline (see :meth:`ControlVector.plot`; nothing is frozen)."""

@@ -7,9 +7,9 @@ permissions:
 
 on:
   pull_request:
-    branches: [ "v2", "next" ]
+    branches: [ "v2", "next", "main" ]
   push:
-    branches: [ "v2", "next" ]
+    branches: [ "v2", "next", "main" ]
   workflow_dispatch:
     inputs:
       RUN_DOCKER_IMAGE_INTEGRATION:
@@ -42,7 +42,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ matrix.python-version }}
 
@@ -59,6 +59,12 @@ jobs:
       if: matrix.python-version == '3.10'
       run: make validate-optional-extra-contracts
 
+    - name: Check release publisher and required solver test collection
+      if: matrix.python-version == '3.12'
+      run: |
+        ruby scripts/check_publisher_inputs.rb < .github/workflows/release.yml
+        python scripts/check_solver_collection.py
+
     - name: Run incremental strict type check
       if: matrix.python-version == '3.10'
       run: make typecheck
@@ -73,7 +79,7 @@ jobs:
 
     - name: Preserve coverage report for the OIDC upload job
       if: matrix.python-version == '3.10'
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: coverage-report
         path: coverage.xml
@@ -91,12 +97,12 @@ jobs:
       id-token: write
     steps:
     - name: Download coverage report
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         name: coverage-report
 
     - name: Upload coverage report to Codecov
-      uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
         use_oidc: true
         fail_ci_if_error: true
@@ -113,7 +119,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Set up Python
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.12"
 
@@ -135,12 +141,12 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Set up Python 3.10 for lower-bound resolution
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.10"
 
     - name: Download built distributions
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         name: dist
         path: dist/
@@ -160,9 +166,15 @@ jobs:
           -r "/tmp/frequensolve-${CONTRACT}-lower-bounds.txt"
 
     - name: Set up Python 3.12 for built-package behavior
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.12"
+
+    - name: Install Gmsh system dependency
+      if: matrix.contract == 'meshing'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libglu1-mesa
 
     - name: Install clean built-package contract
       env:
@@ -196,13 +208,26 @@ jobs:
       env:
         CONTRACT: ${{ matrix.contract }}
       run: |
-        python scripts/check_optional_extra_contracts.py \
-          --run "$CONTRACT" \
-          --coverage-output "tests/output/optional-${CONTRACT}-coverage.json"
+        set -euo pipefail
+        command=(python scripts/check_optional_extra_contracts.py
+          --run "$CONTRACT"
+          --coverage-output "tests/output/optional-${CONTRACT}-coverage.json")
+        if [ "$CONTRACT" = visual ]; then
+          sudo apt-get update
+          sudo apt-get install --yes xvfb libgl1-mesa-dri libglx-mesa0
+          # Keep real screenshot assertions on a software-rendered X context.
+          # The runner's default EGL context can crash in VTK screenshot().
+          export PYVISTA_OFF_SCREEN=true
+          export VTK_DEFAULT_OPENGL_WINDOW=vtkXOpenGLRenderWindow
+          export LIBGL_ALWAYS_SOFTWARE=1
+          xvfb-run --auto-servernum "${command[@]}"
+        else
+          "${command[@]}"
+        fi
 
     - name: Upload optional contract coverage
       if: always()
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: optional-${{ matrix.contract }}-coverage
         path: |
@@ -227,7 +252,7 @@ jobs:
       # Generate GitHub App Token
       - name: Generate GitHub App Token
         id: generate-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: ${{ secrets.FS_SOLVER_BUILDER_CLIENT_ID || secrets.FREQUENSOLVER_BUILDER_CLIENT_ID }}
           private-key: ${{ secrets.FS_SOLVER_BUILDER_APP_PRIVATE_KEY || secrets.FREQUENSOLVER_BUILDER_APP_PRIVATE_KEY }}
@@ -299,7 +324,7 @@ jobs:
             --commit "$GITHUB_SHA"
 
       - name: Preserve validated test evidence
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: frequensolve-test-evidence
           path: tests/output/
@@ -314,7 +339,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Set up Python
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.10"
 
@@ -329,7 +354,7 @@ jobs:
         make html
 
     - name: Upload documentation artifact
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: documentation
         path: docs/build/html/
@@ -342,7 +367,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Set up Python
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.10"
 
@@ -358,7 +383,7 @@ jobs:
       run: python -m twine check dist/*
 
     - name: Store build artifacts
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: dist
         path: dist/
@@ -374,12 +399,12 @@ jobs:
         distribution: [wheel, sdist]
     steps:
     - name: Set up Python
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.12"
 
     - name: Download built distributions
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         name: dist
         path: dist/
@@ -403,8 +428,19 @@ jobs:
         for name in ("Project", "LayeredModel", "LocalSite", "AWSSite"):
             if getattr(fs, name, None) is None:
                 raise SystemExit(f"missing installed-package export: {name}")
+        from importlib.metadata import distribution
+        from frequensolve.adaptive import ENGINE_VERSION, scheduler_source
+
+        metadata = distribution("frequensolve")
+        assert "notebook" in metadata.metadata.get_all("Provides-Extra", [])
+        assert ENGINE_VERSION == "adaptive-scheduler.v1" and scheduler_source().is_file()
+        for name in ("frequensolve-workflow", "frequensolve-adaptive-scheduler"):
+            entry = metadata.entry_points.select(group="console_scripts", name=name)
+            assert callable(next(iter(entry)).load()), name
         print(fs.__version__)
         PY
+        python -m pip install "${package}[cloud]"
+        python -I -c 'from frequensolve.orchestrator.sites.aws.plans import PlanHandle'
         if [ "$DISTRIBUTION" = wheel ]; then
           python -m pip install "${package}[mcp]"
           frequensolve-mcp doctor

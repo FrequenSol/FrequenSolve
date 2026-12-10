@@ -137,6 +137,42 @@ def test_ci_evidence_requires_exact_sha_workflow_and_stable_job():
     assert not has_required_job([{"name": "unit-test", "conclusion": "success"}])
 
 
+@pytest.mark.parametrize("include_exact_run", [True, False])
+def test_ci_discovery_when_filtered_actions_search_lags(monkeypatch, include_exact_run):
+    from scripts import verify_ci_evidence as verifier
+
+    run = {
+        "id": 17,
+        "head_sha": COMMIT,
+        "path": verifier.WORKFLOW_PATH,
+        "event": "workflow_dispatch",
+        "conclusion": "success",
+        "html_url": "https://github.com/example/sdk/actions/runs/17",
+    }
+    recent = [
+        {**run, "id": 20, "head_sha": "b" * 40},
+        {**run, "id": 19, "event": "pull_request"},
+        {**run, "id": 18, "conclusion": "failure"},
+    ]
+    if include_exact_run:
+        recent.append(run)
+
+    def api(endpoint):
+        if "head_sha=" in endpoint:
+            return {"workflow_runs": []}
+        if endpoint.endswith("runs?per_page=100"):
+            return {"workflow_runs": recent}
+        assert endpoint == "repos/example/sdk/actions/runs/17/jobs?per_page=100"
+        return {"jobs": [{"name": "Required CI", "conclusion": "success"}]}
+
+    monkeypatch.setattr(verifier, "gh_api", api)
+    if include_exact_run:
+        assert verifier.find_run("example/sdk", COMMIT)["runId"] == 17
+    else:
+        with pytest.raises(ValueError, match="no successful exact-SHA"):
+            verifier.find_run("example/sdk", COMMIT)
+
+
 def _release_evidence():
     docker_request_id = "frequensolve-rc-456-1-0123456789abcdef0123456789abcdef"
     docker_dispatch_evidence = {
@@ -231,6 +267,91 @@ def test_release_evidence_accepts_standard_exact_tree_ci_and_solver_identity():
     validate_evidence(evidence, COMMIT)
 
     assert release_evidence_profile(evidence) == STANDARD_PROFILE
+
+
+@pytest.mark.parametrize("factory", [_standard_release_evidence, _release_evidence])
+def test_release_evidence_requires_explicitly_selected_solver(factory):
+    evidence = factory()
+
+    validate_evidence(evidence, COMMIT, expected_solver_release="v0.1.0")
+    with pytest.raises(ValueError, match="explicitly selected 'v0.7.0'"):
+        validate_evidence(evidence, COMMIT, expected_solver_release="v0.7.0")
+
+
+@pytest.mark.parametrize("release", ["", "latest", "main", "v0.7.0rc1", "v0.7.0\n"])
+def test_release_evidence_rejects_nonfinal_expected_solver(release):
+    with pytest.raises(ValueError, match="expected Solver release must be"):
+        validate_evidence(
+            _standard_release_evidence(),
+            COMMIT,
+            expected_solver_release=release,
+        )
+
+
+def test_corrected_sdk_manifest_pins_selected_sauce_release(tmp_path):
+    evidence = _standard_release_evidence()
+    evidence.update(
+        solverRelease="v0.7.0",
+        sauceRef="v0.7.0",
+        sauceCommit="1ecc95124c8555bde3284f8589f6476707ed321d",
+        solverReleaseUrl="https://github.com/FrequenSol/Sauce/releases/tag/v0.7.0",
+    )
+    validate_evidence(evidence, COMMIT, expected_solver_release="v0.7.0")
+    manifest = manifest_from_evidence(
+        evidence,
+        package_release="0.7.1",
+        package_commit=COMMIT,
+    )
+    path = tmp_path / "solver_compatibility.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    loaded = load_solver_compatibility(path)
+
+    assert loaded.package_release == "0.7.1"
+    assert loaded.preferred_solver.release == "v0.7.0"
+    assert loaded.preferred_solver.git_commit == evidence["sauceCommit"]
+    assert loaded.preferred_solver.release_url == evidence["solverReleaseUrl"]
+
+
+@pytest.mark.parametrize("solver_release", ["v0.2.0", "v0.7.0"])
+def test_promotion_cli_checks_solver_pin_before_accepting_evidence(
+    tmp_path, solver_release
+):
+    evidence = _standard_release_evidence()
+    evidence.update(
+        solverRelease=solver_release,
+        sauceRef=solver_release,
+        solverReleaseUrl=(
+            f"https://github.com/FrequenSol/Sauce/releases/tag/{solver_release}"
+        ),
+    )
+    path = tmp_path / "release-evidence.json"
+    original = json.dumps(evidence)
+    path.write_text(original, encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/validate_release_evidence.py"),
+            str(path),
+            "--commit",
+            COMMIT,
+            "--solver-release",
+            "v0.7.0",
+            "--print-profile",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    if solver_release == "v0.7.0":
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == STANDARD_PROFILE
+    else:
+        assert result.returncode == 2
+        assert "explicitly selected 'v0.7.0', got 'v0.2.0'" in result.stderr
+        assert result.stdout == ""
+    assert path.read_text(encoding="utf-8") == original
 
 
 def test_release_evidence_maps_legacy_v2_to_solver_backed():
@@ -795,6 +916,26 @@ def test_heavy_test_evidence_requires_each_manifest_scenario_once_and_passed(
     _write_heavy_test_artifacts(tmp_path, evidence, **mutation)
 
     with pytest.raises(ValueError, match=message):
+        validate_heavy_test_evidence(evidence, COMMIT, evidence_root=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "scenario", ["local-3d-acoustic-reciprocity", "local-2d-elastic-reciprocity"]
+)
+@pytest.mark.parametrize("mutation", ["missing", "duplicate", "renamed", "skipped"])
+def test_heavy_evidence_requires_native_physics_acceptance(
+    tmp_path, scenario, mutation
+):
+    evidence = _heavy_evidence()
+    if mutation == "skipped":
+        changes = {"scenario_outcome": (scenario, "skipped")}
+        expected = f"{scenario}.*must pass"
+    else:
+        changes = {f"{mutation}_scenario": scenario}
+        expected = f"{scenario}.*found {2 if mutation == 'duplicate' else 0}"
+    _write_heavy_test_artifacts(tmp_path, evidence, **changes)
+
+    with pytest.raises(ValueError, match=expected):
         validate_heavy_test_evidence(evidence, COMMIT, evidence_root=tmp_path)
 
 

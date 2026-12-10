@@ -1,0 +1,210 @@
+"""Physical trajectories for transient loads and frequency-domain source encoding."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Mapping
+
+import numpy as np
+from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from frequensolve.seismic.acquisition import Acquisition
+    from frequensolve.simulation.time import TimeFunction
+
+from frequensolve.units import _scalar_in_units, is_quantity
+
+__all__ = ["Motion", "SourceMotion"]
+
+
+def _motion_array(value: Any, units: str) -> NDArray[np.float64]:
+    if is_quantity(value):
+        value = value.to(units).magnitude
+    return np.array(value, dtype=float, copy=True)
+
+
+class Motion:
+    """Piecewise linear Cartesian path, in metres, at times in seconds.
+
+    ``directions`` gives normalized, linearly interpolated absolute directions
+    for forces/dipoles. Alternatively, ``rotation_angles`` gives unwrapped 2D
+    angles in radians, or ``rotations`` gives 3D quaternions in (w,x,y,z) order
+    with shortest-arc spherical interpolation. Rotations act on the authored
+    vector or moment tensor; tensors transform as R M R.T. Positions interpolate
+    linearly. Transient paths cover the integration interval.
+    Times, positions and planar angles accept Pint arrays and use seconds,
+    metres and radians respectively for bare values.
+
+    ``quadrature_dt`` is the maximum Fourier source quadrature interval in
+    seconds, required for frequency compilation. Transient jobs ignore it and
+    use their integrator's load nodes. Supports one Cartesian source with point
+    or explicit volume Gaussian support; available kinds depend on the physics
+    and job type.
+    """
+
+    def __init__(
+        self,
+        times: Any,
+        positions: Any,
+        *,
+        directions: Any = None,
+        rotation_angles: Any = None,
+        rotations: Any = None,
+        quadrature_dt: float | None = None,
+    ) -> None:
+        t = _motion_array(times, "s")
+        x = _motion_array(positions, "m")
+        if t.ndim != 1 or len(t) < 2 or not np.isfinite(t).all():
+            raise ValueError("SourceMotion times require at least two finite samples")
+        if not np.all(np.diff(t) > 0):
+            raise ValueError("SourceMotion times must be strictly increasing")
+        if x.shape not in {(len(t), 2), (len(t), 3)} or not np.isfinite(x).all():
+            raise ValueError(
+                "SourceMotion positions must have shape (times, 2 or 3) and be finite"
+            )
+        if sum(v is not None for v in (directions, rotation_angles, rotations)) > 1:
+            raise ValueError(
+                "Use directions, rotation_angles or rotations, not together"
+            )
+        if quadrature_dt is not None:
+            quadrature_dt = _scalar_in_units(quadrature_dt, "s", "quadrature_dt")
+            if quadrature_dt <= 0:
+                raise ValueError("quadrature_dt must be finite positive seconds")
+        angles = None
+        if rotation_angles is not None:
+            angles = _motion_array(rotation_angles, "rad")
+            if (
+                x.shape[1] != 2
+                or angles.shape != t.shape
+                or not np.isfinite(angles).all()
+            ):
+                raise ValueError(
+                    "rotation_angles require one finite angle in radians per 2D knot"
+                )
+            angles.flags.writeable = False
+        q = None
+        if rotations is not None:
+            q = _motion_array(rotations, "dimensionless")
+            if x.shape[1] != 3 or q.shape != (len(t), 4) or not np.isfinite(q).all():
+                raise ValueError(
+                    "rotations require one finite (w,x,y,z) quaternion per 3D knot"
+                )
+            norms = np.linalg.norm(q, axis=1)
+            if not np.isfinite(norms).all() or np.any(norms == 0):
+                raise ValueError(
+                    "Rotation quaternions must be nonzero and representable"
+                )
+            q /= norms[:, None]
+            for i in range(1, len(q)):
+                if np.dot(q[i - 1], q[i]) < 0:
+                    q[i] *= -1
+            q.flags.writeable = False
+        d = None
+        if directions is not None:
+            d = _motion_array(directions, "dimensionless")
+            if d.shape != x.shape or not np.isfinite(d).all():
+                raise ValueError(
+                    "SourceMotion directions must match positions and be finite"
+                )
+            norms = np.linalg.norm(d, axis=1)
+            if not np.isfinite(norms).all() or np.any(norms == 0):
+                raise ValueError(
+                    "SourceMotion directions must be nonzero and representable"
+                )
+            d /= norms[:, None]
+            if np.any(np.sum(d[:-1] * d[1:], axis=1) < -1 + 1e-10):
+                raise ValueError(
+                    "Antipodal directions require an intermediate direction"
+                )
+            d.flags.writeable = False
+        t.flags.writeable = x.flags.writeable = False
+        self.times, self.positions, self.directions = t, x, d
+        self.rotation_angles, self.rotations = angles, q
+        self.quadrature_dt = None if quadrature_dt is None else float(quadrature_dt)
+
+    def rotation_matrices(self, times: Any) -> NDArray[np.float64] | None:
+        """Evaluate active Cartesian rotations: planar angles or shortest-arc SLERP."""
+        times = _motion_array(times, "s")
+        if self.rotation_angles is not None:
+            angle = np.interp(times, self.times, self.rotation_angles)
+            c, s = np.cos(angle), np.sin(angle)
+            return np.stack((c, -s, s, c), axis=-1).reshape(*times.shape, 2, 2)
+        if self.rotations is not None:
+            from scipy.spatial.transform import Rotation, Slerp
+
+            rotations = Rotation.from_quat(self.rotations[:, [1, 2, 3, 0]])
+            return Slerp(self.times, rotations)(times).as_matrix()
+        return None
+
+    def frequency_acquisition(
+        self,
+        acquisition: Acquisition,
+        *,
+        source: TimeFunction,
+        frequencies: Any = None,
+        dt: Any = None,
+        physics: str = "acoustic",
+    ) -> Acquisition:
+        """Compile one physical source into an independent frequency acquisition.
+
+        With no ``frequencies``, return compact TimeQuadrature encoding: Sauce
+        evaluates phases at each actual complex solve frequency. Storage is
+        linear in trajectory quadrature size. Supplying ``frequencies`` retains
+        the explicit HDF5 frequency-table compatibility path; use that exact
+        schedule and one Laplace value per unique real frequency.
+
+        Gauss quadrature splits at path/waveform knots and uses three points
+        for sampled splines and two for other waveforms. ``dt`` overrides
+        ``quadrature_dt`` for this call. Emission is zero outside the motion time
+        interval. Repeated positions combine only when their orientations match.
+        ``physics`` selects acoustic, elastic or poroelastic source conventions.
+        No second source wavelet should be applied during reconstruction. Check
+        quadrature, bandwidth and frequency-spacing convergence. FrequencyDomainJob
+        accepts source/source_motion directly and manages this compilation.
+        """
+        from frequensolve.simulation._frequency_motion import frequency_acquisition
+
+        return frequency_acquisition(
+            self,
+            acquisition,
+            source=source,
+            frequencies=frequencies,
+            dt=(
+                self.quadrature_dt
+                if dt is None
+                else _scalar_in_units(dt, "s", "quadrature dt")
+            ),
+            physics=physics,
+        )
+
+    def to_fs(self) -> dict:
+        payload: dict[str, Any] = {
+            "times": self.times.tolist(),
+            "positions": self.positions.tolist(),
+        }
+        if self.directions is not None:
+            payload["directions"] = self.directions.tolist()
+        if self.rotation_angles is not None:
+            payload["rotation_angles"] = self.rotation_angles.tolist()
+        if self.rotations is not None:
+            payload["rotations"] = self.rotations.tolist()
+        if self.quadrature_dt is not None:
+            payload["quadrature_dt"] = self.quadrature_dt
+        return payload
+
+    @classmethod
+    def from_fs(cls, data: Mapping[str, Any]) -> Motion:
+        unknown = set(data) - {
+            "times",
+            "positions",
+            "directions",
+            "rotation_angles",
+            "rotations",
+            "quadrature_dt",
+        }
+        if unknown:
+            raise ValueError(f"Unknown SourceMotion fields: {sorted(unknown)}")
+        return cls(**data)
+
+
+# The original source-only name remains a backward-compatible alias.
+SourceMotion = Motion

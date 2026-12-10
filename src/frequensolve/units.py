@@ -7,6 +7,7 @@ contract form: {"value": ..., "units": "..."}.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from numbers import Real
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
 
 import numpy as np
@@ -128,6 +129,35 @@ def is_quantity(value: Any) -> bool:
     return isinstance(value, pint.Quantity)
 
 
+def _scalar_in_units(value: Any, units: str, name: str) -> float:
+    """Normalize a finite scalar at an authoring boundary; plain numbers use units."""
+    if isinstance(value, Mapping):
+        if set(value) != {"value", "units"}:
+            raise ValueError(f"{name} requires a value/units mapping")
+        value = Q_(value["value"], value["units"])
+    if is_quantity(value):
+        try:
+            value = value.to(units).magnitude
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must have units compatible with {units}") from exc
+    if (
+        isinstance(value, (bool, np.bool_))
+        or not isinstance(value, Real)
+        or not np.isfinite(float(value))
+    ):
+        raise ValueError(f"{name} must be a finite real scalar in {units}")
+    return float(value)
+
+
+def _frequencies_in_hz(values: Any) -> np.ndarray:
+    """Convert frequency quantities to Hz, preserving complex Laplace samples."""
+    if is_quantity(values):
+        values = values.to("Hz").magnitude
+    else:
+        values = [v.to("Hz").magnitude if is_quantity(v) else v for v in values]
+    return np.asarray(values)
+
+
 def _plain_value(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {key: _plain_value(item) for key, item in value.items()}
@@ -209,7 +239,9 @@ class UnitConfig:
 
     Args:
         disable_scaling: Optional flag that disables solver unit scaling.
-        f0: Optional reference frequency scale.
+        f0: Optional numerical frequency target for solver scaling. Leave unset
+            for automatic scaling. A frequency quantity supplies its magnitude
+            in Hz as the target. Set the pulse frequency on the source.
         length_scale: Optional length scale.
         time_scale: Optional time scale.
         mass_scale: Optional mass scale.

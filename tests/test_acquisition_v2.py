@@ -28,6 +28,32 @@ from frequensolve.seismic.sparse_survey import (
     SparseTraceTable,
 )
 from frequensolve.units import ureg
+
+
+@pytest.mark.parametrize("selected", [[], [0], [4], [1, 1], [True], [1.5]])
+def test_active_physical_source_ids_reject_invalid_selection(selected):
+    acquisition = Acquisition(
+        source_geometry=SourceGeometry.points(kind="scalar", coords=[[0, 0]] * 3),
+        active_sources=selected,
+    )
+    with pytest.raises(ValueError, match="source IDs"):
+        acquisition.to_fs()
+
+
+def test_active_physical_source_ids_preserve_catalog_and_roundtrip():
+    acquisition = Acquisition(
+        source_geometry=SourceGeometry.points(
+            kind="scalar", coords=[[0, 0], [1, 0], [2, 0]]
+        ),
+        active_sources=[1, 3],
+    )
+    payload = acquisition.to_fs()
+    _sauce_acquisition_validator().validate(payload)
+    restored = Acquisition.from_fs(payload)
+    assert restored.known_source_field_count() == 3
+    assert restored.extra["active_sources"] == [1, 3]
+
+
 from frequensolve.util.mixins import ExportContext
 from frequensolve.util.store import SimulationStore
 
@@ -114,6 +140,56 @@ def test_source_amplitudes_export_dimensionless_and_physical_units():
         "units": "kN",
     }
     assert Acquisition.from_fs(payload).to_fs() == payload
+
+
+def test_add_sources_appends_points_with_different_strengths():
+    acquisition = Acquisition()
+    acquisition.add_sources(kind="scalar", coords=[[0.1, 0.2], [0.3, 0.2]])
+    acquisition.add_sources(
+        kind="scalar", coords=[[0.5, 0.2]], amplitude=2.0e9 * ureg.N * ureg.m
+    )
+    acquisition.add_sources(
+        kind="scalar", coords=[[0.7, 0.2]], mechanism="isotropic", amplitude=3.0
+    )
+
+    geometry = acquisition.to_fs()["source_geometry"]
+
+    assert "defaults" not in geometry or not geometry["defaults"]
+    rows = geometry["sources"]
+    assert [row["name"] for row in rows] == [
+        "source_000001",
+        "source_000002",
+        "source_000003",
+        "source_000004",
+    ]
+    assert "amplitude" not in rows[0] and "amplitude" not in rows[1]
+    assert rows[2]["amplitude"] == {"value": 2.0e9, "units": "m*N"}
+    assert rows[3]["amplitude"] == 3.0
+    assert rows[3]["mechanism"] == {"type": "isotropic"}
+    assert Acquisition.from_fs(acquisition.to_fs()).to_fs() == acquisition.to_fs()
+
+
+def test_folded_defaults_keep_point_shape_and_strength_overrides():
+    geometry = SourceGeometry.inline(
+        kind="vector",
+        sources=[
+            PointSource("inherits", coords=[0.1, 0.2]),
+            PointSource("own_shape", coords=[0.3, 0.2], direction=[1.0, 0.0]),
+            PointSource("own_strength", coords=[0.5, 0.2], amplitude=5.0 * ureg.N),
+        ],
+        defaults={"direction": [0.0, 1.0], "amplitude": 20.0 * ureg.kN},
+    )
+
+    assert geometry.fold_defaults_into_points()
+
+    rows = geometry.to_fs()["sources"]
+    assert not geometry.defaults
+    assert rows[0]["direction"] == [0.0, 1.0]
+    assert rows[0]["amplitude"] == {"value": 20.0, "units": "kN"}
+    assert rows[1]["direction"] == [1.0, 0.0]
+    assert rows[1]["amplitude"] == {"value": 20.0, "units": "kN"}
+    assert rows[2]["direction"] == [0.0, 1.0]
+    assert rows[2]["amplitude"] == {"value": 5.0, "units": "N"}
 
 
 def test_file_source_defaults_serialize_unit_bearing_amplitudes():
@@ -880,44 +956,45 @@ def test_large_encoded_receiver_names_are_materialized_in_hdf5(tmp_path):
 
 
 def test_encoded_reference_coordinates_preserve_explicit_and_implicit_metadata():
-    geometry = SourceGeometry.points(
-        kind="scalar",
-        coords=[[0.0, 0.05], [1.0, 0.05]],
-        names=["left", "right"],
-        units="km",
-        system="survey",
-    )
-    explicit = Acquisition(
-        source_geometry=geometry,
-        source_encoding=SourceEncoding.dense(
-            [[1.0, 0.0]],
-            names=["explicit"],
-            reference_coordinates=CoordinateValue(
-                [750.0, 40.0],
-                units="m",
-                system="survey",
+    with pytest.warns(DeprecationWarning, match="reference_coordinates is deprecated"):
+        geometry = SourceGeometry.points(
+            kind="scalar",
+            coords=[[0.0, 0.05], [1.0, 0.05]],
+            names=["left", "right"],
+            units="km",
+            system="survey",
+        )
+        explicit = Acquisition(
+            source_geometry=geometry,
+            source_encoding=SourceEncoding.dense(
+                [[1.0, 0.0]],
+                names=["explicit"],
+                reference_coordinates=CoordinateValue(
+                    [750.0, 40.0],
+                    units="m",
+                    system="survey",
+                ),
             ),
-        ),
-    )
-    implicit = Acquisition(
-        source_geometry=geometry,
-        source_encoding=SourceEncoding.named(
-            [EncodedSource.named("midpoint", {"left": 1.0, "right": -1.0})]
-        ),
-    )
+        )
+        implicit = Acquisition(
+            source_geometry=geometry,
+            source_encoding=SourceEncoding.named(
+                [EncodedSource.named("midpoint", {"left": 1.0, "right": -1.0})]
+            ),
+        )
 
-    explicit_reference = explicit.source_coords(1, preserve_metadata=True)
-    implicit_reference = implicit.source_coords(1, preserve_metadata=True)
+        explicit_reference = explicit.source_coords(1, preserve_metadata=True)
+        implicit_reference = implicit.source_coords(1, preserve_metadata=True)
 
-    assert isinstance(explicit_reference, CoordinateValue)
-    assert explicit_reference.value == [750.0, 40.0]
-    assert explicit_reference.units == "m"
-    assert explicit_reference.system == "survey"
-    assert isinstance(implicit_reference, CoordinateValue)
-    assert implicit_reference.value == [0.5, 0.05]
-    assert implicit_reference.units == "km"
-    assert implicit_reference.system == "survey"
-    assert np.allclose(implicit.source_coords(1), [0.5, 0.05])
+        assert isinstance(explicit_reference, CoordinateValue)
+        assert explicit_reference.value == [750.0, 40.0]
+        assert explicit_reference.units == "m"
+        assert explicit_reference.system == "survey"
+        assert isinstance(implicit_reference, CoordinateValue)
+        assert implicit_reference.value == [0.5, 0.05]
+        assert implicit_reference.units == "km"
+        assert implicit_reference.system == "survey"
+        assert np.allclose(implicit.source_coords(1), [0.5, 0.05])
 
 
 @pytest.mark.parametrize("encoding_type", ["Named", "JsonDense"])
@@ -1295,13 +1372,21 @@ def test_source_groups_compatibility_view_rejects_mutation_without_state_loss():
     assert acquisition.to_fs() == before
 
 
-def test_inline_point_kind_must_match_geometry_kind():
+def test_inline_point_kind_overrides_are_validated_and_preserved():
     geometry = SourceGeometry.inline(
         kind="scalar",
-        sources=[PointSource(name="bad", coordinates=[0.5, 0.05], kind="vector")],
+        sources=[
+            PointSource(
+                name="force", coordinates=[0.5, 0.05], kind="vector", direction=[0, 1]
+            )
+        ],
     )
 
-    with pytest.raises(ValueError, match="kind must match"):
+    mixed = Acquisition(source_geometry=geometry).to_fs()
+    assert mixed["source_geometry"]["sources"][0]["kind"] == "vector"
+    _sauce_acquisition_validator().validate(mixed)
+    geometry.sources[0].kind = "unknown"
+    with pytest.raises(ValueError, match="Unsupported inline source kind"):
         Acquisition(source_geometry=geometry).to_fs()
 
     normalized_point = PointSource(
@@ -1462,6 +1547,81 @@ def test_deprecated_helpers_preserve_zero_based_logical_source_names():
             "source_2",
             "source_3",
         ]
+
+
+def test_list_fields_reads_device_components_for_named_and_all_groups():
+    from frequensolve.seismic.receivers import ReceiverNode
+
+    acquisition = Acquisition()
+    pressure = ReceiverNode(name="hydrophone")
+    pressure.add_component(name="p", field="pressure")
+    velocity = ReceiverNode(name="geophone")
+    velocity.add_component(name="vz", field="velocity", direction=[0.0, 1.0])
+    acquisition.add_receiver_group("pressure", pressure, [[0.25, 0.1]])
+    acquisition.add_receiver_group("velocity", velocity, [[0.75, 0.2]])
+    assert acquisition.list_fields() == ["pressure:p", "velocity:vz"]
+    assert acquisition.list_fields("velocity") == ["velocity:vz"]
+    assert Acquisition().list_fields() == []
+    with pytest.raises(ValueError, match="not found"):
+        acquisition.list_fields("absent")
+    coordinates = acquisition.receiver_coords()
+    np.testing.assert_allclose(coordinates["pressure"], [[0.25, 0.1]])
+    np.testing.assert_allclose(acquisition.receiver_coords("velocity"), [[0.75, 0.2]])
+
+
+@pytest.mark.parametrize("index", [0, -1, 3])
+def test_one_based_source_lookups_reject_out_of_range_indices(index):
+    acquisition = Acquisition()
+    acquisition.add_sources(kind="scalar", coords=[[0.25, 0.1], [0.75, 0.2]])
+    with pytest.raises(IndexError, match="out of range"):
+        acquisition.source(index)
+    with pytest.raises(IndexError, match="out of range"):
+        acquisition.source_coords(index)
+    with pytest.raises(IndexError, match="out of range"):
+        acquisition.source_coords(index, preserve_metadata=True)
+    np.testing.assert_allclose(acquisition.source_coords(1), [0.25, 0.1])
+    np.testing.assert_allclose(acquisition.source_coords(2), [0.75, 0.2])
+
+
+@pytest.mark.parametrize("use_context", [False, True])
+@pytest.mark.parametrize("kind", ["hdf5_geometry", "sps_geometry", "hdf5_encoding"])
+def test_mutated_file_backed_sources_cannot_export_missing_paths(
+    tmp_path, use_context, kind
+):
+    from frequensolve.util.mixins import ExportContext
+
+    if kind == "hdf5_geometry":
+        source = SourceGeometry.hdf5("sources.h5", dataset="sources", kind="scalar")
+        with pytest.raises(AttributeError):
+            source.file = None
+    elif kind == "sps_geometry":
+        source = SourceGeometry.sps("sources.sps", kind="scalar")
+        with pytest.raises(AttributeError):
+            source.source_file = None
+    else:
+        source = SourceEncoding.hdf5("encoding.h5", dataset="coefficients")
+        with pytest.raises(AttributeError):
+            source.file = None
+    context = ExportContext(project_path=tmp_path) if use_context else None
+    assert source.to_fs(context)
+
+
+def test_dense_reference_coordinates_reject_removed_coefficients():
+    geometry = SourceGeometry.inline(
+        kind="scalar", sources=[PointSource(coordinates=[0.25, 0.1], kind="scalar")]
+    )
+    field = EncodedSource.dense([1.0], name="one")
+    encoding = SourceEncoding(encoding_type="JsonDense", fields=[field])
+    field.coefficients = None
+    with pytest.raises(ValueError, match="requires coefficients"):
+        encoding.reference_coordinates(geometry)
+
+
+def test_legacy_source_group_reports_unconfigured_path():
+    group = SourceGroup(source=PointSource(coordinates=[0.25, 0.1], kind="scalar"))
+    with pytest.warns(DeprecationWarning, match="_path"):
+        with pytest.raises(ValueError, match="path has not been configured"):
+            _ = group._path
 
 
 @pytest.mark.parametrize("encoding_kind", ["identity", "dense", "frequency"])

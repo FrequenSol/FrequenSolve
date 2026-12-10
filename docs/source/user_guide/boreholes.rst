@@ -11,6 +11,11 @@ casing walls. The material properties for borehole layers are normal model
 subdomains, so they can use the same property, physics, unit, and file-backed
 workflows as any other material block.
 
+For 3D boreholes, ``model.hex_mesh_generator(core_type="hex")`` selects an
+all-hexahedral core. The default ``core_type="prism"`` uses a triangular
+cross-section extruded along the borehole axis. Radial layers outside the core
+remain hexahedral in both cases.
+
 .. note::
 
    This is an advanced modeling topic. Start with
@@ -195,6 +200,87 @@ Here ``fluid_refine`` and ``casing_refine`` are exported as borehole surfaces
 but are not layer boundaries. The fluid layer extends to ``fluid_wall`` and the
 casing layer extends from ``fluid_wall`` to ``casing_wall``.
 
+Imperfect solid bonds
+---------------------
+
+Interfaces are perfectly bonded by default. Set ``interface`` on a radial
+surface, or on the layer ending at that surface, to permit a displacement
+jump. Both stiffnesses are in Pa/m; zero releases the component. This applies
+to constant-radius solid–solid interfaces, such as PVC–cement or cement–formation, and introduces
+no fluid gap or exchange. Native transient Galerkin supports Newmark, Radau-3
+and Gauss-4; the axial PML convolution currently requires CPU execution.
+
+.. code-block:: python
+
+   well.add_layer(
+       "cement",
+       width      = 4 * u.inch,
+       physics    = "elastic",
+       properties = {
+           "Vp": 3000 * u.m / u.s,
+           "Vs": 1500 * u.m / u.s,
+           "Rho": 2000 * u.kg / u.m**3,
+       },
+       interface  = fs.BoreholeLinearSlip(
+           normal_stiffness     = 1 * u.GPa / u.m,
+           tangential_stiffness = 0 * u.Pa / u.m,
+       ),
+   )
+
+Use ``well.set_interface("casing", bond)`` to change the outer bond of an
+existing named layer; ``well.set_interface("cement", None)`` restores exact
+bonding at the cement–formation wall.
+
+Thin fluid interfaces
+---------------------
+
+Use a reduced fluid interface to represent a thin water-filled microannulus
+between two elastic layers. It has independent pressure and axial flow; it
+does not connect to the borehole's central fluid. The aperture adds fluid
+storage without opening a resolved mesh layer or changing the specified radii.
+
+.. code-block:: python
+
+   well.set_interface(
+       "casing",
+       fs.BoreholeFluidInterface(
+           aperture       = 1 * u.mm,
+           density        = 1000 * u.kg / u.m**3,
+           bulk_modulus   = 2.25 * u.GPa,
+           viscosity      = 1 * u.mPa * u.s,
+           aperture_modes = 32,
+       ),
+   )
+
+Set ``viscosity=0`` for inviscid flow. Positive viscosity uses transverse
+velocity modes with no slip at both walls. This is a thin-gap approximation,
+not a contact or percentage-bonding model. Axisymmetric constant-radius walls
+support axial PML histories with Newmark, Radau-3 and Gauss-4. The histories
+share the resident rational-filter implementation used by water sheets.
+Guided-wave sizing includes both central-fluid and annular-fluid modes.
+Natural interface ends are sealed. To open an end to zero pressure while
+retaining a traction-free solid surface, combine the boundary operators:
+
+.. code-block:: python
+
+   sim += fs.BoundaryCondition(
+       boundaries = ["z_min"],
+       conditions = ["free", "pressure_release"],
+   )
+
+Select the casing material when sampling a fiber attached to its outer wall.
+The ``domain`` selector gives a one-sided trace at a displacement discontinuity:
+
+.. code-block:: python
+
+   survey.add_receiver_group(
+       "DAS_PVC",
+       device = fiber,
+       coords = fiber_coordinates,
+       domain = well.parts[1].mesh_block_id,
+   )
+
+
 Variable Radius
 ---------------
 
@@ -252,6 +338,87 @@ names, ``SimpleSurface`` objects, or solver-ready dictionaries:
        layers=[...],
        surfaces=[...],
    )
+
+Borehole Mesh Grading
+---------------------
+
+Define radial grading and axial resolution on the borehole itself:
+
+.. code-block:: python
+
+   well = model.add_borehole(
+       name="well", x=0 * u.m, layers=[...], surfaces=[...],
+       grading=fs.BoreholeGrading(
+           wall_size=0.1 * u.m,
+           growth=1.5,
+           axial_factor=1.5,
+       ),
+   )
+
+Existing boreholes also support
+``well.set_grading(wall_size=0.1*u.m, growth=1.5, axial_factor=1.5)``.
+``BoreholeLayer`` accepts the same ``grading`` object for layer-local overrides.
+
+``wall_size`` is the solid-side, wall-adjacent normal size envelope. It accepts
+Pint lengths; the native default is 0.075 m, and zero disables the geometric
+envelope. At wall distance ``d``, the envelope is
+``wall_size + (growth - 1)*d``, capped by ordinary wavelength sizing. It does
+not impose a global minimum or maximum element size. This works for uncased
+boreholes as well as cased boreholes; an unavailable tube-wave speed does not
+disable the geometric envelope.
+
+The envelope describes the finest mesh. Multigrid coarsens this target on
+earlier levels; it does not impose the finest wall spacing on the coarse mesh.
+Use ``axial_factor=1`` when only additional wall-normal resolution is wanted.
+
+``axial_factor`` multiplies the target elements per wavelength along the
+borehole. For example, 1.5 requests 50% more axial resolution; adaptive
+bisections may exceed that minimum or leave an already sufficient mesh
+unchanged. It applies directionally in the fluid and through the existing
+wall-tangential policy. It is frequency dependent, not a fixed split count.
+In the solid its excess above one tapers as
+``(1 - d/L)**1.5`` over the default reach
+``L = (body_speed/(EPW*f_adapt) - wall_size)/(growth - 1)``;
+it returns to one beyond that reach. In the fluid it is constant.
+Borehole radial grading and the axial request continue through generated PMLs.
+Omitting it preserves native defaults.
+
+Tube-wave mesh sizing uses the bonded radial compliance of the concentric
+casing, cement and surrounding formation. Formation intervals along the well
+select local speed bounds; uncased holes use the formation shear modulus.
+This low-frequency estimate controls resolution, not the coupled equations.
+For a scalar fluid/casing/fluid stack with bonded interfaces, sizing includes
+both coupled fluid-column modes and uses the slower branch for refinement.
+Its conservative speed interval includes the formation stiffness range;
+file-backed profiles are read in distributed slabs before caching these bounds.
+An explicit native ``tube_wave_model="korteweg"`` retains the unsupported
+thin-wall casing estimate.
+
+Guided-wave layers are anisotropic by default. Mesh closure uses the local
+directional sizing ratio to relax the ordinary aspect limit, allowing fine
+wall-normal spacing without imposing it axially. To restore physical aspect
+closure or adjust its baseline:
+
+.. code-block:: python
+
+   sim.mesh.set_adapt(
+       order             = 4,
+       elems_per_wave    = 1.5,
+       f_adapt           = 200,
+       aspect_limit      = 3,
+       guided_anisotropy = False,
+   )
+
+The default ``guided_anisotropy=True`` applies locally to guided-wave sizing;
+ordinary regions retain ``aspect_limit``. Conformity and wavelength resolution
+remain enforced.
+This changes the native 2D aspect closure; 3D refinement already omits that
+physical aspect limiter and remains unchanged.
+
+The SDK exports ``nearfield`` and ``adapt/stoneley/tangential/factor``.
+Legacy ``near_h0`` and ``near_growth`` keyword inputs remain accepted,
+including Pint quantities. Layer controls override borehole controls, which
+override global ``Mesh/adapt/stoneley`` settings.
 
 3D Annular Padding
 ------------------
@@ -432,3 +599,62 @@ material definitions in
 ``subdomains`` and emits borehole geometry under ``boreholes[].surfaces``. A
 3D borehole with padding emits ``boreholes[].annular_padding`` beside its
 surfaces.
+
+Annular material sectors in 3D
+------------------------------
+
+Replace a quadrant of an existing annulus with another material::
+
+    channel = well.add_sector(
+        "water_channel",
+        layer       = "cement",
+        start_angle = 135 * u.degree,
+        end_angle   = 225 * u.degree,
+        physics     = "acoustic",
+        properties  = {"Vp": 1500*u.m/u.s, "Rho": 1000*u.kg/u.m**3},
+    )
+
+The sector extends through the layer thickness and borehole length. Angles run
+counterclockwise from +x; bare angles are degrees. The conforming seed currently
+supports boundaries at 45+90*n degrees (whole quadrants). Unselected quadrants
+retain their original material. Different physics use the normal coupled
+formulation, including within axial PML extensions. Sectors require a 3D annulus
+and cannot be combined with borehole interface laws. The local and remote site
+checks reject older solvers that do not advertise sector support.
+
+Concentric-shell tube-speed estimates describe the base annulus; they do not
+predict the extra modes of a fluid sector. Choose sufficient axial refinement
+for the slowest mode being studied and verify its resolution.
+
+Radial cement cracks in 3D
+--------------------------
+
+A thin fluid-filled crack can run through an elastic annular layer while
+leaving the neighbouring casing and formation intact::
+
+    water = fs.BoreholeFluidInterface(
+        aperture  = 3 * u.mm,
+        viscosity = 0,
+    )
+    well.add_radial_crack(
+        "left",
+        layer = "cement",
+        angle = 225 * u.degree,
+        fluid = water,
+    )
+    well.add_radial_crack(
+        "right",
+        layer = "cement",
+        angle = 45 * u.degree,
+        fluid = water,
+    )
+
+The reduced acoustic sheet has physical aperture but coincident geometric
+faces. It spans the selected layer thickness and borehole length; its radial tips
+do not exchange fluid with neighbouring materials. Axial-end conditions follow
+the simulation boundary conditions. The current conforming seed supports angles
+``45 + 90*n`` degrees, inviscid fluid, and transient Galerkin. Purely axial
+PML continues the crack and its fluid histories through the absorbing region.
+Radial cracks cannot currently be combined with material-sector overrides or
+borehole wall interface laws. The concentric Stoneley estimate does not
+predict fracture-guided modes; set and check their axial resolution explicitly.

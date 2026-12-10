@@ -881,7 +881,7 @@ def _artifact_summary(artifact: Any) -> dict[str, Any]:
 
     output_kinds: list[str] = []
     outputs = artifact.outputs
-    if outputs.traces is not None:
+    if outputs.trace_enabled:
         output_kinds.append("traces")
     if outputs.vtk:
         output_kinds.append("vtk")

@@ -4,16 +4,20 @@
 """
 
 import html
+import json
 import sys
 import warnings
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Union
+from tempfile import NamedTemporaryFile
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
 import h5py
 import numpy as np
 from xarray import DataArray
 
+from frequensolve.seismic.spectra import GainDelay, SampledWavelet, TransferFunction
 from frequensolve.seismic.wavelet import Wavelet
 from frequensolve.simulation.sampling import UniformSweepSampling
 from frequensolve.util.fft import get_fft_backend
@@ -32,6 +36,25 @@ _ROOT_TRACE_METADATA_DATASETS = {
 _TRACE_METADATA_FILE = "trace_metadata.h5"
 _TD_EAGER_MAX_BYTES = 64 * 1024**2
 _TD_LAZY_CHUNK_BYTES = 16 * 1024**2
+
+
+class _LazyH5Dataset:
+    """Keep a read-only file alive for exactly the lifetime of its lazy graph."""
+
+    def __init__(self, file: h5py.File, dataset: h5py.Dataset) -> None:
+        self.file = file
+        self.dataset = dataset
+        self.shape = dataset.shape
+        self.dtype = dataset.dtype
+        self.ndim = dataset.ndim
+
+    def __getitem__(self, key: Any) -> np.ndarray:
+        if not self.file.id.valid:
+            raise RuntimeError("Trace reader is closed; reopen the TraceDataset")
+        return self.dataset[key]
+
+    def __dask_tokenize__(self) -> tuple:
+        return (self.file.filename, self.dataset.name, self.dataset.id.id)
 
 
 class TraceSummary(str):
@@ -107,6 +130,74 @@ def _dataset_ints(h5, path: str) -> np.ndarray:
     return np.asarray(h5[path][()]).ravel().astype(np.int64)
 
 
+def _source_strength_table(h5: h5py.File) -> Optional[Dict[str, Any]]:
+    """Read the physical source strengths the solver recorded, if any."""
+
+    geometry = "survey/source_geometry"
+    if f"{geometry}/strength" not in h5:
+        return None
+    encoding = _dataset_strings(h5, "survey/source_encoding/encoding_kind")
+    return {
+        "strength": np.asarray(h5[f"{geometry}/strength"][()], dtype=float).ravel(),
+        "units": _dataset_strings(h5, f"{geometry}/strength_units"),
+        "origin": _dataset_strings(h5, f"{geometry}/strength_origin"),
+        "kind": _dataset_strings(h5, f"{geometry}/source_kind_name"),
+        "encoding": encoding[0] if encoding else "identity",
+    }
+
+
+def _source_strength_attrs(
+    table: Optional[Dict[str, Any]], source: Any
+) -> Dict[str, Any]:
+    """Describe the physical load behind one source's traces."""
+
+    if table is None:
+        return {}
+    fields = (
+        ("source_strength_units", "units"),
+        ("source_strength_origin", "origin"),
+        ("source_kind", "kind"),
+    )
+    strength = table["strength"]
+    try:
+        index = int(source) - 1
+    except (TypeError, ValueError):
+        index = -1
+    attrs: Dict[str, Any] = {}
+    if table["encoding"] == "identity" and 0 <= index < strength.size:
+        if np.isfinite(strength[index]):
+            attrs["source_strength"] = float(strength[index])
+        for key, name in fields:
+            values = table[name]
+            if index < len(values) and values[index]:
+                attrs[key] = values[index]
+        return attrs
+    # Encoded fields superpose several physical sources; report only what they share.
+    attrs["source_encoding"] = table["encoding"]
+    for key, name in fields:
+        distinct = {value for value in table[name] if value}
+        if len(distinct) == 1:
+            attrs[key] = distinct.pop()
+    return attrs
+
+
+def _wavelet_attrs(wavelet: Wavelet | TransferFunction) -> Dict[str, Any]:
+    """Describe the dimensionless wavelet multiplied into a gather."""
+
+    attrs: Dict[str, Any] = {
+        "wavelet": type(wavelet).__name__,
+        "wavelet_scale": float(getattr(wavelet, "scale", 1.0)),
+        "wavelet_center": float(getattr(wavelet, "center", 0.0)),
+        "wavelet_units": "1",
+    }
+    if isinstance(wavelet, TransferFunction):
+        attrs["wavelet_definition"] = json.dumps(wavelet.describe(), sort_keys=True)
+    f = getattr(wavelet, "f", None)
+    if f is not None:
+        attrs["wavelet_f"] = np.asarray(f, dtype=float) if np.ndim(f) else float(f)
+    return attrs
+
+
 def _clean_h5_path(path: str) -> str:
     return "/" + str(path).strip("/")
 
@@ -164,11 +255,12 @@ class TraceStore:
     metadata: Dict[str, Any]
     files: List[str]
     _upscale: int
-    _consolidated: Optional[Path] = None
-    _cache_dir: Optional[Path] = None
-    _open_files: List[h5py.File]
+    _open_files: weakref.WeakValueDictionary[int, h5py.File]
     _packed_group_files: Dict[str, Path]
     _packed_segment_entries: List[Dict[str, Any]]
+    _physical_value_cache: Dict[Any, Any]
+    _consolidated: Optional[Path] = None
+    _cache_dir: Optional[Path] = None
 
     def __init__(
         self,
@@ -185,9 +277,10 @@ class TraceStore:
         self.upscale = upscale
         self._cache_dir = Path(cache_dir) if cache_dir is not None else None
         self._consolidated = None
-        self._open_files = []
+        self._open_files = weakref.WeakValueDictionary()
         self._packed_group_files = {}
         self._packed_segment_entries = []
+        self._physical_value_cache = {}
 
     @classmethod
     def from_job(cls, job, upscale: int = 1):
@@ -242,7 +335,7 @@ class TraceStore:
     def close(self) -> None:
         """Close HDF5 file handles owned by this reader."""
 
-        for handle in self._open_files:
+        for handle in self._open_files.values():
             try:
                 handle.close()
             except Exception:
@@ -371,7 +464,7 @@ class TraceStore:
 
         return self.sources(group)
 
-    def frequencies(self, group) -> list[str]:
+    def frequencies(self, group) -> np.ndarray:
         """Return frequencies available in a trace group."""
 
         if self._packed_segment_entries:
@@ -439,7 +532,7 @@ class TraceStore:
                     [row.get("laplace", 0.0) for row in rows], dtype=float
                 )
             if "laplace" in f:
-                values = np.asarray(f["laplace"][()]).ravel()
+                values: np.ndarray = np.asarray(f["laplace"][()]).ravel()
                 if values.size:
                     if "frequency" in f:
                         indices = self._expected_frequency_laplace_indices(
@@ -1175,11 +1268,15 @@ class TraceStore:
                 except (TypeError, ValueError):
                     continue
         out = []
+        used: set[int] = set()
         for frequency in frequencies:
             value = 0.0
-            for known_frequency, known_laplace in pairs:
+            for index, (known_frequency, known_laplace) in enumerate(pairs):
+                if index in used:
+                    continue
                 if np.isclose(float(frequency), known_frequency, rtol=0.0, atol=1.0e-9):
                     value = known_laplace
+                    used.add(index)
                     break
             out.append(value)
         return np.asarray(out, dtype=float)
@@ -1275,7 +1372,6 @@ class TraceStore:
                         "laplace": float(entry.get("laplace", 0.0)),
                     }
                 )
-            self.close()
             self._packed_segment_entries = normalized
             self._consolidated = Path(normalized[0]["path"])
             return self._consolidated
@@ -1283,7 +1379,6 @@ class TraceStore:
 
         group_files = self._packed_group_file_map(records)
         if group_files:
-            self.close()
             self._packed_group_files = group_files
             self._consolidated = next(iter(group_files.values()))
             return self._consolidated
@@ -1293,7 +1388,6 @@ class TraceStore:
             and records[0].exists()
             and self._is_packed_trace_file(records[0])
         ):
-            self.close()
             self._consolidated = records[0]
             return self._consolidated
 
@@ -1308,8 +1402,7 @@ class TraceStore:
         if missing and not available:
             for record in missing:
                 warnings.warn(
-                    "Trace file is missing and will be omitted from the VDS: "
-                    f"{record}",
+                    f"Trace file is missing and will be omitted from the VDS: {record}",
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -1343,59 +1436,68 @@ class TraceStore:
         new_file = self._consolidated_path(output_record, cache_dir=cache_dir)
         new_file.parent.mkdir(parents=True, exist_ok=True)
 
-        self.close()
-        if new_file.exists():
-            new_file.unlink()
+        with NamedTemporaryFile(
+            dir=new_file.parent, suffix=".h5", delete=False
+        ) as temporary:
+            staging = Path(temporary.name)
 
-        with h5py.File(metadata_record, "r") as first, h5py.File(new_file, "w") as nf:
-            nf.create_dataset("frequency", data=np.asarray(freqs, dtype=float))
-            nf.create_dataset("laplace", data=np.asarray(laplace, dtype=float))
-            if "survey" in first:
-                first.copy("survey", nf)
+        try:
+            with (
+                h5py.File(metadata_record, "r") as first,
+                h5py.File(staging, "w") as nf,
+            ):
+                nf.create_dataset("frequency", data=np.asarray(freqs, dtype=float))
+                nf.create_dataset("laplace", data=np.asarray(laplace, dtype=float))
+                if "survey" in first:
+                    first.copy("survey", nf)
 
-            for group in self.metadata["groups"]:
-                template_path = self._template_dataset_path_for_group(first, group)
-                source = first[template_path]
-                source_shape = source.shape
-                payload_path = _trace_data_tail(template_path)
-                layout = h5py.VirtualLayout(
-                    shape=(len(available),) + source_shape,
-                    dtype=source.dtype,
-                )
-                for index, record in enumerate(available):
-                    with h5py.File(record, "r") as shard:
-                        if payload_path not in shard:
-                            raise KeyError(
-                                f"Dataset '{payload_path}' not found in HDF5 {record}"
-                            )
-                        if shard[payload_path].shape != source_shape:
-                            raise ValueError(
-                                "Trace payload shape does not match metadata "
-                                f"template for group {group!r}: {record}"
-                            )
-                    layout[index] = h5py.VirtualSource(
-                        str(record), payload_path, shape=source_shape
+                for group in self.metadata["groups"]:
+                    template_path = self._template_dataset_path_for_group(first, group)
+                    source = first[template_path]
+                    source_shape = source.shape
+                    payload_path = _trace_data_tail(template_path)
+                    layout = h5py.VirtualLayout(
+                        shape=(len(available),) + source_shape,
+                        dtype=source.dtype,
                     )
-                nf.create_virtual_dataset(group, layout)
+                    for index, record in enumerate(available):
+                        with h5py.File(record, "r") as shard:
+                            if payload_path not in shard:
+                                raise KeyError(
+                                    f"Dataset '{payload_path}' not found in HDF5 {record}"
+                                )
+                            if shard[payload_path].shape != source_shape:
+                                raise ValueError(
+                                    "Trace payload shape does not match metadata "
+                                    f"template for group {group!r}: {record}"
+                                )
+                        layout[index] = h5py.VirtualSource(
+                            str(record), payload_path, shape=source_shape
+                        )
+                    nf.create_virtual_dataset(group, layout)
 
-                dset = nf[group]
-                _copy_h5_attrs(source, dset)
-                # The VDS stores axes in the template's physical HDF5 order.
-                # Layout markers describe the template payload order and would
-                # cause readers to reinterpret the VDS axes a second time.
-                if "layout_kind" in dset.attrs:
-                    del dset.attrs["layout_kind"]
-                dims = [*_trace_axis_dims(source), "frequency"]
-                dset.attrs["dims"] = dims
-                for axis, dim in enumerate(dims[:-1]):
-                    coord = (
-                        source.attrs[dim]
-                        if dim in source.attrs
-                        else np.arange(1, source_shape[axis] + 1)
-                    )
-                    if len(coord) < 10000:
-                        dset.attrs[dim] = coord
-                dset.attrs["frequency"] = freqs
+                    dset = nf[group]
+                    _copy_h5_attrs(source, dset)
+                    # The VDS stores axes in the template's physical HDF5 order.
+                    # Layout markers describe the template payload order and would
+                    # cause readers to reinterpret the VDS axes a second time.
+                    if "layout_kind" in dset.attrs:
+                        del dset.attrs["layout_kind"]
+                    dims = [*_trace_axis_dims(source), "frequency"]
+                    dset.attrs["dims"] = dims
+                    for axis, dim in enumerate(dims[:-1]):
+                        coord = (
+                            source.attrs[dim]
+                            if dim in source.attrs
+                            else np.arange(1, source_shape[axis] + 1)
+                        )
+                        if len(coord) < 10000:
+                            dset.attrs[dim] = coord
+                    dset.attrs["frequency"] = freqs
+
+            staging.replace(new_file)
+        finally:
+            staging.unlink(missing_ok=True)
 
         self._consolidated = Path(new_file)
         return self._consolidated
@@ -1505,11 +1607,14 @@ class TraceStore:
             }
         )
 
-    def read_h5(self, group: str) -> DataArray:
+    def read_h5(
+        self, group: str, *, frequency_chunk_size: int | None = None
+    ) -> DataArray:
         """Open a lazy frequency-domain xarray view for one trace group.
 
         Args:
             group: Receiver or wavefield group name.
+            frequency_chunk_size: Frequency rows per lazy chunk for consolidated data.
 
         Returns:
             Lazy ``xarray.DataArray`` with physical coordinates and complex-axis
@@ -1523,7 +1628,7 @@ class TraceStore:
 
             raise optional_dependency_error(
                 "TraceDataset lazy HDF5 reading",
-                extra="hpc",
+                extra="cloud",
                 dependencies=("dask",),
                 error=exc,
             ) from exc
@@ -1533,7 +1638,7 @@ class TraceStore:
             return self._read_segmented_h5(group, da)
 
         h5 = h5py.File(self._trace_file_for_group(group), "r")
-        self._open_files.append(h5)
+        self._open_files[id(h5)] = h5
         indexed_paths: list[str] = []
         indexed_frequencies: list[float] = []
         indexed_laplace: list[float] = []
@@ -1578,12 +1683,19 @@ class TraceStore:
                         "Indexed packed trace datasets for group "
                         f"{group!r} do not have a common shape"
                     )
-                arrays.append(da.from_array(item, chunks=item.shape))
+                arrays.append(
+                    da.from_array(_LazyH5Dataset(h5, item), chunks=item.shape)
+                )
             data = da.stack(arrays, axis=0)
         else:
-            chunks = (dset.shape[0], 1, 1, *dset.shape[3:])
-            data = da.from_array(dset, chunks=chunks)
+            chunks = (frequency_chunk_size or dset.shape[0], 1, 1, *dset.shape[3:])
+            data = da.from_array(_LazyH5Dataset(h5, dset), chunks=chunks)
         fd = DataArray(data, dims=dims, coords=coords)
+        if "wavenumber" in fd.coords and "wavenumber" in h5:
+            for name in ("units", "long_name"):
+                values = _attr_strings(h5["wavenumber"].attrs.get(name, []))
+                if len(values) == 1:
+                    fd.coords["wavenumber"].attrs[name] = values[0]
         if "frequency" in fd.dims:
             if indexed_laplace:
                 laplace = np.asarray(indexed_laplace, dtype=float)
@@ -1652,6 +1764,17 @@ class TraceStore:
                 coords[dim] = np.asarray(indexed_frequencies, dtype=float)
             elif dim == "frequency" and "frequency" in h5:
                 coords[dim] = h5["frequency"][()]
+            elif dim == "wavenumber" and "wavenumber" in h5:
+                values = np.asarray(h5["wavenumber"][()], dtype=float)
+                if (
+                    values.ndim != 1
+                    or len(values) != data_shape[axis]
+                    or not np.all(np.isfinite(values))
+                ):
+                    raise ValueError(
+                        "Wavenumber coordinates do not match the trace axis"
+                    )
+                coords[dim] = values
             elif attr_dim in dset.attrs:
                 coords[dim] = dset.attrs[attr_dim]
             else:
@@ -1807,7 +1930,7 @@ class TraceStore:
             chunks["receiver"] = max(1, _TD_LAZY_CHUNK_BYTES // per_receiver)
         return fd.chunk(chunks)
 
-    def _segment_entries_for_group(self, group):
+    def _segment_entries_for_group(self, group: Optional[str]) -> List[Dict[str, Any]]:
         """Select a sampled family from payload metadata, without filename discovery."""
         if group is None:
             family = self._packed_segment_entries[0].get("family", "traces")
@@ -1845,7 +1968,7 @@ class TraceStore:
             if h5 is None:
                 h5 = h5py.File(path, "r")
                 handles[path] = h5
-                self._open_files.append(h5)
+                self._open_files[id(h5)] = h5
             rows = [
                 row
                 for row in self._indexed_trace_rows(h5, group)
@@ -1865,7 +1988,7 @@ class TraceStore:
                 raise ValueError(
                     "Packed trace segment datasets do not have a common shape"
                 )
-            arrays.append(da.from_array(item, chunks=item.shape))
+            arrays.append(da.from_array(_LazyH5Dataset(h5, item), chunks=item.shape))
             frequencies.append(float(entry["frequency"]))
             laplace.append(float(entry["laplace"]))
 
@@ -1890,7 +2013,7 @@ class TraceStore:
                 continue
             attr_dim = "shot" if dim == "source" and "shot" in template.attrs else dim
             if dim == "receiver":
-                survey_paths = (
+                survey_paths: tuple[str, ...] = (
                     f"survey/receiver_groups/{group}/traces/receiver_id",
                     f"survey/receiver_groups/{group}/receivers/receiver_id",
                     "survey/receivers/receiver_id",
@@ -1935,7 +2058,10 @@ class TraceStore:
         group: str,
         component: str,
         source: int,
-        wavelet: Optional[Wavelet] = None,
+        wavelet: Optional[Wavelet | TransferFunction] = None,
+        *,
+        fill_missing: bool = True,
+        frequency_chunk_size: int | None = None,
         **kwargs,
     ):
         """Read one complex frequency-domain gather.
@@ -1945,26 +2071,19 @@ class TraceStore:
             component: Component name.
             source: One-based source id.
             wavelet: Optional wavelet used to scale frequency samples.
+            fill_missing: Replace absent samples with zero (legacy behavior).
+            frequency_chunk_size: Frequency rows per lazy chunk for consolidated data.
             **kwargs: Optional wavelet/taper controls.
 
         Returns:
             Complex ``xarray.DataArray`` indexed by frequency and receiver axes.
         """
 
-        if wavelet is not None:
-            sampling = UniformSweepSampling(
-                f_min=0.0,
-                f_max=self.metadata["f_max"],
-                df=self.metadata["df"],
-            )
-            wavelet.times = sampling.T_list
-
-        dset = self.read_h5(group)
+        dset = self.read_h5(group, frequency_chunk_size=frequency_chunk_size)
         gather = self._select_gather(dset, group, component, source)
         fd = gather.sel(complex="real") + 1j * gather.sel(complex="imag")
-        fd = fd.fillna(0)
-        if wavelet is not None:
-            fd = self._apply_wavelet_to_fd(fd, wavelet, **kwargs)
+        if fill_missing:
+            fd = fd.fillna(0)
         fd.attrs.update(
             self._trace_array_attrs(
                 group,
@@ -1973,6 +2092,10 @@ class TraceStore:
                 domain="frequency",
             )
         )
+        if wavelet is not None:
+            fd = self._apply_wavelet_to_fd(fd, wavelet, **kwargs)
+        if wavelet is not None:
+            fd.attrs.update(_wavelet_attrs(wavelet))
         return fd
 
     def _trace_array_attrs(
@@ -1999,20 +2122,139 @@ class TraceStore:
                 attrs["wavefield_grid"] = grid
             if "path" in wavefield:
                 attrs["wavefield_path"] = wavefield["path"]
+        attrs.update(self._physical_value_attrs(group, component, source))
         return attrs
+
+    def _physical_value_attrs(
+        self, group: str, component: str, source: Any
+    ) -> Dict[str, Any]:
+        """Return data units and the physical source strength behind a gather.
+
+        Trace values are responses to the recorded source strength, not per unit
+        source, so reciprocity and spectrum scaling need both.
+        """
+
+        try:
+            path = self._trace_file_for_group(group)
+        except (FileNotFoundError, KeyError):
+            return {}
+        key = (str(path), group)
+        if key not in self._physical_value_cache:
+            with h5py.File(path, "r") as h5:
+                self._physical_value_cache[key] = (
+                    self._component_units(h5, group),
+                    _source_strength_table(h5),
+                    (
+                        _attr_strings(h5["survey/source_signature_hash"][()])[0]
+                        if "survey/source_signature_hash" in h5
+                        else None
+                    ),
+                    self._receiver_response_applied(h5, group),
+                )
+        units, strengths, signature_hash, receiver_response = (
+            self._physical_value_cache[key]
+        )
+        attrs: Dict[str, Any] = {}
+        if str(component) in units:
+            attrs["units"] = units[str(component)]
+        attrs.update(_source_strength_attrs(strengths, source))
+        if receiver_response:
+            attrs["receiver_response_applied"] = True
+        if signature_hash is not None:
+            attrs["source_signature_hash"] = signature_hash
+            attrs["source_signature_applied"] = True
+        return attrs
+
+    @staticmethod
+    def _receiver_response_applied(h5: h5py.File, group: str) -> bool:
+        catalog = "survey/receiver_groups/_catalog"
+        if f"{catalog}/response_applied" not in h5 or f"{catalog}/group_name" not in h5:
+            return False
+        names = _attr_strings(h5[f"{catalog}/group_name"][()])
+        return group in names and bool(
+            h5[f"{catalog}/response_applied"][names.index(group)]
+        )
+
+    def _component_units(self, h5: h5py.File, group: str) -> Dict[str, str]:
+        try:
+            if self._is_indexed_packed_h5(h5) and group not in h5:
+                dset = h5[self._indexed_trace_paths(h5, group)[0]]
+            else:
+                dset = h5[self._template_dataset_path_for_group(h5, group)]
+        except (KeyError, IndexError, ValueError):
+            return {}
+        names = _attr_strings(
+            dset.attrs.get(
+                "component", dset.attrs.get("value_convention_components", [])
+            )
+        )
+        units = _attr_strings(
+            dset.attrs.get("units", dset.attrs.get("value_convention_primal_units", []))
+        )
+        if len(names) != len(units):
+            return {}
+        return {name: unit for name, unit in zip(names, units) if unit}
+
+    @staticmethod
+    def _check_source_filter(
+        attrs: Mapping[str, Any],
+        wavelet: Wavelet | TransferFunction | None,
+        allow: bool,
+    ) -> None:
+        identity = (
+            isinstance(wavelet, GainDelay) and wavelet.gain == 1 and wavelet.delay == 0
+        )
+        if (
+            wavelet is not None
+            and not identity
+            and attrs.get("source_signature_applied")
+            and not allow
+        ):
+            raise ValueError(
+                "These traces already include an acquisition source signature; omit wavelet or set allow_additional_filter=True for an intentional extra filter"
+            )
 
     def _apply_wavelet_to_fd(
         self,
         fd: DataArray,
-        wavelet: Wavelet,
+        wavelet: Wavelet | TransferFunction,
         **kwargs,
     ) -> DataArray:
-        freqs = wavelet.frequencies
-        spectrum = DataArray(
-            wavelet.spectrum, dims=["frequency"], coords={"frequency": freqs}
+        self._check_source_filter(
+            fd.attrs, wavelet, kwargs.get("allow_additional_filter", False)
         )
-        w = spectrum.interp(
-            frequency=fd.coords["frequency"].values, kwargs={"fill_value": 0}
+        response: TransferFunction
+        if isinstance(wavelet, Wavelet):
+            sampling = UniformSweepSampling(
+                f_min=0.0, f_max=self.metadata["f_max"], df=self.metadata["df"]
+            )
+            response = wavelet.sample(sampling.T_list[:-1])
+        else:
+            response = wavelet
+        if not isinstance(response, TransferFunction) or response.units != "1":
+            raise ValueError(
+                "Trace filtering requires a dimensionless spectral response"
+            )
+        frequencies = fd.frequency.values
+        # Legacy Wavelet filtering uses its ordinary Fourier spectrum.
+        coordinate = (
+            fd.coords["laplace"].values
+            if not isinstance(wavelet, Wavelet) and "laplace" in fd.coords
+            else 0.0
+        )
+        laplace = np.broadcast_to(np.asarray(coordinate), frequencies.shape)
+        if not np.isfinite(laplace).all():
+            raise ValueError("Trace Laplace coordinates must be finite")
+        values = np.empty(frequencies.shape, dtype=np.complex128)
+        for coordinate in np.unique(laplace):
+            selected = laplace == coordinate
+            values[selected] = response.at_frequencies(
+                frequencies[selected], laplace=float(coordinate)
+            )
+        w = DataArray(
+            values,
+            dims=["frequency"],
+            coords={"frequency": fd.frequency},
         )
         if "f_taper" in kwargs:
             alpha = kwargs["f_taper"]
@@ -2028,23 +2270,63 @@ class TraceStore:
                     coords={dim: fd[dim]},
                 )
                 w *= window
-        return fd * w
+        result = fd * w
+        result.attrs = fd.attrs.copy()
+        return result
+
+    @staticmethod
+    def _rescale_padded_spectrum(
+        fd: DataArray, sampling: UniformSweepSampling
+    ) -> DataArray:
+        """Preserve real-signal amplitudes when extending the inverse FFT grid."""
+
+        if sampling.upscale == 1:
+            return fd
+        # The base Nyquist bin represents both frequency signs. Once padding
+        # makes it an interior bin, retain half its real value at each sign.
+        # irfft already supplies the negative-frequency conjugate implicitly.
+        nyquist = DataArray(
+            np.arange(fd.sizes["frequency"]) == sampling.nfreq - 1,
+            dims=["frequency"],
+            coords={"frequency": fd.frequency},
+        )
+        attrs = fd.attrs.copy()
+        fd = fd.where(~nyquist, 0.5 * fd.real)
+        # irfft divides by the output length, while the wavelet's DFT was
+        # sampled on the base grid. Compensate for the length increase.
+        result = fd * (sampling.nTime / sampling.ntime)
+        result.attrs = attrs
+        return result
 
     @staticmethod
     def _sample_wavelet_spectrum(
-        wavelet: Wavelet,
+        wavelet: Wavelet | TransferFunction,
         times: np.ndarray,
         frequencies: np.ndarray,
+        *,
+        laplace: float = 0.0,
     ) -> np.ndarray:
-        """Sample a wavelet spectrum at the requested frequencies."""
+        """Sample legacy Fourier wavelets or transfer functions at their damping."""
 
-        from scipy.interpolate import CubicSpline
-
-        wavelet.times = times
-        wavelet_frequencies = np.asarray(wavelet.frequencies, dtype=float)
-        wavelet_spectrum = np.asarray(wavelet.spectrum, dtype=np.complex128)
-        spline = CubicSpline(wavelet_frequencies, wavelet_spectrum, extrapolate=False)
-        return np.nan_to_num(spline(frequencies))
+        if isinstance(wavelet, Wavelet):
+            laplace = 0.0
+        response = (
+            wavelet.sample(times[:-1]) if isinstance(wavelet, Wavelet) else wavelet
+        )
+        if not isinstance(response, TransferFunction) or response.units != "1":
+            raise ValueError(
+                "Trace filtering requires a dimensionless spectral response"
+            )
+        if isinstance(response, SampledWavelet):
+            frequencies = np.asarray(frequencies)
+            in_band = frequencies <= 0.5 / response.dt
+            values = np.zeros(frequencies.shape, dtype=np.complex128)
+            if np.any(in_band):
+                values[in_band] = response.at_frequencies(
+                    frequencies[in_band], laplace=laplace
+                )
+            return values
+        return response.at_frequencies(frequencies, laplace=laplace)
 
     def _read_raw_selected_fd(
         self,
@@ -2072,7 +2354,7 @@ class TraceStore:
         group: str,
         component: str,
         source: int,
-        wavelet: Wavelet,
+        wavelet: Wavelet | TransferFunction,
         *,
         target_df: float,
         upscale: int,
@@ -2199,21 +2481,25 @@ class TraceStore:
             df=target_df,
             upscale=wavelet_upscale,
         )
+        response_laplace = self._uniform_laplace(base)
         base_wavelet_value = self._sample_wavelet_spectrum(
             wavelet,
             base_wavelet_sampling.T_list,
             sampling.F_list,
+            laplace=response_laplace,
         )
         oversampled_wavelet_value = self._sample_wavelet_spectrum(
             wavelet,
             wavelet_sampling.T_list,
             sampling.F_list,
+            laplace=response_laplace,
         )
         # Match the DFT normalization used by the standard path, which samples
         # the wavelet on the base (non-upscaled) time grid.
-        oversampled_wavelet_value *= (
-            base_wavelet_sampling.T_list.size / wavelet_sampling.T_list.size
-        )
+        if isinstance(wavelet, Wavelet):
+            oversampled_wavelet_value *= (base_wavelet_sampling.T_list.size - 1) / (
+                wavelet_sampling.T_list.size - 1
+            )
         solved_endpoint_index = int(np.rint(solved_f_max / target_df))
         endpoint_denominator = oversampled_wavelet_value[solved_endpoint_index]
         if not np.isclose(endpoint_denominator, 0.0):
@@ -2402,7 +2688,7 @@ class TraceStore:
         group: str,
         component: str,
         source: int,
-        wavelet: Wavelet,
+        wavelet: Optional[Wavelet | TransferFunction] = None,
         upscale: int = 1,
         T_max: Optional[float] = None,
         laplace_compensation: Union[str, bool] = "auto",
@@ -2419,7 +2705,7 @@ class TraceStore:
             component: Component name.
             source: One-based source id.
             wavelet: Wavelet used for inverse transformation.
-            upscale: Reconstruction upscaling factor.
+            upscale: Time-sampling refinement factor; preserves trace amplitudes.
             T_max: Optional maximum time to return.
             laplace_compensation: ``"auto"``, ``"on"``, ``"off"``, or boolean
                 compatibility value controlling Laplace damping compensation.
@@ -2439,6 +2725,13 @@ class TraceStore:
             Time-domain ``xarray.DataArray``.
         """
 
+        self._check_source_filter(
+            self._physical_value_attrs(group, component, source),
+            wavelet,
+            kwargs.get("allow_additional_filter", False),
+        )
+        if wavelet is None:
+            wavelet = GainDelay()
         eager_max_bytes = kwargs.pop("eager_max_bytes", _TD_EAGER_MAX_BYTES)
         if eager_max_bytes is None:
             eager_max_bytes = 0
@@ -2456,6 +2749,7 @@ class TraceStore:
                 "high_frequency_taper", False
             )
         derivative_assisted = False
+        fd: Optional[DataArray]
 
         if reconstruction == "hermite":
             if "f_taper" in kwargs:
@@ -2515,25 +2809,18 @@ class TraceStore:
                     df=self.metadata["df"],
                     upscale=upscale,
                 )
-                fd = self._read_fd_eager(
+                eager_fd = self._read_fd_eager(
                     group,
                     component,
                     source,
                     max_bytes=int(eager_max_bytes),
                 )
-                if fd is not None:
-                    source_sampling = UniformSweepSampling(
-                        f_min=0.0,
-                        f_max=self.metadata["f_max"],
-                        df=self.metadata["df"],
-                    )
-                    wavelet.times = source_sampling.T_list
-                    fd = self._apply_wavelet_to_fd(fd, wavelet, **kwargs)
+                if eager_fd is not None:
+                    fd = self._apply_wavelet_to_fd(eager_fd, wavelet, **kwargs)
                 else:
                     fd = self.read_FD(group, component, source, wavelet, **kwargs)
                     fd = self._coalesce_td_chunks(fd)
         laplace = self._uniform_laplace(fd)
-        wavelet.times = sampling.T_list
 
         if reconstruction == "standard":
             fd = fd.interp(frequency=sampling.F_list, kwargs={"fill_value": 0})
@@ -2548,13 +2835,14 @@ class TraceStore:
         if derivative_order:
             fd = fd.copy(data=fd.data * (1j**derivative_order))
         fft = get_fft_backend()
+        fd = self._rescale_padded_spectrum(fd, sampling)
         td = fft.irfft(fd.data, axis=0)
         dims = ["time" if d == "frequency" else d for d in fd.dims]
         coords = {
             d: (
                 fd.coords[d]
                 if d in fd.coords
-                else sampling.T_list[:-1] - wavelet.center
+                else sampling.T_list[:-1] - getattr(wavelet, "center", 0.0)
             )
             for d in dims
         }
@@ -2593,6 +2881,7 @@ class TraceStore:
         td.attrs["damping_factor"] = self._damping_factor(laplace, sampling.T)
         td.attrs["reconstruction"] = reconstruction
         td.attrs["phase_derivative_order"] = derivative_order
+        td.attrs.update(_wavelet_attrs(wavelet))
         if derivative_assisted:
             for name in (
                 "target_df",
@@ -2620,7 +2909,7 @@ class TraceStore:
         group: str,
         component: str,
         source: int,
-        wavelet: Wavelet,
+        wavelet: Optional[Wavelet | TransferFunction] = None,
         upscale: int = 1,
         T_max: Optional[float] = None,
         **kwargs,
@@ -2686,7 +2975,7 @@ class TraceStore:
         group: str,
         component: str,
         source: int,
-        wavelet: Wavelet,
+        wavelet: Wavelet | TransferFunction,
         window: DataArray,
         N_window: int,
         upscale: int = 1,
@@ -2703,7 +2992,7 @@ class TraceStore:
             window: Time-domain window.
             N_window: Number of frequency bins on each side of the window
                 kernel.
-            upscale: Reconstruction upscaling factor.
+            upscale: Time-sampling refinement factor; preserves trace amplitudes.
             T_max: Optional maximum time to return.
             **kwargs: Optional frequency-domain read controls.
 
@@ -2718,9 +3007,10 @@ class TraceStore:
             upscale=upscale,
         )
         fd = self.read_FD(group, component, source, wavelet, **kwargs)
-        wavelet.times = sampling.T_list
 
         fd = fd.interp(frequency=sampling.F_list, kwargs={"fill_value": 0})
+
+        fd = self._rescale_padded_spectrum(fd, sampling)
 
         N = len(window.data)
 
@@ -2748,7 +3038,7 @@ class TraceStore:
             if d in fd.coords:
                 coords[d] = fd.coords[d]
             else:
-                coords[d] = sampling.T_list[:-1] - wavelet.center
+                coords[d] = sampling.T_list[:-1] - getattr(wavelet, "center", 0.0)
 
         td = DataArray(data=td, dims=dims, coords=coords)
         if T_max is not None:
@@ -2762,6 +3052,7 @@ class TraceStore:
                 domain="time",
             )
         )
+        td.attrs.update(_wavelet_attrs(wavelet))
         for d in td.dims:
             td.coords[d].attrs["long_name"] = d.title()
             if d == "time":

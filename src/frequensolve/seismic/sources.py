@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from numbers import Number
 from pathlib import Path
 from typing import (
+    TYPE_CHECKING,
     Any,
     Dict,
     Iterable,
@@ -17,7 +18,9 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    SupportsFloat,
     Union,
+    cast,
 )
 
 import h5py
@@ -30,7 +33,9 @@ from frequensolve.geometry.frame import (
     coordinate_value_to_fs,
     direction_to_fs,
 )
+from frequensolve.seismic.convolution import ConvolutionFilters
 from frequensolve.units import (
+    _scalar_in_units,
     is_quantity,
     unit_expression,
     ureg,
@@ -42,12 +47,16 @@ from frequensolve.util.mixins import (
     merge_extra,
 )
 
+if TYPE_CHECKING:
+    from frequensolve.seismic.receivers import ReceiverComponent
+
 __all__ = [
     "Source",
     "SourceGroup",
     "RuptureSource",
     "CompoundSource",
     "PointSource",
+    "GaussianSupport",
     "SourceGeometry",
     "SourceEncoding",
     "EncodedSource",
@@ -55,10 +64,35 @@ __all__ = [
 ]
 
 
-_SOURCE_KINDS = {"scalar", "vector", "tensor", "monopole", "dipole"}
+_SOURCE_KINDS = {
+    "gradient",
+    "scalar",
+    "vector",
+    "tensor",
+    "monopole",
+    "dipole",
+    "volume_injection",
+    "pressure_monopole",
+    "isotropic_moment",
+}
 
 
-def _path_to_fs(path: Union[str, Path], ctx: Optional[ExportContext]) -> str:
+def _effective_source_kind(basis: Mapping[str, Any], default: str) -> str:
+    """Resolve a native mechanism's load kind without converting its basis or units."""
+    kind = {
+        "force": "vector",
+        "isotropic": "isotropic_moment",
+        "moment_tensor": "tensor",
+        "double_couple": "tensor",
+        "clvd": "tensor",
+        "microseismic": "tensor",
+    }.get((basis.get("mechanism") or {}).get("type", ""))
+    return basis.get("kind", default) if kind is None else kind
+
+
+def _path_to_fs(path: Optional[Union[str, Path]], ctx: Optional[ExportContext]) -> str:
+    if path is None:
+        raise ValueError("File-backed sources require a path before export")
     if ctx is None:
         return str(path)
     return str(ctx.relative_to_project(Path(path)))
@@ -181,6 +215,12 @@ def _source_direction_from_fs(value: Any) -> Any:
     if set(payload).issubset(allowed) and has_axis != has_value:
         return payload
     return Direction.from_fs(payload)
+
+
+# Per-point basis fields the solver inherits from geometry defaults, as two groups.
+_SHAPE_KEYS = ("kind", "mechanism", "direction", "units")
+_SHAPE_TRIGGER_KEYS = ("kind", "mechanism", "direction")
+_STRENGTH_KEYS = ("amplitude", "moment_magnitude")
 
 
 def _source_basis_to_fs(value: Mapping[str, Any]) -> Dict[str, Any]:
@@ -313,7 +353,7 @@ def _complex_to_fs(value: Any) -> Any:
         real = float(value.real)
         imag = float(value.imag)
     elif isinstance(value, Number) and not isinstance(value, (bool, np.bool_)):
-        real = float(value)
+        real = float(cast(SupportsFloat, value))
         imag = 0.0
     else:
         if isinstance(value, np.ndarray):
@@ -379,7 +419,7 @@ def _coefficient_abs(value: Any) -> float:
     if isinstance(value, complex):
         return abs(value)
     if isinstance(value, Number):
-        return abs(float(value))
+        return abs(float(cast(SupportsFloat, value)))
     if isinstance(value, np.ndarray):
         value = value.tolist()
     if isinstance(value, (list, tuple)) and len(value) == 2:
@@ -492,9 +532,107 @@ def _source_coordinate_matrix(
     return np.asarray(rows, dtype=float), target_units, target_system
 
 
+def _acoustic_reciprocal_receiver(
+    kinds: Iterable[str | None], *, physics: str, name: str, units: str
+) -> ReceiverComponent:
+    """Define the ideal measurement paired with acoustic volume-rate monopoles."""
+    from frequensolve.seismic.receivers import ReceiverComponent
+    from frequensolve.units import ureg
+
+    if str(physics).strip().lower() != "acoustic":
+        raise ValueError(
+            "Reciprocal receiver definitions currently support acoustic volume_injection only"
+        )
+    if any(kind != "volume_injection" for kind in kinds):
+        raise ValueError(
+            "A pressure reciprocal receiver requires explicit volume_injection sources"
+        )
+    if not ureg.Unit(units).is_compatible_with(ureg.Pa):
+        raise ValueError("An acoustic reciprocal receiver requires pressure units")
+    return ReceiverComponent(name=name, field="pressure", units=units)
+
+
+@dataclass(frozen=True)
+class GaussianSupport:
+    """Compact isotropic Gaussian support, integrated and normalized by Sauce.
+
+    ``sigma`` is a physical length. The radial Gaussian tapers smoothly to zero
+    at one sigma; ``cutoff`` is fixed at 1. ``surface`` selects
+    a named exterior mesh surface; otherwise this is a volume source. The
+    authored amplitude is the total integrated strength, including when clipped.
+    Sampling resolves the source width by default; set ``tolerance`` explicitly
+    to request adaptive quadrature.
+    """
+
+    sigma: Any
+    cutoff: float = 1.0
+    boundary: str = "truncate_renormalize"
+    surface: Optional[str] = None
+    tolerance: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        sigma = value_and_units_to_fs(self.sigma)
+        if not isinstance(sigma, Mapping) or not sigma.get("units"):
+            raise ValueError("GaussianSupport.sigma requires a length with units")
+        value = np.asarray(
+            ureg.Quantity(sigma["value"], sigma["units"]).to("m").magnitude
+        )
+        if value.ndim != 0 or not np.isfinite(value) or value <= 0:
+            raise ValueError(
+                "GaussianSupport.sigma must be a finite positive scalar length"
+            )
+        if not np.isfinite(self.cutoff) or self.cutoff != 1:
+            raise ValueError("GaussianSupport.cutoff must be 1 (one-sigma support)")
+        if self.boundary not in {"truncate_renormalize", "reject"}:
+            raise ValueError(
+                "GaussianSupport.boundary must be truncate_renormalize or reject"
+            )
+        if self.tolerance is not None and (
+            not np.isfinite(self.tolerance) or not 1e-7 < self.tolerance <= 1e-2
+        ):
+            raise ValueError("GaussianSupport.tolerance must be > 1e-7 and <= 1e-2")
+        if self.surface is not None and (
+            not isinstance(self.surface, str) or not self.surface.strip()
+        ):
+            raise ValueError(
+                "GaussianSupport.surface must be a nonempty mesh surface name"
+            )
+
+        if self.surface is not None and self.boundary == "reject":
+            raise ValueError("Gaussian surface supports require truncate_renormalize")
+
+    def to_fs(self) -> Dict[str, Any]:
+        return {
+            "type": "gaussian",
+            "sigma": value_and_units_to_fs(self.sigma),
+            "cutoff": float(self.cutoff),
+            "boundary": self.boundary,
+            **(
+                {"tolerance": float(self.tolerance)}
+                if self.tolerance is not None
+                else {}
+            ),
+            **({"surface": self.surface} if self.surface is not None else {}),
+        }
+
+    @classmethod
+    def from_fs(cls, data: Mapping[str, Any]) -> "GaussianSupport":
+        payload = dict(data)
+        if payload.pop("type", None) != "gaussian":
+            raise ValueError("Unsupported spatial source support")
+        return cls(**payload)
+
+
 @dataclass(init=False)
 class PointSource(ExtraFieldsMixin):
-    """One physical source point in a source geometry catalog."""
+    """One physical emitter, with optional acquisition-owned motion and waveform.
+
+    ``motion`` is a Cartesian metre/second ``Motion``. ``time_function`` sets this
+    emitter's waveform; authored source programs sum into one coherent RHS.
+    For stationary frequency emission, set ``emission_window=(start, end)``
+    and ``quadrature_dt`` in seconds or as Pint quantities. Sampled waveforms
+    can use their recording interval for quadrature.
+    """
 
     coordinates: Any
     name: Optional[str] = None
@@ -503,6 +641,11 @@ class PointSource(ExtraFieldsMixin):
     domain: Optional[int] = None
     amplitude: Optional[Any] = None
     mechanism: Optional[Any] = None
+    support: Optional[GaussianSupport] = None
+    motion: Any = None
+    time_function: Any = None
+    emission_window: tuple[float, float] | None = None
+    quadrature_dt: Optional[float] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
@@ -517,6 +660,11 @@ class PointSource(ExtraFieldsMixin):
         domain: Optional[int] = None,
         amplitude: Optional[Any] = None,
         mechanism: Optional[Any] = None,
+        support: Optional[GaussianSupport] = None,
+        motion: Any = None,
+        time_function: Any = None,
+        emission_window: Optional[Sequence[Any]] = None,
+        quadrature_dt: Any = None,
         extra: Optional[Mapping[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
@@ -555,6 +703,54 @@ class PointSource(ExtraFieldsMixin):
         self.domain = None if domain is None else int(domain)
         self.amplitude = amplitude
         self.mechanism = mechanism
+        self.support = (
+            GaussianSupport.from_fs(support)
+            if isinstance(support, Mapping)
+            else support
+        )
+        if self.support is not None and not isinstance(self.support, GaussianSupport):
+            raise TypeError("support must be GaussianSupport")
+        from frequensolve.simulation.source_motion import Motion
+        from frequensolve.simulation.time import TimeFunction
+
+        motion = extra_fields.pop("motion", motion)
+        time_function = extra_fields.pop("time_function", time_function)
+        emission_window = extra_fields.pop("emission_window", emission_window)
+        quadrature_dt = extra_fields.pop("quadrature_dt", quadrature_dt)
+        self.motion = Motion.from_fs(motion) if isinstance(motion, Mapping) else motion
+        self.time_function = (
+            TimeFunction.from_fs(time_function)
+            if isinstance(time_function, Mapping)
+            else time_function
+        )
+        if self.motion is not None and not isinstance(self.motion, Motion):
+            raise TypeError("PointSource.motion must be Motion")
+        if self.time_function is not None and not isinstance(
+            self.time_function, TimeFunction
+        ):
+            raise TypeError("PointSource.time_function must be TimeFunction")
+        self.emission_window = None
+        self.quadrature_dt = None
+        if emission_window is not None or quadrature_dt is not None:
+            if self.motion is not None or self.time_function is None:
+                raise ValueError(
+                    "emission_window and quadrature_dt on PointSource require "
+                    "a stationary source with a time_function"
+                )
+        if emission_window is not None:
+            if len(emission_window) != 2:
+                raise ValueError("emission_window requires an increasing pair")
+            start, end = (
+                _scalar_in_units(value, "s", "emission_window")
+                for value in emission_window
+            )
+            if start >= end:
+                raise ValueError("emission_window requires an increasing pair")
+            self.emission_window = (start, end)
+        if quadrature_dt is not None:
+            self.quadrature_dt = _scalar_in_units(quadrature_dt, "s", "quadrature_dt")
+            if self.quadrature_dt <= 0:
+                raise ValueError("quadrature_dt must be positive")
         self._init_extra(extra_fields, **kwargs)
 
     @classmethod
@@ -575,7 +771,25 @@ class PointSource(ExtraFieldsMixin):
             domain=payload.pop("domain", None),
             amplitude=payload.pop("amplitude", None),
             mechanism=payload.pop("mechanism", None),
+            support=payload.pop("support", None),
             extra=payload,
+        )
+
+    def reciprocal_receiver(
+        self, *, physics: str, name: str = "p", units: str = "Pa"
+    ) -> ReceiverComponent:
+        """Return the ideal pressure component paired with explicit volume injection.
+
+        This defines the per-unit-source measurement, without copying source
+        strength, signatures, or instrument transfer functions. It does not
+        construct or execute a reciprocal survey.
+        """
+        if self.mechanism is not None:
+            raise ValueError(
+                "A volume_injection reciprocal receiver cannot use a moment/force mechanism"
+            )
+        return _acoustic_reciprocal_receiver(
+            [self.kind], physics=physics, name=name, units=units
         )
 
     def to_fs(
@@ -586,6 +800,22 @@ class PointSource(ExtraFieldsMixin):
     ) -> Dict[str, Any]:
         payload = {
             **({"name": self.name} if self.name is not None else {}),
+            **({"motion": self.motion.to_fs()} if self.motion is not None else {}),
+            **(
+                {"emission_window": list(self.emission_window)}
+                if self.emission_window is not None
+                else {}
+            ),
+            **(
+                {"quadrature_dt": self.quadrature_dt}
+                if self.quadrature_dt is not None
+                else {}
+            ),
+            **(
+                {"time_function": self.time_function.to_fs()}
+                if self.time_function is not None
+                else {}
+            ),
             "coordinates": coordinate_value_to_fs(self.coordinates),
             **_basis_to_fs(
                 kind=_source_kind(self.kind) if self.kind is not None else None,
@@ -599,6 +829,10 @@ class PointSource(ExtraFieldsMixin):
                 else {}
             ),
         }
+        if self.support is not None:
+            if "footprint" in self.extra:
+                raise ValueError("Use support or footprint, not both")
+            payload["support"] = self.support.to_fs()
         return merge_extra(payload, self.extra, "PointSource")
 
 
@@ -758,6 +992,7 @@ class SourceGeometry(ExtraFieldsMixin):
         direction: Optional[Any] = None,
         amplitude: Optional[Any] = None,
         mechanism: Optional[Any] = None,
+        support: Optional[GaussianSupport] = None,
         defaults: Optional[Mapping[str, Any]] = None,
         **kwargs: Any,
     ) -> "SourceGeometry":
@@ -818,7 +1053,24 @@ class SourceGeometry(ExtraFieldsMixin):
             system=system,
             coordinate_extra=coordinate_extra,
         )
+        if support is not None:
+            if not isinstance(support, GaussianSupport):
+                raise TypeError("support must be GaussianSupport")
+            points = [geometry.point(i) for i in range(len(matrix))]
+            for point in points:
+                point.support = support
+            geometry._storage = _InlineSourceGeometry(sources=points)
         return geometry
+
+    @classmethod
+    def pressure_monopole(cls, coords: Any, **kwargs: Any) -> "SourceGeometry":
+        """Create acoustic monopoles whose wavelet directly forces the pressure equation.
+
+        Physical amplitudes use m^3/s^2 (default 1); a transient signature is
+        neither differentiated nor integrated. Acoustic scalar uses the same convention; isotropic_moment
+        and legacy monopole retain physical moment histories. Sources must lie in the fluid.
+        """
+        return cls.points(coords=coords, kind="pressure_monopole", **kwargs)
 
     @classmethod
     def inline(
@@ -934,6 +1186,31 @@ class SourceGeometry(ExtraFieldsMixin):
         if isinstance(self._storage, _HDF5SourceGeometry):
             return "HDF5"
         return "SPSFiles"
+
+    def reciprocal_receiver(
+        self, *, physics: str, name: str = "p", units: str = "Pa"
+    ) -> ReceiverComponent:
+        """Return the ideal pressure component for a volume-injection catalog.
+
+        Every inline kind override must also be volume_injection. External
+        catalogs use their declared kind. Geometry and source strengths are not
+        copied into this receiver component.
+        """
+        if self.defaults.get("mechanism") is not None:
+            raise ValueError(
+                "A volume_injection reciprocal receiver cannot use a moment/force mechanism"
+            )
+        kinds = [self.kind, self.defaults.get("kind", self.kind)]
+        if isinstance(self._storage, _InlineSourceGeometry):
+            for point in self._storage.sources:
+                if point.mechanism is not None:
+                    raise ValueError(
+                        "A volume_injection reciprocal receiver cannot use a moment/force mechanism"
+                    )
+                kinds.append(point.kind or self.kind)
+        return _acoustic_reciprocal_receiver(
+            kinds, physics=physics, name=name, units=units
+        )
 
     @property
     def sources(self) -> List[PointSource]:
@@ -1078,6 +1355,8 @@ class SourceGeometry(ExtraFieldsMixin):
                     source.direction is not None
                     or source.amplitude is not None
                     or source.mechanism is not None
+                    or source.motion is not None
+                    or source.time_function is not None
                     or source.domain is not None
                     or source.extra
                     or (
@@ -1300,6 +1579,44 @@ class SourceGeometry(ExtraFieldsMixin):
             return
         source = self._storage.sources[index]  # type: ignore[union-attr]
         source.coordinates = _replace_leading_coordinates(source.coordinates, values)
+
+    def fold_defaults_into_points(self) -> bool:
+        """Move geometry defaults onto each inline point and clear them.
+
+        Follows the solver's merge: a point keeps its own shape if it sets
+        ``kind``, ``mechanism`` or ``direction``, and its own strength if it
+        sets ``amplitude`` or ``moment_magnitude``; otherwise it inherits the
+        default. Returns ``False`` without changes when the defaults hold fields
+        outside the source basis.
+        """
+
+        if self.geometry_type != "Inline":
+            return False
+        if not self.defaults:
+            return True
+        if set(self.defaults) - set(_SHAPE_KEYS) - set(_STRENGTH_KEYS):
+            return False
+        defaults = _source_basis_to_fs(self.defaults)
+        points = []
+        for source in self.sources:
+            row = source.to_fs()
+            if not any(key in row for key in _SHAPE_TRIGGER_KEYS):
+                for key in _SHAPE_KEYS:
+                    row.pop(key, None)
+                    if key in defaults:
+                        row[key] = copy.deepcopy(defaults[key])
+            if not any(key in row for key in _STRENGTH_KEYS):
+                row.update(
+                    {
+                        key: copy.deepcopy(defaults[key])
+                        for key in _STRENGTH_KEYS
+                        if key in defaults
+                    }
+                )
+            points.append(PointSource.from_fs(row))
+        self._storage = _InlineSourceGeometry(points)
+        self.defaults = {}
+        return True
 
     def extend_inline(self, other: "SourceGeometry") -> None:
         """Append compatible inline geometry while preserving bulk arrays."""
@@ -1566,6 +1883,14 @@ class _FrequencyDenseSourceEncoding:
 
 
 @dataclass
+class _TimeQuadratureSourceEncoding:
+    fields: List[EncodedSource]
+    times: np.ndarray
+    amplitudes: np.ndarray
+    source_ids: np.ndarray
+
+
+@dataclass
 class _HDF5SourceEncoding:
     file: Union[str, Path]
     dataset: str
@@ -1579,6 +1904,7 @@ SourceEncodingStorage = Union[
     _DenseSourceEncoding,
     _FrequencyDenseSourceEncoding,
     _HDF5SourceEncoding,
+    _TimeQuadratureSourceEncoding,
 ]
 
 
@@ -1590,11 +1916,13 @@ class SourceEncoding(ExtraFieldsMixin):
     conjugate_coefficients: bool
     extra: Dict[str, Any]
     _storage: SourceEncodingStorage
+    filters: Optional[ConvolutionFilters]
 
     def __init__(
         self,
         *,
         encoding_type: str,
+        filters: Optional[ConvolutionFilters] = None,
         name: Optional[str] = None,
         fields: Optional[Iterable[EncodedSource]] = None,
         weights: Optional[Any] = None,
@@ -1609,6 +1937,11 @@ class SourceEncoding(ExtraFieldsMixin):
         extra: Optional[Mapping[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
+        self.filters = filters
+        if isinstance(filters, Mapping):
+            self.filters = ConvolutionFilters.from_fs(filters)
+        if self.filters is not None and len(self.filters.shape) != 3:
+            raise ValueError("Source filters require (encoding, source, tap)")
         self.name = name
         normalized_type = str(encoding_type).strip().lower()
         field_objects = list(fields or [])
@@ -1658,7 +1991,54 @@ class SourceEncoding(ExtraFieldsMixin):
             raise TypeError("conjugate_coefficients must be boolean")
         self.conjugate_coefficients = bool(conjugate_coefficients)
         self._init_extra(extra, **kwargs)
-        if normalized_type == "named":
+        if normalized_type == "timequadrature":
+            if (
+                matrix is not None
+                or file is not None
+                or frequency_axis is not None
+                or self.filters is not None
+                or field_objects
+                or dataset is not None
+                or normalized_count is not None
+                or field_names_dataset is not None
+                or frequencies_dataset is not None
+            ):
+                raise ValueError(
+                    "TimeQuadrature cannot include dense storage, frequency axes or filters"
+                )
+            times = np.array(self.extra.pop("times", []), dtype=float)
+            amplitudes = np.array(self.extra.pop("amplitudes", []), dtype=float)
+            ids = np.asarray(self.extra.pop("source_ids", []))
+            if self.extra:
+                raise ValueError(
+                    "Unsupported TimeQuadrature fields: " + ", ".join(self.extra)
+                )
+            if (
+                times.ndim != 1
+                or not times.size
+                or amplitudes.shape != times.shape
+                or ids.shape != times.shape
+                or not np.isfinite(times).all()
+                or not np.isfinite(amplitudes).all()
+                or not np.any(amplitudes)
+                or not np.issubdtype(ids.dtype, np.integer)
+                or np.any(ids < 1)
+                or np.any(ids > np.iinfo(np.int32).max)
+            ):
+                raise ValueError(
+                    "TimeQuadrature requires matching finite times/amplitudes and positive int32 source_ids"
+                )
+            for a in (times, amplitudes):
+                a.flags.writeable = False
+            ids = np.array(ids, dtype=np.int32, copy=True)
+            ids.flags.writeable = False
+            self._storage = _TimeQuadratureSourceEncoding(
+                [EncodedSource(name=self.name or "moving_source")],
+                times,
+                amplitudes,
+                ids,
+            )
+        elif normalized_type == "named":
             if not field_objects:
                 raise ValueError("Named source encoding requires fields")
             if matrix is not None or file is not None or dataset:
@@ -1763,7 +2143,7 @@ class SourceEncoding(ExtraFieldsMixin):
         else:
             raise ValueError(
                 "source encoding type must be Named, JsonDense, FrequencyDense, "
-                "or HDF5Dense"
+                "HDF5Dense, or TimeQuadrature"
             )
         if normalized_count is not None and normalized_count < 1:
             raise ValueError("source encoding count must be >= 1")
@@ -1771,6 +2151,8 @@ class SourceEncoding(ExtraFieldsMixin):
 
     @property
     def encoding_type(self) -> str:
+        if isinstance(self._storage, _TimeQuadratureSourceEncoding):
+            return "TimeQuadrature"
         if isinstance(self._storage, _NamedSourceEncoding):
             return "Named"
         if isinstance(self._storage, _DenseSourceEncoding):
@@ -1898,6 +2280,15 @@ class SourceEncoding(ExtraFieldsMixin):
     def validate_dense_shape(self, source_count: Optional[int] = None) -> None:
         """Validate dense rows and absorb compatible field assignment."""
 
+        if isinstance(self._storage, _TimeQuadratureSourceEncoding):
+            if (
+                source_count is not None
+                and np.max(self._storage.source_ids) > source_count
+            ):
+                raise ValueError(
+                    "TimeQuadrature source_ids exceed the physical source count"
+                )
+            return
         if isinstance(self._storage, _FrequencyDenseSourceEncoding):
             if source_count is not None and self._storage.coefficients.shape[2] != int(
                 source_count
@@ -2052,6 +2443,20 @@ class SourceEncoding(ExtraFieldsMixin):
         )
 
     @classmethod
+    def filtered(
+        cls, taps: Any, *, dt: float, names: Optional[Iterable[str]] = None
+    ) -> "SourceEncoding":
+        """Encode sources with causal real FIRs (encoding, source, tap)."""
+        filters = ConvolutionFilters(taps, dt=dt)
+        if len(filters.shape) != 3:
+            raise ValueError("Source filters require (encoding, source, tap)")
+        return cls.dense(
+            np.any(filters.taps != 0, axis=-1).astype(float),
+            names=names,
+            filters=filters,
+        )
+
+    @classmethod
     def frequency_dense(
         cls,
         weights: Optional[Any] = None,
@@ -2178,6 +2583,7 @@ class SourceEncoding(ExtraFieldsMixin):
         )
         return cls(
             encoding_type=encoding_type,
+            filters=payload.pop("convolution", None),
             name=payload.pop("name", None),
             fields=fields,
             file=payload.pop("file", None),
@@ -2195,7 +2601,37 @@ class SourceEncoding(ExtraFieldsMixin):
         )
 
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict[str, Any]:
+        payload = self._to_fs_weights(ctx)
+        if self.filters is not None:
+            if self.filters.shape[:2] != (
+                self.field_count,
+                (
+                    self.weights.shape[-1]
+                    if self.weights is not None
+                    else self.filters.shape[1]
+                ),
+            ):
+                raise ValueError("Source filter dimensions differ from source encoding")
+            payload["convolution"] = self.filters.to_fs(
+                ctx, path="inputs/acquisition/source_encoding/convolution"
+            )
+        return payload
+
+    def _to_fs_weights(self, ctx: Any = None) -> Any:
         self.validate_dense_shape()
+        if isinstance(self._storage, _TimeQuadratureSourceEncoding):
+            return {
+                "_type": "TimeQuadrature",
+                "name": self.field_names()[0],
+                "times": self._storage.times.tolist(),
+                "amplitudes": self._storage.amplitudes.tolist(),
+                "source_ids": self._storage.source_ids.tolist(),
+                **(
+                    {"conjugate_coefficients": True}
+                    if self.conjugate_coefficients
+                    else {}
+                ),
+            }
         store = getattr(ctx, "store", None) if ctx is not None else None
         if self.encoding_type == "FrequencyDense":
             if store is None:
@@ -2229,7 +2665,7 @@ class SourceEncoding(ExtraFieldsMixin):
                 attrs={
                     "fs_kind": "source_encoding_coefficients",
                     "frequency_axis_hash": hashlib.sha256(
-                        memoryview(self.frequencies).cast("B")
+                        memoryview(self.frequencies.data).cast("B")
                     ).hexdigest(),
                 },
                 dims=("frequency", "field", "source", "complex"),
@@ -2345,6 +2781,8 @@ class SourceEncoding(ExtraFieldsMixin):
     def _resolve_project_reference(self, project_path: Path) -> None:
         """Resolve a loaded local coefficient reference without reading weights."""
 
+        if self.filters is not None:
+            self.filters.resolve(project_path)
         if not isinstance(self._storage, _HDF5SourceEncoding):
             return
         text = str(self._storage.file)
@@ -2482,7 +2920,8 @@ class SourceEncoding(ExtraFieldsMixin):
                 source_units = bulk_storage.units
                 source_system = bulk_storage.system
             else:
-                assert field_obj.coefficients is not None
+                if field_obj.coefficients is None:
+                    raise ValueError("Dense DistributedSource requires coefficients")
                 weights = np.asarray(
                     [_coefficient_abs(value) for value in field_obj.coefficients],
                     dtype=float,
@@ -2594,7 +3033,13 @@ class SourceEncoding(ExtraFieldsMixin):
         encoding.conjugate_coefficients = not self.conjugate_coefficients
         return encoding
 
-    time_reversed = conjugated
+    def time_reversed(self) -> "SourceEncoding":
+        """Return harmonic time reversal; causal FIR reversal needs an explicit time origin."""
+        if self.filters is not None:
+            raise ValueError(
+                "Time reversal of causal convolution filters requires explicitly reversed taps and a time origin"
+            )
+        return self.conjugated()
 
 
 from frequensolve.seismic._legacy_source_types import (  # noqa: E402

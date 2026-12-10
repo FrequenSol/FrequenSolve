@@ -32,9 +32,11 @@ _PHYSICS_FAMILIES = {
     "elastic_axisym_torsion": "elastic-torsion",
     "coupled": "elastic",
     "coupled_aep": "coupled-aep",
+    "coupled_aep_axisym": "coupled-aep",
     "coupled_axisym": "elastic",
     "coupled_axisym_torsion": "elastic-torsion",
     "poroelastic": "poroelastic",
+    "poroelastic_axisym": "poroelastic",
     "em": "electromagnetic",
 }
 

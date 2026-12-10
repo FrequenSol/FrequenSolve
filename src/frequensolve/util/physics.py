@@ -25,10 +25,12 @@ _PHYSICS_ALIASES = {
     "coupled_aep": "coupled_aep",
     "coupled-aep": "coupled_aep",
     "coupledaep": "coupled_aep",
+    "coupled_aep_axisym": "coupled_aep_axisym",
     "coupled_axisym": "coupled_axisym",
     "coupled_axisym_torsion": "coupled_axisym_torsion",
     "poro": "poroelastic",
     "poroelastic": "poroelastic",
+    "poroelastic_axisym": "poroelastic_axisym",
     "poro-elastic": "poroelastic",
     "poro_elastic": "poroelastic",
     "biot": "poroelastic",
@@ -44,13 +46,17 @@ _AXISYMMETRIC_PHYSICS = {
     "elastic_axisym",
     "elastic_axisym_torsion",
     "coupled_axisym",
+    "coupled_aep_axisym",
     "coupled_axisym_torsion",
+    "poroelastic_axisym",
 }
 
 _AXISYMMETRIC_DEFAULTS = {
     "acoustic": "acoustic_axisym",
     "elastic": "elastic_axisym",
     "coupled": "coupled_axisym",
+    "coupled_aep": "coupled_aep_axisym",
+    "poroelastic": "poroelastic_axisym",
 }
 
 
@@ -160,7 +166,7 @@ def normalize_simulation_physics(
         except KeyError as exc:
             raise ValueError(
                 "axisymmetric simulations are currently supported for acoustic, "
-                "elastic, and coupled elastic physics only"
+                "elastic, poroelastic and coupled physics"
             ) from exc
 
     if axisymmetric and dimension is not None and canonical_dimension(dimension) != 2:

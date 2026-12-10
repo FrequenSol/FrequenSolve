@@ -18,8 +18,10 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple, Union
 
 import numpy as np
+import xarray as xr
 from numpy.typing import ArrayLike
 
+from frequensolve.units import unit_expression, ureg
 from frequensolve.util.mixins import ExportContext, merge_extra
 
 __all__ = [
@@ -355,6 +357,72 @@ class ImplicitSurface:
         for key in ("_type", "type", "name"):
             merged.pop(key, None)
         self.fields = merged
+
+    @classmethod
+    def graph(
+        cls,
+        name: str,
+        values: xr.DataArray,
+        *,
+        axis: str = "z",
+        units: Optional[str] = None,
+    ) -> ImplicitSurface:
+        """Define a Cartesian coordinate graph on a sampled physical grid.
+
+        Each dimension names one independent Cartesian coordinate. Coordinate
+        and value units come from their xarray attributes, with ``units`` as
+        the fallback. The negative side lies below the graph along ``axis``.
+        """
+        if not isinstance(values, xr.DataArray):
+            raise TypeError("graph values must be an xarray.DataArray")
+        axes = {"x", "y", "z"}
+        if (
+            axis not in axes
+            or not 1 <= values.ndim <= 2
+            or not set(values.dims) <= axes - {axis}
+            or len(set(values.dims)) != values.ndim
+        ):
+            raise ValueError(
+                "graph dimensions must name distinct Cartesian axes other than the graph axis"
+            )
+
+        def length_units(unit: Any) -> str:
+            if not unit or not ureg.Quantity(1, unit).check("[length]"):
+                raise ValueError("graph values and coordinates require length units")
+            return unit_expression(unit)
+
+        data_units = length_units(
+            getattr(values.data, "units", None) or values.attrs.get("units") or units
+        )
+        coords = {}
+        for dim in values.dims:
+            if dim not in values.coords:
+                raise ValueError(f"graph requires explicit coordinates for {dim}")
+            coord = values.coords[dim]
+            x = np.asarray(coord.values, dtype=float)
+            if x.size < 2 or not np.isfinite(x).all() or not (np.diff(x) > 0).all():
+                raise ValueError(
+                    f"graph coordinates for {dim} must be finite and strictly increasing"
+                )
+            coords[dim] = {
+                "data": x.tolist(),
+                "units": length_units(
+                    getattr(coord.data, "units", None)
+                    or coord.attrs.get("units")
+                    or units
+                    or data_units
+                ),
+            }
+        data = np.asarray(values.values, dtype=float)
+        if not np.isfinite(data).all():
+            raise ValueError("graph values must be finite")
+        function = {
+            "dims": list(values.dims),
+            "coords": coords,
+            "data": data.ravel(order="F").tolist(),
+            "units": data_units,
+        }
+        return cls(name, "simple", axis=axis, function=function, units=data_units)
 
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict[str, Any]:
         """Serialize this surface using the implicit-geometry contract."""

@@ -76,18 +76,27 @@ def validate_run(repository: str, commit: str, run: dict[str, Any]) -> dict[str,
 def find_run(repository: str, commit: str) -> dict[str, Any]:
     """Return the newest successful exact-SHA run with the aggregate gate."""
     query = urlencode({"head_sha": commit, "status": "success", "per_page": 100})
-    payload = gh_api(
-        f"repos/{repository}/actions/workflows/cicd-workflow.yml/runs?{query}"
-    )
-    candidates = sorted(
-        payload.get("workflow_runs", []), key=lambda run: int(run["id"]), reverse=True
-    )
+    endpoint = f"repos/{repository}/actions/workflows/cicd-workflow.yml/runs"
     errors: list[str] = []
-    for run in candidates:
-        try:
-            return validate_run(repository, commit, run)
-        except ValueError as exc:
-            errors.append(str(exc))
+    inspected: set[int] = set()
+    # Filtered Actions search can lag the workflow's chronological run list.
+    # Validate the same exact-tree metadata and aggregate job on either route.
+    for parameters in (query, "per_page=100"):
+        payload = gh_api(f"{endpoint}?{parameters}")
+        candidates = sorted(
+            payload.get("workflow_runs", []),
+            key=lambda run: int(run["id"]),
+            reverse=True,
+        )
+        for run in candidates:
+            run_id = int(run["id"])
+            if run_id in inspected or run.get("head_sha") != commit:
+                continue
+            inspected.add(run_id)
+            try:
+                return validate_run(repository, commit, run)
+            except ValueError as exc:
+                errors.append(str(exc))
     detail = f" ({'; '.join(errors)})" if errors else ""
     raise ValueError(f"no successful exact-SHA {REQUIRED_JOB} run for {commit}{detail}")
 
