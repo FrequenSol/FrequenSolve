@@ -1241,7 +1241,7 @@ class JobRemoteMixin:
         """Yield operation inputs of the sections held directly by ``value``."""
 
         for section, input_keys in (
-            ("control_sensitivities", ("direction", "current", "input")),
+            ("control_sensitivities", ("direction", "current", "input", "observed")),
             ("Image", ("direction",)),
         ):
             config = value.get(section)

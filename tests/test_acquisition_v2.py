@@ -54,6 +54,22 @@ def test_active_physical_source_ids_preserve_catalog_and_roundtrip():
     assert restored.extra["active_sources"] == [1, 3]
 
 
+def test_boundary_only_impedance_waves_provide_logical_rhs_fields():
+    wave = {"direction": [1, 0, 0], "electric": [0, 0, 1]}
+    acquisition = Acquisition(
+        impedance_sources={
+            "_type": "MaxwellPlaneWave",
+            "waves": [{"rhs": 1, **wave}, {"rhs": 1, **wave}, {"rhs": 2, **wave}],
+        },
+    )
+
+    payload = acquisition.to_fs()
+    assert "source_geometry" not in payload
+    restored = Acquisition.from_fs(payload)
+    assert restored.known_source_point_count() == 0
+    assert restored.source_field_ids() == [1, 2]
+
+
 from frequensolve.util.mixins import ExportContext
 from frequensolve.util.store import SimulationStore
 

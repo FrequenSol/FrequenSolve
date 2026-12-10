@@ -227,7 +227,7 @@ class BaseSimulation(SimulationConfig):
             )
             self.mesh = MeshManager(self.mesh)
         ctx = ctx or ExportContext()
-        return {
+        payload = {
             "_type": self.__class__.__name__,
             **super().to_fs(ctx),
             **(
@@ -244,6 +244,15 @@ class BaseSimulation(SimulationConfig):
                 else {}
             ),
         }
+        mesh = payload.get("Mesh")
+        if mesh is not None and self.BCs:
+            adapt = mesh["adapt"]
+            if "absorbing_resolution" not in adapt:
+                resolution = self.BCs._preset_absorbing_resolution()
+                if resolution is not None:
+                    adapt["absorbing_resolution"] = resolution
+                    adapt["_pml_preset_resolution"] = True
+        return payload
 
 
 @register_class
@@ -399,6 +408,12 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             sim.mesh = MeshManager.from_fs(data.pop("Mesh"))
         if "BCs" in data:
             sim.BCs = BoundaryConditions.from_fs(data.pop("BCs"))
+        if sim.mesh and sim.mesh.adapt:
+            adapt_extra = sim.mesh.adapt.extra
+            if adapt_extra.pop("_pml_preset_resolution", False) and (
+                adapt_extra.get("absorbing_resolution") == sim.BCs._preset_absorbing_resolution()
+            ):
+                adapt_extra.pop("absorbing_resolution", None)
         if "Solver" in data:
             sim.solver = SolverConfig.from_fs(data.pop("Solver"))
         if "Discretization" in data:

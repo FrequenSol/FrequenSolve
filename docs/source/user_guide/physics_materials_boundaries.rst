@@ -189,33 +189,34 @@ Boundary conditions are added directly to simulations:
        conditions=["free"],
        boundaries=["z_min"],
    )
-   sim += fs.BoundaryCondition(
-       conditions=["pml"],
-       boundaries=["x_min", "x_max", "z_max"],
-       pml_wavelengths=0.75,
-   )
+   sim += fs.PML(boundaries=["x_min", "x_max", "z_max"])
 
 Common boundary names for generated 2D meshes are ``x_min``, ``x_max``,
 ``z_min``, and ``z_max``. For generated 3D meshes, ``y_min`` and ``y_max`` are
 also available. Labeled external meshes may use mesh boundary labels instead.
 
-:term:`PML` is not authored as an extra material layer. When a boundary is marked
-``pml``, the solver auto-extrudes an absorbing layer outside that
-boundary. ``pml_wavelengths`` specifies the width in wavelengths, so the
-physical PML thickness is frequency-dependent: lower frequencies produce wider
-physical PMLs for the same setting, and higher frequencies produce thinner
-ones. ``pml_reflectivity`` defaults to ``1e-2`` unless supplied explicitly. For
-conditioning, prefer increasing ``pml_wavelengths`` before making the
-reflection target extremely small.
+Choose a PML preset based on the cost and reflection you can accept:
 
-Elastic and coupled transient PMLs use a frequency shift. When the actual
-layer is thinner than half a wavelength at the source-band floor, including
-layers clipped by a thickness limit, the solver also enables a 0.1 multiaxial
-stretch to control free-surface growth in soft solids. Band-floor-sized layers
-at least that thick retain the matched stretch; sizing above the band floor
-also enables the safeguard. ``pml_multiaxial`` explicitly overrides this policy,
-including ``pml_multiaxial=0`` to disable it; ``pml_cfs_frequency`` sets a
-positive shift frequency in Hz.
+- ``balanced`` is the default automatic sizing and damping.
+- ``fast`` uses a smaller layer and relaxes resolution toward the outer edge
+  when all absorbing boundaries use this preset.
+- ``low_reflection`` uses a wider layer and a larger volume budget.
+
+Set ``max_thickness`` when geometry or cost imposes a maximum width:
+
+.. code-block:: python
+
+   sim += fs.PML(
+       boundaries=["x_min", "x_max", "z_max"],
+       preset="fast",
+       max_thickness=fs.Q_(10, "m"),
+   )
+
+A bare ``max_thickness`` is in metres. In transient jobs all presets use
+``f_adapt`` for sizing. The solver reports layer width, estimated added
+volume, and damping before refinement with ``--init-no-size``. If the
+width is clipped, the solver reduces the damping strength to preserve its
+peak rate. Set ``pml_advanced`` on a ``BoundaryCondition`` for expert configurations.
 
 .. list-table::
    :header-rows: 1

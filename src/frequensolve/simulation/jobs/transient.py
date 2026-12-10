@@ -21,7 +21,7 @@ from frequensolve.simulation.artifact_contract import (
 )
 from frequensolve.simulation.jobs.base import BaseJob
 from frequensolve.simulation.jobs.run_state import SkipPolicy, TaskRunPlan
-from frequensolve.simulation.outputs import JobOutputs
+from frequensolve.simulation.outputs import JobOutputs, Output
 from frequensolve.simulation.overrides import reference_overrides
 from frequensolve.simulation.source_motion import SourceMotion
 from frequensolve.simulation.time import (
@@ -32,8 +32,10 @@ from frequensolve.simulation.time import (
     TimeIntegration,
     TimeOutput,
     _aligned_timestep,
+    _count,
     _fields,
     _grid_integer,
+    _number,
     _path,
     _schedule_quanta,
 )
@@ -45,6 +47,10 @@ if TYPE_CHECKING:
 
 __all__ = ["TransientJob"]
 _DEFAULT_OUTPUTS = object()
+
+
+def _spectra_only(output: Output) -> bool:
+    return "frequencies_hz" in output.extra and output.extra.get("spectra_only", True)
 
 
 @register_class
@@ -68,6 +74,17 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     Restart paths identify complete rank-local checkpoint directories. Keep the
     original interval and physical inputs. Copy a checkpoint before restarting
     if the new run will write to that same directory.
+
+    Set ``control_sensitivities={"observed": trace_store, "active": ["vp"]}``
+    to compute a lossless acoustic objective and a native model-control
+    covector. This route uses fixed pressure acquisition, Dirac sources, and
+    CPU checkpoint replay. Optional keys are ``current`` for a
+    baseline control vector, ``slots`` and ``ram_slots`` for replay, and
+    result-relative ``gradient`` and ``objective`` filenames. The optional
+    ``misfit`` mapping selects ``comparison="wasserstein"`` or the default
+    ``"waveform"``. It accepts ``band_hz`` and time ``windows`` containing
+    ``start``, ``end``, and optional ``taper`` in seconds. Waveform misfit
+    accepts an imaging ``Loss`` as its ``objective``.
     """
 
     frequency_independent = True
@@ -86,7 +103,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         outputs: Any = _DEFAULT_OUTPUTS,
         n_modes: int | None = None,
         checkpoint: CheckpointSchedule | None = None,
+        mass_damping: float = 0.0,
         restart: str | Path | None = None,
+        control_sensitivities: Mapping[str, Any] | None = None,
         simulation_overrides: Mapping | None = None,
         **deprecated: Any,
     ) -> None:
@@ -106,6 +125,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             raise TypeError("source must be TimeFunction")
         self.n_modes = n_modes
         self.time = time
+        self.mass_damping = mass_damping
         self.source = source
         if point_source not in {"auto", "dirac"}:
             raise ValueError("point_source must be auto or dirac")
@@ -119,6 +139,11 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         if not isinstance(self.checkpoint, CheckpointSchedule):
             raise TypeError("Expected CheckpointSchedule")
         self.restart = None if restart is None else _path(restart, "restart")
+        self.control_sensitivities = self._control_request(
+            control_sensitivities, simulation.project_path
+        )
+        if self.control_sensitivities is not None and outputs is _DEFAULT_OUTPUTS:
+            outputs = []
         output_requests = JobOutputs(None if outputs is _DEFAULT_OUTPUTS else outputs)
         if outputs is None or isinstance(outputs, (tuple, list)) and not outputs:
             output_requests.trace_enabled = False
@@ -133,6 +158,117 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             ),
         )
         self.validate_outputs()
+
+    @staticmethod
+    def _control_request(
+        request: Mapping[str, Any] | None, project: Path | None
+    ) -> dict[str, Any] | None:
+        """Normalize model-control inputs and private checkpoint budgets."""
+        if request is None:
+            return None
+        config = _fields(
+            request,
+            {
+                "active",
+                "observed",
+                "current",
+                "gradient",
+                "objective",
+                "misfit",
+                "slots",
+                "ram_slots",
+            },
+            "control_sensitivities",
+        )
+        root = Path.cwd() if project is None else Path(project)
+        for name in ("observed", "current"):
+            if name in config or name == "observed":
+                path = _path(config.get(name), f"control_sensitivities.{name}")
+                config[name] = str((root / path).resolve())
+        if "active" in config:
+            active = config["active"]
+            if (
+                not isinstance(active, (list, tuple))
+                or not active
+                or any(not isinstance(name, str) or not name.strip() for name in active)
+            ):
+                raise ValueError(
+                    "control_sensitivities.active must name model controls"
+                )
+            config["active"] = list(active)
+        for name in ("gradient", "objective"):
+            path = _path(
+                config.get(name, f"{name}.h5"), f"control_sensitivities.{name}"
+            )
+            if Path(path).is_absolute():
+                raise ValueError(
+                    f"control_sensitivities.{name} must be a result-relative HDF5 file"
+                )
+            config[name] = path
+        if config["gradient"] == config["objective"]:
+            raise ValueError(
+                "The control gradient and objective need distinct output files"
+            )
+        for name, minimum in (("slots", 1), ("ram_slots", 0)):
+            if name in config:
+                config[name] = _count(
+                    config[name], f"control_sensitivities.{name}", minimum=minimum
+                )
+        if "slots" in config and config.get("ram_slots", 0) > config["slots"]:
+            raise ValueError("ram_slots cannot exceed slots")
+        if "misfit" in config:
+            config["misfit"] = TransientJob._control_misfit(config["misfit"])
+        return config
+
+    @staticmethod
+    def _control_misfit(request: Mapping[str, Any]) -> dict[str, Any]:
+        """Serialize receiver-objective settings for the native time-domain solver."""
+        config = _fields(
+            request,
+            {"comparison", "objective", "band_hz", "windows"},
+            "transient misfit",
+        )
+        comparison = config.get("comparison", "waveform")
+        if not isinstance(comparison, str) or comparison.lower() not in {
+            "waveform",
+            "wasserstein",
+        }:
+            raise ValueError(
+                "transient misfit comparison must be waveform or wasserstein"
+            )
+        config["comparison"] = comparison.lower()
+        if "objective" in config:
+            from frequensolve.imaging.misfit import Loss
+
+            if config["comparison"] == "wasserstein":
+                raise ValueError("Wasserstein does not take a waveform loss")
+            config["objective"] = Loss.from_value(config["objective"]).to_fs()
+        if "band_hz" in config:
+            band = config["band_hz"]
+            if not isinstance(band, (tuple, list)) or len(band) != 2:
+                raise ValueError("band_hz must contain two frequencies")
+            low, high = (_number(value, "band_hz") for value in band)
+            if not 0 <= low < high:
+                raise ValueError("band_hz must be nonnegative and increasing")
+            config["band_hz"] = [low, high]
+        if "windows" in config:
+            windows = config["windows"]
+            if not isinstance(windows, (tuple, list)) or not windows:
+                raise ValueError("windows must contain at least one time interval")
+            config["windows"] = []
+            for request_window in windows:
+                window = _fields(
+                    request_window, {"start", "end", "taper"}, "time window"
+                )
+                start = _number(window.get("start"), "time window start")
+                end = _number(window.get("end"), "time window end")
+                taper = _number(window.get("taper", 0), "time window taper")
+                if start >= end or not 0 <= taper <= (end - start) / 2:
+                    raise ValueError(
+                        "time window must increase and contain both tapers"
+                    )
+                config["windows"].append({"start": start, "end": end, "taper": taper})
+        return config
 
     def _validate_source_motion(self, sim: Any) -> None:
         from frequensolve.seismic.sources import _effective_source_kind
@@ -370,7 +506,11 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         """Resolve output overrides in the order output, device, legacy job schedule."""
         traces = self.outputs.traces.schedule
         receivers = {}
-        if self.outputs.trace_enabled and acquisition is not None:
+        if (
+            self.outputs.trace_enabled
+            and acquisition is not None
+            and not _spectra_only(self.outputs.traces)
+        ):
             for group in acquisition.receiver_groups:
                 interval = group.device.sampling_interval
                 if traces is not None or (
@@ -379,6 +519,8 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                     receivers[group.name] = traces or TimeOutput(interval=interval)
         wavefields = {}
         for output in self.outputs.wavefields:
+            if _spectra_only(output):
+                continue
             interval = (
                 output.device.sampling_interval if output.device is not None else None
             )
@@ -411,9 +553,14 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 ("wavefields", self.outputs.wavefields),
             )
             for output in outputs
+            if not _spectra_only(output)
         ):
             values.append((self._output_schedule, True))
-        if self.outputs.trace_enabled and not self.outputs.traces.schedule:
+        if (
+            self.outputs.trace_enabled
+            and not self.outputs.traces.schedule
+            and not _spectra_only(self.outputs.traces)
+        ):
             if acquisition is not None and any(
                 group.name not in schedules["receivers"]
                 for group in acquisition.receiver_groups
@@ -524,6 +671,11 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             "output": self._output_schedule.to_fs(legacy=True),
             "checkpoint": self.checkpoint.to_fs(),
         }
+        damping = self.mass_damping
+        if isinstance(damping, bool) or not np.isfinite(damping) or damping < 0:
+            raise ValueError("mass_damping must be a finite nonnegative rate in inverse seconds")
+        if damping:
+            payload["mass_damping"] = float(damping)
         if self._trace_schedule is not None:
             payload["trace_output"] = self._trace_schedule.to_fs(legacy=True)
         if any(schedules.values()) or not self.outputs.trace_enabled:
@@ -644,6 +796,13 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     def to_fs(self, ctx: Any = None, *, project_relative: Any = False) -> dict:
         payload = super().to_fs(ctx, project_relative=project_relative)
         payload["Time"] = self._time_payload()
+        if self.control_sensitivities is not None:
+            controls = copy.deepcopy(self.control_sensitivities)
+            if ctx is not None and project_relative:
+                controls["observed"] = str(
+                    ctx.relative_to_project(Path(controls["observed"]))
+                )
+            payload["control_sensitivities"] = controls
         from frequensolve.simulation._acquisition_motion import (
             has_receiver_motion,
             has_source_motion,
@@ -697,11 +856,14 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 "source_motion",
                 "source_motions",
                 "pml_frequency",
+                "pml_advanced",
+                "mass_damping",
                 "adapt",
             },
             "Time",
         )
         n_modes = config.pop("n_modes", None)
+        mass_damping = config.pop("mass_damping", 0.0)
         point_source_config = config.pop("point_source", {"type": "dirac"})
         point_source_config = _fields(
             point_source_config,
@@ -743,6 +905,18 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         )
         outputs = JobOutputs.from_fs(data.get("Outputs"))
         outputs.trace_enabled = requests.get("traces_enabled", outputs.trace_enabled)
+        controls = copy.deepcopy(data.get("control_sensitivities"))
+        if controls is not None:
+            from frequensolve.imaging.jobs import _resolve_saved_job_path
+
+            for key in ("observed", "current"):
+                if key in controls:
+                    controls[key] = _resolve_saved_job_path(
+                        controls[key],
+                        base_path=base_path,
+                        project_path=project_path or data.get("project_path"),
+                        source_project=data.get("project_path"),
+                    )
         job = cls(
             data["name"],
             sim,
@@ -758,7 +932,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             outputs=outputs,
             _saved_schedules=(output, trace_schedule),
             checkpoint=checkpoint,
+            mass_damping=mass_damping,
             restart=restart.get("path"),
+            control_sensitivities=controls,
             simulation_overrides=data.get("acquisition_motion", {}).get(
                 "base_overrides", reference_overrides(data.get("simulation"))
             ),
@@ -854,6 +1030,27 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     def validate_outputs(self) -> None:
         """Validate the supported physical and output boundary before export."""
         sim: Any = self.effective_simulation
+        if self.control_sensitivities is not None:
+            if (
+                sim.physics != "acoustic"
+                or sim.axisymmetric
+                or self.n_modes is not None
+            ):
+                raise ValueError(
+                    "Transient material sensitivities require Cartesian acoustic physics"
+                )
+            if self.point_source != "dirac" or self.source_motion is not None:
+                raise ValueError(
+                    "Transient material sensitivities require stationary Dirac sources"
+                )
+            if self.restart is not None or self.checkpoint.stride:
+                raise ValueError(
+                    "Transient material sensitivities use private checkpoint replay"
+                )
+            if self.outputs.trace_enabled or self.outputs.wavefields:
+                raise ValueError(
+                    "Transient material sensitivities write a control covector and scalar objective"
+                )
         schedules = self._request_schedules(sim.acquisition)
         time = self._resolved_time_for(sim.acquisition)
         self._output_schedule.validate(time, legacy=True)
@@ -878,38 +1075,54 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         if self.time.method_name in _EXPLICIT_SCHEMES:
             physics = {
                 "central_difference": {"acoustic", "elastic", "poroelastic", "coupled"},
-                "central_difference4": {"acoustic", "elastic", "coupled"},
+                "central_difference4": {
+                    "acoustic",
+                    "elastic",
+                    "poroelastic",
+                    "coupled",
+                },
+                "explicit_generalized_alpha": {"acoustic", "elastic", "coupled"},
                 "rk4": {"acoustic", "elastic", "poroelastic", "coupled", "coupled_aep"},
                 "imex4": {"acoustic", "elastic", "poroelastic"},
             }[self.time.method_name]
-            if (
+            regional_centered = (
                 self.time.method_name == "central_difference"
                 and self.time.regional is not None
-            ):
+            )
+            if regional_centered:
                 physics.add("coupled_aep")
+            physics.add("anisotropic_acoustic")
             axisymmetric_physics = {
                 f"{family}_axisym"
                 for family in physics
                 & {"acoustic", "elastic", "coupled", "poroelastic"}
             }
+            if regional_centered or self.time.method_name == "rk4":
+                axisymmetric_physics.add("coupled_aep_axisym")
+            if self.time.method_name == "explicit_generalized_alpha":
+                axisymmetric_physics.clear()
             if sim.physics in axisymmetric_physics and sim.dimension == 2:
                 if sim.azimuthal_mode not in {None, 0} or self.n_modes is not None:
                     raise ValueError(
                         "Explicit axisymmetric waves require a single mode-zero solve"
                     )
-                if self.time.adapt is not None or self.time.regional is not None:
+                if self.time.adapt is not None:
+                    raise ValueError("Explicit axisymmetric waves require a fixed mesh")
+                if self.time.regional is not None and not regional_centered:
                     raise ValueError(
-                        "Explicit axisymmetric waves require a fixed mesh and global stepping"
+                        "Explicit axisymmetric regional stepping requires central_difference"
                     )
+                excluded_boundaries = ("sponge", "gravity_surface")
+                if self.time.method_name != "central_difference":
+                    excluded_boundaries += ("pml", "impedance")
                 if _transient_attenuation_model(sim.model) != "none" or any(
-                    condition.lower().startswith(
-                        ("pml", "sponge", "impedance", "gravity_surface")
-                    )
+                    condition.lower().startswith(excluded_boundaries)
                     for bc in sim.BCs
                     for condition in bc.to_fs().get("conditions", [])
                 ):
                     raise ValueError(
-                        "Explicit axisymmetric waves require no frame attenuation or absorbing or gravity boundaries"
+                        "Explicit axisymmetric absorption requires central_difference with stretch PML or impedance, "
+                        "without frame attenuation or gravity boundaries"
                     )
             elif (
                 sim.axisymmetric
@@ -920,10 +1133,6 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 raise ValueError(
                     f"{self.time.method_name} requires Cartesian 2D/3D wave physics "
                     f"({allowed})"
-                )
-            if self.restart is not None or self.checkpoint.stride:
-                raise ValueError(
-                    "Explicit stepping does not support checkpoint or restart"
                 )
         if sim.acquisition.extra.get("equivalent_sources") is not None:
             raise ValueError(
@@ -984,7 +1193,10 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 )
         if (
             physics
-            not in {"acoustic", "elastic", "poroelastic", "coupled", "coupled_aep"}
+            not in {
+                "acoustic", "anisotropic_acoustic", "elastic",
+                "poroelastic", "coupled", "coupled_aep",
+            }
             or sim.dimension not in {2, 3}
             or (axisymmetric and sim.dimension != 2)
         ):
@@ -993,17 +1205,17 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             )
         if sim.discretization.to_fs().get("method", "").lower() != "galerkin":
             raise ValueError("TransientJob requires Discretization(method='Galerkin')")
+        if physics == "anisotropic_acoustic" and (sim.dimension != 2 or axisymmetric):
+            raise ValueError("Anisotropic acoustics requires Cartesian 2D")
         if physics in {"poroelastic", "coupled_aep"} and axisymmetric:
             boundaries: tuple[str, ...] = ("sponge", "impedance2", "gravity_surface")
-            if explicit:
-                boundaries += ("pml", "impedance")
             if any(
                 condition.lower().startswith(boundaries)
                 for bc in sim.BCs
                 for condition in bc.to_fs().get("conditions", [])
             ):
                 raise ValueError(
-                    "Axisymmetric Biot absorption requires implicit stepping with stretch PML or characteristic impedance"
+                    "Axisymmetric Biot absorption supports stretch PML and characteristic impedance"
                 )
         if self.time.adapt is not None:
             if self.time.adapt.elastic_modes is not None and physics in {
@@ -1051,11 +1263,30 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                         "Wavefield adaptation with stretch PML requires central_difference"
                     )
         attenuation = _transient_attenuation_model(sim.model)
+        if explicit and (self.restart is not None or self.checkpoint.stride):
+            if reduced:
+                raise ValueError("Explicit checkpoint and restart require volume waves")
+            if (
+                method in {"central_difference", "central_difference4"}
+                and physics != "anisotropic_acoustic"
+                and attenuation == "gsls"
+            ):
+                raise ValueError(
+                    "Explicit centered GSLS histories cannot be checkpointed"
+                )
         stretching_pml = any(
             condition.lower().startswith("pml")
             for bc in sim.BCs
             for condition in bc.to_fs().get("conditions", [])
         )
+        if (
+            physics == "anisotropic_acoustic"
+            and method == "central_difference4"
+            and stretching_pml
+        ):
+            raise ValueError(
+                "Fourth-order centered anisotropic acoustics requires sponge or impedance absorption"
+            )
         if (
             self.time.rho_infinity is not None
             and self.time.rho_infinity < 1
@@ -1064,28 +1295,26 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             raise ValueError(
                 "Stretching PML and GSLS require generalized-alpha rho_infinity=1"
             )
+        if method == "explicit_generalized_alpha" and (
+            stretching_pml or attenuation != "none"
+        ):
+            raise ValueError(
+                "Explicit generalized-alpha excludes stretch PML and attenuation histories"
+            )
         if method == "rk4" and physics in {"coupled", "coupled_aep"}:
             if attenuation != "none" or stretching_pml:
                 raise ValueError(
                     "Coupled RK4 requires no GSLS attenuation or stretching PML"
                 )
-        if (
-            self.time.regional is not None
-            and physics == "coupled_aep"
-            and stretching_pml
-        ):
-            raise ValueError(
-                "Regional coupled Biot stepping requires boundaries without stretched interface histories"
-            )
         if physics == "poroelastic" and attenuation != "none":
             raise ValueError("Transient poroelastic frame attenuation is unavailable")
         if attenuation == "gsls":
-            if self.time.uses_multiple_shifts and (
-                method not in {"radau7", "gauss8"}
+            if physics != "anisotropic_acoustic" and self.time.uses_multiple_shifts and (
+                method not in {"radau5", "gauss6", "radau7", "gauss8"}
                 or physics not in {"acoustic", "elastic", "coupled"}
             ):
                 raise ValueError(
-                    "Multi-shift gsls requires Radau-7 or Gauss-8 with "
+                    "Multi-shift gsls requires Radau-5/7 or Gauss-6/8 with "
                     "acoustic, elastic, or coupled acoustic–elastic physics"
                 )
             # Sauce relaxes the axisymmetric hoop strain of azimuthal mode 0 only.
@@ -1218,10 +1447,30 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         return path if path.is_absolute() else self._result_path / path
 
     def restart_step(self, task: Any = 1) -> int:
-        """Validate the rank-zero time-integration header and return its completed step."""
+        """Read the completed step from a compatible checkpoint directory."""
         path = self._restart_path()
         if path is None:
             return 0
+        if self.time.method_name in _EXPLICIT_SCHEMES:
+            try:
+                magic, *fields = (path / "explicit_latest").read_text().split()
+                generation, step, ranks = map(int, fields)
+            except ValueError as exc:
+                raise ValueError("Invalid explicit restart manifest") from exc
+            time = self.resolved_time
+            if (
+                magic != "FS_EXPLICIT_1"
+                or generation <= 0
+                or ranks < 1
+                or step < 0
+                or (time.dt is not None and step > time.steps)
+            ):
+                raise ValueError("Invalid explicit restart manifest")
+            for rank in range(ranks):
+                payload = path / f"explicit_{generation}_R{rank}.bin"
+                if not payload.is_file():
+                    raise FileNotFoundError(payload)
+            return step
         mode = self.mode_for_task(task)
         if self.n_modes is not None:
             path = path / "modes" / f"mode_{mode:06d}"
@@ -1293,9 +1542,14 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             self._external_input_fingerprint_cache = None
 
     def _input_fingerprint_payload(self) -> dict:
+        inputs = {
+            key: self._path_content_fingerprint(Path(value))
+            for key, value in (self.control_sensitivities or {}).items()
+            if key in {"observed", "current"}
+        }
         path = self._restart_path()
         if path is None:
-            return {}
+            return inputs
         if self.checkpoint.stride:
             target = Path(self.checkpoint.path)
             if not target.is_absolute():
@@ -1306,7 +1560,8 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 )
         for task in range(1, self.n_tasks + 1):
             self.restart_step(task)
-        return {"restart": self._path_content_fingerprint(path)}
+        inputs["restart"] = self._path_content_fingerprint(path)
+        return inputs
 
     def with_restart(
         self, path: str | Path, *, name: str | None = None
@@ -1335,6 +1590,24 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     @property
     def result_manifest_file(self) -> Path:
         return self.task_manifest_file(1)
+
+    def _control_artifact(self, name: str) -> Path:
+        result = self.operation_result()
+        for artifact in result.artifacts:
+            if artifact.id == name:
+                return artifact.path
+        raise FileNotFoundError(f"Transient job did not publish {name}")
+
+    @property
+    def control_gradient_file(self) -> Path:
+        """Return the committed property-mesh covector artifact."""
+        return self._control_artifact("control_gradient")
+
+    @property
+    def control_objective_value(self) -> float:
+        """Read the committed half sum of squared pressure residuals."""
+        with h5py.File(self._control_artifact("control_objective"), "r") as file:
+            return float(file["value"][()])
 
     @staticmethod
     def _payload_for_layout(
@@ -1442,14 +1715,36 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             }
             if not expected_series.issubset({a.id for a in result.artifacts}):
                 return False
+            spectra = {
+                (a.role, a.id)
+                for a in result.artifacts
+                if a.schema == "fs-time-spectra-1"
+            }
             expected_roles = set()
             if self.outputs.trace_enabled:
                 acquisition = cast(
                     "SeismicSimulation", self.effective_simulation
                 ).acquisition
                 if acquisition is not None and acquisition.receiver_groups:
-                    expected_roles.add("simulated_traces")
-            if self.outputs.wavefields:
+                    traces = self.outputs.traces
+                    if "frequencies_hz" in traces.extra and not any(
+                        role == "receiver_spectra" for role, _ in spectra
+                    ):
+                        return False
+                    if not _spectra_only(traces):
+                        expected_roles.add("simulated_traces")
+            time_wavefields = set()
+            for output in self.outputs.wavefields:
+                if "frequencies_hz" in output.extra:
+                    family = (Path(output.path) / output.name).as_posix()
+                    if (
+                        "wavefield_spectra",
+                        f"wavefield:{family}/spectra",
+                    ) not in spectra:
+                        return False
+                if not _spectra_only(output):
+                    time_wavefields.add(output.name)
+            if time_wavefields:
                 expected_roles.add("sampled_wavefield")
             actual_roles = {
                 a.role
@@ -1471,9 +1766,10 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                             else None
                         )
                     )
-                    if handle.role == "sampled_wavefield" and not {
-                        f.name for f in self.outputs.wavefields
-                    }.issubset(data.groups):
+                    if (
+                        handle.role == "sampled_wavefield"
+                        and not time_wavefields.issubset(data.groups)
+                    ):
                         return False
             return True
         except (OSError, ValueError, KeyError, TypeError):

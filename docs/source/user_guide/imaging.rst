@@ -1357,6 +1357,36 @@ geometry is cached with bounded per-worker storage; uncut elements keep the
 ordinary rule. Coarse material meshes generally incur only the tree lookup,
 while cut-element work grows with the number of intersected leaves.
 
+Transient FWI with meshed controls
+----------------------------------
+
+Use a :class:`~frequensolve.TransientJob` with the same parameterized material
+properties used by harmonic imaging, including tensor grids and named property
+meshes. The result is a covector in the control coordinates and a scalar pressure
+L2 objective.
+The observed trace store should contain pressure in Pa on the integration clock.
+
+.. code-block:: python
+
+   job = fs.TransientJob(
+       "transient_gradient", simulation, time=time, source=source,
+       point_source="dirac",
+       control_sensitivities={"observed": "pressure.h5", "active": ["vp", "rho"]},
+   )
+   site.run(job, check=True)
+   objective = job.control_objective_value
+   gradient_file = job.control_gradient_file
+
+Transient material sensitivities support lossless Cartesian acoustics on one
+CPU rank. Newmark and the complex Gauss and Radau schemes accept fixed and free
+boundaries and PML with fixed outer termination. Implicit generalized-alpha,
+centered differences of orders two and four, RK4, and lossless IMEX4 accept fixed
+and free boundaries. The explicit routes use the global GLL timestep and a fixed
+mesh. Checkpoint replay uses ``slots`` and
+``ram_slots`` from ``control_sensitivities``. A subsequent job can load the next
+coefficient vector through ``control_sensitivities.current`` while reusing the
+same property-space artifact.
+
 Regularization, smoothing and preconditioning
 ---------------------------------------------
 

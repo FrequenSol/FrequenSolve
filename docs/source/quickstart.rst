@@ -104,11 +104,7 @@ absorption.
        conditions=["free"],
        boundaries=["z_min"],
    )
-   sim += fs.BoundaryCondition(
-       conditions=["pml"],
-       boundaries=["x_min", "x_max", "z_max"],
-       pml_wavelengths=0.75,
-   )
+   sim += fs.PML(boundaries=["x_min", "x_max", "z_max"])
 
    acq = fs.Acquisition()
    acq.add_sources(kind="scalar", coords=[[0.5, 0.025]])

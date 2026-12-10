@@ -274,6 +274,18 @@
       ]
     },
     {
+      "id": "pml",
+      "symbol": "PML",
+      "import_path": "frequensolve.PML",
+      "aliases": [],
+      "kind": "class",
+      "category": "mesh",
+      "summary": "Add a perfectly matched absorbing boundary with a fast, balanced, or low-reflection preset.",
+      "related_glossary": [
+        "boundary-condition"
+      ]
+    },
+    {
       "id": "hex-mesh-generator",
       "symbol": "HexMeshGenerator",
       "import_path": "frequensolve.HexMeshGenerator",
@@ -582,7 +594,8 @@
       ],
       "definition": "A physical or numerical condition assigned to one or more named boundaries of the generated mesh.",
       "related_api": [
-        "boundary-condition"
+        "boundary-condition",
+        "pml"
       ]
     },
     {

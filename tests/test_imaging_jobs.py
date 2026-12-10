@@ -668,6 +668,38 @@ def test_wri_formulation_round_trip(tmp_path, formulation):
     assert _round_trip(job).wri == job.wri
 
 
+def test_wri_objective_only_round_trip(tmp_path):
+    job = FWIOperatorJob(
+        "wri_objective",
+        _saved_simulation(tmp_path),
+        [4.0],
+        action="wri",
+        objective="wri.h5",
+        wri={"penalty": 10.0},
+    )
+    payload = _assert_valid(job.to_fs())
+    assert "model_covector" not in payload["fwi_operator"]
+    assert "control_sensitivities" not in payload
+    assert _round_trip(job).covector is None
+
+
+@pytest.mark.parametrize("curvature", [None, "metric_frozen"])
+def test_wri_curvature_requires_covector(tmp_path, curvature):
+    options = {"penalty": 10.0}
+    if curvature is not None:
+        options["curvature"] = curvature
+    with pytest.raises(ValueError, match="wri curvature requires a covector"):
+        FWIOperatorJob(
+            "wri_normal",
+            _saved_simulation(tmp_path),
+            [4.0],
+            action="wri",
+            objective="wri.h5",
+            direction="model_direction.h5",
+            wri=options,
+        )
+
+
 @pytest.mark.parametrize("formulation", ["condensed", "", None, False, {}])
 def test_wri_rejects_invalid_formulation(tmp_path, formulation):
     with pytest.raises(ValueError, match="formulation must be centered or original"):

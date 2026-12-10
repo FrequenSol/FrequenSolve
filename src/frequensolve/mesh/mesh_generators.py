@@ -107,7 +107,10 @@ class BlockMeshGenerator(BaseMeshGenerator):
 
     The box limits are increasing pairs. Bare lengths use ``units`` (km by
     default). ``spacing`` and ``far_spacing`` control the native surface
-    discretization. The solver labels exposed faces with their surface names.
+    discretization. Loopy Cuts keeps native hexes, prisms, tetrahedra and
+    pyramids by default. Set ``mesher={"kind": "blocks", "all_hex": True}``
+    to request hexahedral subdivision. The solver labels exposed faces with
+    their surface names.
     """
 
     _unit_inputs = {

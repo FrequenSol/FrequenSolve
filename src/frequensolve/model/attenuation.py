@@ -37,8 +37,8 @@ class AttenuationConfig(ExtraFieldsMixin):
     Args:
         model: Attenuation model name. Names are case-insensitive. Supported
             values are ``"kjartansson"`` (the solver default, frequency-domain
-            constant-Q), ``"gsls"`` (transient generalized standard linear
-            solid relaxation, ``TransientJob`` only) and ``"none"``.
+            constant-Q), ``"gsls"`` (generalized standard linear solid relaxation
+            for transient jobs and anisotropic acoustic forward jobs) and ``"none"``.
         reference_frequency: Positive scalar reference frequency at which the
             real-valued material parameters (phase velocities) are defined.
             Bare values are interpreted as hertz. Pint quantities and

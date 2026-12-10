@@ -14,6 +14,21 @@ import frequensolve as fs
 _TIME_CONTRACTS = Path(__file__).parent / "contracts/sauce-time-domain-1/contracts"
 
 
+@pytest.mark.parametrize("strategy", ["local_explicit", "local_implicit"])
+def test_explicit_generalized_alpha_regional_roundtrip(strategy):
+    step = fs.TimeIntegration.explicit(
+        0, 1, scheme="explicit_generalized_alpha", rho_b=0.25,
+        regional=fs.RegionalTimeStepping(strategy),
+    )
+    assert step.order == 2
+    assert step.to_fs()["explicit_generalized_alpha"] == {"rho_b": 0.25}
+    assert fs.TimeIntegration.from_fs(step.to_fs()) == step
+    assert step.with_dt(0.005).rho_b == 0.25
+    assert step.replace(scheme="central_difference").rho_b is None
+    with pytest.raises(ValueError, match="rho_b must be in"):
+        step.replace(rho_b=1.01)
+
+
 @pytest.mark.parametrize(
     "options,scheme,order",
     [
@@ -400,7 +415,12 @@ def test_wavefield_adaptation_rejects_invalid_configuration(options):
         fs.WavefieldAdaptivity(**options)
 
 
-@pytest.mark.parametrize("factor", [0.5, 1.1])
+def test_wavefield_padding_defaults_to_one_remesh_interval():
+    assert fs.WavefieldAdaptivity().to_fs()["buffer_factor"] == 1.0
+    assert fs.WavefieldAdaptivity.from_fs({}).buffer_factor == 1.0
+
+
+@pytest.mark.parametrize("factor", [0.5, 1.1, 1.5])
 def test_wavefield_padding_controls(factor):
     adapt = fs.WavefieldAdaptivity(buffer_factor=factor, buffer_periods=0)
     assert fs.WavefieldAdaptivity.from_fs(adapt.to_fs()) == adapt
@@ -696,15 +716,32 @@ def test_wavefield_speed_bound_rejects_invalid_value(bound):
         fs.WavefieldAdaptivity(speed_bound=bound)
 
 
-def test_regional_time_roundtrip():
+@pytest.mark.parametrize("partition", ["total", "levels"])
+def test_regional_time_roundtrip(partition):
     regional = fs.RegionalTimeStepping(
-        "local_explicit", max_levels=4, rebalance=False, write_mesh=True
+        "local_explicit",
+        max_levels=4,
+        rebalance=False,
+        write_mesh=True,
+        partition=partition,
     )
     time = fs.TimeIntegration.explicit(0, 1, regional=regional)
-    assert fs.TimeIntegration.from_fs(time.to_fs()) == time
+    payload = time.to_fs()
+    assert payload["regional"].get("partition") == (
+        "levels" if partition == "levels" else None
+    )
+    assert fs.TimeIntegration.from_fs(payload) == time
     assert time.with_dt(0.01).regional == regional
     with pytest.raises(ValueError, match="central_difference"):
         fs.TimeIntegration.explicit(0, 1, scheme="rk4", regional=regional)
+
+
+def test_regional_time_omits_unspecified_explicit_depth():
+    regional = fs.RegionalTimeStepping("local_explicit")
+    payload = regional.to_fs()
+    assert "max_levels" not in payload
+    assert fs.RegionalTimeStepping.from_fs(payload) == regional
+    assert fs.RegionalTimeStepping("local_implicit").to_fs()["max_levels"] == 3
 
 
 def test_regional_time_with_remesh_and_solver_options():
@@ -724,6 +761,20 @@ def test_regional_time_with_remesh_and_solver_options():
         fs.TimeIntegration.explicit(0, 1, scheme="rk4", adapt=adapt)
     with pytest.raises(ValueError, match="max_levels"):
         fs.RegionalTimeStepping("local_explicit", max_levels=13)
+    with pytest.raises(ValueError, match="partition"):
+        fs.RegionalTimeStepping("local_explicit", partition="unknown")
+
+
+def test_regional_midpoint_cutoff_roundtrips():
+    regional = fs.RegionalTimeStepping(
+        "local_explicit", max_levels=9, implicit_above_level=3
+    )
+    time = fs.TimeIntegration.explicit(0, 1, regional=regional)
+    payload = time.to_fs()
+    assert payload["regional"]["implicit_above_level"] == 3
+    assert fs.TimeIntegration.from_fs(payload).regional == regional
+    with pytest.raises(ValueError, match="implicit_above_level"):
+        fs.RegionalTimeStepping("local_explicit", implicit_above_level=3)
 
 
 def test_elastic_mode_adaptivity_roundtrip_and_inheritance():
@@ -773,6 +824,21 @@ def test_elastic_mode_adaptivity_rejects_invalid_settings(modes):
         fs.WavefieldAdaptivity(elastic_modes=modes)
 
 
-def test_retired_regional_midpoint_is_rejected():
-    with pytest.raises(ValueError, match="local_explicit"):
-        fs.RegionalTimeStepping.from_fs({"strategy": "local_implicit"})
+@pytest.mark.parametrize("levels", [0, 3])
+def test_local_implicit_strategy_roundtrips(levels):
+    regional = fs.RegionalTimeStepping("local_implicit", max_levels=levels)
+    time = fs.TimeIntegration.explicit(0, 1, regional=regional)
+    payload = time.to_fs()
+    assert payload["regional"]["strategy"] == "local_implicit"
+    assert payload["regional"]["max_levels"] == levels
+    assert "implicit_above_level" not in payload["regional"]
+    assert fs.TimeIntegration.from_fs(payload).regional == regional
+
+
+def test_local_implicit_strategy_rejects_legacy_fields():
+    with pytest.raises(ValueError, match="implicit_above_level"):
+        fs.RegionalTimeStepping("local_implicit", implicit_above_level=1)
+    with pytest.raises(ValueError, match="implicit_buffer_layers"):
+        fs.RegionalTimeStepping.from_fs(
+            {"strategy": "local_implicit", "implicit_buffer_layers": 1}
+        )

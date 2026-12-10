@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import InitVar, KW_ONLY, dataclass, field
 from fractions import Fraction
 from functools import cached_property
 from numbers import Integral, Real
@@ -93,6 +93,7 @@ _CHECKPOINT_METHOD_IDS = {
 _EXPLICIT_SCHEMES = {
     "central_difference": 2,
     "central_difference4": 4,
+    "explicit_generalized_alpha": 2,
     "rk4": 4,
     "imex4": 4,
 }
@@ -251,8 +252,9 @@ class WavefieldAdaptivity(ExtraFieldsMixin):
     checkpointing, and restart are unsupported. Outputs precede each remesh.
     ``interval`` counts accepted timesteps between remeshing events.
     Padding is the maximum wavespeed times ``buffer_factor * interval * dt
-    + buffer_periods / source_frequency``. ``buffer_factor`` must be positive;
-    values below one predict less than a full remeshing interval of travel.
+    + buffer_periods / source_frequency``. ``buffer_factor`` defaults to 1.0
+    and must be positive. Values below one predict less than a full remeshing
+    interval of travel.
     ``backward_factor`` defaults to 1 (symmetric padding). Values in (0, 1)
     enable acoustic direction estimates: full forward and lateral reach,
     shortened backward reach. ``speed_bound="support"`` bounds speeds over
@@ -285,7 +287,7 @@ class WavefieldAdaptivity(ExtraFieldsMixin):
     wave_order: int = 4
     relative_threshold: float = 1e-3
     mesh_output: bool = False
-    buffer_factor: float = 1.5
+    buffer_factor: float = 1.0
     buffer_periods: float = 1.0
     bands: tuple[WavefieldBand, ...] | None = None
     indicator: str = "value"
@@ -412,38 +414,79 @@ class WavefieldAdaptivity(ExtraFieldsMixin):
 
 @dataclass(frozen=True)
 class RegionalTimeStepping:
-    """Select dyadic subcycling on CFL-restricting leaves."""
+    """Select dyadic subcycling on CFL-restricting leaves.
+
+    With rebalancing enabled, ``partition="total"`` balances work over a
+    macro step. ``partition="levels"`` balances each temporal level separately.
+    With an automatic macro step, leaving ``max_levels`` unset lets the solver
+    choose the clock from coarse leaves and derive the required dyadic depth.
+    ``strategy="local_implicit"`` uses a same-clock midpoint patch for cells
+    that would need more than ``max_levels`` explicit halvings.
+    """
 
     strategy: str
-    max_levels: int = 3
+    max_levels: int | None = None
     rebalance: bool = True
     write_mesh: bool = False
+    partition: str = "total"
+    implicit_above_level: int = 0
 
     def __post_init__(self) -> None:
-        if self.strategy != "local_explicit":
-            raise ValueError("regional strategy must be local_explicit")
-        levels = _count(self.max_levels, "max_levels")
-        if levels > 12:
-            raise ValueError("max_levels must be in [0, 12]")
-        object.__setattr__(self, "max_levels", levels)
+        if self.strategy not in ("local_explicit", "local_implicit"):
+            raise ValueError(
+                "regional strategy must be local_explicit or local_implicit"
+            )
+        levels = self.max_levels
+        if levels is None and self.strategy == "local_implicit":
+            levels = 3
+        if levels is not None:
+            levels = _count(levels, "max_levels")
+            if levels > 12:
+                raise ValueError("max_levels must be in [0, 12]")
+            object.__setattr__(self, "max_levels", levels)
         if not isinstance(self.rebalance, bool) or not isinstance(
             self.write_mesh, bool
         ):
             raise TypeError("rebalance and write_mesh must be booleans")
+        if self.partition not in ("total", "levels"):
+            raise ValueError("regional partition must be total or levels")
+        implicit = _count(self.implicit_above_level, "implicit_above_level")
+        if implicit and self.strategy == "local_implicit":
+            raise ValueError(
+                "local_implicit uses max_levels instead of implicit_above_level"
+            )
+        if implicit and implicit >= (3 if levels is None else levels):
+            raise ValueError("implicit_above_level must be less than max_levels")
+        object.__setattr__(self, "implicit_above_level", implicit)
 
     def to_fs(self) -> dict:
         return dict(
             strategy=self.strategy,
-            max_levels=self.max_levels,
             rebalance=self.rebalance,
             write_mesh=self.write_mesh,
+            **({"max_levels": self.max_levels} if self.max_levels is not None else {}),
+            **({"partition": self.partition} if self.partition != "total" else {}),
+            **(
+                {"implicit_above_level": self.implicit_above_level}
+                if self.implicit_above_level
+                else {}
+            ),
         )
 
     @classmethod
     def from_fs(cls, data: Mapping[str, Any]) -> RegionalTimeStepping:
         return cls(
             **_fields(
-                data, {"strategy", "max_levels", "rebalance", "write_mesh"}, "regional"
+                data,
+                {
+                    "strategy",
+                    "max_levels",
+                    "rebalance",
+                    "write_mesh",
+                    "partition",
+                    "implicit_above_level",
+                },
+                "regional",
             )
         )
 
@@ -460,6 +503,9 @@ class TimeIntegration(UnitInputs):
     Omitting both selectors chooses Radau-3. For ``scheme="newmark"``,
     ``beta`` and ``gamma`` default to 0.25 and 0.5. The fixed-step
     ``scheme="generalized_alpha"`` uses ``rho_infinity`` in [0, 1] (default 0.8).
+    For ``scheme="explicit_generalized_alpha"``, ``rho_b`` in [0, 1]
+    (default 0.5) sets the spectral radius where the stable oscillatory
+    pair bifurcates. Lower values damp high frequencies more strongly.
     For Gauss and Radau with explicit dt, ``fit_band=(low, high)`` in Hz minimizes peak temporal
     phase error across the band. ``f_0`` selects a single fitting frequency.
 
@@ -475,8 +521,9 @@ class TimeIntegration(UnitInputs):
     A supplied dt is preserved. Stepping stops at the last full step at or
     before ``end``. Explicit schemes can instead choose dt from the mesh CFL
     bound at setup, scaled by ``cfl`` (default 0.9).
-    ``pml_frequency`` selects the absorbing-layer sizing frequency in Hz;
-    omit it (or use zero) to size from the source-band floor.
+    ``pml_advanced={"sizing_frequency": hz}`` overrides the automatic PML
+    geometry frequency. The default follows mesh adaptation. The legacy
+    ``pml_frequency`` keyword remains an alias.
     """
 
     _unit_inputs = {
@@ -498,11 +545,13 @@ class TimeIntegration(UnitInputs):
     beta: float | None = None
     gamma: float | None = None
     rho_infinity: float | None = None
+    rho_b: float | None = None
     adapt: WavefieldAdaptivity | None = None
     f_0: float | None = None
     fit_band: tuple[float, float] | None = None
     f_max: float | None = None
     pml_frequency: float | Quantity | None = None
+    pml_advanced: InitVar[Mapping[str, Any] | None] = None
     period_error: float | None = None
     window_error: float | Quantity | None = None
     cfl: float | None = None
@@ -545,13 +594,20 @@ class TimeIntegration(UnitInputs):
             raise ValueError(f"Use TimeIntegration.explicit for {scheme}")
         return cls(start, end, dt, scheme=scheme, **kwargs)
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, pml_advanced: Mapping[str, Any] | None = None) -> None:
         start = _scalar_in_units(self.start, "s", "start")
         end = _scalar_in_units(self.end, "s", "end")
         object.__setattr__(self, "start", start)
         object.__setattr__(self, "end", end)
-        if self.pml_frequency is not None:
-            pml_frequency = _scalar_in_units(self.pml_frequency, "Hz", "pml_frequency")
+        pml_frequency = self.pml_frequency
+        if pml_advanced is not None:
+            advanced = _fields(pml_advanced, {"sizing_frequency"}, "Time.pml_advanced")
+            if "sizing_frequency" in advanced:
+                if pml_frequency is not None:
+                    raise ValueError("Duplicate PML sizing frequency")
+                pml_frequency = advanced["sizing_frequency"]
+        if pml_frequency is not None:
+            pml_frequency = _scalar_in_units(pml_frequency, "Hz", "PML sizing frequency")
             if not math.isfinite(pml_frequency) or pml_frequency < 0:
                 raise ValueError("pml_frequency must be finite and nonnegative")
             object.__setattr__(self, "pml_frequency", pml_frequency)
@@ -570,11 +626,15 @@ class TimeIntegration(UnitInputs):
             raise ValueError(f"Unknown time integration scheme {scheme!r}")
         if self.rho_infinity is not None and scheme != "generalized_alpha":
             raise ValueError("rho_infinity requires the generalized_alpha scheme")
+        if self.rho_b is not None and scheme != "explicit_generalized_alpha":
+            raise ValueError("rho_b requires the explicit_generalized_alpha scheme")
         if self.regional is not None:
             if not isinstance(self.regional, RegionalTimeStepping):
                 raise TypeError("regional must be a RegionalTimeStepping")
-            if scheme != "central_difference":
-                raise ValueError("regional stepping requires central_difference")
+            if scheme not in {"central_difference", "explicit_generalized_alpha"}:
+                raise ValueError(
+                    "regional stepping requires central_difference or explicit_generalized_alpha"
+                )
         if scheme in _EXPLICIT_SCHEMES:
             self._configure_explicit(scheme, order)
             return
@@ -725,6 +785,13 @@ class TimeIntegration(UnitInputs):
             )
         ):
             raise ValueError("Explicit stepping supports a fixed dt or CFL selection")
+        if scheme == "explicit_generalized_alpha":
+            rho = 0.5 if self.rho_b is None else _number(self.rho_b, "rho_b")
+            if not 0 <= rho <= 1:
+                raise ValueError("rho_b must be in [0, 1]")
+            if self.adapt is not None:
+                raise ValueError("Explicit generalized-alpha requires a fixed mesh")
+            object.__setattr__(self, "rho_b", rho)
         degree = _EXPLICIT_SCHEMES[scheme]
         if order is not None and order != degree:
             raise ValueError(f"{scheme} requires order={degree}")
@@ -786,6 +853,7 @@ class TimeIntegration(UnitInputs):
                 beta=self.beta,
                 gamma=self.gamma,
                 rho_infinity=self.rho_infinity,
+                rho_b=self.rho_b,
             )
             # Newmark's order is derived from gamma, including when gamma changes.
             if self.scheme != "newmark":
@@ -800,6 +868,8 @@ class TimeIntegration(UnitInputs):
             and changes.get("order") != 2
         ):
             values.update(f_0=self.f_0, fit_band=self.fit_band)
+        if "pml_advanced" in changes and "pml_frequency" not in changes:
+            values["pml_frequency"] = None
         values.update(changes)
         return type(self)(**values)
 
@@ -961,11 +1031,13 @@ class TimeIntegration(UnitInputs):
         if self.adapt is not None:
             payload["adapt"] = self.adapt.to_fs()
         if self.pml_frequency is not None:
-            payload["pml_frequency"] = float(self.pml_frequency)
+            payload["pml_advanced"] = {"sizing_frequency": float(self.pml_frequency)}
         if self.scheme == "newmark":
             payload["newmark"] = {"beta": self.beta, "gamma": self.gamma}
         elif self.scheme == "generalized_alpha":
             payload["generalized_alpha"] = {"rho_infinity": self.rho_infinity}
+        elif self.scheme == "explicit_generalized_alpha":
+            payload["explicit_generalized_alpha"] = {"rho_b": self.rho_b}
         elif self.fit_band is not None:
             payload["fit_band"] = list(self.fit_band)
         elif self.f_0:
@@ -993,10 +1065,12 @@ class TimeIntegration(UnitInputs):
                 "method",
                 "newmark",
                 "generalized_alpha",
+                "explicit_generalized_alpha",
                 "gauss",
                 "f_0",
                 "fit_band",
                 "pml_frequency",
+                "pml_advanced",
                 "adapt",
                 "cfl",
                 "regional",
@@ -1014,6 +1088,10 @@ class TimeIntegration(UnitInputs):
             raise ValueError(
                 "Only generalized-alpha accepts generalized_alpha coefficients"
             )
+        if name != "explicit_generalized_alpha" and "explicit_generalized_alpha" in data:
+            raise ValueError(
+                "Only explicit generalized-alpha accepts explicit_generalized_alpha coefficients"
+            )
         if name != "gauss4" and "gauss" in data:
             raise ValueError("Only Gauss-4 accepts gauss coefficients")
         if name == "newmark":
@@ -1027,6 +1105,9 @@ class TimeIntegration(UnitInputs):
             coefficients = _fields(
                 data.get("generalized_alpha", {}), {"rho_infinity"}, "generalized_alpha"
             )
+        elif name == "explicit_generalized_alpha":
+            scheme, order = name, 2
+            coefficients = _fields(data.get(name, {}), {"rho_b"}, name)
         elif name in _EXPLICIT_SCHEMES:
             scheme, order, coefficients = name, _EXPLICIT_SCHEMES[name], {}
         else:
@@ -1057,6 +1138,7 @@ class TimeIntegration(UnitInputs):
             order=order,
             **coefficients,
             pml_frequency=data.get("pml_frequency"),
+            pml_advanced=data.get("pml_advanced"),
             cfl=data.get("cfl"),
             regional=(
                 RegionalTimeStepping.from_fs(data["regional"])

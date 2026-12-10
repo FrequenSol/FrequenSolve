@@ -4,10 +4,11 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
+from frequensolve.units import _scalar_in_units
 from frequensolve.util.mixins import ExtraFieldsMixin, merge_extra
 from frequensolve.util.named_list import NamedList
 
-__all__ = ["BoundaryCondition", "GravitySurfaceBC", "BoundaryConditions"]
+__all__ = ["BoundaryCondition", "PML", "GravitySurfaceBC", "BoundaryConditions"]
 
 ConditionInput = Union[str, Sequence[str]]
 BoundaryLabel = Union[str, int]
@@ -16,20 +17,50 @@ _DEFAULT_PML_REFLECTIVITY = 1e-2
 _REMOVED_BOUNDARY_CONDITION_FIELDS = {"kind"}
 
 
+_LEGACY_PML_OPTIONS = {
+    **{
+        f"pml_{key}": key for key in (
+            "wavelengths", "exponent", "constant", "reflectivity", "max_stretch",
+            "stretch_guard", "cfs_frequency", "multiaxial", "damping", "grading", "radial",
+        )
+    },
+    "pml_reflection": "reflectivity",
+    **{
+        key: key for key in (
+            "stretch_limit", "size_limit", "domain_extension",
+            "max_volume_ratio", "weaken_when_clipped",
+        )
+    },
+}
+
+
+def _pml_options(advanced: Optional[Mapping[str, Any]], extra: Dict[str, Any]) -> Dict[str, Any]:
+    """Collect explicit advanced settings and consume legacy flat aliases."""
+    if advanced is not None and not isinstance(advanced, Mapping):
+        raise TypeError("pml_advanced must be a mapping")
+    values = {key: copy.deepcopy(value) for key, value in (advanced or {}).items() if value is not None}
+    unknown = values.keys() - set(_LEGACY_PML_OPTIONS.values())
+    if unknown:
+        raise ValueError(f"Unknown pml_advanced options: {', '.join(sorted(unknown))}")
+    for legacy, key in _LEGACY_PML_OPTIONS.items():
+        if legacy not in extra:
+            continue
+        value = extra.pop(legacy)
+        if value is None:
+            continue
+        if key in values:
+            if legacy == "pml_reflection":
+                raise ValueError("Specify only one of pml_reflectivity or pml_reflection, or use pml_advanced.reflectivity")
+            raise ValueError(f"Duplicate PML option {key!r}; use pml_advanced")
+        values[key] = value
+    return values
+
+
 def _reject_removed_fields(payload: Mapping[str, Any], owner: str) -> None:
     removed = sorted(_REMOVED_BOUNDARY_CONDITION_FIELDS.intersection(payload))
     if removed:
         names = ", ".join(removed)
         raise TypeError(f"{owner} no longer accepts removed field(s): {names}")
-
-
-def _resolve_pml_reflectivity(
-    pml_reflectivity: Optional[float],
-    pml_reflection: Optional[float],
-) -> Optional[float]:
-    if pml_reflectivity is not None and pml_reflection is not None:
-        raise ValueError("Specify only one of pml_reflectivity or pml_reflection")
-    return pml_reflectivity if pml_reflectivity is not None else pml_reflection
 
 
 def _normalize_condition(condition: Any) -> str:
@@ -57,75 +88,96 @@ def _normalize_boundaries(
 class BoundaryCondition(ExtraFieldsMixin):
     """One named boundary-condition assignment.
 
-    A boundary condition can apply one or more condition names, such as
-    ``"pml"`` or solver-specific boundary operators, to one or more mesh
-    boundary labels. PML-related parameters are serialized only when ``"pml"``
-    is among the conditions.
+    A boundary condition applies solver condition names to mesh boundary
+    labels. A plain ``"pml"`` condition uses the solver's automatic layer policy.
 
     Args:
-        name: Optional human-readable assignment name.
-        boundaries: Boundary label or labels where the condition applies.
-        conditions: Condition name or names to apply.
-        pml_wavelengths: PML width measured in local wavelengths.
-        pml_exponent: PML complex-stretching exponent.
-        pml_reflectivity: Target PML reflectivity coefficient.
-        pml_constant: Optional PML stretching constant.
-        extra: Additional solver-facing fields.
-        **kwargs: Additional solver-facing fields.
-
-    Raises:
-        ValueError: If required conditions are missing or conflicting PML
-            reflection arguments are supplied.
-        TypeError: If removed solver fields are provided.
+        name: Optional diagnostic name.
+        boundaries: One or more mesh boundary labels.
+        conditions: One or more condition names, such as ``"free"``,
+            ``"pml:impedance"``, or ``"sponge"``.
+        pml_advanced: Expert absorber overrides such as ``size_limit``,
+            ``max_volume_ratio``, ``multiaxial``, or ``cfs_frequency``.
+        extra: Additional solver-facing boundary fields. Legacy flat PML
+            keywords are accepted and normalized to ``pml_advanced``.
     """
 
     name: Optional[str] = None
     boundaries: List[BoundaryLabel] = field(default_factory=list)
-    conditions: Optional[ConditionInput] = None
-
-    pml_wavelengths: float = 0.5
-    pml_exponent: float = 3.0
-    pml_reflectivity: Optional[float] = None
-    pml_constant: Optional[float] = None
-    extra: Dict[str, Any] = field(default_factory=dict)
+    conditions: Optional[List[str]] = None
+    pml_advanced: Dict[str, Any] = field(default_factory=dict)
+    extra: Dict = field(default_factory=dict)
 
     def __init__(
         self,
         name: Optional[str] = None,
         boundaries: Optional[Union[BoundaryLabel, Sequence[BoundaryLabel]]] = None,
-        conditions: ConditionInput = None,
-        pml_wavelengths: float = 0.5,
-        pml_exponent: float = 3.0,
-        pml_reflectivity: Optional[float] = None,
-        pml_constant: Optional[float] = None,
+        conditions: Optional[ConditionInput] = None,
+        *legacy_pml: Any,
+        pml_advanced: Optional[Mapping[str, Any]] = None,
         extra: Optional[Mapping[str, Any]] = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
-        pml_reflection = kwargs.pop("pml_reflection", None)
+        if legacy_pml:
+            names = ("pml_wavelengths", "pml_exponent", "pml_reflectivity", "pml_constant", "extra")
+            if len(legacy_pml) > len(names):
+                raise TypeError("Too many positional arguments for BoundaryCondition")
+            positional = dict(zip(names, legacy_pml))
+            if positional.keys() & kwargs.keys() or ("extra" in positional and extra is not None):
+                raise TypeError("Duplicate arguments for BoundaryCondition")
+            extra = positional.pop("extra", extra)
+            kwargs.update(positional)
         _reject_removed_fields(kwargs, "BoundaryCondition")
         extra_payload = copy.deepcopy(dict(extra or {}))
         _reject_removed_fields(extra_payload, "BoundaryCondition")
         self.name = name
         self.boundaries = [] if boundaries is None else boundaries
         self.conditions = conditions
-        self.pml_wavelengths = 0.5 if pml_wavelengths is None else pml_wavelengths
-        self.pml_exponent = 3.0 if pml_exponent is None else pml_exponent
-        self.pml_reflectivity = _resolve_pml_reflectivity(
-            pml_reflectivity,
-            pml_reflection,
-        )
-        self.pml_constant = pml_constant
         self._init_extra(extra_payload, **kwargs)
+        self.pml_advanced = _pml_options(pml_advanced, self.extra)
         self.__post_init__()
 
     def __post_init__(self) -> None:
         if self.conditions is None:
             raise ValueError("BoundaryCondition requires `conditions`")
-        if self.pml_reflectivity is None:
-            self.pml_reflectivity = _DEFAULT_PML_REFLECTIVITY
-
         self.conditions = _normalize_conditions(self.conditions)
         self.boundaries = _normalize_boundaries(self.boundaries)
+
+    @property
+    def pml_wavelengths(self):
+        """Return the legacy width view in reference wavelengths."""
+        return self.pml_advanced.get("wavelengths", 0.5)
+
+    @pml_wavelengths.setter
+    def pml_wavelengths(self, value):
+        self.pml_advanced["wavelengths"] = value
+
+    @property
+    def pml_exponent(self):
+        """Return the legacy profile exponent view."""
+        return self.pml_advanced.get("exponent", 3.0)
+
+    @pml_exponent.setter
+    def pml_exponent(self, value):
+        self.pml_advanced["exponent"] = value
+
+    @property
+    def pml_reflectivity(self):
+        """Return the legacy target reflection view."""
+        return self.pml_advanced.get("reflectivity", _DEFAULT_PML_REFLECTIVITY)
+
+    @pml_reflectivity.setter
+    def pml_reflectivity(self, value):
+        self.pml_advanced["reflectivity"] = value
+
+    @property
+    def pml_constant(self):
+        """Return the legacy explicit damping constant view."""
+        return self.pml_advanced.get("constant")
+
+    @pml_constant.setter
+    def pml_constant(self, value):
+        self.pml_advanced["constant"] = value
 
     @classmethod
     def from_fs(cls, data: Dict) -> "BoundaryCondition":
@@ -139,6 +191,8 @@ class BoundaryCondition(ExtraFieldsMixin):
         """
 
         data = copy.deepcopy(data)
+        if data.get("_type") == "PML":
+            return PML._from_fs(data)
         serialized_conditions = data.get("conditions", [])
         if isinstance(serialized_conditions, str):
             serialized_conditions = [serialized_conditions]
@@ -151,26 +205,13 @@ class BoundaryCondition(ExtraFieldsMixin):
             return GravitySurfaceBC._from_fs(data)
         data.pop("_type", None)
         _reject_removed_fields(data, "BoundaryCondition")
-        pml_reflection = data.pop("pml_reflection", None)
-        pml_reflectivity = data.pop("pml_reflectivity", None)
-        kwargs: Dict[str, Any] = {
-            "name": data.pop("name", None),
-            "boundaries": data.pop("boundaries"),
-            "conditions": data.pop("conditions"),
-        }
-        if "pml_wavelengths" in data:
-            kwargs["pml_wavelengths"] = data.pop("pml_wavelengths")
-        if "pml_exponent" in data:
-            kwargs["pml_exponent"] = data.pop("pml_exponent")
-        if "pml_constant" in data:
-            kwargs["pml_constant"] = data.pop("pml_constant")
-        if pml_reflection is not None or pml_reflectivity is not None:
-            kwargs["pml_reflectivity"] = _resolve_pml_reflectivity(
-                pml_reflectivity,
-                pml_reflection,
-            )
-        kwargs["extra"] = data
-        return cls(**kwargs)
+        return cls(
+            name=data.pop("name", None),
+            boundaries=data.pop("boundaries"),
+            conditions=data.pop("conditions"),
+            pml_advanced=data.pop("pml_advanced", None),
+            extra=data,
+        )
 
     def has_condition(self, condition: str) -> bool:
         """Return whether this assignment includes a condition.
@@ -195,29 +236,89 @@ class BoundaryCondition(ExtraFieldsMixin):
             JSON-compatible boundary-condition payload.
         """
 
-        bc_dict = {
-            "conditions": list(self.conditions),
-            "boundaries": self.boundaries,
-            **(
-                {
-                    "pml_wavelengths": self.pml_wavelengths,
-                    "pml_exponent": self.pml_exponent,
-                    "pml_reflectivity": self.pml_reflectivity,
-                    **(
-                        {"pml_constant": self.pml_constant}
-                        if self.pml_constant is not None
-                        else {}
-                    ),
-                }
-                if any(
-                    c == "pml" or c.startswith("pml:") for c in (self.conditions or ())
-                )
-                else {}
-            ),
-        }
+        extra = dict(self.extra)
+        advanced = _pml_options(self.pml_advanced, extra)
+        bc_dict = {"conditions": list(self.conditions), "boundaries": self.boundaries}
+        if advanced and any(c.split(":", 1)[0] in {"pml", "sponge"} for c in self.conditions):
+            bc_dict["pml_advanced"] = advanced
         if self.name:
             bc_dict["name"] = self.name
-        return merge_extra(bc_dict, self.extra, "BoundaryCondition")
+        return merge_extra(bc_dict, extra, "BoundaryCondition")
+
+
+class PML(BoundaryCondition):
+    """Absorbing boundary with a preset for cost and reflection.
+
+    Args:
+        boundaries: Mesh boundary label or labels to absorb waves on.
+        preset: "balanced" for automatic sizing, "fast" for a smaller layer,
+            or "low_reflection" for a wider absorption path.
+        max_thickness: Optional maximum layer thickness. Accepts a length
+            quantity or a number in metres.
+    """
+
+    _OPTIONS = {
+        "balanced": {},
+        "fast": {"wavelengths": 0.25, "reflectivity": 0.1, "max_volume_ratio": 1.0},
+        "low_reflection": {"wavelengths": 1.5, "max_volume_ratio": 4.0},
+    }
+
+    def __init__(
+        self,
+        boundaries: Union[BoundaryLabel, Sequence[BoundaryLabel]],
+        *,
+        preset: str = "balanced",
+        max_thickness: Any = None,
+    ) -> None:
+        if not isinstance(preset, str) or preset not in self._OPTIONS:
+            raise ValueError("PML preset must be balanced, fast, or low_reflection")
+        self._preset = preset
+        self._max_thickness = None
+        options = dict(self._OPTIONS[preset])
+        if max_thickness is not None:
+            self._max_thickness = _scalar_in_units(max_thickness, "m", "max_thickness")
+            if self._max_thickness <= 0:
+                raise ValueError("max_thickness must be positive")
+            options["size_limit"] = {"value": self._max_thickness, "units": "m"}
+            # An explicit length cap otherwise replaces the automatic volume budget.
+            options.setdefault("max_volume_ratio", 2.0)
+        super().__init__(boundaries=boundaries, conditions="pml", pml_advanced=options)
+        if not self.boundaries:
+            raise ValueError("PML requires at least one boundary")
+
+    @property
+    def preset(self) -> str:
+        """Return the selected PML preset."""
+        return self._preset
+
+    @property
+    def max_thickness(self) -> Optional[float]:
+        """Return the optional thickness cap in metres."""
+        return self._max_thickness
+
+    def to_fs(self, ctx=None) -> Dict:
+        """Write the preset identity and its resolved solver options."""
+        return {**super().to_fs(ctx), "_type": "PML", "preset": self.preset}
+
+    @classmethod
+    def _from_fs(cls, data: Dict[str, Any]) -> BoundaryCondition:
+        """Restore the shortcut when saved settings still match its preset."""
+        preset = data.get("preset")
+        advanced = data.get("pml_advanced", {})
+        if isinstance(preset, str) and preset in cls._OPTIONS and isinstance(advanced, Mapping):
+            try:
+                authored = cls(
+                    data["boundaries"], preset=preset, max_thickness=advanced.get("size_limit")
+                )
+            except (TypeError, ValueError):
+                pass
+            else:
+                if data == authored.to_fs():
+                    return authored
+        # Preserve executable settings from manual edits or a different SDK policy.
+        data.pop("_type", None)
+        data.pop("preset", None)
+        return BoundaryCondition.from_fs(data)
 
 
 class GravitySurfaceBC(BoundaryCondition):
@@ -371,6 +472,16 @@ class BoundaryConditions(NamedList):
 
         self.append(bc)
         return self
+
+    def _preset_absorbing_resolution(self) -> Optional[Dict[str, float]]:
+        """Apply fast depth grading when every absorber selects the fast preset."""
+        absorbers = [
+            bc for bc in self
+            if any(condition.split(":", 1)[0] in {"pml", "sponge"} for condition in bc.conditions)
+        ]
+        if absorbers and all(isinstance(bc, PML) and bc.preset == "fast" for bc in absorbers):
+            return {"outer_frequency_ratio": 0.5}
+        return None
 
     def verify(self, mesh: Any) -> None:
         """Verify that all labeled mesh boundaries have assignments.

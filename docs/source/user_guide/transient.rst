@@ -219,9 +219,9 @@ The three- and four-stage methods require a Sauce build supporting the
 selected order and fixed monolithic second-order physics. They support
 stationary sources with a shared time function, checkpoint/restart at the same
 order and method, and acoustic, elastic and low-frequency Biot PML within
-the backend's physics restrictions. Metal acoustic/elastic PML requires
-``Solver/gpu_history_fallback=true``. Radau-7 and Gauss-8 accept GSLS for acoustic, elastic, and coupled
-acoustic–elastic jobs. Axisymmetric elastic relaxation
+the backend's physics restrictions. Cartesian acoustic, elastic, and coupled
+acoustic–elastic jobs support GSLS with all three- and four-stage methods.
+Axisymmetric elastic relaxation
 requires azimuthal mode zero. Device history support depends on the material,
 boundary, and backend. ``Solver/gpu_history_fallback=true`` allows unsupported
 histories to run on the host while the shifted linear solves run on the GPU.
@@ -400,8 +400,9 @@ integration step as ``initial_macro_step``.
    time = fs.TimeIntegration.explicit(0, 0.5, f_max=32, cfl=0.6, regional=regional)
    job = fs.TransientJob("pulse", sim, time=time, source=fs.TimeFunction.ricker(8, delay=0.2))
 
-``max_levels`` caps the automatic macro step increase at a factor of
-``2**max_levels``. On a fixed mesh, a supplied ``dt`` can select a smaller macro step. Shared
+With ``local_explicit``, ``max_levels`` caps the automatic macro step increase
+at a factor of ``2**max_levels``. On a fixed mesh, a supplied ``dt`` can select
+a smaller macro step. Shared
 acoustic–elastic coupling also limits this step. The same output clock applies
 to all receivers. On meshes eligible for repartitioning, MPI weights local work
 by update count. An already compact distributed mesh keeps its partition.
@@ -410,12 +411,49 @@ level, material physics, and volume CFL bound.
 
 Local explicit stepping supports fixed acoustic and elastic volumes with GSLS and
 Cartesian PML, plus conforming low-frequency Biot volumes with Darcy drag and
-Cartesian PML. Set the material quality factors as usual. The memory and
-interface updates use the macro clock, which can impose a tighter step.
-Keep coupled faces outside tangential PML stretch. Acoustic–Biot–elastic
-interfaces currently require one rank and unstretched boundaries. Biot frame
-attenuation is unavailable. With MPI, each rank applies its own cell kernels
-and exchanges the shared traces touched by each level.
+Cartesian PML. The memory and interface updates use the macro clock, which
+can impose a tighter step. Mode-zero axisymmetric ``central_difference``
+supports local stepping with cylindrical stretch PML and characteristic
+impedance on a fixed mesh. Stretch acts on both displacement fields at
+open-pore interfaces. Seal a face inside a stretch layer with its normal
+aligned with a stretch direction.
+
+Coupled acoustic–Biot–elastic local stepping uses matching nodes at the Biot
+interfaces. The resident GPU step supports MPI exchanges of the shared traces
+touched by each level. Biot frame attenuation is unavailable.
+
+Use ``fs.RegionalTimeStepping("local_implicit", max_levels=3)`` to keep up to
+three explicit timestep halvings and advance finer acoustic and elastic cells
+with an experimental midpoint patch on the macro clock. This option requires a
+quiet start, fixed 2D mesh, diagonal phase inertia, and resident GPU execution.
+Each patch must be local to one MPI rank. Biot cells must fit within the
+explicit levels.
+
+Dissipative explicit stepping
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Select ``explicit_generalized_alpha`` for fixed Cartesian acoustic, elastic, or
+coupled acoustic–elastic volumes. It advances displacement and velocity by
+increments and evaluates the macro stiffness and source force at the accepted state.
+``rho_b`` controls the high-frequency dissipation. It defaults to 0.5 and
+accepts values from zero to one.
+
+.. code-block:: python
+
+   regional = fs.RegionalTimeStepping("local_explicit", max_levels=4)
+   time = fs.TimeIntegration.explicit(
+       0, 0.5, scheme="explicit_generalized_alpha",
+       rho_b=0.25, cfl=0.6, regional=regional,
+   )
+
+The regional operator corrects the acceleration on the macro clock. Static
+hp meshes can use this method with MPI and resident single-precision GPU
+execution. Linear damping such as characteristic impedance enters the
+half-step inertia of the acceleration increment. The CFL bound follows
+the wave stiffness. Where a fine region touches impedance rows, the step
+iterates the local half-step inertia solve with the dyadic stiffness correction.
+The impedance law still advances on the macro clock. Stretch PML and GSLS
+require a different time scheme.
 
 ParaView time series
 --------------------
@@ -598,6 +636,11 @@ Checkpoints contain rank-local state and any PML sidecars. Copy the entire
 checkpoint directory before resuming. Keep the original interval, method,
 mesh, materials, acquisition and rank count; the backend validates integrator
 compatibility but cannot establish physical equivalence of changed inputs.
+
+Fixed-mesh explicit volume jobs also support checkpoints. Preserve the start
+time, timestep, mesh layout and rank partition. An explicit restart may extend
+the end time. Centered GSLS, reduced facets and FIR-filtered receiver histories
+are outside the explicit checkpoint path.
 
 .. code-block:: python
 

@@ -806,7 +806,10 @@ class EncodedReceiver(ReceiverDevice):
             if self.reduction not in {"sum", "mean"}:
                 raise ValueError("Convolution receivers require sum or mean reduction")
             if self.weights is None and self.weight_table is None:
-                self.weights = np.any(self.filters.taps != 0, axis=-1).astype(float)
+                # Preserve the canonical receiver axis when the aperture has two elements.
+                self.weights = np.any(self.filters.taps != 0, axis=-1).astype(
+                    np.complex64
+                )
         if self.reduction not in {"none", "sum", "mean"}:
             raise ValueError(
                 "EncodedReceiver reduction must be 'none', 'sum', or 'mean'"
