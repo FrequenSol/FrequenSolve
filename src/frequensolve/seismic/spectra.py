@@ -44,6 +44,62 @@ def _axis(values: ArrayLike, name: str, *, nonnegative: bool = False) -> np.ndar
     return axis
 
 
+SAMPLED_END_TOLERANCE = 1e-4
+"""End samples within this fraction of the peak magnitude count as quiet."""
+
+
+def _loud_ends(samples: np.ndarray, tolerance: float) -> tuple[bool, bool]:
+    """Report which end samples exceed ``tolerance`` times the peak magnitude."""
+    if not np.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("tolerance must be finite and nonnegative")
+    limit = tolerance * np.max(np.abs(samples))
+    return bool(abs(samples[0]) > limit), bool(abs(samples[-1]) > limit)
+
+
+def _start_taper_length(samples: np.ndarray, longest: int) -> int:
+    """Return the shortest cosine taper that zeroes the first sample.
+
+    The taper's own sample-to-sample change and curvature, scaled by the largest
+    magnitude it touches, may not exceed the record's largest. The tapered
+    record then varies no faster than the recording already does, so a stepper
+    that resolves the recording also resolves its onset.
+    """
+    slope = np.max(np.abs(np.diff(samples)), initial=0.0)
+    curvature = np.max(np.abs(np.diff(samples, 2)), initial=0.0)
+    for length in range(1, longest + 1):
+        window = 0.5 - 0.5 * np.cos(np.pi * np.arange(length + 1) / length)
+        # Zero extension before the record and the untouched samples after it.
+        joined = np.concatenate([[0.0, 0.0], window, [1.0, 1.0]])
+        reach = np.max(np.abs(samples[: length + 1]))
+        if (
+            reach * np.max(np.abs(np.diff(joined))) <= slope
+            and reach * np.max(np.abs(np.diff(joined, 2))) <= curvature
+        ):
+            return length
+    return longest
+
+
+def _taper_loud_ends(
+    samples: np.ndarray, tolerance: float
+) -> tuple[np.ndarray, int, int]:
+    """Taper each loud end; return the samples and the tapered start and end counts."""
+    loud = _loud_ends(samples, tolerance)
+    if len(samples) < 2 or not any(loud):
+        return samples, 0, 0
+    longest = max(1, (len(samples) - 1) // 2) if all(loud) else len(samples) - 1
+    tapered = np.array(samples, dtype=np.float64)
+    counts = []
+    for end, view in enumerate((tapered, tapered[::-1])):
+        if not loud[end]:
+            counts.append(0)
+            continue
+        length = _start_taper_length(samples if end == 0 else samples[::-1], longest)
+        view[: length + 1] *= 0.5 - 0.5 * np.cos(np.pi * np.arange(length + 1) / length)
+        counts.append(length)
+    # A negative end sample times a zero weight is -0.0; store a plain zero.
+    return tapered + 0.0, counts[0], counts[1]
+
+
 def _coordinates(
     frequencies: ArrayLike, laplace: float
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -304,6 +360,34 @@ class SampledWavelet(TransferFunction):
             t0=self.t0,
             normalization=self.normalization,
         )
+
+    def tapered(self, *, tolerance: float = SAMPLED_END_TOLERANCE) -> SampledWavelet:
+        """Bring loud end samples to zero with the shortest smooth taper.
+
+        A transient source is zero outside its record, so an end sample that is
+        not zero is a jump the stepper must represent. Each end whose sample
+        exceeds ``tolerance`` times the peak magnitude is multiplied by a
+        half-cosine ramp. The ramp is the shortest one whose own slope and
+        curvature stay within the recording's largest sample-to-sample slope
+        and curvature, and it never covers more than half the record when both
+        ends need one. Other samples, the clock and the normalization are kept.
+        Returns this wavelet when both ends are already quiet.
+        """
+        return self._tapered_ends(tolerance)[0]
+
+    def _tapered_ends(self, tolerance: float) -> tuple[SampledWavelet, int, int]:
+        """Return the tapered wavelet and its tapered start and end sample counts."""
+        samples, first, last = _taper_loud_ends(self.samples, float(tolerance))
+        if not (first or last):
+            return self, 0, 0
+        wavelet = SampledWavelet(
+            samples,
+            dt=self.dt,
+            t0=self.t0,
+            normalization=self.normalization,
+            units=self.units,
+        )
+        return wavelet, first, last
 
     def at_frequencies(
         self,

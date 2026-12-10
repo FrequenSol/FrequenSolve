@@ -7,6 +7,7 @@ physical strengths in the simulation acquisition.
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import KW_ONLY, dataclass, field
 from fractions import Fraction
 from functools import cached_property
@@ -16,7 +17,11 @@ from typing import TYPE_CHECKING, Any, Iterable, Mapping, cast
 
 import numpy as np
 
-from frequensolve.seismic.spectra import SampledWavelet
+from frequensolve.seismic.spectra import (
+    SAMPLED_END_TOLERANCE,
+    SampledWavelet,
+    _loud_ends,
+)
 from frequensolve.simulation._transient_compat import (
     _TIME_OUTPUT_ARGS,
     _deprecated_time_output_options,
@@ -1081,7 +1086,9 @@ class TimeFunction:
     Elastic forces and moments load its value. ``sampled(wavelet)`` reuses an
     existing dimensionless SampledWavelet without normalization or filtering.
     The clamped quintic spline has continuous interior derivatives through fourth
-    order, zero endpoint slope and curvature, and zero values outside the record. Derivative loads require zero endpoint samples to avoid impulses.
+    order, zero endpoint slope and curvature, and zero values outside the record.
+    Derivative loads require end samples within 1e-4 of the peak magnitude;
+    ``sampled`` tapers louder ends unless ``taper=False``.
     """
 
     kind: str
@@ -1154,14 +1161,42 @@ class TimeFunction:
         *,
         delay: float | Quantity = 0.0,
         amplitude: float = 1.0,
+        taper: bool = True,
     ) -> TimeFunction:
         """Use recorded samples on their original clock, shifted by ``delay``.
 
-        Fourier normalization is irrelevant to time-domain values. No taper,
-        resampling, amplitude normalization or automatic causal shift is applied.
-        Start the simulation before ``wavelet.t0 + delay`` for a quiet initial state.
+        Fourier normalization is irrelevant to time-domain values. No resampling,
+        amplitude normalization or automatic causal shift is applied. The source
+        is zero outside the record, so an end sample above 1e-4 of the peak
+        magnitude is a jump. ``taper=True`` removes it with ``wavelet.tapered()``,
+        the shortest smooth taper, and warns which samples it changed.
+        ``taper=False`` keeps the recording unchanged; loads that use its
+        derivatives (acoustic volume injection and isotropic moments) then
+        reject it. Start the simulation before ``wavelet.t0 + delay`` for a
+        quiet initial state.
         """
-        return cls("sampled", amplitude, delay, wavelet=wavelet)
+        function = cls("sampled", amplitude, delay, wavelet=wavelet)
+        if not taper:
+            return function
+        tapered, first, last = wavelet._tapered_ends(SAMPLED_END_TOLERANCE)
+        if not (first or last):
+            return function
+        peak = np.max(np.abs(wavelet.samples))
+        changes = [
+            f"the {name} {f'{count} samples' if count > 1 else 'sample'} "
+            f"({count * wavelet.dt:.6g} s; the {name} sample was "
+            f"{100 * abs(wavelet.samples[index]) / peak:.3g}% of the peak)"
+            for name, count, index in (("first", first, 0), ("last", last, -1))
+            if count
+        ]
+        warnings.warn(
+            f"TimeFunction.sampled tapered {' and '.join(changes)} of the "
+            "recording. The source is zero outside its record, so a nonzero end "
+            "sample is a jump. Pass taper=False to keep the recording unchanged.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return cls("sampled", amplitude, delay, wavelet=tapered)
 
     @classmethod
     def ricker(
@@ -1247,9 +1282,11 @@ class TimeFunction:
     def _evaluate_sampled(self, time: np.ndarray, derivative: int) -> np.ndarray:
         w = self.wavelet
         assert w is not None
-        if derivative and (w.samples[0] != 0 or w.samples[-1] != 0):
+        if derivative and any(_loud_ends(w.samples, SAMPLED_END_TOLERANCE)):
             raise ValueError(
-                "Sampled source derivatives require zero endpoint samples; pad or taper explicitly"
+                "Sampled source derivatives require end samples within "
+                f"{SAMPLED_END_TOLERANCE:g} of the peak magnitude; use "
+                "TimeFunction.sampled(wavelet) or wavelet.tapered()"
             )
         first = w.t0 + cast(float, self.delay)
         last = len(w.samples) - 1
