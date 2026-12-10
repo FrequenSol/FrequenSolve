@@ -28,7 +28,7 @@ from frequensolve.imaging import (
     SourceParameters,
 )
 from frequensolve.imaging._artifacts import ControlStateFile, ControlVectorFile
-from frequensolve.imaging.extension import Extension, ExtensionVector, Lags
+from frequensolve.imaging.extension import Extension, ExtensionVector, HalfLags
 from frequensolve.mesh import BoundaryCondition
 from frequensolve.model.layered import LayeredModel
 from frequensolve.project import Project
@@ -405,7 +405,7 @@ def test_extended_problem_solves_against_sauce(tmp_path):
     )
     xp = problem.extend(
         Extension(
-            [Lags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
+            [HalfLags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
             damping=0.1,
             lag_penalty=1.0,
             lag_scale=20 * u.ms,
@@ -455,7 +455,7 @@ def test_extended_problem_solves_against_sauce(tmp_path):
     # though LocalSite's default policy tolerates a small number of failures.
     unfinished = problem.extend(
         Extension(
-            [Lags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
+            [HalfLags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
             damping=0.1,
             lag_penalty=1.0,
             lag_scale=20 * u.ms,

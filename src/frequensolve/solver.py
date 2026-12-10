@@ -61,6 +61,9 @@ BOREHOLE_MATERIAL_SECTORS = "physics.borehole.material_sectors"
 #: Catalog operation of a backend that accepts several directions in one
 #: ``kernel_derivative`` ``normal`` job; older builds reject such a job.
 KERNEL_DERIVATIVE_NORMAL_DIRECTIONS = "imaging.normal.kernel_derivative_directions"
+#: Catalog operation of a backend whose extension time axes are symmetric
+#: ``half_lags``; older builds read full-delay ``lags`` (``lag = 2 * tau``).
+EXTENSION_HALF_LAGS = "imaging.extension.half_lags"
 _CONTROL_MAP_KINDS = (None, "hat", "bspline", "tensor_hat", "tensor_bspline")
 
 CompatibilityPolicy = Literal["warn", "strict", "off"]
@@ -74,6 +77,7 @@ __all__ = [
     "CAPABILITIES_SCHEMA",
     "COMPATIBILITY_SCHEMA",
     "CONTROL_EXTRAPOLATE_HOLD",
+    "EXTENSION_HALF_LAGS",
     "IDENTITY_QUERY_TIMEOUT_SECONDS",
     "IDENTITY_SCHEMA",
     "KERNEL_DERIVATIVE_NORMAL_DIRECTIONS",

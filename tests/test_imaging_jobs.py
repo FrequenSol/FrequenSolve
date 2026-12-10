@@ -694,7 +694,7 @@ def test_fwi_extension_payloads_match_pinned_examples(tmp_path):
             "fields": [
                 {
                     "control": "acoustic_vp",
-                    "lags": {
+                    "half_lags": {
                         "count": 3,
                         "origin": -10.0,
                         "spacing": 10.0,
@@ -767,7 +767,7 @@ def test_fwi_extension_payloads_match_pinned_examples(tmp_path):
             "fields": [
                 {
                     "control": "acoustic_vp",
-                    "lags": {
+                    "half_lags": {
                         "count": 5,
                         "origin": -20.0,
                         "spacing": 10.0,
@@ -804,7 +804,12 @@ def test_fwi_extension_payloads_match_pinned_examples(tmp_path):
             "fields": [
                 {
                     "control": "vp",
-                    "lags": {"count": 2, "origin": 0.0, "spacing": 5.0, "units": "ms"},
+                    "half_lags": {
+                        "count": 2,
+                        "origin": 0.0,
+                        "spacing": 5.0,
+                        "units": "ms",
+                    },
                 }
             ],
             "direction": "taps.h5",
@@ -1202,7 +1207,7 @@ def test_fwi_support_keys_are_emitted_under_controls_only_when_set(tmp_path):
                     "fields": [
                         {
                             "control": "vp",
-                            "lags": {
+                            "half_lags": {
                                 "count": 1,
                                 "origin": 0,
                                 "spacing": 1,
@@ -1224,7 +1229,7 @@ def test_fwi_support_keys_are_emitted_under_controls_only_when_set(tmp_path):
                     "fields": [
                         {
                             "control": "vp",
-                            "lags": {
+                            "half_lags": {
                                 "count": 1,
                                 "origin": 0,
                                 "spacing": 1,
@@ -1248,7 +1253,7 @@ def test_fwi_support_keys_are_emitted_under_controls_only_when_set(tmp_path):
                     "fields": [
                         {
                             "control": "vp",
-                            "lags": {
+                            "half_lags": {
                                 "count": 1,
                                 "origin": 0,
                                 "spacing": 1,
@@ -1274,7 +1279,7 @@ def test_fwi_support_keys_are_emitted_under_controls_only_when_set(tmp_path):
                     "fields": [
                         {
                             "control": "vp",
-                            "lags": {
+                            "half_lags": {
                                 "count": 1,
                                 "origin": 0,
                                 "spacing": 1,
@@ -1299,7 +1304,7 @@ def test_fwi_support_keys_are_emitted_under_controls_only_when_set(tmp_path):
                     "fields": [
                         {
                             "control": "vp",
-                            "lags": {
+                            "half_lags": {
                                 "count": 1,
                                 "origin": 0,
                                 "spacing": 1,
@@ -1329,7 +1334,7 @@ def test_fwi_support_keys_are_emitted_under_controls_only_when_set(tmp_path):
                     "fields": [
                         {
                             "control": "vp",
-                            "lags": {
+                            "half_lags": {
                                 "count": 1,
                                 "origin": 0,
                                 "spacing": 1,
@@ -1354,7 +1359,7 @@ def test_fwi_support_keys_are_emitted_under_controls_only_when_set(tmp_path):
                     "fields": [
                         {
                             "control": "vp",
-                            "lags": {
+                            "half_lags": {
                                 "count": 1,
                                 "origin": 0,
                                 "spacing": 1,
@@ -1376,7 +1381,7 @@ def test_fwi_support_keys_are_emitted_under_controls_only_when_set(tmp_path):
                     "fields": [
                         {
                             "control": "vp",
-                            "lags": {
+                            "half_lags": {
                                 "count": 1,
                                 "origin": 0,
                                 "spacing": 1,
@@ -1396,7 +1401,7 @@ def test_fwi_support_keys_are_emitted_under_controls_only_when_set(tmp_path):
                 "state": "s",
                 "extension": {"fields": [{"control": "vp"}]},
             },
-            "exactly one of lags or offsets",
+            "exactly one of half_lags or offsets",
         ),
         (
             {
@@ -1407,7 +1412,7 @@ def test_fwi_support_keys_are_emitted_under_controls_only_when_set(tmp_path):
                     "fields": [
                         {
                             "control": "vp",
-                            "lags": {
+                            "half_lags": {
                                 "count": 1,
                                 "origin": 0,
                                 "spacing": 1,
@@ -1459,7 +1464,7 @@ def test_fwi_support_keys_are_emitted_under_controls_only_when_set(tmp_path):
                     "fields": [
                         {
                             "control": "vp",
-                            "lags": {
+                            "half_lags": {
                                 "count": 1,
                                 "origin": 0,
                                 "spacing": 1,
