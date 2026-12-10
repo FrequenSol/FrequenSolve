@@ -1531,7 +1531,7 @@
                     "minLength": 1,
                     "description": "Unqualified parameterized material-property ID. Borrows its spatial basis; tap amplitudes use the property catalog units, without its nonlinear control transform."
                   },
-                  "lags": {
+                  "half_lags": {
                     "type": "object",
                     "required": [
                       "count",
@@ -1558,7 +1558,7 @@
                         "description": "Explicit time unit, such as s or ms."
                       }
                     },
-                    "description": "Uniform real tap amplitudes at physical time lags. Contraction uses the complete complex job frequency, in Hz, and lag coordinates converted to seconds. Nonfinite frequencies and factors not representable in the solver working precision are rejected."
+                    "description": "Uniform real tap amplitudes at symmetric half time lags tau: the incident field u(t-tau) meets the test field at t+tau, so each tap delays the scattering source by 2*tau. Contraction uses the complete complex job frequency, in Hz, and the delays converted to seconds. Nonfinite frequencies and factors not representable in the solver working precision are rejected. Replaces the former full-delay lags axis (lag = 2*tau)."
                   },
                   "offsets": {
                     "type": "object",
@@ -1600,7 +1600,7 @@
                 "oneOf": [
                   {
                     "required": [
-                      "lags"
+                      "half_lags"
                     ],
                     "not": {
                       "required": [
@@ -1614,7 +1614,7 @@
                     ],
                     "not": {
                       "required": [
-                        "lags"
+                        "half_lags"
                       ]
                     }
                   }

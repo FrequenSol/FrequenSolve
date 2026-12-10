@@ -18,7 +18,7 @@
       "fields": [
         {
           "control": "acoustic_vp",
-          "lags": {
+          "half_lags": {
             "count": 3,
             "origin": -10.0,
             "spacing": 10.0,

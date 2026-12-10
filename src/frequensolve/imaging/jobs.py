@@ -1034,24 +1034,27 @@ def _validate_extension(
         if control in seen:
             raise ValueError(f"duplicate extension control {control!r}")
         seen.add(control)
-        has_lags = "lags" in field
-        has_offsets = "offsets" in field
-        if has_lags == has_offsets:
-            raise ValueError("extension fields need exactly one of lags or offsets")
+        # ``lags`` (full source delays) is only written for solvers without
+        # ``imaging.extension.half_lags``; see HalfLags.to_fs.
+        axes = [key for key in ("half_lags", "lags", "offsets") if key in field]
+        if len(axes) != 1:
+            raise ValueError(
+                "extension fields need exactly one of half_lags or offsets"
+            )
         entry: Dict[str, Any] = {"control": control}
-        if has_lags:
-            lags = field["lags"]
+        if axes[0] != "offsets":
+            lags = field[axes[0]]
             missing = sorted({"count", "origin", "spacing", "units"}.difference(lags))
             if missing:
-                raise ValueError(f"extension lags require {', '.join(missing)}")
+                raise ValueError(f"extension {axes[0]} require {', '.join(missing)}")
             count = int(lags["count"])
             spacing = float(lags["spacing"])
             units = str(lags["units"]).strip()
             if count < 1 or not np.isfinite(spacing) or spacing <= 0.0 or not units:
                 raise ValueError(
-                    "extension lags need count >= 1, positive spacing, units"
+                    f"extension {axes[0]} need count >= 1, positive spacing, units"
                 )
-            entry["lags"] = {
+            entry[axes[0]] = {
                 "count": count,
                 "origin": float(lags["origin"]),
                 "spacing": spacing,
