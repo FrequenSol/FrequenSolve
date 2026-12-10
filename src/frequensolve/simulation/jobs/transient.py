@@ -1114,7 +1114,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                     raise ValueError(
                         "Explicit axisymmetric regional stepping requires central_difference"
                     )
-                excluded_boundaries = ("sponge", "gravity_surface")
+                excluded_boundaries: tuple[str, ...] = ("sponge", "gravity_surface")
                 if self.time.method_name != "central_difference":
                     excluded_boundaries += ("pml", "impedance")
                 if _transient_attenuation_model(sim.model) != "none" or any(

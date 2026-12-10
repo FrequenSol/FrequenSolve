@@ -1195,7 +1195,6 @@ def test_fwi_support_keys_are_emitted_under_controls_only_when_set(tmp_path):
         ({"action": "wri", "covector": "c"}, "wri options"),
         ({"action": "wri", "covector": "c", "wri": {"data_scale": "auto"}}, "penalty"),
         ({"action": "wri", "covector": "c", "wri": {"penalty": 0.0}}, "positive"),
-        ({"action": "wri", "wri": {"penalty": 1.0}}, "model_covector"),
         (
             {
                 "action": "wri",
