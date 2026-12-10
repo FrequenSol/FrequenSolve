@@ -1422,6 +1422,35 @@ def test_layered_model_samples_2d_property_below_a_dipping_surface(tmp_path):
     )
 
 
+def test_layered_model_reads_unitless_data_coordinates_in_model_units():
+    # The model is in metres; the gridded surface and property coordinates
+    # carry no units, so they are metres too, whatever the sampling units.
+    model = LayeredModel(dimension=2, x_limits=[0.0, 2000.0] * u.m)
+    model.add_surface(name="top", depth=0.0 * u.m)
+    model.add_layer(name="water", properties={"Vp": 1500.0 * u.m / u.s})
+    seabed = xr.DataArray(
+        [100.0, 300.0], dims=["x"], coords={"x": [0.0, 2000.0]}, attrs={"units": "m"}
+    )
+    model.add_surface(name="seabed", depth=seabed)
+    vp = xr.DataArray(
+        [2000.0, 3000.0],
+        dims=["x"],
+        coords={"x": [0.0, 2000.0]},
+        attrs={"units": "m/s"},
+    )
+    model.add_layer(name="rock", properties={"Vp": vp})
+    model.add_surface(name="bottom", depth=1000.0 * u.m)
+
+    metres = model.sample_uniform([5, 11])["vp"].transpose("x", "z")
+    kilometres = model.sample_uniform([5, 11], axes_units={"x": "km", "z": "km"})
+    kilometres = kilometres["vp"].transpose("x", "z")
+
+    np.testing.assert_allclose(kilometres.coords["x"], metres.coords["x"] / 1000)
+    np.testing.assert_allclose(kilometres.values, metres.values)
+    # At x = 1.5 km the seabed is at 250 m: z = 200 m is water, 300 m is rock.
+    np.testing.assert_allclose(metres.values[3, 2:4], [1500.0, 2750.0])
+
+
 def test_layered_model_samples_property_in_cartesian_coordinate_system(tmp_path):
     sim = SeismicSimulation(
         name="simple",

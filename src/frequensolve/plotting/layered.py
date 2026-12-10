@@ -157,8 +157,12 @@ def _plot_layered_model_3d(model: Any, property: str, resolution: List[int], **k
         for surface in model.surfaces:
             try:
                 sx, sy = np.meshgrid(x, y, indexing="ij")
-                surf_coords = xr.DataArray(dims=["x", "y"], coords={"x": x, "y": y})
-                sz = surface.depth.get(surf_coords)
+                # The sample coordinates carry the plot axes units.
+                surf_coords = xr.DataArray(
+                    dims=["x", "y"],
+                    coords={"x": samples.coords["x"], "y": samples.coords["y"]},
+                )
+                sz = model._property_on_samples(surface.depth, surf_coords)
                 z_units = axes_units.get("z") if axes_units else None
                 if z_units is not None:
                     source_units = surface.depth.units or sz.attrs.get("units")
@@ -384,9 +388,16 @@ def _surface_by_ref(model: Any, ref: Any) -> Any:
     raise ValueError(f"Unknown borehole extent surface reference: {ref!r}")
 
 
-def _surface_depth_at_x(surface: Any, x: float, units: str | None = None) -> float:
-    coords = xr.DataArray(dims=["x"], coords={"x": [x]})
-    depth = surface.depth.get(coords)
+def _surface_depth_at_x(
+    model: Any,
+    surface: Any,
+    x: float,
+    x_units: str | None = None,
+    units: str | None = None,
+) -> float:
+    coord_attrs = {"units": x_units} if x_units is not None else {}
+    coords = xr.DataArray(dims=["x"], coords={"x": ("x", [x], coord_attrs)})
+    depth = model._property_on_samples(surface.depth, coords)
     value = float(np.asarray(depth.values).reshape(-1)[0])
     source_units = surface.depth.units or depth.attrs.get("units")
     if units is not None and source_units is not None:
@@ -428,8 +439,8 @@ def _plot_boreholes(
             )
             top = _surface_by_ref(model, borehole.extent["top"])
             bottom = _surface_by_ref(model, borehole.extent["bottom"])
-            z_top = _surface_depth_at_x(top, axis_x, z_units)
-            z_bottom = _surface_depth_at_x(bottom, axis_x, z_units)
+            z_top = _surface_depth_at_x(model, top, axis_x, x_units, z_units)
+            z_bottom = _surface_depth_at_x(model, bottom, axis_x, x_units, z_units)
         except Exception:
             continue
 

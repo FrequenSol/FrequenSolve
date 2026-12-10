@@ -93,11 +93,13 @@ def test_plot_acquisition_skips_external_source_catalogs(geometry_type):
         plt.close(fig)
 
 
+@pytest.mark.parametrize("coordinate_attrs", [{"units": "m"}, {}])
 @pytest.mark.parametrize("receiver_count", [3, 201])
 def test_layered_plot_draws_acquisition_in_axes_units_on_its_surface(
-    tmp_path, receiver_count
+    tmp_path, receiver_count, coordinate_attrs
 ):
     # 201 receivers keep the compact surface carpet; 3 become explicit points.
+    # A surface coordinate without units is in the model's units (metres).
     sim = SeismicSimulation(
         name="overlay", physics="acoustic", dimension=2, project_path=tmp_path
     )
@@ -107,7 +109,7 @@ def test_layered_plot_draws_acquisition_in_axes_units_on_its_surface(
     seabed = xr.DataArray(
         [100.0, 300.0],
         dims=["x"],
-        coords={"x": ("x", [0.0, 2000.0], {"units": "m"})},
+        coords={"x": ("x", [0.0, 2000.0], coordinate_attrs)},
         attrs={"units": "m"},
     )
     model.add_surface(name="seabed", depth=seabed)
