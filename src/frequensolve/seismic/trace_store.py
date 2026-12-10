@@ -17,7 +17,12 @@ import h5py
 import numpy as np
 from xarray import DataArray
 
-from frequensolve.seismic.spectra import GainDelay, SampledWavelet, TransferFunction
+from frequensolve.seismic.spectra import (
+    GainDelay,
+    SampledWavelet,
+    TransferFunction,
+    _ProductResponse,
+)
 from frequensolve.seismic.wavelet import Wavelet
 from frequensolve.simulation.sampling import UniformSweepSampling
 from frequensolve.util.fft import get_fft_backend
@@ -179,6 +184,28 @@ def _source_strength_attrs(
         if len(distinct) == 1:
             attrs[key] = distinct.pop()
     return attrs
+
+
+def _synthesis_clock_scale(wavelet: Wavelet | TransferFunction, dt: float) -> float:
+    """Return the factor that moves recorded spectra onto the synthesis clock.
+
+    Time synthesis treats a wavelet spectrum as the DFT of the wavelet sampled
+    on the synthesis clock ``dt``; analytical wavelets are sampled there. A
+    ``SampledWavelet`` keeps its own clock: its continuous Fourier transform is
+    ``wavelet.dt`` times its ``"dft"`` spectrum, or its ``"integral"`` spectrum
+    itself, and dividing that by ``dt`` gives the synthesis-clock DFT. The
+    reconstructed trace then does not depend on how the wavelet was sampled.
+    Dimensionless transfer functions such as ``GainDelay`` are unchanged.
+    """
+
+    if isinstance(wavelet, SampledWavelet):
+        transform_scale = wavelet.dt if wavelet.normalization == "dft" else 1.0
+        return transform_scale / dt
+    if isinstance(wavelet, _ProductResponse):
+        return _synthesis_clock_scale(wavelet.left, dt) * _synthesis_clock_scale(
+            wavelet.right, dt
+        )
+    return 1.0
 
 
 def _wavelet_attrs(wavelet: Wavelet | TransferFunction) -> Dict[str, Any]:
@@ -2704,7 +2731,9 @@ class TraceStore:
             group: Receiver group name.
             component: Component name.
             source: One-based source id.
-            wavelet: Wavelet used for inverse transformation.
+            wavelet: Wavelet used for inverse transformation. A
+                ``SampledWavelet`` is treated as a continuous signal, so trace
+                amplitudes do not depend on its ``dt`` or ``normalization``.
             upscale: Time-sampling refinement factor; preserves trace amplitudes.
             T_max: Optional maximum time to return.
             laplace_compensation: ``"auto"``, ``"on"``, ``"off"``, or boolean
@@ -2821,6 +2850,14 @@ class TraceStore:
                     fd = self.read_FD(group, component, source, wavelet, **kwargs)
                     fd = self._coalesce_td_chunks(fd)
         laplace = self._uniform_laplace(fd)
+        # Both reconstructions keep the wavelet DFT on the base clock of the
+        # solved band, whatever the upscale or high-frequency continuation.
+        solved_f_max = (
+            fd.attrs["solved_f_max"] if derivative_assisted else self.metadata["f_max"]
+        )
+        clock_scale = _synthesis_clock_scale(wavelet, 0.5 / float(solved_f_max))
+        if clock_scale != 1.0:
+            fd = fd.copy(data=fd.data * clock_scale)
 
         if reconstruction == "standard":
             fd = fd.interp(frequency=sampling.F_list, kwargs={"fill_value": 0})

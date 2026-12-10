@@ -285,6 +285,41 @@ def test_time_gather_from_recorded_signature_and_double_filter_guard(tmp_path):
     np.testing.assert_allclose(extra.values[:, 0], spectrum**2, rtol=1e-6, atol=1e-6)
 
 
+@pytest.mark.parametrize("upscale", [1, 2])
+def test_time_gather_amplitude_does_not_depend_on_wavelet_sampling(tmp_path, upscale):
+    from frequensolve.seismic import TraceDataset
+
+    # A unit response (G = 1) on 0..50 Hz, so the trace is the wavelet itself
+    # on the 10 ms synthesis clock. The Ricker is negligible above 50 Hz.
+    path = tmp_path / "traces.h5"
+    frequency = np.arange(51.0)
+    with h5py.File(path, "w") as h5:
+        h5["frequency"] = frequency
+        h5["laplace"] = np.zeros(frequency.size)
+        h5["survey/packed_layout_kind"] = np.asarray(
+            ["packed_frequency_trace_v1"], dtype=h5py.string_dtype()
+        )
+        data = np.zeros((frequency.size, 1, 1, 1, 2), dtype="f4")
+        data[..., 0] = 1.0
+        ds = h5.create_dataset("r", data=data)
+        ds.attrs["dims"] = ["receiver", "component", "shot", "frequency"]
+        ds.attrs["component"] = ["p"]
+        ds.attrs["shot"] = [1]
+        ds.attrs["receiver"] = [1]
+    traces = TraceDataset.open(path)
+
+    ricker = RickerWavelet(10.0, center=0.3)
+    expected = None
+    for dt, normalization in [(0.01, "dft"), (0.002, "dft"), (0.002, "integral")]:
+        wavelet = ricker.sample(
+            dt * np.arange(round(1.0 / dt)), normalization=normalization
+        )
+        td = traces.td("r", "p", 1, wavelet, upscale=upscale).values[:, 0]
+        if expected is None:
+            expected = ricker.sample(0.01 / upscale * np.arange(100 * upscale)).samples
+        np.testing.assert_allclose(td, expected, atol=1e-6)
+
+
 def test_segy_wavelet_retains_recording_delay_and_units(tmp_path):
     segyio = pytest.importorskip("segyio")
     path = tmp_path / "wavelet.sgy"
