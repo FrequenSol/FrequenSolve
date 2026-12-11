@@ -1539,3 +1539,36 @@ def test_vtu_helpers_read_and_plot_grid_vtr_outputs_in_x_depth(tmp_path):
 def test_read_vtu_rejects_other_file_types(tmp_path):
     with pytest.raises(ValueError, match=r"\.vtr"):
         read_vtu(tmp_path / "traces.h5")
+
+
+def test_vtu_plot_draws_curved_cells_with_fine_chords():
+    pv = pytest.importorskip("pyvista")
+    # One biquadratic quad with a bulging top edge.
+    points = np.array(
+        [
+            [0, 0, 0],
+            [2, 0, 0],
+            [2, 2, 0],
+            [0, 2, 0],
+            [1, 0, 0],
+            [2, 1, 0],
+            [1, 2.5, 0],
+            [0, 1, 0],
+            [1, 1.2, 0],
+        ],
+        dtype=float,
+    )
+    mesh = pv.UnstructuredGrid(
+        np.r_[9, np.arange(9)],
+        np.array([pv.CellType.BIQUADRATIC_QUAD], np.uint8),
+        points,
+    )
+    mesh.point_data["vp"] = points[:, 1]
+    plotter = pv.Plotter(off_screen=True)
+    try:
+        _, shown = plot_vtu(mesh, "vp", plotter=plotter, show=False, return_mesh=True)
+        assert shown.n_cells == 1  # the returned mesh keeps the cell
+        drawn = next(iter(plotter.renderer.actors.values())).mapper.dataset
+        assert drawn.n_cells >= 2 * 8 * 8  # eight chords per curved edge
+    finally:
+        plotter.close()

@@ -1076,6 +1076,30 @@ def vtu_clim(
     return _area_weighted_clim(mesh, scalar_name, percentile, box)
 
 
+# Linear pieces per curved cell edge when drawing higher-order cells: 2**3.
+_NONLINEAR_SUBDIVISION = 3
+
+
+def _tessellated(mesh):
+    """Return the drawn surface of ``mesh``, curved cells split finely.
+
+    VTK draws a quadratic cell edge as two straight pieces by default. Where a
+    large cell meets two smaller ones (a hanging node), its two chords and
+    their four chords cut the curve differently and leave thin slivers of
+    background along the shared edge. Eight pieces per edge make the chord
+    error 16 times smaller, below a pixel at ordinary sizes.
+    """
+
+    from vtkmodules.vtkCommonDataModel import vtkCellTypes
+
+    types = getattr(mesh, "celltypes", None)
+    if types is None or not len(types):
+        return mesh
+    if all(vtkCellTypes.IsLinear(int(kind)) for kind in np.unique(types)):
+        return mesh
+    return mesh.extract_surface(nonlinear_subdivision=_NONLINEAR_SUBDIVISION)
+
+
 def _clip_actors_to_box(actors, box: Sequence[float], scale: Sequence[float]) -> None:
     """Cut the drawing at the faces of ``box`` without changing the data.
 
@@ -1319,7 +1343,7 @@ def plot_vtu(
     if owns_plotter:
         plotter = pv.Plotter(window_size=window_size, notebook=True)
     plotter.set_background(background)
-    actors = [plotter.add_mesh(display_mesh, **mesh_kwargs)]
+    actors = [plotter.add_mesh(_tessellated(display_mesh), **mesh_kwargs)]
     _set_vtu_view(plotter, view)
 
     if show_edges:
