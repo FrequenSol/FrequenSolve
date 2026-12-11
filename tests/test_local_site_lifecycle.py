@@ -1220,6 +1220,42 @@ def test_local_wait_runs_pack_after_frequency_tasks(monkeypatch, tmp_path):
     assert closed == [{"wait": True, "retire": True}]
 
 
+def test_local_wait_reports_failed_task_instead_of_packing(monkeypatch, tmp_path):
+    site, closed = make_site(monkeypatch)
+    site.threads_per_worker = 2
+    submissions = []
+
+    class FakeClient:
+        def submit(self, func, job_file, task_id, *args, **kwargs):
+            submissions.append(task_id)
+            return DummyFuture({"task_id": task_id, "status": "success"})
+
+    site._dask_client = FakeClient()
+    job = DummyJob()
+    job._file = tmp_path / "job.json"
+    job._stdout_path = tmp_path / "logs"
+    reason = (
+        "Sauce task reported failed status with code 2: Linear solve did not "
+        "converge: FS_MG (primal) stopped with status max_iter"
+    )
+    futures = [DummyFuture({"task_id": 0, "status": "error", "error": reason})]
+    run = make_run(site, job, futures)
+    run.backend["pack_after_tasks"] = True
+
+    monkeypatch.setattr(
+        local_module, "wait", lambda futures, timeout=None: SimpleNamespace(not_done=[])
+    )
+
+    result = site._wait_local_run(run)
+
+    assert result.status.state == "failed"
+    assert local_module.PACK_TASK_ID not in submissions
+    assert f"task 1 ({reason})" in result.status.message
+    assert result.status.message.endswith("trace packing not started")
+    assert job.states[-1][0] == "failed"
+    assert closed == [{"wait": True, "retire": True}]
+
+
 def test_local_wait_smooth_only_runs_imaging_postprocess(monkeypatch, tmp_path):
     site, closed = make_site(monkeypatch)
     submissions = []

@@ -1678,13 +1678,18 @@ class LocalSite(BaseSite):
             ]
 
             smooth_result = None
-            if _job_requires_postprocess(run.job) and task_errors:
-                # The postprocess consumes every committed frequency product;
-                # running it after a failed task only masks the task failure.
+            requires_postprocess = _job_requires_postprocess(run.job)
+            if task_errors and (
+                requires_postprocess or run.backend.get("pack_after_tasks", False)
+            ):
+                # The postprocess and the trace pack consume every committed
+                # frequency product; running them after a failed task only
+                # masks the task failure behind their own.
                 run.job.write_run_state(
                     status="failed", tasks=state_tasks, errors=task_errors
                 )
                 task_summary = _job_task_summary(run.job, state_tasks)
+                step = "solver postprocess" if requires_postprocess else "trace packing"
                 status = JobStatus(
                     state="failed",
                     return_code=1,
@@ -1692,7 +1697,7 @@ class LocalSite(BaseSite):
                     message=(
                         f"{_task_summary_message(task_summary)}; "
                         f"{_failed_tasks_message(task_errors)}; "
-                        "solver postprocess not started"
+                        f"{step} not started"
                     ),
                     raw={
                         "tasks": task_results,
@@ -1702,7 +1707,7 @@ class LocalSite(BaseSite):
                     },
                 )
                 return run._make_result(status)
-            if _job_requires_postprocess(run.job):
+            if requires_postprocess:
                 smooth_future = self._submit_local_smooth_task(run, all_futures)
                 cached_smooth_result = run.backend.get("smooth_result")
                 if cached_smooth_result is None:
