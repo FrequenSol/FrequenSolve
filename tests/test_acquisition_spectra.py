@@ -321,15 +321,15 @@ def test_time_gather_amplitude_does_not_depend_on_wavelet_sampling(tmp_path, ups
 
 
 @pytest.mark.parametrize(
-    "f_max, T_max", [(25.0, 1.5), (24.6, 2.0), (40.0, 3.3), (60.0, 0.7), (99.9, 4.1)]
+    "f_max, T_max",
+    [(25.0, 1.5), (12.0, 2.5), (24.6, 2.0), (40.0, 3.3), (60.0, 0.7), (99.9, 4.1)],
 )
 def test_wavelet_filters_every_frequency_of_a_time_domain_sweep(tmp_path, f_max, T_max):
     from frequensolve.seismic import TraceDataset
     from frequensolve.simulation.sampling import UniformSweepSampling
 
     # TimeDomainJob solves arange(df, f_max + df/2, df) with df = 1 / T_max;
-    # the trace reader rebuilds df from those frequencies, so the wavelet clock
-    # and the sweep's top frequency differ by rounding.
+    # the trace reader rebuilds df from those rounded frequencies.
     df = 1.0 / T_max
     frequency = np.arange(df, f_max + df / 2, df)
     path = tmp_path / "traces.h5"
@@ -351,6 +351,14 @@ def test_wavelet_filters_every_frequency_of_a_time_domain_sweep(tmp_path, f_max,
     gather = traces.time_domain("r", "p", source=1, wavelet=RickerWavelet(f=10.0))
     assert np.isfinite(gather.values).all()
 
+    # The reader's synthesis clock reaches the sweep's top frequency.
+    clock = UniformSweepSampling(
+        f_min=0.0, f_max=frequency[-1], df=traces.metadata["df"]
+    )
+    dt = clock.T_list[1] - clock.T_list[0]
+    assert 0.5 / dt == pytest.approx(frequency[-1], rel=4 * np.finfo(float).eps)
+
+    # A clock built from the smallest raw difference still accepts the sweep.
     sweep = UniformSweepSampling(
         f_min=0.0, f_max=frequency[-1], df=np.diff(frequency).min()
     )

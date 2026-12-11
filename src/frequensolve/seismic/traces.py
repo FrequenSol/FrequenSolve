@@ -13,7 +13,7 @@ from frequensolve.seismic.spectra import TransferFunction
 from frequensolve.seismic.trace_store import TraceStore, TraceSummary
 from frequensolve.seismic.wavelet import Wavelet
 from frequensolve.simulation.jobs.artifacts import TraceManifest
-from frequensolve.simulation.sampling import UniformSweepSampling
+from frequensolve.simulation.sampling import UniformSweepSampling, _sweep_step
 
 __all__ = ["TraceDataset"]
 
@@ -46,7 +46,7 @@ class TraceDataset:
         """Return normalized trace metadata used by ``TraceStore``."""
 
         f_list = np.sort(np.asarray(list(self.manifest.frequencies.values())))
-        df = float(np.diff(f_list).min()) if len(f_list) > 1 else 1.0
+        df = _sweep_step(f_list)
         laplace_values: Dict[Union[int, str], float] = {
             key: value for key, value in self.manifest.laplace.items()
         }

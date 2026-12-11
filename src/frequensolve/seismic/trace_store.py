@@ -24,7 +24,7 @@ from frequensolve.seismic.spectra import (
     _ProductResponse,
 )
 from frequensolve.seismic.wavelet import Wavelet
-from frequensolve.simulation.sampling import UniformSweepSampling
+from frequensolve.simulation.sampling import UniformSweepSampling, _sweep_step
 from frequensolve.units import _magnitude_in
 from frequensolve.util.fft import get_fft_backend
 
@@ -408,10 +408,7 @@ class TraceStore:
                 f_map[key] = value.real
         f_list = np.sort(list(f_map.values()))
         f_max = f_list[-1]
-        if len(f_list) > 1:
-            df = np.diff(f_list).min()
-        else:
-            df = 1.0
+        df = _sweep_step(f_list)
 
         meta = {
             "project": proj_path,
