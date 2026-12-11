@@ -785,6 +785,22 @@ class BaseJob(
         return (self._local_path / f"{self.name}.json").resolve()
 
     @property
+    def result_path(self) -> Path:
+        """Return the directory that holds this job's solver results.
+
+        Solver outputs such as ``ParaView/`` files and trace packs are written
+        here, next to the job JSON (``<job directory>/results``); sites fetch
+        remote outputs into it. Unsaved jobs return the path they will use
+        under the local project layout. The directory may not exist before the
+        job runs.
+
+        Raises:
+            ValueError: If the simulation is not attached to a project.
+        """
+
+        return self._result_path
+
+    @property
     def project_path(self) -> Path:
         """Return the absolute project path that owns this job.
 

@@ -1458,6 +1458,22 @@ def test_per_task_timings_accept_matching_first_task_planner_metadata(tmp_path):
     assert job.phase_timings()[0]["total_seconds"] == 2.0
 
 
+def test_job_result_path_names_the_results_directory(tmp_path):
+    _, sim = _project_with_trace_simulation(tmp_path)
+    job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[1.0])
+
+    before_save = job.result_path
+    job_file = job.save()
+    completed = RunResult(job=job, status=JobStatus(state="completed", return_code=0))
+
+    assert before_save == job_file.parent / "results"
+    assert job.result_path == job_file.parent / "results"
+    assert BaseJob.load(job_file).result_path == job.result_path
+    assert completed.result_path == job.result_path
+    with pytest.raises(AttributeError):
+        job.result_path = tmp_path
+
+
 def test_job_loading_accepts_a_structural_saved_job_source(tmp_path):
     _, sim = _project_with_trace_simulation(tmp_path)
     job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[1.0])

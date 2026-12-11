@@ -601,6 +601,12 @@ class RunResult:
     _logs_fn: Optional[Callable[..., Any]] = field(default=None, repr=False)
 
     @property
+    def result_path(self) -> Optional[Path]:
+        """Return the job's local result directory, as ``job.result_path``."""
+
+        return getattr(self.job, "result_path", None)
+
+    @property
     def successful(self) -> bool:
         """Return whether the run completed successfully."""
 
