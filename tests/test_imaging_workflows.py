@@ -1038,7 +1038,16 @@ def test_lsrtm_cg_and_lsqr_recover_the_surrogate_image(problem, fake):
     )
     image = lsqr.run()
     np.testing.assert_allclose(image.values, solution, atol=1e-6)
-    assert lsqr.info["converged"] and seen and seen[0] is image
+    assert lsqr.info["converged"]
+    # Every iteration reports its image and residuals, like CG.
+    iterations = lsqr.info["iterations"]
+    assert iterations > 1 and len(seen) == iterations
+    np.testing.assert_array_equal(seen[-1].values, image.values)
+    assert len(lsqr.info["relative_residual_history"]) == iterations + 1
+    misfit = lsqr.info["relative_misfit_history"]
+    assert len(misfit) == iterations + 1 and misfit[0] == 1.0
+    assert np.all(np.diff(misfit) <= 1e-12)
+    assert lsqr.info["relative_residual_history"][-1] < 1e-10
 
     # damping and a quadratic regularization (operator rows) agree between the two solvers
     damped = _least_squares(J, d, 2.0 + 3.0)
