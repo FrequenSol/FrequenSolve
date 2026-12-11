@@ -1030,8 +1030,10 @@ class ExtensionVector:
         """Return an ``xarray.Dataset`` with one array per control.
 
         Dimensions are the block's coordinate dimensions (or ``coefficient``)
-        times ``tau`` (half lags in seconds) or ``offset`` (index, with the
-        half-offset vectors in meters as the ``half_offset`` coordinate).
+        times ``tau`` (half lags in seconds) or ``offset`` (index). Half-offset
+        vector components in meters are ``half_offset_x`` and ``half_offset_z``
+        (and ``half_offset_y`` in 3D) coordinates along ``offset``; for example
+        ``image.swap_dims(offset="half_offset_x")`` indexes a horizontal gather.
         """
 
         import xarray as xr
@@ -1065,7 +1067,13 @@ class ExtensionVector:
             else:
                 offsets = field_.coordinates()
                 coords[axis] = np.arange(field_.n_axis)
-                coords["half_offset"] = ((axis, "component"), offsets)
+                names = ("x", "y", "z") if offsets.shape[1] == 3 else ("x", "z")
+                for name, component in zip(names, offsets.T):
+                    coords[f"half_offset_{name}"] = (
+                        axis,
+                        component,
+                        {"units": "m", "long_name": f"half offset {name}"},
+                    )
             data = values.reshape(shape + [field_.n_axis], order="F")
             arrays[self.space.control_ids[control]] = xr.DataArray(
                 data,
