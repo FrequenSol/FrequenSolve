@@ -9,7 +9,11 @@ import xarray as xr
 
 from frequensolve._optional import optional_dependency_error
 from frequensolve.model.property import canonical_property_name
-from frequensolve.units import unit_expression
+from frequensolve.seismic.receivers import (
+    ReceiverFiber,
+    _receiver_fiber_angle_degrees,
+)
+from frequensolve.units import is_quantity, unit_expression, ureg
 
 __all__ = ["plot_layered_model"]
 
@@ -590,6 +594,136 @@ def _source_points(
     return points
 
 
+def _plot_axis_units(
+    model: Any, axes_units: Dict[str, str] | None
+) -> tuple[str | None, str | None]:
+    """Return the ``(x, z)`` length units of 2D plot coordinates."""
+
+    axes_units = axes_units or {}
+    x_units = axes_units.get("x", getattr(model, "_x_units", None))
+    z_units = axes_units.get("z")
+    if z_units is None and hasattr(model, "_default_z_units"):
+        z_units = model._default_z_units()
+    return x_units, z_units
+
+
+def _metres_per_unit(units: str | None) -> float:
+    # Bare solver lengths are kilometres.
+    return float((1.0 * ureg(unit_expression(units or "km"))).to("m").magnitude)
+
+
+def _fiber_length_m(value: Any) -> float | None:
+    """Return a fiber length in metres; bare numbers are kilometres."""
+
+    if value is None:
+        return None
+    if isinstance(value, dict) and value.get("units") is None:
+        value = value["value"]
+    if is_quantity(value) or isinstance(value, dict):
+        return _length_value(value, "m")
+    return 1000.0 * float(value)
+
+
+def _hermite_path(knots: np.ndarray, samples_per_segment: int = 32) -> np.ndarray:
+    """Sample the solver's cable curve through ``knots``.
+
+    The solver joins cable points with cubic Hermite segments, parametrised by
+    chord length, whose knot tangents average the neighbouring chords.
+    """
+
+    chords = np.diff(knots, axis=0)
+    lengths = np.linalg.norm(chords, axis=1)
+    total = float(lengths.sum())
+    if total <= 0.0:
+        return knots.copy()
+    du = np.maximum(lengths / total, 1.0e-14)
+    slopes = chords / du[:, None]
+    tangents = np.empty_like(knots)
+    tangents[0] = slopes[0]
+    tangents[-1] = slopes[-1]
+    tangents[1:-1] = 0.5 * (slopes[:-1] + slopes[1:])
+
+    eta = np.linspace(0.0, 1.0, samples_per_segment + 1)[:, None]
+    h1 = 2.0 * eta**3 - 3.0 * eta**2 + 1.0
+    h2 = -2.0 * eta**3 + 3.0 * eta**2
+    h3 = eta**3 - 2.0 * eta**2 + eta
+    h4 = eta**3 - eta**2
+    pieces = []
+    for i in range(len(knots) - 1):
+        piece = (
+            h1 * knots[i]
+            + h2 * knots[i + 1]
+            + du[i] * (h3 * tangents[i] + h4 * tangents[i + 1])
+        )
+        pieces.append(piece if i == 0 else piece[1:])
+    return np.concatenate(pieces)
+
+
+def _fiber_path_and_channels(
+    device: ReceiverFiber,
+    points: np.ndarray,
+    plot_units: tuple[str | None, str | None],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return a fiber's cable path and channel centres in plot coordinates.
+
+    Channels follow the solver's layout: channel ``i`` integrates the fiber
+    over ``[i * channel_spacing, i * channel_spacing + gauge_length]``, so
+    its centre sits half a gauge further along. A helical fiber is longer
+    than its cable by the winding factor, which moves the channel centres
+    closer together along the cable. Gauge-centre coordinates are the
+    channels themselves.
+    """
+
+    scale = np.array([_metres_per_unit(units) for units in plot_units])
+    knots = np.asarray(points, dtype=float) * scale
+    gauge = _fiber_length_m(device.gauge_length) or 0.0
+
+    if device.coordinate_mode == "gauge_centers":
+        first = knots[1] - knots[0]
+        last = knots[-1] - knots[-2]
+        knots = np.vstack(
+            [
+                knots[0] - 0.5 * gauge * first / np.linalg.norm(first),
+                knots,
+                knots[-1] + 0.5 * gauge * last / np.linalg.norm(last),
+            ]
+        )
+        return _hermite_path(knots) / scale, np.asarray(points, dtype=float)
+
+    path = _hermite_path(knots)
+    arc = np.concatenate(
+        [[0.0], np.cumsum(np.linalg.norm(np.diff(path, axis=0), axis=1))]
+    )
+    cable_length = float(arc[-1])
+
+    winding = 1.0
+    radius = _fiber_length_m(device.radius)
+    if radius is not None and (device.pitch is not None or device.angle is not None):
+        if device.pitch is not None:
+            pitch = _fiber_length_m(device.pitch)
+        else:
+            angle = np.deg2rad(_receiver_fiber_angle_degrees(device.angle))
+            pitch = 2.0 * np.pi * radius / np.tan(angle)
+        winding = float(np.hypot(2.0 * np.pi * radius, pitch) / pitch)
+    fiber_length = winding * cable_length
+
+    spacing = _fiber_length_m(device.channel_spacing) or gauge
+    tolerance = 1.0e-10 * max(1.0, fiber_length, gauge, spacing)
+    if fiber_length <= 0.0 or spacing <= 0.0:
+        count = 0
+    elif fiber_length <= gauge + tolerance:
+        count = 1
+    else:
+        count = int((fiber_length - gauge + tolerance) / spacing) + 1
+    centres = np.clip(
+        (np.arange(count) * spacing + 0.5 * gauge) / winding, 0.0, cable_length
+    )
+    channels = np.column_stack(
+        [np.interp(centres, arc, path[:, axis]) for axis in range(path.shape[1])]
+    )
+    return path / scale, channels / scale
+
+
 def _plot_acquisition(
     model: Any,
     acquisition: Any,
@@ -607,6 +741,32 @@ def _plot_acquisition(
 
     for igrp, group in enumerate(groups):
         coords = _receiver_points(model, group, axes_units)
+        color = colors[igrp % len(colors)]
+
+        device = getattr(group, "device", None)
+        if isinstance(device, ReceiverFiber) and len(coords) >= 2:
+            # A fiber's coordinates describe its cable, not its channels.
+            path, channels = _fiber_path_and_channels(
+                device, coords, _plot_axis_units(model, axes_units)
+            )
+            ax.plot(
+                path[:, 0],
+                path[:, -1],
+                color=color,
+                linewidth=1.5,
+                label=f"Fiber ({group.name})",
+                zorder=6,
+            )
+            ax.scatter(
+                channels[:, 0],
+                channels[:, -1],
+                marker=".",
+                s=12,
+                zorder=6,
+                color=color,
+                **kwargs,
+            )
+            continue
 
         ax.scatter(
             coords[:, 0],
@@ -615,7 +775,7 @@ def _plot_acquisition(
             s=30,
             label=f"Receivers ({group.name})",
             zorder=6,
-            color=colors[igrp % len(colors)],
+            color=color,
             **kwargs,
         )
 
@@ -639,4 +799,6 @@ def _plot_acquisition(
             linewidths=0.5,
             **kwargs,
         )
-        ax.legend(bbox_to_anchor=(0, 1.02), loc="lower left")
+        # Inside the axes, so a figure saved without a tight bounding box
+        # keeps the legend.
+        ax.legend(loc="best")
