@@ -412,7 +412,7 @@ VTK/PyVista Helpers
 -------------------
 
 ``read_vtu`` and ``plot_vtu`` provide quick Python inspection of solver :term:`VTU`
-files:
+files and of the ``.vtr`` rectilinear grids written by ``VtkOutput.grid``:
 
 .. code-block:: python
 

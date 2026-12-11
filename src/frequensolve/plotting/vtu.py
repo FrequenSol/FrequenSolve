@@ -50,16 +50,24 @@ def _pyvista():
     return pv
 
 
+_VTK_SUFFIXES = (".vtu", ".pvtu", ".vtr", ".pvtr")
+
+
 def read_vtu(path: str | Path):
-    """Read a solver ``.vtu`` file with PyVista.
+    """Read a solver VTK output file with PyVista.
+
+    Accepts the unstructured meshes of domain, surface and line outputs
+    (``.vtu``, ``.pvtu``) and the rectilinear grids of ``VtkOutput.grid``
+    (``.vtr``, ``.pvtr``). The mesh keeps the file's coordinates; field
+    display names and units are read from the file.
 
     PyVista is imported lazily so the core FrequenSolve Python API remains
     usable without VTK.
     """
 
     path = Path(path)
-    if path.suffix.lower() != ".vtu":
-        raise ValueError(f"Expected a .vtu file, got {path}")
+    if path.suffix.lower() not in _VTK_SUFFIXES:
+        raise ValueError(f"Expected a {', '.join(_VTK_SUFFIXES)} file, got {path}")
     mesh = _pyvista().read(path)
     _attach_vtu_metadata(mesh, _read_vtu_metadata(path))
     return mesh
@@ -69,6 +77,27 @@ def _as_vtu_mesh(vtu):
     if isinstance(vtu, (str, Path)):
         return read_vtu(vtu)
     return vtu
+
+
+def _x_depth_copy(mesh):
+    """Return a deep copy of ``mesh`` with 2D data in the (x, depth) plane.
+
+    2D domain outputs put depth in the second coordinate, but 2D grid outputs
+    (``.vtr``) lie in the x-z plane with depth in the third. Moving such a grid
+    into the x-y plane lets both share one view, ``bounds`` and colour limits.
+    """
+
+    metadata = _vtu_metadata(mesh)
+    points = np.asarray(mesh.points) if mesh.n_points else np.zeros((0, 3))
+    span = np.ptp(points, axis=0) if len(points) else np.zeros(3)
+    if span[0] > 0 and span[1] == 0 and span[2] > 0:
+        copy = mesh.cast_to_unstructured_grid()
+        if copy is mesh:
+            copy = mesh.copy(deep=True)
+        copy.points = points[:, [0, 2, 1]]
+    else:
+        copy = mesh.copy(deep=True)
+    return _attach_vtu_metadata(copy, metadata)
 
 
 def _rasterize_planar_field(mesh, scalar: str, resolution: int = 600):
@@ -124,8 +153,12 @@ def _read_vtu_metadata(path: str | Path) -> dict[str, dict[str, dict[str, Any]]]
         return {"point": {}, "cell": {}}
 
     metadata: dict[str, dict[str, dict[str, Any]]] = {"point": {}, "cell": {}}
-    for association, tag in (("point", "PointData"), ("cell", "CellData")):
-        for array in root.findall(f".//{tag}/DataArray"):
+    for association, tags in (
+        ("point", ("PointData/DataArray", "PPointData/PDataArray")),
+        ("cell", ("CellData/DataArray", "PCellData/PDataArray")),
+    ):
+        arrays = [array for tag in tags for array in root.findall(f".//{tag}")]
+        for array in arrays:
             name = array.attrib.get("Name")
             if not name:
                 continue
@@ -249,7 +282,8 @@ def vtu_fields(
     """Return available point/cell data arrays in a VTU file.
 
     Args:
-        vtu: VTU file path or mesh object accepted by ``plot_vtu`` helpers.
+        vtu: VTK output file (``.vtu``, ``.pvtu``, ``.vtr``, ``.pvtr``) or mesh
+            object accepted by ``plot_vtu`` helpers.
         association: Data association to inspect: ``"auto"``, ``"point"``, or
             ``"cell"``.
 
@@ -1007,7 +1041,10 @@ def vtu_clim(
     maximum)``.
 
     Args:
-        vtu: VTU file path or mesh object.
+        vtu: VTK output file or mesh object: the ``.vtu``/``.pvtu`` meshes
+            of domain, surface and line outputs, or the ``.vtr``/``.pvtr``
+            grids of ``VtkOutput.grid``. 2D grids, which lie in the x-z
+            plane, are shown in the same x-depth view as 2D meshes.
         field, component, part, source, association: Select the plotted
             values, as in :func:`plot_vtu`.
         percentile: Percentile of the absolute value, between 0 and 100.
@@ -1018,9 +1055,7 @@ def vtu_clim(
         ``(low, high)`` colour limits.
     """
 
-    source_mesh = _as_vtu_mesh(vtu)
-    mesh = source_mesh.copy(deep=True)
-    _attach_vtu_metadata(mesh, _vtu_metadata(source_mesh))
+    mesh = _x_depth_copy(_as_vtu_mesh(vtu))
     fields = _vtu_field_names(mesh, association)
     if not fields:
         raise ValueError("VTU file does not contain point or cell data arrays")
@@ -1229,9 +1264,7 @@ def plot_vtu(
     """
 
     pv = _pyvista()
-    source_mesh = _as_vtu_mesh(vtu)
-    mesh = source_mesh.copy(deep=True)
-    _attach_vtu_metadata(mesh, _vtu_metadata(source_mesh))
+    mesh = _x_depth_copy(_as_vtu_mesh(vtu))
 
     fields = _vtu_field_names(mesh, association)
     if not fields:
@@ -1350,7 +1383,10 @@ def plot_vtu_slice(
     """Plot a planar slice through a solver ``.vtu`` file.
 
     Args:
-        vtu: VTU file path or mesh object.
+        vtu: VTK output file or mesh object: the ``.vtu``/``.pvtu`` meshes
+            of domain, surface and line outputs, or the ``.vtr``/``.pvtr``
+            grids of ``VtkOutput.grid``. 2D grids, which lie in the x-z
+            plane, are shown in the same x-depth view as 2D meshes.
         field: Optional field name to color by.
         normal: Slice normal axis/name.
         origin: Optional slice origin.

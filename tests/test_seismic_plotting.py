@@ -1465,3 +1465,77 @@ def test_vtu_bounds_reject_an_empty_window(tmp_path):
     path = _write_sample_vtu(tmp_path)
     with pytest.raises(ValueError, match="bounds"):
         plot_vtu(path, "pressure_1", bounds=(5.0, 6.0, 5.0, 6.0, 5.0, 6.0), show=False)
+
+
+def _write_grid_vtr(tmp_path):
+    """A 2D grid output as Sauce writes it: an x-z rectilinear grid, depth in z."""
+
+    pv = pytest.importorskip("pyvista")
+    x = np.linspace(0.0, 2000.0, 41)
+    z = np.linspace(0.0, 1000.0, 21)
+    grid = pv.RectilinearGrid(x, np.array([0.0]), z)
+    depth = grid.points[:, 2]
+    grid.point_data["vp"] = np.where(depth < 400.0, 1500.0, 3000.0).astype(np.float32)
+    grid.point_data["pressure_1_re"] = np.cos(grid.points[:, 0] / 200.0).astype(
+        np.float32
+    )
+    grid.point_data["pressure_1_im"] = np.sin(grid.points[:, 0] / 200.0).astype(
+        np.float32
+    )
+    path = tmp_path / "grid_00000.vtr"
+    grid.save(path, binary=False)
+    text = path.read_text()
+    for name, extra in [
+        ("vp", 'fs_display_name="Vp [m/s]" fs_units="m/s"'),
+        ("pressure_1_re", 'fs_display_name="Pressure (Real) [Pa]" fs_units="Pa"'),
+        ("pressure_1_im", 'fs_display_name="Pressure (Imaginary) [Pa]" fs_units="Pa"'),
+    ]:
+        text = text.replace(f'Name="{name}"', f'Name="{name}" {extra}')
+    path.write_text(text)
+    return path
+
+
+def test_vtu_helpers_read_and_plot_grid_vtr_outputs_in_x_depth(tmp_path):
+    pv = pytest.importorskip("pyvista")
+    path = _write_grid_vtr(tmp_path)
+
+    mesh = read_vtu(path)
+    assert mesh.dimensions == (41, 1, 21)  # the file's own x-z layout
+    assert vtu_fields(path) == ["vp", "pressure_1_re", "pressure_1_im"]
+
+    plotter = pv.Plotter(off_screen=True, window_size=(400, 300))
+    try:
+        _, shown = plot_vtu(
+            path,
+            "vp",
+            bounds=(500.0, 1500.0, 200.0, 800.0),
+            plotter=plotter,
+            show=False,
+            return_mesh=True,
+        )
+        assert list(plotter.scalar_bars.keys()) == ["Vp [m/s]"]
+        # Depth moves to the second coordinate, as in 2D domain outputs.
+        assert np.ptp(shown.points[:, 2]) == 0
+        assert shown.bounds[2] <= 200.0 and shown.bounds[3] >= 800.0
+        plotter.render()
+        shallow = _display_xy(plotter, (1000.0, 250.0, 0.0))
+        deep = _display_xy(plotter, (1000.0, 750.0, 0.0))
+        assert shallow[1] > deep[1]  # depth increases down the picture
+        pixels = plotter.screenshot(return_img=True)
+        assert np.ptp(pixels[: int(0.7 * 300)]) > 0  # the panel is not empty
+    finally:
+        plotter.close()
+
+    assert vtu_clim(path, "pressure", percentile=100) == pytest.approx(
+        (-1.0, 1.0), abs=1e-3
+    )
+    plotter, _ = plot_vtu(path, "pressure", show=False, return_mesh=True)
+    try:
+        assert list(plotter.scalar_bars.keys()) == ["Pressure (Real) [Pa]"]
+    finally:
+        plotter.close()
+
+
+def test_read_vtu_rejects_other_file_types(tmp_path):
+    with pytest.raises(ValueError, match=r"\.vtr"):
+        read_vtu(tmp_path / "traces.h5")
