@@ -332,7 +332,7 @@ class LayeredSamplingMixin:
                 property,
                 samples,
             )
-            source_units = data.attrs.get("units") or _property_units(layer_prop)
+            source_units = data.attrs.get("units") or _value_units(layer_prop, property)
             if target_units is None and source_units is not None:
                 target_units = source_units
             data = _convert_dataarray_units(

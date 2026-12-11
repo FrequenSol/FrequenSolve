@@ -201,3 +201,25 @@ def test_layers_in_mixed_units_share_one_colourbar_unit(
     np.testing.assert_allclose(column, [values[0]] * 2 + [values[1]] * 2)
     np.testing.assert_allclose(limits, values)
     assert colourbar_label == f"vp [{label}]"
+
+
+@pytest.mark.parametrize(
+    ("upper", "lower", "units", "values"),
+    [
+        (1.5, 2500.0 * u.m / u.s, "km/s", [1.5, 2.5]),
+        (1500.0 * u.m / u.s, 2.5, "m/s", [1500.0, 2500.0]),
+    ],
+)
+def test_1d_logs_convert_bare_layers_to_one_unit(upper, lower, units, values):
+    model = LayeredModel(dimension=2, x_limits=[0.0, 1000.0] * u.m)
+    model.add_surface(name="top", depth=0.0 * u.m)
+    model.add_layer(name="upper", properties={"vp": upper})
+    model.add_surface(name="middle", depth=500.0 * u.m)
+    model.add_layer(name="lower", properties={"vp": lower})
+    model.add_surface(name="bottom", depth=1000.0 * u.m)
+
+    depths, log = model.get_1D_log("vp", x=500.0, dz=250.0)
+
+    np.testing.assert_allclose(depths, [0.0, 250.0, 500.0, 750.0])
+    np.testing.assert_allclose(log, [values[0]] * 2 + [values[1]] * 2)
+    assert model.property_units("vp") == units
