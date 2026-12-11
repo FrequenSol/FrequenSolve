@@ -34,12 +34,14 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from frequensolve.imaging.problem import Linearization
 
 __all__ = [
+    "ADJOINT_TEST_FLOOR",
     "ExtensionJacobian",
     "ExtensionNormal",
     "Jacobian",
     "ModelOperator",
     "Normal",
     "ReducedNormal",
+    "adjoint_test_tolerance",
 ]
 
 Descriptor = Union[ControlSpace, DataSpace, "ExtensionSpace", None]

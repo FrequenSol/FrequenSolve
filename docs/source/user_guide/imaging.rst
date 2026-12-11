@@ -1326,7 +1326,12 @@ Derivative validation
 = \langle dv, J^{\mathsf H} r\rangle` on random vectors, the normal consistency
 test :math:`H\,dv = J^{\mathsf H} W J\,dv`, and a Taylor test of
 ``value``/``gradient`` (:func:`~frequensolve.inversion.validation.gradient_taylor_test`)
-that reports the first- and second-order remainders. A fully reassembled
+that reports the first- and second-order remainders. The adjoint and normal
+tests pass at a relative ``tolerance`` that defaults to
+:func:`~frequensolve.imaging.operators.adjoint_test_tolerance`: ``1e-2`` for
+the default single-precision solver (FP32 solves to ``1e-4`` agree to a few
+``1e-4``; a wrong transpose misses by order one), ``max(1e-8, 10 tol)`` in
+double precision. Pass ``tolerance=`` to tighten it. A fully reassembled
 Taylor curve reaches a quadratic regime before flattening at the frozen
 test-map discretization error; refining the mesh lowers that floor. For
 finite-difference checks keep the mesh, element orders and quadrature fixed,
