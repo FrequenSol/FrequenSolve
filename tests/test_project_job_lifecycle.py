@@ -631,6 +631,28 @@ def test_job_vtk_outputs_resolve_under_result_directory(tmp_path):
     assert job.paraview_outputs == job.vtk_outputs
 
 
+def test_vtk_requests_share_the_default_folder_and_split_by_name(tmp_path):
+    # vtk_outputs names folders; output_files(base=name) names one request's files.
+    _, sim = _project_with_trace_simulation(tmp_path)
+    job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[10.0])
+    job.vtk("model", properties=["vp"])
+    job.vtk("pressure", fields="pressure")
+    job.save()
+    folder = job._result_path / "ParaView"
+
+    assert job.vtk_outputs == {"model": folder, "pressure": folder}
+    metadata = RunMetadata(
+        result_path=job._result_path,
+        artifacts=tuple(
+            _run_artifact(
+                job._result_path, f"ParaView/{name}_00000.vtu", representation="vtk"
+            )
+            for name in ("model", "pressure")
+        ),
+    )
+    assert metadata.output_files(base="pressure") == [folder / "pressure_00000.vtu"]
+
+
 def test_job_save_load_persists_required_simulation_inputs(tmp_path):
     _, sim = _project_with_trace_simulation(tmp_path)
     job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[1.0, 2.0])

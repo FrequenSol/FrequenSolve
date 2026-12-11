@@ -1255,10 +1255,17 @@ class JobArtifactMixin:
 
     @property
     def vtk_outputs(self) -> dict:
-        """Return configured VTK/visualization outputs.
+        """Return the folder each VTK/visualization request writes into.
+
+        Requests share the default ``ParaView`` folder unless they set
+        ``path=``; the solver names each request's files after the request:
+        ``<name>_<index>.vtu`` (or ``.vtr``/``.xmf``) per frequency or snapshot,
+        plus ``<name>.pvd`` (or ``.xmf``) listing transient snapshots. Use
+        ``output_files(base=name)`` on the run result or
+        ``job.run_metadata`` for one request's files.
 
         Returns:
-            Mapping from visualization output name to output path.
+            Mapping from visualization request name to its output folder.
         """
         self.outputs.ensure_unique_names()
         return {out.name: self._result_path / out.path for out in self.outputs.vtk}

@@ -2330,7 +2330,7 @@ class LocalSite(BaseSite):
     def fetch_vtk(
         self, job: BaseJob, path: Optional[Union[str, Path]] = None
     ) -> Dict[str, Any]:
-        """Return local VTK/visualization output paths for a job.
+        """Return the local VTK/visualization output folders for a job.
 
         Args:
             job: Completed job.
@@ -2338,7 +2338,8 @@ class LocalSite(BaseSite):
                 resolved by the job artifact handle.
 
         Returns:
-            Mapping of visualization output names to local paths.
+            ``job.vtk_outputs``: each request name mapped to its output folder.
+            Requests can share a folder; their files start with the name.
         """
         return job.vtk_outputs
 
