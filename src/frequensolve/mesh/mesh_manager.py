@@ -2,7 +2,7 @@
 
 import copy
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from shutil import copy2
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
@@ -10,6 +10,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 from frequensolve.units import (
     UnitInputs,
     _known,
+    _reading_solver_input,
     _scalar_in_units,
     is_quantity,
     value_and_units_to_fs,
@@ -296,6 +297,80 @@ def _is_default_grading_power(power: GradingValue) -> bool:
     return float(power) == 1.0
 
 
+# The solver reads the strongest factor from these keys in this order, so a
+# later key overrides an earlier one; the weakest factor comes from the second
+# group. It clamps every factor to at least one and only grades the mesh when
+# one of them exceeds one (grading_fields_m).
+_GRADING_FACTOR_MAX_KEYS = ("mult", "factor", "mult_max", "factor_max")
+_GRADING_FACTOR_MIN_KEYS = ("mult_min", "factor_min")
+
+
+def _grading_factor_values(value: Any) -> Optional[List[float]]:
+    """Return a scalar or axis-keyed factor's values, or ``None`` if unreadable."""
+
+    if isinstance(value, Mapping):
+        items = list(value.values())
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        items = [value]
+    try:
+        return [float(item) for item in items]
+    except (TypeError, ValueError):
+        return None
+
+
+def _grading_refines(factors: Mapping[str, Any]) -> bool:
+    """Return whether the solver would refine with these grading factors.
+
+    Factors the SDK cannot read as numbers count as refining, so only gradings
+    that are certainly inactive are reported.
+    """
+
+    for keys in (_GRADING_FACTOR_MAX_KEYS, _GRADING_FACTOR_MIN_KEYS):
+        value = None
+        for key in keys:
+            if factors.get(key) is not None:
+                value = factors[key]
+        if value is None:
+            continue
+        values = _grading_factor_values(value)
+        if values is None or any(item > 1.0 for item in values):
+            return True
+    return False
+
+
+def _grading_factor_fields(
+    extra: Mapping[str, Any], **typed: Optional[GradingValue]
+) -> Dict[str, Any]:
+    factors = dict(extra)
+    factors.update({key: value for key, value in typed.items() if value is not None})
+    return factors
+
+
+def _grading_keywords(cls: type, kwargs: Mapping[str, Any]) -> Dict[str, Any]:
+    """Pass a grading class's own fields through; route other keywords to extra."""
+
+    names = {item.name for item in fields(cls)}
+    typed = {key: value for key, value in kwargs.items() if key in names}
+    extra = dict(typed.pop("extra", None) or {})
+    extra.update({key: value for key, value in kwargs.items() if key not in names})
+    return {**typed, "extra": extra}
+
+
+def _length_magnitude(value: Any) -> Optional[float]:
+    """Return a length's magnitude in its own units, or ``None`` if unreadable."""
+
+    if is_quantity(value):
+        value = value.magnitude
+    elif isinstance(value, Mapping):
+        value = value.get("value")
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
 class DistanceGrading(ExtraFieldsMixin):
     """Distance-based source/receiver mesh grading.
@@ -306,16 +381,25 @@ class DistanceGrading(ExtraFieldsMixin):
     distances; ``1`` is linear. ``factor`` and ``power`` may be scalars or
     dictionaries keyed by the global coordinate-system axis names.
 
+    The solver treats factors below one as one and ignores a grading whose
+    factors are all one, so a new grading must have a factor above one on at
+    least one axis (``factor`` or a ``factor_max``/``factor_min`` extra field)
+    and a positive ``d1``. Saved simulations load without this check.
+
     Args:
-        d1: Outer distance where the grading factor returns to one.
-        factor: Optional grading factor, either scalar or keyed by axis.
+        d1: Outer distance where the grading factor returns to one. Must be
+            positive.
+        factor: Grading factor at distances up to ``d0``, either scalar or keyed
+            by axis. Required unless ``extra`` holds ``factor_max`` or
+            ``factor_min``; it must exceed one on at least one axis.
         power: Transition power, either scalar or keyed by axis. Values must be
             positive.
         d0: Inner distance where the full grading factor is applied.
         extra: Additional solver-facing grading fields.
 
     Raises:
-        ValueError: If ``power`` is non-positive.
+        ValueError: If ``power`` is non-positive, ``d1`` is not positive, or no
+            factor exceeds one, since the solver would leave the mesh unchanged.
     """
 
     d1: float
@@ -327,6 +411,20 @@ class DistanceGrading(ExtraFieldsMixin):
     def __post_init__(self):
         self.factor = _normalize_optional_grading_value(self.factor)
         self.power = _validate_grading_power(self.power)
+        if _reading_solver_input():
+            return
+        d1 = _length_magnitude(self.d1)
+        if d1 is not None and d1 <= 0.0:
+            raise ValueError(
+                f"Distance grading d1 must be positive, got {self.d1!r}; the "
+                "solver ignores a grading that ends at zero distance."
+            )
+        if not _grading_refines(_grading_factor_fields(self.extra, factor=self.factor)):
+            raise ValueError(
+                "Distance grading has no effect: the solver refines only where "
+                f"factor exceeds 1, got factor={self.factor!r}. Pass a factor "
+                "above 1, for example factor=2.0."
+            )
 
     def to_fs(self, ctx=None) -> Dict[str, Any]:
         """Serialize the source/receiver grading rule.
@@ -394,10 +492,14 @@ class SurfaceGrading(ExtraFieldsMixin):
     ``factor``, ``factor_max``, ``factor_min``, and ``power`` may be scalars or
     dictionaries keyed by the global coordinate-system axis names.
 
+    The solver treats factors below one as one, so a new grading other than
+    ``mode="none"`` must have ``factor``, ``factor_max``, or ``factor_min``
+    above one on at least one axis. Saved simulations load without this check.
+
     Args:
         surface: Name of the implicit model surface to grade around.
         d1: Outer distance where the grading returns to ``factor_min``.
-        factor: Optional legacy/simple grading factor.
+        factor: Grading factor near the surface; an alias of ``factor_max``.
         power: Transition power, either scalar or keyed by axis. Values must be
             positive.
         d0: Inner distance where strongest grading is applied.
@@ -409,8 +511,9 @@ class SurfaceGrading(ExtraFieldsMixin):
         extra: Additional solver-facing grading fields.
 
     Raises:
-        ValueError: If ``surface`` is empty, ``mode`` is unsupported, or
-            ``power`` is non-positive.
+        ValueError: If ``surface`` is empty, ``mode`` is unsupported,
+            ``power`` is non-positive, or no factor exceeds one, since the solver
+            would leave the mesh unchanged.
     """
 
     surface: str
@@ -432,6 +535,21 @@ class SurfaceGrading(ExtraFieldsMixin):
         self.power = _validate_grading_power(self.power)
         if not self.surface:
             raise ValueError("SurfaceGrading requires a non-empty surface name")
+        if _reading_solver_input() or self.mode == "none":
+            return
+        factors = _grading_factor_fields(
+            self.extra,
+            factor=self.factor,
+            factor_max=self.factor_max,
+            factor_min=self.factor_min,
+        )
+        if not _grading_refines(factors):
+            raise ValueError(
+                f"Surface grading {self.surface!r} has no effect: the solver "
+                "refines only where factor, factor_max, or factor_min exceeds 1. "
+                "Pass a factor above 1, for example factor=2.0, or "
+                'mode="none" to keep the rule disabled.'
+            )
 
     def to_fs(self, ctx=None) -> Dict[str, Any]:
         """Serialize the surface grading rule.
@@ -786,14 +904,21 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
         """Configure distance grading around sources.
 
         Args:
-            d1: Outer grading distance.
-            factor: Optional grading factor.
+            d1: Outer grading distance, where the factor returns to one. Must be
+                positive.
+            factor: Grading factor within ``d0``, scalar or keyed by axis. It
+                must exceed one on at least one axis; the solver ignores
+                factors of one or less.
             power: Transition power.
             d0: Inner grading distance.
             **kwargs: Additional solver-facing grading fields.
 
         Returns:
             The stored ``DistanceGrading`` instance.
+
+        Raises:
+            ValueError: If no factor exceeds one or ``d1`` is not positive,
+                since the solver would leave the mesh unchanged.
         """
 
         self.source_grading = DistanceGrading(
@@ -801,7 +926,7 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
             factor=factor,
             power=power,
             d0=d0,
-            **kwargs,
+            **_grading_keywords(DistanceGrading, kwargs),
         )
         return self.source_grading
 
@@ -816,14 +941,21 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
         """Configure distance grading around receivers.
 
         Args:
-            d1: Outer grading distance.
-            factor: Optional grading factor.
+            d1: Outer grading distance, where the factor returns to one. Must be
+                positive.
+            factor: Grading factor within ``d0``, scalar or keyed by axis. It
+                must exceed one on at least one axis; the solver ignores
+                factors of one or less.
             power: Transition power.
             d0: Inner grading distance.
             **kwargs: Additional solver-facing grading fields.
 
         Returns:
             The stored ``DistanceGrading`` instance.
+
+        Raises:
+            ValueError: If no factor exceeds one or ``d1`` is not positive,
+                since the solver would leave the mesh unchanged.
         """
 
         self.receiver_grading = DistanceGrading(
@@ -831,7 +963,7 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
             factor=factor,
             power=power,
             d0=d0,
-            **kwargs,
+            **_grading_keywords(DistanceGrading, kwargs),
         )
         return self.receiver_grading
 
@@ -850,7 +982,10 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
         Args:
             surface: Name of the implicit surface.
             d1: Outer grading distance.
-            factor: Optional grading factor.
+            factor: Grading factor near the surface, scalar or keyed by axis.
+                Unless ``mode="none"``, this or a ``factor_max``/``factor_min``
+                keyword must exceed one on at least one axis; the solver
+                ignores factors of one or less.
             power: Transition power.
             d0: Inner grading distance.
             mode: Surface grading mode.
@@ -858,6 +993,10 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
 
         Returns:
             Newly added ``SurfaceGrading`` instance.
+
+        Raises:
+            ValueError: If no factor exceeds one, since the solver would leave
+                the mesh unchanged.
         """
 
         grading = SurfaceGrading(
@@ -867,7 +1006,7 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
             power=power,
             d0=d0,
             mode=mode,
-            **kwargs,
+            **_grading_keywords(SurfaceGrading, kwargs),
         )
         self.surface_gradings.append(grading)
         return grading
@@ -940,7 +1079,15 @@ class MeshManager:
         ] = None,
         **kwargs,
     ) -> None:
-        """Replace mesh adaptivity settings.
+        """Replace mesh adaptivity settings, keeping configured gradings.
+
+        Gradings configured earlier, through :meth:`set_source_grading`,
+        :meth:`set_receiver_grading`, :meth:`add_surface_grading`, or a previous
+        ``set_adapt`` call, are kept, so gradings and adaptivity can be set in
+        any order. A ``source_grading`` or ``receiver_grading`` passed here
+        replaces the earlier one; ``surface_gradings`` passed here are added to
+        the earlier ones. To drop gradings, edit ``mesh.adapt`` afterwards, for
+        example ``mesh.adapt.surface_gradings.clear()``.
 
         Args:
             elems_per_wave: Target minimum elements per wavelength.
@@ -964,16 +1111,20 @@ class MeshManager:
             f_adapt: Explicit physical frequency in hertz or a Pint quantity.
                 Required and positive for transient wave simulations.
             adapt_order: Whether to adapt element order.
-            source_grading: Optional distance grading around sources.
-            receiver_grading: Optional distance grading around receivers.
-            surface_gradings: Optional surface grading rules.
+            source_grading: Optional distance grading around sources; replaces
+                an earlier source grading.
+            receiver_grading: Optional distance grading around receivers;
+                replaces an earlier receiver grading.
+            surface_gradings: Optional surface grading rules, added to earlier
+                surface gradings.
             **kwargs: Additional solver-facing adaptivity fields.
 
         Raises:
             TypeError: If no elements-per-wave value or alias is supplied.
             ValueError: If conflicting aliases are supplied.
         """
-        self.adapt = MeshAdaptor(
+        previous = self.adapt
+        adapt = MeshAdaptor(
             elems_per_wave=elems_per_wave,
             epw=epw,
             min_epw=min_epw,
@@ -993,6 +1144,17 @@ class MeshManager:
             surface_gradings=surface_gradings,
             extra=kwargs,
         )
+        if previous is not None:
+            if adapt.source_grading is None:
+                adapt.source_grading = previous.source_grading
+            if adapt.receiver_grading is None:
+                adapt.receiver_grading = previous.receiver_grading
+            adapt.surface_gradings = [
+                grading
+                for grading in previous.surface_gradings
+                if grading not in adapt.surface_gradings
+            ] + adapt.surface_gradings
+        self.adapt = adapt
 
     def set_source_grading(
         self,
@@ -1005,14 +1167,21 @@ class MeshManager:
         """Configure distance grading around sources.
 
         Args:
-            d1: Outer grading distance.
-            factor: Optional grading factor.
+            d1: Outer grading distance, where the factor returns to one. Must be
+                positive.
+            factor: Grading factor within ``d0``, scalar or keyed by axis. It
+                must exceed one on at least one axis; the solver ignores
+                factors of one or less.
             power: Transition power.
             d0: Inner grading distance.
             **kwargs: Additional solver-facing grading fields.
 
         Returns:
             The stored ``DistanceGrading`` instance.
+
+        Raises:
+            ValueError: If no factor exceeds one or ``d1`` is not positive,
+                since the solver would leave the mesh unchanged.
         """
 
         if self.adapt is None:
@@ -1036,14 +1205,21 @@ class MeshManager:
         """Configure distance grading around receivers.
 
         Args:
-            d1: Outer grading distance.
-            factor: Optional grading factor.
+            d1: Outer grading distance, where the factor returns to one. Must be
+                positive.
+            factor: Grading factor within ``d0``, scalar or keyed by axis. It
+                must exceed one on at least one axis; the solver ignores
+                factors of one or less.
             power: Transition power.
             d0: Inner grading distance.
             **kwargs: Additional solver-facing grading fields.
 
         Returns:
             The stored ``DistanceGrading`` instance.
+
+        Raises:
+            ValueError: If no factor exceeds one or ``d1`` is not positive,
+                since the solver would leave the mesh unchanged.
         """
 
         if self.adapt is None:
@@ -1071,7 +1247,10 @@ class MeshManager:
         Args:
             surface: Name of the implicit surface.
             d1: Outer grading distance.
-            factor: Optional grading factor.
+            factor: Grading factor near the surface, scalar or keyed by axis.
+                Unless ``mode="none"``, this or a ``factor_max``/``factor_min``
+                keyword must exceed one on at least one axis; the solver
+                ignores factors of one or less.
             power: Transition power.
             d0: Inner grading distance.
             mode: Surface grading mode.
@@ -1079,6 +1258,10 @@ class MeshManager:
 
         Returns:
             Newly added ``SurfaceGrading`` instance.
+
+        Raises:
+            ValueError: If no factor exceeds one, since the solver would leave
+                the mesh unchanged.
         """
 
         if self.adapt is None:

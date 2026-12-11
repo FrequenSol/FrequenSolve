@@ -489,6 +489,12 @@ def reading_solver_input() -> Iterator[None]:
         _SOLVER_INPUT.reset(token)
 
 
+def _reading_solver_input() -> bool:
+    """Return whether saved solver input is being loaded."""
+
+    return _SOLVER_INPUT.get()
+
+
 def _units_known(value: Any) -> bool:
     return (
         isinstance(value, _Known)
