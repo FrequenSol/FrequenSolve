@@ -1362,3 +1362,86 @@ def test_vtu_property_lookup_ignores_case_and_reads_the_former_rank_name(
         )
     finally:
         plotter.close()
+
+
+def test_plot_vtu_reads_real_transient_samples_without_a_part_suffix():
+    pv = pytest.importorskip("pyvista")
+    mesh = pv.ImageData(dimensions=(3, 3, 1)).cast_to_unstructured_grid()
+    values = np.linspace(-1.0, 1.0, mesh.n_points)
+    mesh.point_data["pressure_1"] = values
+    plotter = pv.Plotter(off_screen=True)
+    try:
+        for part, expected in (("real", values), ("abs", np.abs(values))):
+            _, plotted = plot_vtu(
+                mesh.copy(),
+                "pressure",
+                part=part,
+                show=False,
+                plotter=plotter,
+                return_mesh=True,
+            )
+            name = plotted.active_scalars_name
+            np.testing.assert_allclose(plotted.point_data[name], expected)
+    finally:
+        plotter.close()
+
+
+def _write_planar_pvtu(tmp_path):
+    pv = pytest.importorskip("pyvista")
+    mesh = pv.ImageData(
+        dimensions=(5, 3, 1), spacing=(100.0, 50.0, 1.0)
+    ).cast_to_unstructured_grid()
+    mesh.point_data["vp"] = np.linspace(1500.0, 3000.0, mesh.n_points)
+    piece = tmp_path / "mesh_0.vtu"
+    mesh.save(piece, binary=False)
+    text = piece.read_text().replace('Name="vp"', 'Name="vp" fs_units="m/s"')
+    piece.write_text(text)
+    points_type = text.split("<Points>")[1].split('type="')[1].split('"')[0]
+    header = tmp_path / "mesh.pvtu"
+    header.write_text(
+        '<?xml version="1.0"?>\n'
+        '<VTKFile type="PUnstructuredGrid" version="1.0" byte_order="LittleEndian">\n'
+        '  <PUnstructuredGrid GhostLevel="0">\n'
+        '    <PPointData><PDataArray type="Float64" Name="vp"/></PPointData>\n'
+        f'    <PPoints><PDataArray type="{points_type}" NumberOfComponents="3"/></PPoints>\n'
+        '    <Piece Source="mesh_0.vtu"/>\n'
+        "  </PUnstructuredGrid>\n"
+        "</VTKFile>\n"
+    )
+    return header
+
+
+def test_plot_vtu_reads_pvtu_and_frames_a_panel(tmp_path):
+    pv = pytest.importorskip("pyvista")
+    from frequensolve.plotting.vtu import _vtu_metadata
+
+    path = _write_planar_pvtu(tmp_path)
+    mesh = read_vtu(path)
+    assert mesh.n_points == 15
+    assert _vtu_metadata(mesh)["point"]["vp"]["units"] == "m/s"
+
+    plotter = pv.Plotter(shape=(1, 2), window_size=(800, 300), off_screen=True)
+    try:
+        for column, exaggeration in enumerate((1.0, 4.0)):
+            plotter.subplot(0, column)
+            before = len(plotter.renderer.actors)
+            plot_vtu(
+                path,
+                "vp",
+                plotter=plotter,
+                show=False,
+                bounds=[0.1, 0.3, 0.0, 0.1] * u.km,
+                exaggeration=exaggeration,
+                points={"sources": [[150.0, 25.0]], "receivers": [[0.1, 0.05]] * u.km},
+                title="panel",
+                scalar_bar=False,
+            )
+            # mesh, two point sets and the title
+            assert len(plotter.renderer.actors) == before + 4
+            assert plotter.camera.parallel_projection
+            assert plotter.renderer.scale[1] == exaggeration
+        # The caller's plotter is still open for more panels.
+        plotter.subplot(0, 0)
+        plotter.add_text("still open")
+    finally:
+        plotter.close()

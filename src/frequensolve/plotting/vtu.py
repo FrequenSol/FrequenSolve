@@ -42,15 +42,15 @@ def _pyvista():
 
 
 def read_vtu(path: str | Path):
-    """Read a solver ``.vtu`` file with PyVista.
+    """Read a solver ``.vtu`` file, or a parallel ``.pvtu`` file, with PyVista.
 
     PyVista is imported lazily so the core FrequenSolve Python API remains
     usable without VTK.
     """
 
     path = Path(path)
-    if path.suffix.lower() != ".vtu":
-        raise ValueError(f"Expected a .vtu file, got {path}")
+    if path.suffix.lower() not in {".vtu", ".pvtu"}:
+        raise ValueError(f"Expected a .vtu or .pvtu file, got {path}")
     mesh = _pyvista().read(path)
     _attach_vtu_metadata(mesh, _read_vtu_metadata(path))
     return mesh
@@ -126,13 +126,23 @@ def _read_vtu_metadata(path: str | Path) -> dict[str, dict[str, dict[str, Any]]]
 
     metadata: dict[str, dict[str, dict[str, Any]]] = {"point": {}, "cell": {}}
     for association, tag in (("point", "PointData"), ("cell", "CellData")):
-        for array in root.findall(f".//{tag}/DataArray"):
+        arrays = root.findall(f".//{tag}/DataArray") + root.findall(
+            f".//P{tag}/PDataArray"
+        )
+        for array in arrays:
             name = array.attrib.get("Name")
             if not name:
                 continue
             entry = _vtu_array_metadata_from_attrs(array.attrib)
             if entry:
                 metadata[association][name] = entry
+    # A .pvtu header may omit the array metadata its pieces carry.
+    piece = root.find(".//PUnstructuredGrid/Piece[@Source]")
+    if piece is not None:
+        pieces = _read_vtu_metadata(path.parent / piece.attrib["Source"])
+        for association, entries in pieces.items():
+            for name, entry in entries.items():
+                metadata[association].setdefault(name, entry)
     return metadata
 
 
@@ -551,7 +561,10 @@ def _source_indexed_vtu_part_fields(
             continue
         if source_index is not None and _vtu_source_index(name) != source_index:
             continue
-        if _resolved_vtu_part(name, "") == part:
+        resolved = _resolved_vtu_part(name, "")
+        # Real-valued (transient) samples carry no part suffix, e.g. pressure_1.
+        real_samples = resolved is None and _vtu_source_index(name) is not None
+        if resolved == part or (real_samples and part in {"real", "abs"}):
             matches.append(name)
     return matches
 
@@ -803,6 +816,61 @@ def _apply_vtu_slice(mesh, slice_: str | Mapping[str, Any] | bool | None):
     return mesh.slice(normal=normal, origin=origin)
 
 
+def _metres(value: Any) -> np.ndarray:
+    if hasattr(value, "to") and hasattr(value, "magnitude"):
+        return np.asarray(value.to("m").magnitude, dtype=float)
+    if isinstance(value, (list, tuple)) and any(hasattr(v, "to") for v in value):
+        return np.array([_metres(v) for v in value], dtype=float)
+    return np.asarray(value, dtype=float)
+
+
+_POINT_COLORS = ("red", "deepskyblue", "orange", "limegreen", "magenta")
+
+
+def _add_vtu_points(plotter, points: Any, point_size: float) -> None:
+    """Overlay labelled point sets given in metres or as Pint quantities."""
+
+    groups = points if isinstance(points, Mapping) else {None: points}
+    for index, (label, value) in enumerate(groups.items()):
+        style = dict(value) if isinstance(value, Mapping) else {"coords": value}
+        coords = _metres(style.pop("coords"))
+        coords = np.atleast_2d(coords)
+        if coords.shape[1] == 2:
+            coords = np.column_stack([coords, np.zeros(len(coords))])
+        if coords.shape[1] != 3:
+            raise ValueError("points must be (n, 2) or (n, 3) coordinates")
+        style.setdefault("color", _POINT_COLORS[index % len(_POINT_COLORS)])
+        style.setdefault("point_size", point_size)
+        style.setdefault("render_points_as_spheres", True)
+        if label is not None:
+            style.setdefault("label", str(label))
+        plotter.add_points(coords, **style)
+
+
+def _frame_vtu(plotter, mesh, bounds: Any, exaggeration: float, planar: bool) -> None:
+    """Point the camera at ``bounds`` (default: the mesh), with exaggeration."""
+
+    box = np.array(mesh.bounds, dtype=float)
+    if bounds is not None:
+        values = _metres(bounds).ravel()
+        if values.size not in {4, 6}:
+            raise ValueError("bounds must be (x0, x1, y0, y1) or six values")
+        box[: values.size] = values
+    axis = 2 if planar else 4
+    box[axis : axis + 2] *= exaggeration
+    if not planar:
+        plotter.reset_camera(bounds=box.tolist())
+        return
+    box[4:6] = 0.0
+    plotter.enable_parallel_projection()
+    plotter.reset_camera(bounds=box.tolist())
+    x0, y0, x1, y1 = plotter.renderer.viewport
+    width, height = plotter.window_size
+    aspect = ((y1 - y0) * height) / max((x1 - x0) * width, 1.0)
+    span_x, span_y = box[1] - box[0], box[3] - box[2]
+    plotter.camera.parallel_scale = 0.55 * max(span_y, span_x * aspect)
+
+
 def _set_vtu_view(plotter, view: str | None) -> None:
     if view is None:
         return
@@ -863,12 +931,17 @@ def plot_vtu(
     show: bool = True,
     plotter=None,
     return_mesh: bool = False,
+    bounds: Sequence[Any] | None = None,
+    exaggeration: float = 1.0,
+    points: Any = None,
+    point_size: float = 10.0,
+    title: str | None = None,
     **add_mesh_kwargs: Any,
 ):
-    """Plot a scalar field from a solver ``.vtu`` file.
+    """Plot a scalar field from a solver ``.vtu`` or ``.pvtu`` file.
 
     Args:
-        vtu: Path to a ``.vtu`` file or a PyVista dataset.
+        vtu: Path to a ``.vtu``/``.pvtu`` file or a PyVista dataset.
         field: VTU data array to plot. If omitted, the first available field is
             used.
         component: Optional component for vector/tensor fields. Integers use
@@ -911,8 +984,22 @@ def plot_vtu(
         window_size: Optional PyVista window size.
         screenshot: Optional output path for a screenshot.
         show: Whether to display the PyVista window.
-        plotter: Existing PyVista plotter to draw into. It is never closed.
+        plotter: Existing PyVista plotter to draw into, for example after
+            ``plotter.subplot(row, column)`` for multi-panel figures. It is
+            never closed.
         return_mesh: Whether to return ``(plotter, mesh)``.
+        bounds: Region to frame: ``(x0, x1, y0, y1)`` for planar output or
+            ``(x0, x1, y0, y1, z0, z1)``. VTU coordinates are in metres; values
+            may be Pint quantities. Planar output uses a parallel projection
+            fitted to the panel.
+        exaggeration: Vertical exaggeration: scales the depth axis (y for
+            planar output, z otherwise).
+        points: Points to overlay, such as sources and receivers: an
+            ``(n, 2)``/``(n, 3)`` array, or a mapping from label to array (or
+            to ``{"coords": array, **add_points_kwargs}``). Pint quantities are
+            converted to metres; bare numbers are metres.
+        point_size: Default size of overlaid points.
+        title: Optional panel title drawn at the top edge.
         **add_mesh_kwargs: Extra keyword arguments forwarded to
             ``plotter.add_mesh``.
 
@@ -982,6 +1069,23 @@ def plot_vtu(
                 **add_mesh_kwargs,
             }
             plotter.add_mesh(edge_mesh, **mesh_kwargs)
+
+    planar = bool(np.isclose(*display_mesh.bounds[4:6]))
+    exaggeration = float(exaggeration)
+    if not np.isfinite(exaggeration) or exaggeration <= 0:
+        raise ValueError("exaggeration must be a positive number")
+    if exaggeration != 1.0:
+        plotter.set_scale(**{("yscale" if planar else "zscale"): exaggeration})
+    if points is not None:
+        _add_vtu_points(plotter, points, point_size)
+    if title is not None:
+        label = plotter.add_text(
+            str(title), position="upper_edge", font_size=10, color="black"
+        )
+        label.prop.background_color = "white"
+        label.prop.background_opacity = 0.85
+    if bounds is not None or exaggeration != 1.0:
+        _frame_vtu(plotter, display_mesh, bounds, exaggeration, planar)
 
     if zoom is not None:
         if zoom <= 0:
