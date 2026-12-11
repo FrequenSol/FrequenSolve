@@ -395,7 +395,9 @@ class SurfaceGrading(ExtraFieldsMixin):
     dictionaries keyed by the global coordinate-system axis names.
 
     Args:
-        surface: Name of the implicit model surface to grade around.
+        surface: Name of the implicit model surface to grade around. A
+            borehole surface may be named as authored; see
+            ``MeshManager.add_surface_grading``.
         d1: Outer distance where the grading returns to ``factor_min``.
         factor: Optional legacy/simple grading factor.
         power: Transition power, either scalar or keyed by axis. Values must be
@@ -848,7 +850,9 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
         """Add a surface-based grading rule.
 
         Args:
-            surface: Name of the implicit surface.
+            surface: Name of the implicit surface. A borehole surface may be
+                named as authored; the simulation exports it as the solver's
+                ``<borehole>_<surface>`` name when one borehole owns it.
             d1: Outer grading distance.
             factor: Optional grading factor.
             power: Transition power.
@@ -1069,7 +1073,9 @@ class MeshManager:
         """Add a surface-based grading rule to the mesh adaptor.
 
         Args:
-            surface: Name of the implicit surface.
+            surface: Name of the implicit surface. A borehole surface may be
+                named as authored; the simulation exports it as the solver's
+                ``<borehole>_<surface>`` name when one borehole owns it.
             d1: Outer grading distance.
             factor: Optional grading factor.
             power: Transition power.

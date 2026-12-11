@@ -1383,6 +1383,19 @@ class Borehole:
             return str(self.surfaces[index].name)
         return f"{self.name}_surface_{index + 1}"
 
+    def _solver_surface_name(self, index: int) -> str:
+        """Return the name the solver registers for surface ``index``.
+
+        The solver prefixes a borehole surface with ``<borehole>_`` unless its
+        name already starts with that prefix, compared case-insensitively.
+        """
+
+        name = self._surface_name(index)
+        prefix = f"{self.name}_"
+        if name.lower().startswith(prefix.lower()):
+            return name
+        return prefix + name
+
     def _default_outer_surface_index(self, part_index: int) -> int:
         if self.surfaces and self.surfaces[0].is_axis():
             return part_index + 1
@@ -2312,3 +2325,43 @@ class Borehole:
         if show:
             plt.show()
         return ax
+
+
+def resolve_surface_reference(model: Any, name: str) -> Tuple[str, Tuple[str, ...]]:
+    """Return the solver surface name a model-surface reference resolves to.
+
+    The solver matches surface names case-insensitively and registers each
+    borehole surface as ``<borehole>_<surface>``. A reference that already
+    names a model horizon or a solver-visible borehole surface is kept. A bare
+    borehole surface name, such as ``"casing_wall"``, is qualified when
+    exactly one borehole has a surface of that name.
+
+    Args:
+        model: Model whose horizons and boreholes the reference may name.
+        name: Surface reference as the user wrote it.
+
+    Returns:
+        ``(resolved, candidates)``. ``candidates`` lists the solver names of
+        the borehole surfaces a bare name matches; with more than one the
+        reference is ambiguous and ``resolved`` is ``name`` unchanged. Names
+        that match nothing are also returned unchanged with no candidates.
+    """
+
+    key = str(name).strip().lower()
+    direct = {
+        str(surface.name).lower()
+        for surface in getattr(model, "surfaces", None) or []
+        if getattr(surface, "name", None)
+    }
+    candidates: List[str] = []
+    for borehole in getattr(model, "boreholes", None) or []:
+        for index, _ in enumerate(borehole.surfaces):
+            solver_name = borehole._solver_surface_name(index)
+            direct.add(solver_name.lower())
+            if borehole._surface_name(index).lower() == key:
+                candidates.append(solver_name)
+    if key in direct or not candidates:
+        return name, ()
+    if len(candidates) == 1:
+        return candidates[0], tuple(candidates)
+    return name, tuple(candidates)

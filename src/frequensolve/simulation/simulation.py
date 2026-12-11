@@ -245,6 +245,8 @@ class BaseSimulation(SimulationConfig):
             ),
         }
         mesh = payload.get("Mesh")
+        if mesh is not None and self.model:
+            _resolve_surface_grading_names(mesh.get("adapt"), self.model)
         if mesh is not None and self.BCs:
             adapt = mesh["adapt"]
             if "absorbing_resolution" not in adapt:
@@ -994,6 +996,23 @@ class _SimulationSurface:
         if array.ndim == 2:
             return int(array.shape[1])
         return None
+
+
+def _resolve_surface_grading_names(adapt: Any, model: Any) -> None:
+    """Write each surface grading with the surface name the solver registers.
+
+    A borehole surface is graded by its bare name, such as ``"casing_wall"``,
+    when one borehole owns it; the solver knows it as ``<borehole>_<name>``.
+    """
+
+    from frequensolve.model.layered.borehole import resolve_surface_reference
+
+    if not isinstance(adapt, dict):
+        return
+    for grading in adapt.get("surface_gradings") or []:
+        if isinstance(grading, dict) and isinstance(grading.get("surface"), str):
+            resolved, _ = resolve_surface_reference(model, grading["surface"])
+            grading["surface"] = resolved
 
 
 def _model_surface_name(surface: Union[str, int]) -> str:
