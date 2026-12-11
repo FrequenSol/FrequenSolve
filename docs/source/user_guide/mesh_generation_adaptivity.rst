@@ -310,6 +310,16 @@ extras) and ``"mr"`` for transient solves. ``mode`` is ``None``, ``"fast"``,
 ``max_iter`` are omitted from solver JSON so the backend defaults apply;
 ``precision`` (``"single"`` or ``"double"``) is always written.
 
+``execution`` chooses the device: ``"auto"`` (default; the solver decides),
+``"cpu"`` or ``"gpu"``. ``"gpu"`` needs a GPU build and iterative fine and
+coarse solvers, because MUMPS runs on the CPU. It replaces the raw
+``simulation_overrides={"Solver/execution": "cpu"}`` passthrough, which still
+works:
+
+.. code-block:: python
+
+   sim += fs.SolverConfig(execution="cpu")
+
 Set the multigrid traversal with ``cycle`` and the smoothing sweeps with
 ``pre_smooth`` and ``post_smooth``. These settings can also be updated on
 ``sim.solver``. Additional keywords such as ``grids`` and
