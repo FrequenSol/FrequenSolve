@@ -1595,6 +1595,20 @@
       "remediation": "Use a supported source-encoding representation or remove the unsupported encoding."
     },
     {
+      "code": "acquisition.source_encoding.time_quadrature.workflow",
+      "severity": "error",
+      "path": "acquisition.source_encoding",
+      "explanation": "A TimeQuadrature source encoding is evaluated per frequency task, so transient workflows cannot use it.",
+      "remediation": "Use a frequency-domain job, or give transient jobs the acquisition's source motion directly."
+    },
+    {
+      "code": "acquisition.source_encoding.source_ids.out_of_range",
+      "severity": "error",
+      "path": "acquisition.source_encoding.source_ids",
+      "explanation": "A TimeQuadrature source encoding references a physical source id beyond the source geometry.",
+      "remediation": "Use one-based source ids no larger than the number of physical source points."
+    },
+    {
       "code": "acquisition.source_geometry.units.invalid",
       "severity": "error",
       "path": "acquisition.source_geometry.units",

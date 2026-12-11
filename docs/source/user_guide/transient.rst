@@ -765,7 +765,7 @@ fixed. Receiver groups move independently of sources and of each other::
         outputs=fs.TraceOutput(schedule=fs.TimeOutput(stride=5)),
     )
     harmonic = fs.FrequencyDomainJob(
-        "moving_frequency", simulation, np.arange(161) * 0.5 - 1j,
+        "moving_frequency", simulation, np.arange(1, 161) * 0.5 - 1j,
         receiver_times=np.arange(201) * 0.005,
     )
     # After solving the frequency job:
@@ -939,12 +939,16 @@ Poroelastic frequency jobs use DPG, while transient jobs use Galerkin; assess
 their spatial convergence separately when comparing wavefields.
 
 Emission is zero outside the motion's time interval. For direct reconstruction
-on ``f_k = k*df + i*laplace``, include the zero-real-frequency solve and use
+on ``f_k = k*df + i*laplace`` with ``k = 1..N``, use
 
 .. math::
 
    u(t) \approx df\,e^{-2\pi\,\mathrm{laplace}\,t}
-   \operatorname{Re}\left[U_0 + 2\sum_{k=1}^{N}U_k e^{2\pi i k\,df\,t}\right].
+   \operatorname{Re}\left[2\sum_{k=1}^{N}U_k e^{2\pi i k\,df\,t}\right].
+
+The DC term is taken as zero, as in ``TimeDomainJob``. A zero-mean wavelet has
+no DC content, so no zero-frequency solve is needed; a source with a static
+part loses its trace mean.
 
 Do not apply another source wavelet. Choose ``1/df`` longer than the record plus
 a guard interval. Check source quadrature, bandwidth, frequency spacing and
@@ -973,10 +977,15 @@ one frequency slice at a time into the trace; it does not form a path-by-time
 IFFT array. The underlying frequency trace files retain the full time-major path
 catalog for reuse. Their row count is recording times times physical receivers.
 
-Default synthesis uses a uniform nonnegative frequency grid starting at zero,
-with constant nonpositive Laplace offset: the DC weight is ``df`` and positive
-frequency weights are ``2*df``. The upper bin is treated as an ordinary positive
-frequency, not a special Nyquist bin; choose a sufficiently high cutoff. Supply
+Default synthesis uses a uniform frequency grid of spacing ``df`` that starts
+at ``df``, with constant nonpositive Laplace offset. Every weight is ``2*df``
+and the DC term is treated as zero, the same convention as ``TimeDomainJob``;
+a source with a static part therefore loses its trace mean. Preflight
+validation rejects nonpositive real frequencies, so start the job's grid at
+``df``. A job that was run with a zero-real-frequency sample is still
+synthesized, with weight ``df`` on that sample. The upper bin is treated as an
+ordinary positive frequency, not a special Nyquist bin; choose a sufficiently
+high cutoff. Supply
 explicit real ``weights=`` in the order of the job's ``f_list`` for another
 integration rule. Include every requested
 frequency and resolve both the source-motion and receiver-motion bandwidths.

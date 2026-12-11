@@ -78,6 +78,10 @@ class FrequencyDomainJob(BaseJob):
             source_motion; ordinary stationary jobs retain their acquisition spectra.
         source_motion: Cartesian path and optional rotations, with quadrature_dt
             in seconds. The job owns compilation without modifying the simulation.
+        receiver_times: Recording times, in seconds or as a Pint quantity, at
+            which moving receiver groups are sampled. Required when a receiver
+            group has ``motion``; read the traces with
+            :meth:`moving_receiver_trace`, starting ``f_list`` at ``df``.
 
         phase_derivatives: Highest physical-frequency derivative to compute,
             from zero (the default) through four. A positive value selects the
@@ -251,7 +255,13 @@ class FrequencyDomainJob(BaseJob):
     def moving_receiver_trace(
         self, group: str, component: str, *, source: int = 1, weights: Any = None
     ) -> DataArray:
-        """Stream frequency slices into a trace. Weights follow the job's frequency order."""
+        """Stream frequency slices into a trace. Weights follow the job's frequency order.
+
+        Default weights need a uniform grid of spacing ``df`` starting at
+        ``df`` (the DC term is treated as zero, as in ``TimeDomainJob``) or at
+        zero, with one shared Laplace damping. A source with a static part
+        loses its trace mean on a grid that starts at ``df``.
+        """
         import xarray as xr
 
         from frequensolve.simulation._acquisition_motion import synthesize_samples

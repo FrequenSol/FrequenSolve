@@ -443,3 +443,98 @@ def test_receiver_positional_extra_remains_compatible():
     )
     assert group.motion is None
     assert group.to_fs()["custom"] == 1
+
+
+def _water_simulation(tmp_path):
+    u = fs.ureg
+    project = fs.Project(name="moving", path=tmp_path / "project")
+    sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
+    model = fs.LayeredModel(name="model", dimension=2, x_limits=[0.0, 1.2] * u.km)
+    model.add_surface(name="top", depth=0.0 * u.km)
+    model.add_layer(
+        name="water", properties={"vp": 1500 * u.m / u.s, "rho": 1.0 * u.g / u.cm**3}
+    )
+    model.add_surface(name="bottom", depth=0.6 * u.km)
+    sim += model
+    sim += model.hex_mesh_generator([2, 1])
+    sim.mesh.set_adapt(order=3, elems_per_wave=1.5, f_low=1 * u.Hz, f_high=3 * u.Hz)
+    sim.acquisition = acquisition()
+    return sim
+
+
+def test_validation_accepts_the_compiled_moving_frequency_job(tmp_path):
+    sim = _water_simulation(tmp_path)
+    job = fs.FrequencyDomainJob(
+        "moving",
+        sim,
+        list(np.arange(1, 5) * 0.5 - 0.25j),
+        receiver_times=np.arange(0, 1, 0.1) * fs.ureg.s,
+    )
+    encoding = job.effective_simulation.acquisition.source_encoding
+    assert encoding.encoding_type == "TimeQuadrature"
+    report = fs.validate_job(job)
+    assert not report.errors, [issue.code for issue in report.errors]
+
+    # A real 0 Hz solve stays rejected, damped or not.
+    zero = fs.FrequencyDomainJob(
+        "zero", sim, [0 - 0.25j, 0.5 - 0.25j], receiver_times=[0, 0.5]
+    )
+    codes = [issue.code for issue in fs.validate_job(zero).errors]
+    assert codes == ["job.frequency.nonpositive"]
+
+
+def test_validation_rejects_time_quadrature_outside_its_contract(tmp_path):
+    sim = _water_simulation(tmp_path)
+    sim.acquisition = fs.Acquisition(
+        source_geometry=fs.SourceGeometry(
+            kind="pressure_monopole", sources=[fs.PointSource([0.6, 0.3])]
+        ),
+        source_encoding=fs.SourceEncoding(
+            encoding_type="TimeQuadrature",
+            times=[0.0, 0.1],
+            amplitudes=[1.0, 1.0],
+            source_ids=[1, 2],
+        ),
+    )
+    codes = [issue.code for issue in fs.validate_simulation(sim).errors]
+    assert codes == ["acquisition.source_encoding.source_ids.out_of_range"]
+    sim.acquisition.source_encoding = fs.SourceEncoding(
+        encoding_type="TimeQuadrature",
+        times=[0.0, 0.1],
+        amplitudes=[1.0, 1.0],
+        source_ids=[1, 1],
+    )
+    assert not fs.validate_simulation(sim).errors
+    transient = fs.TransientJob(
+        "pulse",
+        sim,
+        time=fs.TimeIntegration(0, 1, 0.01, f_max=3),
+        source=fs.TimeFunction.ricker(2, delay=1.0),
+    )
+    codes = [issue.code for issue in fs.validate_job(transient).errors]
+    assert "acquisition.source_encoding.time_quadrature.workflow" in codes
+
+
+def test_df_start_synthesis_matches_zero_start_without_dc_response():
+    # A zero-mean pulse has no DC response; dropping the 0 Hz solve changes nothing.
+    df, laplace = 0.5, -0.25
+    t = np.linspace(0, 1.9, 96)
+    k = np.arange(0, 41)
+    f = k * df + 1j * laplace
+    delays = np.array([0.3, 0.55])
+    spectra = np.exp(-2j * np.pi * f[:, None] * delays) * (2j * np.pi * f[:, None])
+    spectra *= np.exp(-((f[:, None].real / 6.0) ** 2))
+    spectra[0] = 0.0
+    samples = [np.repeat(row[None, :], len(t), axis=0) for row in spectra]
+    full = synthesize_samples(f, t, samples)
+    dropped = synthesize_samples(f[1:], t, samples[1:])
+    np.testing.assert_allclose(dropped, full, rtol=0, atol=1e-12 * np.abs(full).max())
+
+    # With a static part only the mean df*U0 is lost, as in TimeDomainJob.
+    samples[0] = np.full_like(samples[0], 3.0)
+    with_dc = synthesize_samples(f, t, samples)
+    lost = df * 3.0 * np.exp(-2 * np.pi * laplace * t)
+    np.testing.assert_allclose(with_dc - dropped, np.c_[lost, lost], atol=1e-12)
+
+    with pytest.raises(ValueError, match="starting at df"):
+        synthesize_samples(f[2:], t, samples[2:])
