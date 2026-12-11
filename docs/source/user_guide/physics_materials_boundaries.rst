@@ -23,6 +23,51 @@ Related tutorials:
 - :download:`Coupled modeling <../../../tutorials/01_modeling_basics/04_coupled.ipynb>`
   for mixed material families in one model.
 
+.. _user-guide-simulation-dimensions:
+
+Simulation Dimensions
+---------------------
+
+``project.new_simulation(..., dimension=...)`` selects one of four geometries:
+
+- ``dimension=3``: a full 3D model with 3D point sources.
+- ``dimension=2``: a plain 2D Cartesian section in ``x``-``z``. The model is
+  invariant along the omitted axis ``y``, so every point source is a line
+  source along ``y``.
+- ``dimension=2.5``: a 2D model with 3D point sources, obtained by summing the
+  job's out-of-plane wavenumbers ``k_list`` (with ``k_weights``).
+- ``dimension=2, axisymmetric=True``: a 2D ``r``-``z`` model rotated about the
+  axis ``r = 0``; a source on the axis is a 3D point source.
+
+A plain 2D simulation has an out-of-plane line length ``L``, set with
+``line_length`` (default 1 km):
+
+.. code-block:: python
+
+   from frequensolve.units import ureg as u
+
+   sim = project.new_simulation(
+       name="section", physics="acoustic", dimension=2, line_length=100 * u.m
+   )
+
+A 2D point source of strength ``A`` (a force in N, a moment in N*m, a volume
+rate in m^3/s or a pressure monopole in m^3/s^2) loads the line density
+``A / L``. The same ``L`` applies to every source kind, so changing it scales
+every 2D trace by the same factor: doubling ``L`` halves the traces. Source
+metadata keeps the authored point strength ``A``.
+
+A 2D trace equals the 3D response to a line of length ``L`` and strength ``A``,
+in the far-field-free sense: it is the response to an infinite line of density
+``A / L``, which is ``1 / L`` times the ``y``-integral of the 3D point-source
+response, or equivalently the 2.5D response at ``k_y = 0`` divided by ``L``.
+Near a real line of length ``L`` the two agree until waves from the line ends
+arrive. To compare 2D traces with a 3D point source, account for the 2D
+geometrical spreading as well as for ``L``.
+
+Strengths that are already per unit length keep their meaning: 2D Maxwell
+currents and heat sources, seafloor velocities and interface-aperture
+accelerations. 2.5D, axisymmetric and 3D simulations reject ``line_length``.
+
 Model Material Properties
 -------------------------
 
