@@ -477,6 +477,34 @@ def _material_bounds(
     return _node_bounds(block, transform, limits, extrema, units)
 
 
+def _coefficient_units(
+    ctx: "_BindContext", prop: str, reference: Property, transform: str
+) -> Optional[str]:
+    """Return the units of a material block's coefficients.
+
+    Identity coefficients are added to the property, inverse ones to its
+    reciprocal; log and logit coefficients are dimensionless. ``None`` when
+    the property declares no units.
+    """
+
+    if transform in ("log", "logit"):
+        return "dimensionless"
+    units = getattr(reference, "units", None)
+    if not units:
+        lookup = getattr(ctx.model, "property_units", None)
+        units = lookup(prop) if callable(lookup) else None
+    if not units:
+        return None
+    if transform != "inverse":
+        return unit_expression(units)
+    try:
+        from frequensolve.units import ureg
+
+        return unit_expression(ureg.Unit(str(units)) ** -1)
+    except Exception:
+        return None
+
+
 def _pin_bounds(
     lower: Any, upper: Any, pinned: np.ndarray, size: int
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -518,6 +546,11 @@ class ResolvedBlock:
         dims: xarray dimension names for lattice-like blocks.
         coords: xarray coordinates per dimension.
         units: Coordinate units of ``coords`` when known.
+        value_units: Units of the coefficient values when known: the
+            property's units for ``identity`` material blocks, their
+            reciprocal for ``inverse``, ``"dimensionless"`` for ``log`` and
+            ``logit``, and the model length units for interface
+            displacements.
         coordinate_system: Coordinate system of ``coords``.
         baseline: Authored coefficient values in the Sauce layout, when known.
         source_id: One-based physical source id for source blocks.
@@ -553,6 +586,7 @@ class ResolvedBlock:
     axis_label: Optional[str] = None
     downward: bool = True
     basis_identity: str = ""
+    value_units: Optional[str] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", qualified_block_name(self.name))
@@ -1594,6 +1628,7 @@ class DepthProfile(_BlockSpec):
             )
         lower: Any = -math.inf
         upper: Any = math.inf
+        value_units = None
         if ctx is not None:
             existing = ctx.install_property(
                 self.subdomain, self.prop, block_id, control, self.transform
@@ -1608,6 +1643,7 @@ class DepthProfile(_BlockSpec):
                 self.limits,
                 control,
             )
+            value_units = _coefficient_units(ctx, self.prop, existing, self.transform)
         coordinates = np.asarray(control.coordinates, dtype=np.float64)
         return [
             ResolvedBlock(
@@ -1629,6 +1665,7 @@ class DepthProfile(_BlockSpec):
                 subdomain=self.subdomain,
                 axis_label=datum.label,
                 downward=datum.downward,
+                value_units=value_units,
             )
         ]
 
@@ -2082,6 +2119,7 @@ class GridParameters(_BlockSpec):
         for prop, block_id in ids.items():
             lower: Any = -math.inf
             upper: Any = math.inf
+            value_units = None
             if ctx is not None:
                 targets = (
                     [ctx.subdomain(self.subdomain)]
@@ -2122,6 +2160,7 @@ class GridParameters(_BlockSpec):
                     self.limits,
                     control,
                 )
+                value_units = _coefficient_units(ctx, prop, existing, self.transform)
             if pinned is not None:
                 lower, upper = _pin_bounds(lower, upper, pinned, control.size)
             blocks.append(
@@ -2142,6 +2181,7 @@ class GridParameters(_BlockSpec):
                     baseline=np.zeros(control.size),
                     prop=prop,
                     subdomain=self.subdomain,
+                    value_units=value_units,
                 )
             )
         return blocks
@@ -2238,6 +2278,9 @@ class MeshParameters(_BlockSpec):
                 upper=upper,
                 prop=self.prop,
                 subdomain=self.subdomain,
+                value_units=_coefficient_units(
+                    ctx, self.prop, existing, self.transform
+                ),
             )
         ]
 
@@ -2311,6 +2354,7 @@ class InterfaceParameters(_BlockSpec):
                 dims=("center",),
                 coords=coords,
                 units=ctx.length_units,
+                value_units=ctx.length_units,
                 coordinate_system="global",
                 baseline=np.asarray(surface.coefficients, dtype=np.float64),
             )
@@ -4234,7 +4278,10 @@ class ControlVector:
         A single-block address returns a :class:`xarray.DataArray` with the
         block's coordinates; ``None`` returns a :class:`xarray.Dataset` of
         every representable block.  Frozen DOFs are filled with ``frozen``.
-        Mesh blocks are not representable and raise.
+        Mesh blocks are not representable and raise.  The ``units`` attribute
+        is that of the coefficients (``km/s`` for an identity ``vp`` in km/s,
+        ``s/km`` for its inverse, ``dimensionless`` for log and logit; absent
+        when unknown) and the coordinates carry the length units.
         """
 
         if key is not None:
@@ -4281,17 +4328,23 @@ class ControlVector:
             if name not in block.dims and len(block.dims) == 1
         }
         attrs: Dict[str, Any] = {"block": block.name, "transform": block.transform}
-        if block.units:
-            attrs["units"] = block.units
+        if block.value_units:
+            attrs["units"] = block.value_units
         if block.coordinate_system:
             attrs["coordinate_system"] = block.coordinate_system
-        return xr.DataArray(
+        result = xr.DataArray(
             data,
             dims=block.dims,
             coords={**coords, **extra_coords},
             name=block.address,
             attrs=attrs,
         )
+        if block.units:
+            # Coordinates are positions; an interface's ``center`` is an index.
+            for name in result.coords:
+                if name != "center":
+                    result.coords[name].attrs["units"] = block.units
+        return result
 
     def _block_values(self, block: ResolvedBlock, frozen: Any = np.nan) -> np.ndarray:
         """Return one block in the Sauce layout with frozen DOFs set to ``frozen``."""
