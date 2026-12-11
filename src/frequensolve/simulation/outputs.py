@@ -733,7 +733,12 @@ class VtkOutput(Output):
         name: Output name.
         path: Output directory relative to the job result directory.
         fields: Solution fields to output.
-        properties: Material properties to output.
+        properties: Material properties to output. Omit to let the solver
+            choose: frequency-domain outputs then write the model's active
+            ``Vp``, ``Vs`` and ``Rho`` (an acoustic model has no ``Vs``) with
+            ``Domain`` and ``Order``; transient outputs write none. Pass ``[]``
+            to write no properties. A requested property the physics does not
+            define is skipped with a solver warning.
         items: Explicit ``VtkItem`` objects or serialized item mappings.
         sources: Source ids to output. Omit or pass ``"all"`` to let the
             solver output every source.
@@ -862,7 +867,9 @@ class VtkOutput(Output):
         self.name = name
         self.path = _relative_output_path(path)
         self.fields = _canonical_field_list(fields) if fields is not None else None
-        self.properties = [str(prop) for prop in _as_list(properties)] or None
+        self.properties = (
+            None if properties is None else [str(prop) for prop in _as_list(properties)]
+        )
         self.items = _paraview_items(items)
         self.sources = _paraview_sources(sources)
         self.show_pml = bool(show_pml)

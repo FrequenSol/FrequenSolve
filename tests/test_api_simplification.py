@@ -2475,6 +2475,15 @@ def test_vtk_output_defaults_to_domain_and_vtu_appended_binary():
         VtkOutput(name="pv", fields=["pressure"], format="vtk")
 
 
+def test_vtk_output_keeps_an_empty_property_list():
+    default = VtkOutput.domain(fields=["pressure"])
+    bare = VtkOutput.domain(fields=["pressure"], properties=[])
+
+    assert "properties" not in default.to_fs()
+    assert bare.to_fs()["properties"] == []
+    assert VtkOutput.from_fs(bare.to_fs()).to_fs()["properties"] == []
+
+
 def test_paraview_upscale_is_only_available_on_volume_and_surface_meshes():
     volume = VtkOutput.domain(fields=["pressure"])
     surface = VtkOutput.surface(fields=["pressure"])

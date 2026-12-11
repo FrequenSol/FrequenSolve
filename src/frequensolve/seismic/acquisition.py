@@ -118,7 +118,14 @@ def _loading_boundary_name(loading: Any) -> Optional[str]:
 
 @dataclass(init=False)
 class Acquisition(ExtraFieldsMixin):
-    """Physical sources, optional RHS encoding, receivers, and surveys."""
+    """Physical sources, optional RHS encoding, receivers, and surveys.
+
+    ``write_vtk`` controls the source and receiver schematic the solver writes
+    to ``results/ParaView/Acquisition`` during the first task, independent of
+    ``VtkOutput`` requests. When omitted, the solver writes it for surveys with
+    fewer than one million source and receiver points; pass ``write_vtk=False``
+    to skip it.
+    """
 
     source_geometry: Optional[SourceGeometry] = None
     source_signature: Optional[Any] = None
