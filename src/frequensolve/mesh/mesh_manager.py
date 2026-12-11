@@ -1184,15 +1184,15 @@ class MeshManager:
                 since the solver would leave the mesh unchanged.
         """
 
-        if self.adapt is None:
-            self.set_adapt(elems_per_wave=2.0, adapt_sources=1)
-        return self.adapt.set_source_grading(
+        grading = DistanceGrading(
             d1=d1,
             factor=factor,
             power=power,
             d0=d0,
-            **kwargs,
+            **_grading_keywords(DistanceGrading, kwargs),
         )
+        self._adaptor().source_grading = grading
+        return grading
 
     def set_receiver_grading(
         self,
@@ -1222,15 +1222,15 @@ class MeshManager:
                 since the solver would leave the mesh unchanged.
         """
 
-        if self.adapt is None:
-            self.set_adapt(elems_per_wave=2.0, adapt_sources=1)
-        return self.adapt.set_receiver_grading(
+        grading = DistanceGrading(
             d1=d1,
             factor=factor,
             power=power,
             d0=d0,
-            **kwargs,
+            **_grading_keywords(DistanceGrading, kwargs),
         )
+        self._adaptor().receiver_grading = grading
+        return grading
 
     def add_surface_grading(
         self,
@@ -1264,17 +1264,24 @@ class MeshManager:
                 the mesh unchanged.
         """
 
-        if self.adapt is None:
-            self.set_adapt(elems_per_wave=2.0, adapt_sources=1)
-        return self.adapt.add_surface_grading(
+        grading = SurfaceGrading(
             surface=surface,
             d1=d1,
             factor=factor,
             power=power,
             d0=d0,
             mode=mode,
-            **kwargs,
+            **_grading_keywords(SurfaceGrading, kwargs),
         )
+        self._adaptor().surface_gradings.append(grading)
+        return grading
+
+    def _adaptor(self) -> MeshAdaptor:
+        """Return the mesh adaptor, creating the default one on first use."""
+
+        if self.adapt is None:
+            self.adapt = MeshAdaptor(elems_per_wave=2.0, adapt_sources=1)
+        return self.adapt
 
     def set_parallel(
         self,

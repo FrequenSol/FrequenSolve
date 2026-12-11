@@ -41,8 +41,10 @@ from frequensolve.units import ureg as u
     ],
 )
 def test_gradings_the_solver_would_ignore_are_rejected(configure, match):
+    mesh = MeshManager()
     with pytest.raises(ValueError, match=match):
-        configure(MeshManager())
+        configure(mesh)
+    assert mesh.adapt is None
 
 
 def test_gradings_with_any_factor_above_one_are_accepted():
