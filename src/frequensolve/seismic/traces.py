@@ -607,7 +607,7 @@ class TraceDataset:
         component: str,
         source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
-        upscale: int = 1,
+        upscale: Optional[int] = None,
         T_max: Optional[float] = None,
         laplace_compensation: str = "auto",
         reconstruction: Optional[str] = None,
@@ -623,7 +623,8 @@ class TraceDataset:
             component: Component name.
             source: Source name or one-based source id.
             wavelet: Wavelet used for inverse transform.
-            upscale: Reconstruction upscaling factor.
+            upscale: Reconstruction upscaling factor. Defaults to the
+                dataset's ``upscale``.
             T_max: Optional maximum time to return.
             laplace_compensation: Laplace compensation mode.
             reconstruction: ``"standard"`` or derivative-assisted ``"hermite"``.
@@ -644,7 +645,7 @@ class TraceDataset:
             component,
             source,
             wavelet,
-            upscale=upscale,
+            upscale=self.upscale if upscale is None else upscale,
             T_max=T_max,
             laplace_compensation=laplace_compensation,
             reconstruction=reconstruction,
@@ -660,18 +661,18 @@ class TraceDataset:
         component: str,
         source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
-        upscale: int = 1,
+        upscale: Optional[int] = None,
         T_max: Optional[float] = None,
         **kwargs,
     ):
-        """Read one Laplace-domain gather."""
+        """Read one Laplace-domain gather (``upscale`` defaults to the dataset's)."""
 
         return self.store.read_LD(
             group,
             component,
             source,
             wavelet,
-            upscale=upscale,
+            upscale=self.upscale if upscale is None else upscale,
             T_max=T_max,
             **kwargs,
         )
@@ -700,7 +701,7 @@ class TraceDataset:
         component: str,
         source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
-        upscale: int = 1,
+        upscale: Optional[int] = None,
         T_max: Optional[float] = None,
         laplace_compensation: str = "auto",
         reconstruction: Optional[str] = None,
@@ -732,7 +733,7 @@ class TraceDataset:
         component: str,
         source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
-        upscale: int = 1,
+        upscale: Optional[int] = None,
         T_max: Optional[float] = None,
         **kwargs,
     ):

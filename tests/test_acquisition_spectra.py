@@ -369,6 +369,35 @@ def test_wavelet_filters_every_frequency_of_a_time_domain_sweep(tmp_path, f_max,
         sampled.at_frequencies([frequency[-1] + 0.5 * np.diff(frequency).min()])
 
 
+def test_time_domain_defaults_to_the_dataset_upscale(tmp_path):
+    from frequensolve.seismic import TraceDataset
+
+    frequency = np.arange(1.0, 21.0)
+    path = tmp_path / "traces.h5"
+    with h5py.File(path, "w") as h5:
+        h5["frequency"] = frequency
+        h5["laplace"] = np.zeros(frequency.size)
+        h5["survey/packed_layout_kind"] = np.asarray(
+            ["packed_frequency_trace_v1"], dtype=h5py.string_dtype()
+        )
+        data = np.zeros((frequency.size, 1, 1, 1, 2), dtype="f4")
+        data[..., 0] = 1.0
+        ds = h5.create_dataset("r", data=data)
+        ds.attrs["dims"] = ["receiver", "component", "shot", "frequency"]
+        ds.attrs["component"] = ["p"]
+        ds.attrs["shot"] = [1]
+        ds.attrs["receiver"] = [1]
+
+    base = TraceDataset.open(path).time_domain("r", "p", 1)
+    traces = TraceDataset.open(path, upscale=4)
+    upscaled = traces.time_domain("r", "p", 1)
+    assert upscaled.sizes["time"] == 4 * base.sizes["time"]
+    np.testing.assert_allclose(
+        np.diff(upscaled["time"].values), np.diff(base["time"].values)[0] / 4
+    )
+    assert traces.td("r", "p", 1, upscale=1).sizes["time"] == base.sizes["time"]
+
+
 def test_segy_wavelet_retains_recording_delay_and_units(tmp_path):
     segyio = pytest.importorskip("segyio")
     path = tmp_path / "wavelet.sgy"
