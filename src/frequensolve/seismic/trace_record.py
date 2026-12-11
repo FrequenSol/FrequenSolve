@@ -173,10 +173,21 @@ class TraceAccessor:
         return _source_field(self._trace)
 
     @property
-    def source_coordinates(self) -> np.ndarray:
-        """Return source-field reference coordinates for this trace."""
+    def source_coordinates(self) -> Any:
+        """Return source-field reference coordinates for this trace.
 
-        return _source_coordinates(self._trace)
+        Returns:
+            A Pint quantity in the authored coordinate units, or in kilometres
+            (the SDK's coordinate default) when the coordinates were authored
+            without units. ``.magnitude`` gives the plain array.
+        """
+
+        from frequensolve.units import ureg
+
+        values, units, _ = coordinate_array_metadata(
+            _source_coordinates(self._trace, preserve_metadata=True)
+        )
+        return ureg.Quantity(values, ureg.Unit(str(units)) if units else ureg.km)
 
     @property
     def receiver_group(self) -> ReceiverGroup:

@@ -1311,3 +1311,33 @@ def test_vtu_edge_overlay_does_not_allow_empty_input():
             plot_vtu(mesh, show_edges=True, plotter=plotter, show=False)
     finally:
         plotter.close()
+
+
+def test_gather_axis_uses_receiver_group_coordinates(tmp_path):
+    import json
+
+    import frequensolve as fs
+    from frequensolve.seismic.trace_geometry import receiver_axis
+
+    acquisition = Acquisition()
+    acquisition.add_sources(kind="scalar", coords=fs.Q_([[100, 25]], "m"))
+    node = fs.ReceiverNode(name="h")
+    node.add_component(name="p", field="pressure")
+    acquisition.add_receiver_group(
+        name="line", device=node, coords=fs.Q_([[0, 50], [100, 50], [250, 50]], "m")
+    )
+    simulation = tmp_path / "simulation.json"
+    simulation.write_text(json.dumps({"Acquisition": acquisition.to_fs()}))
+    gather = xr.DataArray(
+        np.zeros((4, 3)),
+        dims=["time", "receiver"],
+        coords={"time": np.arange(4) * 0.01, "receiver": [1, 2, 3]},
+        attrs={"simulation": str(simulation), "receiver_group": "line", "source_id": 1},
+    )
+
+    axis = receiver_axis(gather)
+    np.testing.assert_allclose(axis.values, [0.0, 100.0, 250.0])
+    assert axis.coordinate_index == 0
+    assert axis.label == "X [m]"
+    source = gather.fs.source_coordinates
+    np.testing.assert_allclose(source.to("km").magnitude, [0.1, 0.025])

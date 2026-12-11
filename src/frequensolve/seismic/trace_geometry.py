@@ -236,9 +236,13 @@ def receiver_axis(
 
     require_dims(trace, "receiver")
     try:
-        coords = np.asarray(trace.fs.receiver_group.coordinates, dtype=float)
+        receiver_coords = trace.fs.receiver_group.coordinates
+        coords = np.asarray(receiver_coords.get(None), dtype=float)
     except Exception:
         coords = None
+    else:
+        if not units and scale == 1.0:
+            units = str(getattr(receiver_coords, "units", None) or "")
 
     if (
         coords is not None
@@ -268,7 +272,7 @@ def source_coordinate(trace: xr.DataArray, axis: int | None) -> float | None:
     if axis is None:
         return None
     try:
-        coords = np.asarray(trace.fs.source_coordinates, dtype=float)
+        coords = np.asarray(trace.fs.source_coordinates.magnitude, dtype=float)
     except Exception:
         return None
     if coords.ndim == 0 or axis >= coords.size:
