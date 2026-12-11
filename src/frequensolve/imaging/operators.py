@@ -339,6 +339,40 @@ class _TransposedModelOperator(ModelOperator):
 # ---------------------------------------------------------------------------
 
 
+#: Smallest default dot-test tolerance per solver precision. Single-precision
+#: builds assemble, solve and accumulate receiver data in FP32, which limits how
+#: closely ``<J dv, r>`` and ``<dv, J^H r>`` agree even for an exact transpose.
+ADJOINT_TEST_FLOOR: Dict[str, float] = {"single": 1.0e-2, "double": 1.0e-8}
+
+#: Frequency-domain solver tolerance when ``SolverConfig.tolerance`` is unset.
+_DEFAULT_SOLVE_TOLERANCE = 1.0e-4
+
+
+def adjoint_test_tolerance(simulation: Any) -> float:
+    """Return the default relative tolerance of dot tests on ``simulation``.
+
+    Each JVP and VJP solves only to the solver tolerance ``tol`` (``1e-4``
+    unless ``SolverConfig.tolerance`` says otherwise), so the two pairings
+    of an exact transpose differ by a few ``tol``; the default is
+    ``max(ADJOINT_TEST_FLOOR[precision], 10 * tol)``, i.e. ``1e-2`` for the
+    default single-precision solver. A wrong transpose misses by ``O(1)``.
+    """
+
+    solver = getattr(simulation, "solver", None)
+    precision = str(getattr(solver, "precision", None) or "single")
+    tolerance = getattr(solver, "tolerance", None)
+    tolerance = _DEFAULT_SOLVE_TOLERANCE if tolerance is None else float(tolerance)
+    floor = ADJOINT_TEST_FLOOR.get(precision, ADJOINT_TEST_FLOOR["single"])
+    return max(floor, 10.0 * tolerance)
+
+
+def _linearization_tolerance(linearization: Any, tolerance: Optional[float]) -> float:
+    if tolerance is not None:
+        return float(tolerance)
+    problem = getattr(linearization, "problem", None)
+    return adjoint_test_tolerance(getattr(problem, "simulation", None))
+
+
 def _real_direction(x: np.ndarray) -> np.ndarray:
     array = np.asarray(x).reshape(-1)
     if np.iscomplexobj(array):
@@ -370,18 +404,28 @@ class Jacobian(ModelOperator):
         dual = np.asarray(x, dtype=np.complex128).reshape(-1)
         return self.linearization.vjp(dual).values
 
-    def dot_test(self, seed: int = 0, *, tolerance: float = 1.0e-8) -> Dict[str, Any]:
-        """Check ``<J dv, r>_Re == <dv, J^H r>`` on random vectors."""
+    def dot_test(
+        self, seed: int = 0, *, tolerance: Optional[float] = None
+    ) -> Dict[str, Any]:
+        """Check ``<J dv, r>_Re == <dv, J^H r>`` on random vectors.
 
+        ``tolerance`` is relative; ``None`` follows the solver
+        (:func:`adjoint_test_tolerance`: ``1e-2`` for the default
+        single-precision solver at tolerance ``1e-4``). The report includes
+        the ``tolerance`` used.
+        """
+
+        tolerance = _linearization_tolerance(self.linearization, tolerance)
         dv = self.linearization.space.random(seed)
         r = self.linearization.data_space.random(seed + 1)
-        return real_adjoint_test(
+        report = real_adjoint_test(
             lambda p: np.asarray(self @ p),
             lambda y: np.asarray(self.H @ y),
             dv.values,
             r.values,
             relative_tolerance=tolerance,
         )
+        return {**report, "tolerance": tolerance}
 
 
 class _NormalSource(Protocol):
@@ -459,18 +503,25 @@ class ExtensionJacobian(ModelOperator):
         dual = np.asarray(x, dtype=np.complex128).reshape(-1)
         return self.linearization.vjp(dual).values
 
-    def dot_test(self, seed: int = 0, *, tolerance: float = 1.0e-8) -> Dict[str, Any]:
-        """Check ``<B t, r>_Re == <t, B^H r>`` on random vectors."""
+    def dot_test(
+        self, seed: int = 0, *, tolerance: Optional[float] = None
+    ) -> Dict[str, Any]:
+        """Check ``<B t, r>_Re == <t, B^H r>`` on random vectors.
 
+        ``tolerance`` defaults as for :meth:`Jacobian.dot_test`.
+        """
+
+        tolerance = _linearization_tolerance(self.linearization, tolerance)
         t = self.linearization.extension_space.random(seed)
         r = self.linearization.data_space.random(seed + 1)
-        return real_adjoint_test(
+        report = real_adjoint_test(
             lambda p: np.asarray(self @ p),
             lambda y: np.asarray(self.H @ y),
             t.values,
             r.values,
             relative_tolerance=tolerance,
         )
+        return {**report, "tolerance": tolerance}
 
 
 class ExtensionNormal(ModelOperator):
