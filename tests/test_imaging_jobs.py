@@ -2298,6 +2298,20 @@ def test_image_kernel_rtm_serializes_imaging_block(tmp_path):
     assert loaded._smoothing_payload() == job._smoothing_payload()
 
 
+def test_image_kernel_images_use_the_grid_or_model_length_units(tmp_path):
+    # Images overlay ControlVector.to_grid renderings on the same grid.
+    sim = _elastic_simulation(tmp_path)
+
+    def job(grid):
+        return ImageKernelJob("rtm", sim, [5.0], grid=grid, images={"pressure": "pressure"})
+
+    grid = CartesianGrid(n=[3, 2], x0=[0.0, 0.0], x1=[1000.0, 1000.0], units="m")
+    assert job(grid)._image_length_units() == "m"
+    # Unitless grids are in the model units; this model declares none (km).
+    grid = CartesianGrid(n=[3, 2], x0=[0.0, 0.0], x1=[1.0, 1.0])
+    assert job(grid)._image_length_units() == "km"
+
+
 def test_image_kernel_project_relative_export_and_zero_data(tmp_path):
     sim = _elastic_simulation(tmp_path)
     grid = CartesianGrid(n=[3, 2], x0=[0.0, 0.0], x1=[1.0, 1.0])

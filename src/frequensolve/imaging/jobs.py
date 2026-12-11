@@ -3807,9 +3807,29 @@ class ImageKernelJob(_ImagingJobBase):
             shape=self.grid.shape,
             artifact_files=files,
             frequencies=tuple(self.f_list),
+            length_units=self._image_length_units(),
         )
         images.require_aggregate()
         return images
+
+    def _image_length_units(self) -> Optional[str]:
+        """Return the coordinate units images are returned in.
+
+        Those of the requested grid, else the model length units (Sauce reads
+        unitless coordinates in km), as for :meth:`ControlVector.to_grid`, so
+        images and control renderings on the same grid overlay without
+        conversion.
+        """
+
+        if self.grid.units:
+            return str(self.grid.units)
+        from frequensolve.imaging.controls import _DEFAULT_LENGTH_UNITS, _BindContext
+
+        try:
+            units = _BindContext(self.simulation).length_units
+        except Exception:
+            units = None
+        return units or _DEFAULT_LENGTH_UNITS
 
     @property
     def trace_outputs(self) -> TraceOutputSpec:

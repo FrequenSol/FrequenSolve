@@ -769,6 +769,26 @@ def test_image_set_reads_raw_smoothed_and_incremental_groups(tmp_path):
     assert images.image_file(1) == image_path / "image_1.h5"
 
 
+def test_image_set_converts_axes_to_the_requested_length_units(tmp_path):
+    image_path = tmp_path / "image"
+    image_path.mkdir()
+    values = np.arange(6.0)
+    with h5py.File(image_path / "image.h5", "w") as h5:
+        # Sauce writes image axes in metres.
+        _write_image_group(h5, "image/raw", values, axis_units=["m", "m"], units="m/s")
+        _write_image_group(
+            h5, "image/smoothed", values, axis_units=["km", "km"], units="km/s"
+        )
+    images = ImageSet(path=image_path, parts=1, shape=(2, 3), length_units="km")
+    for image in (images.raw["vp"], images.smoothed["vp"]):
+        assert image.coords["x"].attrs["units"] == "km"
+        assert image.coords["z"].attrs["units"] == "km"
+    np.testing.assert_allclose(images.raw["vp"].coords["x"], [0.0, 0.001, 0.002])
+    np.testing.assert_allclose(images.smoothed["vp"].coords["x"], [0.0, 1.0, 2.0])
+    # Values keep the units Sauce wrote.
+    assert images.raw["vp"].attrs["units"] == "m/s"
+
+
 def test_image_set_requires_aggregate_image(tmp_path):
     image_path = tmp_path / "image"
     image_path.mkdir()

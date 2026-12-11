@@ -2376,6 +2376,12 @@ reflectivity blocks. Older saved states without an objective residual must
 be regenerated before LSQR; CG can still use them. Quadratic regularization terms keep
 their reference model in both solvers.
 
+Kernel and RTM images come back with coordinates in the units of the requested
+grid (the model length units for a unitless grid), as
+:meth:`~frequensolve.imaging.ControlVector.to_grid` renders controls, so the two
+overlay directly. Image values keep the units Sauce writes
+(``attrs["units"]``).
+
 Every solver iteration costs one Sauce ``normal`` job (or a JVP/VJP pair for
 LSQR), so LSRTM avoids products that do not advance the solve:
 
