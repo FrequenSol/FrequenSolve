@@ -1190,3 +1190,31 @@ def test_validation_rejects_unavailable_field_for_galerkin_axisymmetric(
     job.simulation.discretization = Discretization(method="Galerkin")
 
     assert "field.unsupported" in _codes(job.validate())
+
+
+def test_typed_receiver_expressions_and_layer_domains_validate(tmp_path):
+    import frequensolve as fs
+
+    project = fs.Project(name="p", path=tmp_path / "p")
+    sim = project.new_simulation(name="w", physics="coupled", dimension=2)
+    model = LayeredModel(name="model", dimension=2, x_limits=[0.0, 1.0])
+    model.add_surface(name="top", depth=0.0)
+    model.add_layer(name="water", properties={"Vp": 1.5, "Rho": 1.0})
+    model.add_surface(name="seafloor", depth=0.1)
+    model.add_layer(name="solid", properties={"Vp": 3.0, "Vs": 1.5, "Rho": 2.2})
+    model.add_surface(name="bottom", depth=0.5)
+    sim += model
+    sim.acquisition.add_sources(kind="scalar", coords=[[0.5, 0.05]])
+    elastic = fs.physics.elastic()
+    momentum = elastic.materials.rho * elastic.fields.velocity
+    sim.acquisition.add_receiver_group(
+        "momentum", momentum, coords=[[0.1, 0.3], [0.2, 0.3]], domain="solid"
+    )
+    job = FrequencyDomainJob(name="j", simulation=sim, f_list=[5.0])
+    codes = {issue.code for issue in job.validate().issues}
+    assert "field.unsupported" not in codes
+    assert not {code for code in codes if code.startswith("domain.")}
+
+    sim.acquisition.receiver_groups["momentum"].domain = "mantle"
+    codes = {issue.code for issue in job.validate().issues}
+    assert "domain.name.unknown" in codes

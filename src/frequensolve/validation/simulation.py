@@ -5,7 +5,7 @@ from __future__ import annotations
 import glob
 import re
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Union
 
 import h5py
 import numpy as np
@@ -1509,11 +1509,22 @@ def _validate_receiver_coordinates(
 
 
 def _validate_domain_id(
-    domain: Optional[int],
+    domain: Optional[Union[int, str]],
     path: str,
     ctx: _ValidationContext,
 ) -> None:
     if domain is None:
+        return
+    if isinstance(domain, str) and domain.strip() and not domain.strip().isdigit():
+        # A receiver or source domain may name a material layer exactly.
+        names = _model_domain_names(ctx.simulation)
+        if names and domain not in names:
+            ctx.report.error(
+                "domain.name.unknown",
+                f"Domain {domain!r} does not name a model layer or subdomain.",
+                path=path,
+                hint=f"Known names are: {sorted(names)}.",
+            )
         return
     try:
         value = int(domain)
@@ -1532,6 +1543,19 @@ def _validate_domain_id(
             path=path,
             hint=f"Known subdomain ids are: {sorted(subdomains)}.",
         )
+
+
+def _model_domain_names(simulation: Any) -> set[str]:
+    model = getattr(simulation, "model", None)
+    names = set()
+    for item in [
+        *(getattr(model, "layers", None) or []),
+        *(getattr(model, "subdomains", None) or []),
+    ]:
+        name = getattr(item, "name", None)
+        if isinstance(name, str) and name:
+            names.add(name)
+    return names
 
 
 def _model_subdomain_ids(simulation: Any) -> set[int]:

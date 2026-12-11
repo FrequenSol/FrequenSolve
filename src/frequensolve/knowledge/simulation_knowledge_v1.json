@@ -1812,6 +1812,13 @@
       "remediation": "Use one of the known mesh-block ids listed in the diagnostic message."
     },
     {
+      "code": "domain.name.unknown",
+      "severity": "error",
+      "path": "*.domain",
+      "explanation": "A domain given by name does not match any model layer or subdomain name.",
+      "remediation": "Use one of the known layer or subdomain names listed in the diagnostic message, or an integer mesh-block id."
+    },
+    {
       "code": "field.missing",
       "severity": "error",
       "path": "acquisition.*.components[*] or outputs.*.fields[*]",
