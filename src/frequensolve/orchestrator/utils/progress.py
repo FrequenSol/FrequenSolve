@@ -245,6 +245,8 @@ class RunMonitor:
         if signature == self._signature:
             return
         self._signature = signature
+        for run in runs:
+            run._displayed = True
 
         if self.is_notebook:
             try:

@@ -820,6 +820,9 @@ class RunHandle:
     _pending_fetch_fn: Optional[Callable[["RunHandle"], Any]] = None
     _result: Optional[RunResult] = None
     _last_status: JobStatus = field(default_factory=JobStatus)
+    # Whether this run's status has been shown to the user. A notebook skip is
+    # rendered by the first wait(), like any other run.
+    _displayed: bool = field(default=False, repr=False)
 
     @property
     def execution(self) -> ExecutionDetails:
@@ -856,8 +859,11 @@ class RunHandle:
         update_progress(handle, status)
         handle._last_status = status
         handle._result = handle._make_result(status)
-        if hasattr(site, "_emit_status"):
+        # Notebooks show every run in the HTML run table at wait(), whether it
+        # ran or was skipped; terminals report the skip as it happens.
+        if hasattr(site, "_emit_status") and not _check_if_notebook():
             site._emit_status(status)
+            handle._displayed = True
         return handle
 
     def __await__(self) -> Generator[Any, None, RunResult]:
@@ -978,7 +984,7 @@ class RunHandle:
         """
 
         effective_check = self.check if check is None else check
-        if self._result is not None:
+        if self._result is not None and (self._displayed or not self._generic_wait):
             if effective_check:
                 self._result.raise_for_status()
             self._fetch_pending_outputs()
@@ -1021,7 +1027,7 @@ class RunHandle:
         """
 
         effective_check = self.check if check is None else check
-        if self._result is not None:
+        if self._result is not None and (self._displayed or not self._generic_wait):
             if effective_check:
                 self._result.raise_for_status()
             await asyncio.to_thread(self._fetch_pending_outputs)
