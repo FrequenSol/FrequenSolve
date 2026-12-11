@@ -14,7 +14,7 @@ import numpy as np
 import xarray as xr
 from numpy.typing import ArrayLike
 
-from frequensolve.geometry.frame import Axis
+from frequensolve.geometry.frame import Axis, CoordinateSystem, coordinate_value_to_fs
 from frequensolve.model.model import ModelSubdomain
 from frequensolve.model.parameterization import MeshControl, ParameterizedProperty
 from frequensolve.model.property import (
@@ -783,6 +783,8 @@ class LayeredSamplingMixin:
                 f"Points reference coordinate system {system!r}, which is not "
                 "bound to this model. Add the model to its simulation first."
             )
+        if len(axes) == 2 and isinstance(frame, CoordinateSystem):
+            return self._frame_points_2d(frame, values, source_units, target_units)
         frame_axes = {
             self._axis_direction(axis): axis
             for axis in self._coordinate_system_axes(frame)
@@ -823,6 +825,136 @@ class LayeredSamplingMixin:
         else:
             physical[:, z_column] = depth - offset
         return physical
+
+    def _frame_points_2d(
+        self,
+        frame: CoordinateSystem,
+        values: np.ndarray,
+        source_units: Optional[str],
+        target_units: Mapping[str, Optional[str]],
+    ) -> np.ndarray:
+        """Place 2D frame points in global ``(x, z)`` the way Sauce does.
+
+        Cartesian, cylindrical and spherical frames add their origin and
+        rotate by their axis alignment (:meth:`CoordinateSystem.solver_plane`
+        decides which two coordinates a 2D point gives). A surface frame finds
+        the surface below ``origin x + x`` and steps along the surface normal
+        by the point's offset.
+        """
+
+        work = target_units.get("x")
+        native = {
+            name: source_units
+            or self._axis_units_for_sample({}, _SampleAxis(name, name))
+            for name in ("x", "z")
+        }
+        plane_axes = [name.lower() for name in frame.solver_plane_axes()]
+        angular = (
+            {"theta", "phi"} if frame.type in {"cylindrical", "spherical"} else set()
+        )
+        q = np.empty_like(values)
+        for column, physical in enumerate(("x", "z")):
+            if plane_axes[column] in angular:
+                q[:, column] = values[:, column]
+            else:
+                q[:, column] = _convert_units(values[:, column], native[physical], work)
+        origin, normal_offset = self._frame_origin(frame, native["x"], work)
+
+        if frame.type == "surface":
+            points = self._surface_frame_points(frame, q, origin, normal_offset, work)
+        else:
+            points = frame.plane_points_to_global(q, origin)
+        for column, physical in enumerate(("x", "z")):
+            points[:, column] = _convert_units(
+                points[:, column], work, target_units.get(physical)
+            )
+        return points
+
+    @staticmethod
+    def _frame_origin(
+        frame: CoordinateSystem, default_units: Optional[str], work: Optional[str]
+    ) -> Tuple[np.ndarray, float]:
+        """Return a frame's global origin and surface-normal origin in ``work``."""
+
+        origin = np.zeros(3)
+        if frame.origin is not None:
+            payload = coordinate_value_to_fs(frame.origin)
+            if isinstance(payload, Mapping):
+                raw, units = payload.get("value"), payload.get("units")
+            else:
+                raw, units = payload, None
+            components = np.asarray(raw, dtype=float).reshape(-1)
+            unit_list = (
+                list(units)
+                if isinstance(units, (list, tuple))
+                else [units or default_units] * components.size
+            )
+            converted = np.array(
+                [
+                    _convert_units(float(value), unit, work)
+                    for value, unit in zip(components, unit_list)
+                ]
+            )
+            origin = (
+                np.array([converted[0], 0.0, converted[1]])
+                if converted.size == 2
+                else converted[:3]
+            )
+        normal_offset = 0.0
+        for axis in frame.axes or []:
+            axis = Axis.from_fs(axis)
+            slot = {"x": 0, "y": 1, "z": 2}.get(str(axis.direction).lower())
+            if slot is None or axis.origin is None:
+                continue
+            value = LayeredSamplingMixin._axis_origin_value(axis, units=work)
+            if frame.type == "surface" and slot == 2:
+                normal_offset = value
+            else:
+                origin[slot] = value
+        return origin, normal_offset
+
+    def _surface_frame_points(
+        self,
+        frame: CoordinateSystem,
+        q: np.ndarray,
+        origin: np.ndarray,
+        normal_offset: float,
+        work: Optional[str],
+    ) -> np.ndarray:
+        x_base = origin[0] + q[:, 0]
+        width = float(np.ptp(x_base)) if x_base.size > 1 else 0.0
+        step = 1e-6 * max(1.0, width, float(np.max(np.abs(x_base))))
+        probes = np.concatenate([x_base, x_base - step, x_base + step])
+        lateral = xr.DataArray(
+            np.zeros(probes.size),
+            dims=["point"],
+            coords={
+                "point": np.arange(probes.size),
+                "x": xr.DataArray(
+                    probes, dims=["point"], attrs={"units": work} if work else {}
+                ),
+            },
+        )
+        depth = np.asarray(
+            self._system_surface_depth(frame, lateral, work).values, dtype=float
+        ).reshape(3, -1)
+        slope = (depth[2] - depth[1]) / (2.0 * step)
+        # Unit normal pointing down (increasing depth), flipped for "up" axes.
+        scale = 1.0 / np.sqrt(1.0 + slope**2)
+        sign = (
+            1.0
+            if self._surface_axis_points_down(
+                frame, self._axis_for_dimension(frame, "z")
+            )
+            else -1.0
+        )
+        offset = normal_offset + q[:, 1]
+        return np.column_stack(
+            [
+                x_base - sign * offset * slope * scale,
+                depth[0] + sign * offset * scale,
+            ]
+        )
 
     def _coordinate_system_samples(self, system: Any, samples: xr.DataArray):
         coords = {

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+
+import numpy as np
 import pytest
 import xarray as xr
 
@@ -142,3 +145,34 @@ def test_surface_frame_receiver_axes_follow_the_surface(tmp_path):
     assert _codes(_simulation(tmp_path / "b", surface, "y")[0]) == [
         "direction.axis.out_of_plane"
     ]
+
+
+def test_preview_places_frame_points_like_the_solver(tmp_path):
+    systems = [
+        fs.CoordinateSystem.cartesian("well", origin=[1.0, 0.0, 0.02] * u.km),
+        fs.CoordinateSystem.cylindrical("rz", origin=[1.0, 0.5] * u.km),
+        fs.CoordinateSystem.cartesian(
+            "turned",
+            origin=[0.5, 0.1] * u.km,
+            axis_alignment={"x": "down", "z": "east"},
+        ),
+        fs.CoordinateSystem.surface("seafloor", "sea"),
+    ]
+    sim, model = _simulation(tmp_path, systems[0])
+    for system in systems[1:]:
+        sim.add_coordinate_system(system)
+
+    def place(points, system):
+        return model._physical_points(
+            points, units="m", system=system, axes_units={"x": "m", "z": "m"}
+        )
+
+    np.testing.assert_allclose(place([[0, 30]], "well"), [[1000.0, 50.0]])
+    np.testing.assert_allclose(place([[100, 50]], "rz"), [[1100.0, 550.0]])
+    np.testing.assert_allclose(place([[100, 40]], "turned"), [[540.0, 200.0]])
+    # The surface is at 300 m below x = 1 km with slope 0.1; "up" offsets
+    # leave it along the upward normal rather than vertically.
+    normal = np.array([0.1, -1.0]) / math.sqrt(1.01)
+    np.testing.assert_allclose(
+        place([[1000, 10]], "seafloor"), [[1000.0, 300.0] + 10 * normal], rtol=1e-6
+    )
