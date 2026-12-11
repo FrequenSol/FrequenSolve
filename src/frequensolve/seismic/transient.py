@@ -52,6 +52,7 @@ class TransientDataset:
         self.result = job.operation_result(result_path=result_path, task=task)
         self._time = job._result_time(self.result)
         self._groups: dict[str, Any] = {}
+        self._schedules: dict[str, Any] = {}
         metadata = {
             a.id: a
             for a in self.result.artifacts
@@ -164,6 +165,7 @@ class TransientDataset:
                     if name in self._groups:
                         raise ValueError(f"Ambiguous time-output group: {name}")
                     self._groups[name] = (family, path)
+                    self._schedules[name] = schedule
         for name, schedule in requests.items():
             if name not in self._groups and np.any(
                 schedule.steps(self._time) >= first_step
@@ -254,15 +256,22 @@ class TransientDataset:
                 TraceStore._trace_coordinates(meta, meta[path], group, dims, shape)
             )
             coords.update(
-                time=self._time.start + selected * self._time.dt,
+                time=_schedule_times(self._schedules.get(group), self._time, selected),
                 step=("time", selected.astype(np.int64)),
             )
             output = xr.DataArray(
                 np.stack(arrays), dims=["time", *dims], coords=coords, name=group
             )
             for key in ("units", "dimension"):
-                if key in attrs:
-                    values = _strings(attrs[key])
+                source_key = key
+                if key == "units" and key not in attrs:
+                    source_key = "value_convention_primal_units"
+                if source_key in attrs:
+                    values = _strings(attrs[source_key])
+                    if key == "units" and values and len(set(values)) == 1:
+                        # One unit for every component, as frequency traces report it.
+                        output.attrs["units"] = values[0]
+                        continue
                     if "component" in dims and len(values) == output.sizes["component"]:
                         output = output.assign_coords({key: ("component", values)})
                     else:
@@ -294,6 +303,7 @@ class TransientDataset:
                     receiver_trace_coordinates(self.job, group, output.time)
                 )
             output.attrs.update(sample_axis="time", time_units="s")
+            output["time"].attrs.update(units="s", long_name="Time")
             return output
 
     def resolve_source(self, group: Any, source: Any) -> int:
@@ -326,6 +336,36 @@ class TransientDataset:
             if value is not None
         }
         return data.sel(**selectors)
+
+
+def _schedule_times(schedule: Any, time: Any, steps: NDArray[Any]) -> NDArray[Any]:
+    """Return time labels from the output schedule, not from accumulated steps.
+
+    Steps on an interval grid are labelled ``start + index * interval`` and
+    steps of explicit output times take those times, so equal schedules give
+    identical labels whatever the integration step. Other steps (stride
+    schedules, end points off the grid) are ``start + step * dt``.
+    """
+    from frequensolve.simulation.time import _grid_integer
+
+    steps = np.asarray(steps, dtype=np.int64)
+    labels = time.start + steps * time.dt
+    if schedule is None or time.dt is None:
+        return labels
+    if schedule.times is not None:
+        for value in schedule.times:
+            ratio = (value - time.start) / time.dt
+            if _grid_integer(ratio):
+                labels[steps == round(ratio)] = value
+    elif schedule.interval is not None:
+        ratio = schedule.interval / time.dt
+        if _grid_integer(ratio) and round(ratio) >= 1:
+            stride = round(ratio)
+            on_grid = steps % stride == 0
+            labels[on_grid] = (
+                time.start + (steps[on_grid] // stride) * schedule.interval
+            )
+    return labels
 
 
 @dataclass(frozen=True)

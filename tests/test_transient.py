@@ -1219,6 +1219,28 @@ def test_run_metadata_lists_transient_operation_artifacts(tmp_path):
         )
 
 
+def test_equal_schedules_give_identical_time_labels(tmp_path):
+    readings = []
+    for name, dt in (("coarse", 0.1), ("fine", 0.02)):
+        job = job_at(
+            tmp_path / name,
+            outputs=fs.TraceOutput(),
+            output_schedule=fs.TimeOutput(interval=0.3),
+        )
+        job.time = job.time.with_dt(dt)
+        job.save()
+        commit(job)
+        readings.append(job.traces.open().read("pressure"))
+    coarse, fine = readings
+    # 3 * 0.1 and 15 * 0.02 differ by an ulp; the labels come from the schedule.
+    np.testing.assert_array_equal(coarse["time"].values, fine["time"].values)
+    # The legacy schedule also writes the first and last steps.
+    np.testing.assert_allclose(coarse["time"].values, [0.0, 0.3, 0.6, 0.9, 1.0])
+    assert coarse["time"].attrs["units"] == "s"
+    assert coarse.attrs["units"] == "Pa"
+    assert (fine - coarse).sizes["time"] == coarse.sizes["time"]
+
+
 def test_pending_run_state_does_not_report_failure(tmp_path):
     job = job_at(tmp_path)
     job.write_run_state("submitted")
