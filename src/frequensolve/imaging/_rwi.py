@@ -90,9 +90,16 @@ class _ReflectivitySystem:
             else threshold
         )
         if not report["converged"]:
+            reference = report["reference_norm"]
+            relative = report["residual_norm"] / reference if reference > 0 else np.inf
             raise RuntimeError(
                 "RWI reflectivity response did not converge: "
-                f"{report['message']} (residual {report['residual_norm']:.6g})"
+                f"{report['message']} after {report['iterations']} iterations "
+                f"(residual {report['residual_norm']:.6g} > {report['tolerance']:.6g}, "
+                f"{relative:.3g} relative). A damping far below the reflectivity "
+                "normal's scale makes the fit ill conditioned; raise damping or "
+                "max_iterations. The single-precision normal is consistent to only "
+                "about 1e-4 relative, so tolerances near or below that may not be met"
             )
         return solution, report
 

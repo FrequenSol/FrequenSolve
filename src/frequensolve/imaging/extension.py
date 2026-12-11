@@ -422,6 +422,20 @@ def _field_fs(
     return field_.to_fs(control_id)
 
 
+def _unconverged_detail(report: Any, extension: "Extension") -> str:
+    """Explain an unconverged inner CG with its residual and the usual remedies."""
+    if not report.rhs_norm or report.residual_norm is None:
+        return ""
+    relative = report.residual_norm / report.rhs_norm
+    target = max(extension.tolerance, extension.absolute_tolerance / report.rhs_norm)
+    return (
+        f": relative residual {relative:.3g} > {target:.3g}. A damping**2 far below "
+        "the normal's scale makes the fit ill conditioned; raise damping or "
+        "max_iterations. The single-precision normal is consistent to only about "
+        "1e-4 relative, so tolerances near or below that may not be met"
+    )
+
+
 # ---------------------------------------------------------------------------
 # extension
 # ---------------------------------------------------------------------------
@@ -1392,6 +1406,7 @@ class ExtensionLinearization:
                     f"extension inner solve of task {task} "
                     f"({self.frequencies[task - 1]} Hz) did not converge after "
                     f"{report.iterations} iterations"
+                    + _unconverged_detail(report, self.extension)
                 )
             out.append((taps, report))
         return out

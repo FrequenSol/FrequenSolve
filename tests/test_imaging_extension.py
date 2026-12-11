@@ -744,8 +744,10 @@ def test_solve_matches_the_closed_form_taps(setup, fake):
 def test_unconverged_inner_solve_is_reported(tmp_path, fake):
     sim, problem = _problem(tmp_path, fake)
     xp = problem.extend(_extension(max_iterations=0))
-    with pytest.raises(RuntimeError, match="did not converge"):
+    with pytest.raises(RuntimeError, match="did not converge") as failure:
         xp.value()
+    assert "relative residual" in str(failure.value)
+    assert "raise damping" in str(failure.value)
     lenient = problem.extend(_extension(max_iterations=0, require_convergence=False))
     assert np.isfinite(lenient.value())
     assert not lenient.linearize().converged
