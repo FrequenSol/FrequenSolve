@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from frequensolve.units import ureg
+from frequensolve.units import _assumed_inputs, ureg
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -25,7 +25,11 @@ _RegisterSurface = Callable[["ImplicitSurface"], str]
 def _length(
     value: Any, units: Any, shape: tuple[int, ...] | None = None
 ) -> _FloatArray:
-    """Convert a scalar, coordinate array, or sequence of quantities to metres."""
+    """Convert a scalar, coordinate array, or sequence of quantities to metres.
+
+    Bare numbers are in ``units``, or metres when ``units`` is None.
+    """
+    units = "m" if units is None else units
     if hasattr(value, "to"):
         data = np.asarray(value.to("m").magnitude, dtype=float)
     elif isinstance(value, (list, tuple)) and any(hasattr(v, "to") for v in value):
@@ -54,7 +58,21 @@ def _direction(value: str | ArrayLike) -> _FloatArray:
     return vector / np.linalg.norm(vector)
 
 
-def _surface(kind: str, name: str | None, fields: dict[str, Any]) -> ImplicitSurface:
+def _bare_lengths(
+    units: Any, *inputs: tuple[str, Any]
+) -> tuple[tuple[str, str, Any], ...]:
+    """Return the inputs given as bare numbers read in the default metres."""
+    if units is not None:
+        return ()
+    return _assumed_inputs(*((name, "m", value) for name, value in inputs))
+
+
+def _surface(
+    kind: str,
+    name: str | None,
+    fields: dict[str, Any],
+    assumed: tuple[tuple[str, str, Any], ...] = (),
+) -> ImplicitSurface:
     from frequensolve.model.implicit_geometry import ImplicitSurface
 
     if name is None:
@@ -63,20 +81,27 @@ def _surface(kind: str, name: str | None, fields: dict[str, Any]) -> ImplicitSur
         name = f"{kind}_{digest[:16]}"
     if not isinstance(name, str) or not name or any(c.isspace() for c in name):
         raise ValueError("Surface names must be nonempty and contain no spaces")
-    return ImplicitSurface(name, kind, fields)
+    surface = ImplicitSurface(name, kind, fields)
+    # check_units reports the lengths the user gave without units.
+    surface._assumed_units = assumed
+    return surface
 
 
 class Line:
-    """An oriented axis through an origin. Distances along it increase in direction."""
+    """An oriented axis through an origin. Distances along it increase in direction.
+
+    Bare lengths are in ``units``, or metres when ``units`` is None.
+    """
 
     def __init__(
         self,
         origin: Any = (0, 0, 0),
         direction: str | ArrayLike = "x",
         *,
-        units: Any = "m",
+        units: Any = None,
     ) -> None:
         self.units = units
+        self._bare = _bare_lengths(units, ("origin", origin))
         self.origin = _length(origin, units, (3,))
         self.direction = _direction(direction)
 
@@ -178,7 +203,10 @@ class _OrientedSurface(_NamedSurface):
 
 
 class Plane(_OrientedSurface):
-    """An oriented plane. Its negative half-space lies opposite the normal."""
+    """An oriented plane. Its negative half-space lies opposite the normal.
+
+    Bare lengths are in ``units``, or metres when ``units`` is None.
+    """
 
     def __init__(
         self,
@@ -186,9 +214,10 @@ class Plane(_OrientedSurface):
         normal: str | ArrayLike = "z",
         *,
         name: str | None = None,
-        units: Any = "m",
+        units: Any = None,
     ) -> None:
         self.units = units
+        bare = _bare_lengths(units, ("point", point))
         self.point = _length(point, units, (3,))
         self.normal = _direction(normal)
         # An unnamed plane shared by adjacent solids can have opposite outward normals
@@ -200,7 +229,7 @@ class Plane(_OrientedSurface):
         n[n == 0] = 0.0
         origin[origin == 0] = 0.0
         self._surface = _surface(
-            "plane", name, dict(p0=origin.tolist(), n=n.tolist(), units="m")
+            "plane", name, dict(p0=origin.tolist(), n=n.tolist(), units="m"), bare
         )
 
     def _halfspace_bounds(self, sign: int) -> _Bounds:
@@ -231,6 +260,8 @@ class Cylinder(_NamedSurface, Volume):
     ) -> None:
         self.axis = axis if isinstance(axis, Line) else Line(direction=axis)
         units = units or self.axis.units
+        bare = tuple(("center", u, v) for _, u, v in self.axis._bare)
+        bare += _bare_lengths(units, ("radius", radius))
         self.radius = float(_length(radius, units, ()))
         if self.radius <= 0:
             raise ValueError("Cylinder requires a positive radius")
@@ -239,6 +270,7 @@ class Cylinder(_NamedSurface, Volume):
             "cylinder",
             name,
             dict(center=o.tolist(), axis=n.tolist(), radius=self.radius, units="m"),
+            bare,
         )
 
     @property
@@ -274,14 +306,18 @@ class Sphere(_NamedSurface, Volume):
     """A solid sphere with an addressable curved boundary."""
 
     def __init__(
-        self, center: Any, radius: Any, *, name: str | None = None, units: Any = "m"
+        self, center: Any, radius: Any, *, name: str | None = None, units: Any = None
     ) -> None:
+        bare = _bare_lengths(units, ("center", center), ("radius", radius))
         self.center = _length(center, units, (3,))
         self.radius = float(_length(radius, units, ()))
         if self.radius <= 0:
             raise ValueError("Sphere radius must be positive")
         self._surface = _surface(
-            "sphere", name, dict(c=self.center.tolist(), r=self.radius, units="m")
+            "sphere",
+            name,
+            dict(c=self.center.tolist(), r=self.radius, units="m"),
+            bare,
         )
 
     def _compile(self, register: _RegisterSurface) -> dict[str, Any]:
@@ -361,7 +397,7 @@ class _Section:
         """Plot a filled section. Limits are two increasing pairs in the display units."""
         import matplotlib.pyplot as plt
 
-        units = units or self.plane.units
+        units = units or self.plane.units or "m"
         scale = float(_length(1, units))
         n = self.plane.normal
         # Prefer Cartesian axes for coordinate-aligned cuts.

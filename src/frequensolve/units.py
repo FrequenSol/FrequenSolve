@@ -529,11 +529,14 @@ class UnitInputs:
     attribute is read in. :func:`check_units` reports each such attribute that
     holds a bare number. When the object has a ``units`` attribute that is set,
     it gives all of them units. Classes whose bare numbers follow the
-    simulation's ``default_units`` set ``_honors_default_units``.
+    simulation's ``default_units`` set ``_honors_default_units``. Classes that
+    convert their inputs on construction record the bare ones with
+    :func:`_assumed_inputs` in ``_assumed_units``.
     """
 
     _unit_inputs: ClassVar[Mapping[str, str]] = {}
     _honors_default_units: ClassVar[bool] = False
+    _assumed_units: Tuple[Tuple[str, str, Any], ...] = ()
 
     def _unitless_inputs(
         self, defaults: Mapping[str, Any]
@@ -552,11 +555,22 @@ class UnitInputs:
             value = getattr(self, name, None)
             if _is_unitless(value):
                 yield name, units, value
+        yield from self._assumed_units
 
     def _unit_children(self) -> Iterator[Tuple[str, Any]]:
         """Yield ``(attribute, object)`` for inputs held outside public fields."""
 
         return iter(())
+
+
+def _assumed_inputs(*inputs: Tuple[str, str, Any]) -> Tuple[Tuple[str, str, Any], ...]:
+    """Return the ``(name, assumed units, value)`` inputs given as bare numbers.
+
+    Call this on the raw arguments before converting them, so the result
+    records which inputs had no units.
+    """
+
+    return tuple(item for item in inputs if _is_unitless(item[2]))
 
 
 def _is_unitless(value: Any) -> bool:
@@ -740,7 +754,9 @@ def _child_nodes(obj: Any) -> Iterator[Tuple[str, Any]]:
     else:
         return
     for name, value in items:
-        if isinstance(value, (Mapping, list, tuple)) or _is_dataclass_instance(value):
+        if isinstance(
+            value, (Mapping, list, tuple, UnitInputs)
+        ) or _is_dataclass_instance(value):
             yield name, value
 
 

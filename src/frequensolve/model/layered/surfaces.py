@@ -20,7 +20,14 @@ from numpy.typing import ArrayLike
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.model.model import ModelSubdomain
 from frequensolve.model.property import Property
-from frequensolve.units import UnitInputs, _is_unitless, is_quantity, unit_expression
+from frequensolve.units import (
+    UnitInputs,
+    _assumed_inputs,
+    _is_unitless,
+    _scalar_in_units,
+    is_quantity,
+    unit_expression,
+)
 from frequensolve.util.mixins import ExportContext, merge_extra
 
 from ._utils import (
@@ -252,6 +259,51 @@ def dipping_plane_3d(
     return out
 
 
+# SI units Sauce reads reduced-fracture constitutive values in.
+_CONSTITUTIVE_UNITS = {
+    "fluid_density": "kg/m^3",
+    "fluid_bulk_modulus": "Pa",
+    "dynamic_viscosity": "Pa*s",
+    "leakoff": "m/(Pa*s)",
+    "normal_stiffness": "Pa/m",
+    "tangential_stiffness": "Pa/m",
+}
+
+
+def _bare_coordinates(name: str, prop: Property) -> Iterator[Tuple[str, str, Any]]:
+    """Yield the spatial coordinates of a gridded property that have no units."""
+
+    darr = prop.darr
+    if getattr(prop, "system", None) is not None or not isinstance(darr, xr.DataArray):
+        return
+    for dim in darr.dims:
+        if dim in darr.coords:
+            coord = darr.coords[dim]
+            if not coord.attrs.get("units") and _is_unitless(coord.values):
+                yield f"{name}.coords[{dim!r}]", "km", coord.values
+
+
+def _grid_length_units(grid: Any) -> str:
+    """Return the coordinate units of a grid, km when its coordinates have none."""
+
+    if isinstance(grid, xr.DataArray):
+        for dim in grid.dims:
+            if dim in grid.coords and grid.coords[dim].attrs.get("units"):
+                return unit_expression(grid.coords[dim].attrs["units"])
+    return "km"
+
+
+def _correlation_wavenumbers(L0: Any, grid: Any) -> List[float]:
+    """Return ``1 / L0`` per dimension in the grid's coordinate units."""
+
+    units = _grid_length_units(grid)
+    if is_quantity(L0):
+        L0 = np.atleast_1d(L0.to(units).magnitude).tolist()
+    elif not isinstance(L0, (list, tuple, np.ndarray)):
+        L0 = [L0]
+    return [1.0 / _scalar_in_units(value, units, "L0") for value in L0]
+
+
 @dataclass(kw_only=True)
 class SimpleSurface(UnitInputs):
     """Depth surface used to bound layered-model intervals.
@@ -287,9 +339,11 @@ class SimpleSurface(UnitInputs):
     ) -> Iterator[Tuple[str, str, Any]]:
         for name in ("depth", "gap"):
             prop = getattr(self, name, None)
-            if isinstance(prop, Property) and prop.units is None:
-                if _is_unitless(prop.darr):
+            if isinstance(prop, Property):
+                if prop.units is None and _is_unitless(prop.darr):
                     yield name, "km", prop.darr
+                yield from _bare_coordinates(name, prop)
+        yield from self._assumed_units
 
     def __init__(
         self,
@@ -434,9 +488,13 @@ class SimpleSurface(UnitInputs):
         """Apply an additive von Karman perturbation to surface depth.
 
         Args:
-            std: Standard deviation of the perturbation.
+            std: Standard deviation of the perturbation, in the depth units
+                (a Pint quantity, or a bare number in the depth's units, km by
+                default).
             grid: Optional grid used to generate the stochastic field.
-            L0: Characteristic length scale or one value per dimension.
+            L0: Characteristic length scale or one value per dimension, as Pint
+                quantities or bare numbers in the grid's coordinate units (km
+                when its coordinates carry none).
             nu: Smoothness parameter passed to the stochastic-field generator.
             seed: Optional random seed for reproducible perturbations.
             **kwargs: Legacy aliases. ``xarr`` is accepted as a grid alias.
@@ -450,11 +508,8 @@ class SimpleSurface(UnitInputs):
         if "xarr" in kwargs:
             grid = kwargs.pop("xarr")
 
-        if isinstance(L0, float):
-            L0 = [L0]
-        k0 = []
-        for l0 in L0:
-            k0.append(1 / l0)
+        k0 = _correlation_wavenumbers(L0, grid if grid is not None else self.depth.darr)
+        std = _scalar_in_units(std, self.depth.units or "km", "std")
         self.depth.stochastic_perturbation(
             std=std,
             method="von_karman",
@@ -578,7 +633,9 @@ class Layer(ModelSubdomain):
         Args:
             property: Property name or list of property names to perturb.
             std: Standard deviation of the stochastic field.
-            L0: Characteristic length scale or one value per dimension.
+            L0: Characteristic length scale or one value per dimension, as Pint
+                quantities or bare numbers in the grid's coordinate units (km
+                when its coordinates carry none).
             nu: Smoothness parameter passed to the stochastic-field generator.
             anisotropy: Optional anisotropic stretching factor per dimension.
             grid: Optional grid used to generate the perturbation. Defaults to
@@ -602,15 +659,12 @@ class Layer(ModelSubdomain):
         else:
             property_names = property
 
-        if isinstance(L0, float):
-            L0 = [L0]
-        k0 = []
-        for l0 in L0:
-            k0.append(1 / l0)
-
         for name in property_names:
             if name not in self.properties:
                 raise ValueError(f"Property '{name}' not found in layer")
+            k0 = _correlation_wavenumbers(
+                L0, grid if grid is not None else self.properties[name].darr
+            )
 
             if anisotropy is None:
                 anisotropy = [1.0] * len(self.properties[name].data.dims)
@@ -712,6 +766,12 @@ class Fracture(SimpleSurface):
             Reduced selectors
             support Cartesian 2D/3D and axisymmetric 2D meshes.
         subdomain_name: Optional name for the generated material subdomain.
+        constitutive: Reduced-fracture fluid and stiffness parameters:
+            ``fluid_density`` (kg/m^3), ``fluid_bulk_modulus`` (Pa),
+            ``dynamic_viscosity`` (Pa s), ``leakoff`` (m/(Pa s)),
+            ``normal_stiffness`` and ``tangential_stiffness`` (Pa/m), and the
+            integer ``aperture_modes``. Values accept Pint quantities; bare
+            numbers are SI.
         **kwargs: Extra serialized fracture fields.
 
     Raises:
@@ -779,6 +839,7 @@ class Fracture(SimpleSurface):
             raise ValueError("constitutive is only supported for reduced fractures")
         positive = {"fluid_density", "fluid_bulk_modulus", "dynamic_viscosity"}
         nonnegative = {"normal_stiffness", "tangential_stiffness", "leakoff"}
+        assumed: Tuple[Tuple[str, str, Any], ...] = ()
         for key, value in self.constitutive.items():
             if key == "aperture_modes":
                 if (
@@ -794,11 +855,13 @@ class Fracture(SimpleSurface):
                 continue
             if key not in positive | nonnegative:
                 raise ValueError(f"Unknown fracture constitutive parameter: {key}")
-            if isinstance(value, bool) or not math.isfinite(float(value)):
-                raise ValueError(f"Fracture {key} must be a finite SI number")
+            units = _CONSTITUTIVE_UNITS[key]
+            assumed += _assumed_inputs((f"constitutive[{key!r}]", units, value))
+            value = _scalar_in_units(value, units, f"Fracture {key}")
             if float(value) < 0 or (key in positive and float(value) == 0):
                 raise ValueError(f"Invalid fracture {key}: {value}")
             self.constitutive[key] = float(value)
+        self._assumed_units = assumed
         if self.is_reduced and any(
             value is not None for value in (mesh_block_id, properties, physics)
         ):

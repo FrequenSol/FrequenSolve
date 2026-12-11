@@ -246,3 +246,120 @@ def test_table_gives_list_items_one_row():
         "..",
         "30",
     ]
+
+
+def _report(obj):
+    return {m.path: m.assumed for m in fs.check_units(obj)}
+
+
+def test_geometry_lengths_report_bare_numbers_and_accept_quantities():
+    from frequensolve.model.implicit_geometry import RBFSurface
+
+    model = fs.LayeredModel(name="m", dimension=2, x_limits=[0, 4] * u.km)
+    model.add_surface(name="top", depth=0 * u.m)
+    model.add_layer(
+        name="l", properties={"vp": 2 * u.km / u.s, "rho": 2 * u.g / u.cm**3}
+    )
+    depth = xr.DataArray(
+        [1.0, 1.2], dims=("x",), coords={"x": [0.0, 4.0]}, attrs={"units": "km"}
+    )
+    model.add_surface(name="bottom", depth=depth)
+    model += RBFSurface(
+        name="salt",
+        support_radius=800.0,
+        centers=[[1000.0, 900.0]],
+        coefficients=[-100.0],
+        bias=50.0,
+    )
+    assert _report(model) == {
+        "surfaces['bottom'].depth.coords['x']": "km",
+        "implicit_surfaces['salt'].support_radius": "km",
+        "implicit_surfaces['salt'].centers": "km",
+        "implicit_surfaces['salt'].coefficients": "km",
+        "implicit_surfaces['salt'].bias": "km",
+    }
+
+    salt = RBFSurface(
+        name="salt",
+        support_radius=0.8 * u.km,
+        centers=[[1000, 900]] * u.m,
+        coefficients=[-100] * u.m,
+        bias=50 * u.m,
+    )
+    assert not fs.check_units(salt)
+    assert (salt.support_radius, salt.units) == (800.0, "m")
+    assert RBFSurface.from_fs(salt.to_fs()).units == "m"
+    with pytest.raises(ValueError, match="no units"):
+        RBFSurface(
+            name="s", support_radius=1 * u.km, centers=[[0.0, 1.0]], coefficients=[1.0]
+        )
+
+    builder = fs.ModelBuilder(name="b", dimension=3)
+    rho = 1 * u.g / u.cm**3
+    builder.add_region(
+        fs.Region(
+            "ball",
+            volume=fs.geometry.Sphere((0, 7, 1), radius=4, name="ball"),
+            physics="acoustic",
+            properties={"Vp": 1.5 * u.km / u.s, "Rho": rho},
+        )
+    )
+    axis = fs.geometry.Line(origin=(1, 0, 0), direction="x", units="mm")
+    builder.add_region(
+        fs.Region(
+            "pipe",
+            volume=fs.geometry.Cylinder(axis=axis, radius=26, name="pipe"),
+            physics="acoustic",
+            properties={"Vp": 1.5 * u.km / u.s, "Rho": rho},
+        )
+    )
+    assert _report(builder) == {
+        "implicit_surfaces['ball'].center": "m",
+        "implicit_surfaces['ball'].radius": "m",
+    }
+
+
+def test_receiver_motion_and_fracture_inputs_report_bare_numbers():
+    fiber = fs.ReceiverFiber(
+        gauge_length=10.0, sample_spacing=2 * u.m, angle=60, radius=0.02
+    )
+    assert _report(fiber) == {"gauge_length": "km", "radius": "km", "angle": "deg"}
+
+    source = fs.PointSource(
+        [0.4, 0.5] * u.km, motion=fs.Motion([0, 1], [[400, 500], [700, 500]])
+    )
+    assert _report(source) == {"motion.times": "s", "motion.positions": "m"}
+    assert not fs.check_units(fs.Motion([0, 1] * u.s, [[400, 500], [700, 500]] * u.m))
+
+    fracture = fs.Fracture(
+        name="f",
+        depth=0.5 * u.km,
+        gap=xr.DataArray(
+            [0.0, 1e-3, 0.0],
+            dims=("x",),
+            coords={
+                "x": xr.DataArray([1.0, 1.5, 2.0], dims=("x",), attrs={"units": "km"})
+            },
+            attrs={"units": "m"},
+        ),
+        fracture_model="lower_dimensional_fluid",
+        constitutive={"fluid_density": 1 * u.g / u.cm**3, "dynamic_viscosity": 1e-3},
+    )
+    assert fracture.constitutive == pytest.approx(
+        {"fluid_density": 1000.0, "dynamic_viscosity": 1e-3}
+    )
+    assert _report(fracture) == {"constitutive['dynamic_viscosity']": "Pa*s"}
+
+
+def test_perturbation_lengths_accept_quantities():
+    import numpy as np
+
+    depth = xr.DataArray(
+        np.linspace(1.0, 1.2, 9), dims=("x",), coords={"x": np.linspace(0.0, 4.0, 9)}
+    )
+    a, b = fs.SimpleSurface("a", True, depth=depth), fs.SimpleSurface(
+        "b", True, depth=depth
+    )
+    a.perturb(std=5 * u.m, L0=[200 * u.m], seed=1)
+    b.perturb(std=0.005, L0=0.2, seed=1)
+    np.testing.assert_allclose(a.depth.darr.values, b.depth.darr.values)

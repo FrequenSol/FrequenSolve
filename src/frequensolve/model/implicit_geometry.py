@@ -21,7 +21,14 @@ import numpy as np
 import xarray as xr
 from numpy.typing import ArrayLike
 
-from frequensolve.units import unit_expression, ureg
+from frequensolve.units import (
+    UnitInputs,
+    _assumed_inputs,
+    _magnitude_in,
+    is_quantity,
+    unit_expression,
+    ureg,
+)
 from frequensolve.util.mixins import ExportContext, merge_extra
 
 __all__ = [
@@ -175,8 +182,14 @@ class ImplicitSurfaceControl:
         )
 
 
+def _has_quantity(value: Any) -> bool:
+    return is_quantity(value) or (
+        isinstance(value, (list, tuple)) and any(is_quantity(item) for item in value)
+    )
+
+
 @dataclass
-class RBFSurface:
+class RBFSurface(UnitInputs):
     """Compact Wendland-C2 radial-basis implicit surface.
 
     The field is ``bias + sum_i coefficients[i] psi(|x - centers[i]| /
@@ -194,6 +207,11 @@ class RBFSurface:
             that exposes the coefficients to the optimizer.
         level_set: Whether to emit ``rbf_level_set`` rather than ``rbf``.
         extra: Additional serialized fields preserved on round trip.
+        units: Length units of ``support_radius``, ``centers``,
+            ``coefficients`` and ``bias``. Pint quantities are converted to it
+            (metres when it is None); with no units anywhere the solver reads
+            the model's length units (km by default) and ``check_units``
+            reports the bare lengths.
     """
 
     name: str
@@ -204,12 +222,14 @@ class RBFSurface:
     control: Optional[Union[ImplicitSurfaceControl, Mapping[str, Any]]] = None
     level_set: bool = True
     extra: Dict[str, Any] = field(default_factory=dict)
+    units: Optional[str] = None
     kernel: str = field(default=_RBF_KERNEL, init=False)
 
     def __post_init__(self) -> None:
         self.name = str(self.name).strip()
         if not self.name:
             raise ValueError("implicit surface requires a non-empty name")
+        self._normalize_lengths()
         self.support_radius = float(self.support_radius)
         if not np.isfinite(self.support_radius) or self.support_radius <= 0.0:
             raise ValueError("rbf surface support_radius must be positive")
@@ -231,6 +251,34 @@ class RBFSurface:
             raise TypeError("rbf surface control must be an ImplicitSurfaceControl")
         self.level_set = bool(self.level_set)
         self.extra = dict(self.extra or {})
+
+    def _normalize_lengths(self) -> None:
+        """Convert unit-bearing lengths to ``units`` and record bare ones."""
+
+        names = ("support_radius", "centers", "coefficients", "bias")
+        lengths = {name: getattr(self, name) for name in names}
+        if self.units is None and any(map(_has_quantity, lengths.values())):
+            bare = [
+                name
+                for name, value in lengths.items()
+                if not _has_quantity(value) and _assumed_inputs((name, "km", value))
+            ]
+            if bare:
+                raise ValueError(
+                    f"RBFSurface {self.name!r}: {', '.join(bare)} have no units "
+                    "while other lengths do; give every length units or pass units="
+                )
+            self.units = "m"
+        if self.units is None:
+            self._assumed_units = _assumed_inputs(
+                *((name, "km", value) for name, value in lengths.items())
+            )
+            return
+        self.units = unit_expression(self.units)
+        if not ureg.Quantity(1, self.units).check("[length]"):
+            raise ValueError(f"RBFSurface units must be a length; got {self.units!r}")
+        for name, value in lengths.items():
+            setattr(self, name, _magnitude_in(value, self.units, f"RBFSurface {name}"))
 
     def _coefficient_vector(self, values: ArrayLike) -> np.ndarray:
         array = np.asarray(values)
@@ -292,6 +340,8 @@ class RBFSurface:
         }
         if self.control is not None:
             payload["control"] = self.control.to_fs()
+        if self.units is not None:
+            payload["units"] = self.units
         return merge_extra(payload, self.extra, "RBFSurface")
 
     @classmethod
@@ -315,12 +365,13 @@ class RBFSurface:
             bias=payload.pop("bias", 0.0),
             control=payload.pop("control", None),
             level_set=type_name == "rbf_level_set",
+            units=payload.pop("units", None),
             extra=payload,
         )
 
 
 @dataclass
-class ImplicitSurface:
+class ImplicitSurface(UnitInputs):
     """Generic implicit-geometry surface of any registry kind.
 
     This is a schema-level container for primitives, transforms and Boolean

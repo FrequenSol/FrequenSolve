@@ -11,7 +11,12 @@ if TYPE_CHECKING:
     from frequensolve.seismic.acquisition import Acquisition
     from frequensolve.simulation.time import TimeFunction
 
-from frequensolve.units import _scalar_in_units, is_quantity
+from frequensolve.units import (
+    UnitInputs,
+    _assumed_inputs,
+    _scalar_in_units,
+    is_quantity,
+)
 
 __all__ = ["Motion", "SourceMotion"]
 
@@ -22,7 +27,7 @@ def _motion_array(value: Any, units: str) -> NDArray[np.float64]:
     return np.array(value, dtype=float, copy=True)
 
 
-class Motion:
+class Motion(UnitInputs):
     """Piecewise linear Cartesian path, in metres, at times in seconds.
 
     ``directions`` gives normalized, linearly interpolated absolute directions
@@ -32,7 +37,8 @@ class Motion:
     vector or moment tensor; tensors transform as R M R.T. Positions interpolate
     linearly. Transient paths cover the integration interval.
     Times, positions and planar angles accept Pint arrays and use seconds,
-    metres and radians respectively for bare values.
+    metres and radians respectively for bare values; ``check_units`` reports
+    bare times, positions and ``quadrature_dt``.
 
     ``quadrature_dt`` is the maximum Fourier source quadrature interval in
     seconds, required for frequency compilation. Transient jobs ignore it and
@@ -51,6 +57,11 @@ class Motion:
         rotations: Any = None,
         quadrature_dt: float | None = None,
     ) -> None:
+        self._assumed_units = _assumed_inputs(
+            ("times", "s", times),
+            ("positions", "m", positions),
+            ("quadrature_dt", "s", quadrature_dt),
+        )
         t = _motion_array(times, "s")
         x = _motion_array(positions, "m")
         if t.ndim != 1 or len(t) < 2 or not np.isfinite(t).all():

@@ -2284,16 +2284,25 @@ class InterfaceParameters(_BlockSpec):
     def resolve(self, key: str, ctx: Optional[_BindContext]) -> List[ResolvedBlock]:
         if ctx is None:
             raise UnresolvedControlError("InterfaceParameters needs a simulation")
-        displacement = (
-            None
-            if self.maximum_displacement is None
-            else ctx.length(self.maximum_displacement)[0]
+        # A surface authored with its own units reads its control lengths in them.
+        surface_units = next(
+            (
+                getattr(candidate, "units", None)
+                for candidate in getattr(ctx.model, "implicit_surfaces", None) or ()
+                if candidate.name == self.surface
+            ),
+            None,
         )
-        band = (
-            None
-            if self.feasibility_band is None
-            else ctx.length(self.feasibility_band)[0]
-        )
+
+        def surface_length(value: Any) -> Optional[float]:
+            if value is None:
+                return None
+            if surface_units is not None and is_quantity(value):
+                return float(value.to(surface_units).magnitude)
+            return ctx.length(value)[0]
+
+        displacement = surface_length(self.maximum_displacement)
+        band = surface_length(self.feasibility_band)
         surface = ctx.install_surface_control(self.surface, self.id, displacement, band)
         control_id = surface.control.id
         centers = np.asarray(surface.centers, dtype=np.float64)
@@ -2310,7 +2319,7 @@ class InterfaceParameters(_BlockSpec):
                 control=surface,
                 dims=("center",),
                 coords=coords,
-                units=ctx.length_units,
+                units=surface.units or ctx.length_units,
                 coordinate_system="global",
                 baseline=np.asarray(surface.coefficients, dtype=np.float64),
             )

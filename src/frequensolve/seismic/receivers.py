@@ -1253,7 +1253,9 @@ class ReceiverFiber(ReceiverDevice):
     response over a length.
 
     The response is integrated over the gauge length using either a reusable
-    sample spacing or a requested number of points per gauge.
+    sample spacing or a requested number of points per gauge. Lengths accept
+    Pint quantities; bare lengths are read in km and a bare ``angle`` in
+    degrees.
 
     Args:
         name: Optional device name.
@@ -1283,6 +1285,16 @@ class ReceiverFiber(ReceiverDevice):
         ValueError: If ``gauge_length`` is omitted or ``points_per_gauge`` is
             not positive, or if the helical-fiber geometry is invalid.
     """
+
+    _unit_inputs = {
+        **ReceiverDevice._unit_inputs,
+        "gauge_length": "km",
+        "channel_spacing": "km",
+        "sample_spacing": "km",
+        "radius": "km",
+        "pitch": "km",
+        "angle": "deg",
+    }
 
     gauge_length: Any = None
     channel_spacing: Optional[Any] = None
@@ -1349,6 +1361,14 @@ class ReceiverFiber(ReceiverDevice):
         self.pitch = pitch
         self.angle = angle
         self._validate_helical_geometry()
+
+    def _unitless_inputs(
+        self, defaults: Mapping[str, Any]
+    ) -> Iterator[Tuple[str, str, Any]]:
+        for name, units, value in super()._unitless_inputs(defaults):
+            # The defaulted channel spacing is the gauge length the user gave.
+            if name != "channel_spacing" or value is not self.gauge_length:
+                yield name, units, value
 
     def to_fs(self, ctx: Optional[ExportContext] = None) -> dict:
         """Serialize this fiber receiver device for solver input."""
