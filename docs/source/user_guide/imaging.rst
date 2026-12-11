@@ -2264,6 +2264,15 @@ writer evaluates the current physical material, including its reference,
 transform and blends. ``VtkOutput.grid`` can instead sample physical
 properties on a Cartesian grid with current Sauce builds.
 
+Solution-mesh requests (``VtkOutput.domain``, ``surface`` and ``grid``) are
+written after every solve of an imaging job, so one request can produce
+several numbered files. A gradient ``linearize`` writes ``<name>_00000.vtu``
+after the forward solve and ``<name>_00001.vtu`` after the adjoint solve: the
+first holds the forward wavefield, the second the adjoint one, on the same
+mesh. Property arrays such as ``vp`` are the same in both; take the first file
+for the forward state. Property-mesh requests are exported with the
+gradient instead, not after each solve.
+
 The runnable :download:`meshed_controls_2d.py
 <../../../examples/meshed_controls_2d.py>` computes a real adjoint gradient
 with ``gram_derivative="total"`` (including the DPG test-map dependence),
