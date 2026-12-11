@@ -249,6 +249,7 @@ def test_top_level_authoring_exports_are_available():
         "read_vtu",
         "vtu_fields",
         "plot_vtu",
+        "vtu_clim",
         "configure_fft",
         "load",
         "load_simulation_knowledge",

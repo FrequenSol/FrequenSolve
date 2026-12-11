@@ -421,6 +421,21 @@ files:
    fs.vtu_fields(mesh)
    fs.plot_vtu(mesh, field="pressure", part="real", scalar_bar=True)
 
+A strong source can wash out the rest of a wavefield picture. Pass
+``clim_percentile=98`` to set the colour limits so that about 2 % of the
+picture is drawn in the end colours; values count by the area they cover, so
+the small cells around sources and receivers do not decide the scale. To show
+part of the model, pass ``bounds=(xmin, xmax, zmin, zmax)`` in metres, and
+``vertical_exaggeration`` to stretch depth. To put several panels on one
+colour scale, compute the limits once with ``fs.vtu_clim``:
+
+.. code-block:: python
+
+   fs.plot_vtu(mesh, "pressure", clim_percentile=98, bounds=(2000, 6000, 0, 1500))
+   clim = fs.vtu_clim(files[0], "pressure", percentile=98)
+   for path in files:
+       fs.plot_vtu(path, "pressure", clim=clim)
+
 :term:`ParaView` remains the recommended application for large meshes, multiple
 datasets, and interactive analysis. :term:`PyVista` is best for lightweight notebook
 figures and saved screenshots.

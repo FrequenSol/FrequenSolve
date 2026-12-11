@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -14,16 +15,25 @@ from frequensolve._optional import optional_dependency_error
 __all__ = [
     "read_vtu",
     "vtu_fields",
+    "vtu_clim",
     "plot_vtu",
     "plot_vtu_slice",
 ]
 
+# VTK centres a horizontal bar's title over its tick labels, so a middle label
+# collides with the title. Two labels, one at each end, leave the centre free
+# for the title and still read well for symmetric wavefield limits and for
+# property ranges.
 _DEFAULT_SCALAR_BAR_ARGS = {
     "vertical": False,
     "position_x": 0.22,
     "position_y": 0.06,
     "width": 0.56,
     "height": 0.08,
+    "n_labels": 2,
+    "title_font_size": 16,
+    "label_font_size": 14,
+    "fmt": "%.4g",
 }
 
 
@@ -459,6 +469,55 @@ def _vtu_part_label(part: str) -> str:
     }[part]
 
 
+_VTU_PART_ANNOTATION = re.compile(
+    r"\s*\((?:(source\s+\d+)\s*,\s*)?"
+    r"(?:real|imaginary|imag|magnitude|amplitude|absolute|abs)\)",
+    re.IGNORECASE,
+)
+
+
+def _strip_vtu_part_annotation(label: str) -> str:
+    """Remove a solver part annotation such as ``(Real)`` from a display name.
+
+    The solver writes ``Pressure (Real) [Pa]`` or ``Pressure (Source 2, Real)``
+    for every part array, including transient fields that are real by nature.
+    The plot adds the part back only where it means something.
+    """
+
+    def keep_source(match: re.Match[str]) -> str:
+        return f" ({match.group(1)})" if match.group(1) else ""
+
+    return _VTU_PART_ANNOTATION.sub(keep_source, label).strip()
+
+
+def _vtu_part_is_meaningful(
+    mesh,
+    resolved_field: str,
+    association: str,
+    part: str,
+    *,
+    complex_values: bool,
+) -> bool:
+    """Whether the plotted part of a field deserves a label.
+
+    The imaginary part and the magnitude always do. The real part does only for
+    a complex field: a complex array, or a ``_re``/``_real`` array stored with
+    its imaginary partner, as frequency-domain outputs are. Transient outputs
+    store only ``_re`` arrays, and their values are simply the field.
+    """
+
+    if part != "real":
+        return True
+    if complex_values:
+        return True
+    resolved_part = _resolved_vtu_part(resolved_field, "")
+    if resolved_part != "real":
+        return False
+    base = _strip_vtu_part_suffix(resolved_field)
+    names = _vtu_field_names(mesh, association)
+    return f"{base}_im" in names or f"{base}_imag" in names
+
+
 def _vtu_label_has_part(label: str | None, part: str) -> bool:
     if not label:
         return False
@@ -469,6 +528,17 @@ def _vtu_label_has_part(label: str | None, part: str) -> bool:
         "abs": ("magnitude", "amplitude", "absolute", "abs"),
     }[part]
     return any(alias in text for alias in aliases)
+
+
+def _vtu_display_label(label: str | None, metadata: Mapping[str, Any]) -> str | None:
+    """Return the caller's label, or the solver display name without its part."""
+
+    if label:
+        return label
+    display_name = metadata.get("display_name")
+    if not display_name:
+        return None
+    return _strip_vtu_part_annotation(str(display_name)) or None
 
 
 def _vtu_scalar_label(
@@ -612,7 +682,7 @@ def _resolve_vtu_scalar(
                 resolved_association,
                 resolved_field,
             ) or _paired_vtu_metadata(mesh, lookup_field, resolved_association)
-            effective_label = label or metadata.get("display_name")
+            effective_label = _vtu_display_label(label, metadata)
             effective_units = (
                 units
                 if units is not None
@@ -636,35 +706,33 @@ def _resolve_vtu_scalar(
             return scalar_name, resolved_association
         _select_vtu_data(mesh, lookup_field, association)
 
-    values = np.asarray(data[resolved_field])
+    raw_values = np.asarray(data[resolved_field])
+    values = raw_values
 
     metadata = _vtu_array_metadata(mesh, resolved_association, resolved_field)
-    effective_label = label or metadata.get("display_name")
+    effective_label = _vtu_display_label(label, metadata)
     effective_units = units if units is not None else metadata.get("units")
     if effective_units is None and part == "abs":
         effective_units = _paired_vtu_units(mesh, lookup_field, resolved_association)
     resolved_part = _resolved_vtu_part(resolved_field, field)
-    include_part = (
-        resolved_part == part
-        and _resolved_vtu_part(resolved_field, "")
-        and not _vtu_label_has_part(effective_label, part)
-    )
     if resolved_part == part:
-        values = np.asarray(values)
+        pass
     elif part == "abs" and not np.iscomplexobj(values):
         try:
             values, resolved_association = _paired_abs_vtu_data(
                 mesh, lookup_field, association
             )
-            include_part = not _vtu_label_has_part(effective_label, part)
         except KeyError:
             values = np.abs(values)
-            include_part = not _vtu_label_has_part(effective_label, part)
     else:
         values = _part_array(values, part)
-        include_part = np.iscomplexobj(
-            np.asarray(data[resolved_field])
-        ) and not _vtu_label_has_part(effective_label, part)
+    include_part = _vtu_part_is_meaningful(
+        mesh,
+        resolved_field,
+        resolved_association,
+        part,
+        complex_values=np.iscomplexobj(raw_values),
+    ) and not _vtu_label_has_part(effective_label, part)
     values = _select_vtu_component(
         values,
         component=component,
@@ -796,6 +864,264 @@ def _scalar_bar_args(
     return True, args
 
 
+def _vtu_box(mesh, bounds: Sequence[float]) -> tuple[float, ...]:
+    """Return a six-value box from ``bounds`` in the mesh's coordinates."""
+
+    values = tuple(float(value) for value in bounds)
+    planar = np.ptp(np.asarray(mesh.points)[:, 2]) == 0 if mesh.n_points else True
+    if len(values) == 4:
+        if not planar:
+            raise ValueError(
+                "bounds=(xmin, xmax, zmin, zmax) applies to 2D outputs; give "
+                "(xmin, xmax, ymin, ymax, zmin, zmax) for a 3D output"
+            )
+        z = float(mesh.bounds[4]) if mesh.n_points else 0.0
+        values = (*values, z, z)
+    elif len(values) != 6:
+        raise ValueError("bounds must have 4 values (2D) or 6 values (3D)")
+    pairs = [values[i : i + 2] for i in range(0, 6, 2)]
+    checked = pairs if not planar else pairs[:2]
+    if any(not np.isfinite(pair).all() or pair[0] >= pair[1] for pair in checked):
+        raise ValueError(f"bounds must give increasing finite ranges, got {bounds}")
+    return values
+
+
+def _crop_to_box(mesh, box: Sequence[float]):
+    """Keep the whole cells that reach into ``box``.
+
+    Whole cells keep their element type, so higher-order cells still render
+    with their curved geometry and ``show_edges`` still draws element edges.
+    """
+
+    span = max(float(np.ptp(np.asarray(mesh.points), axis=0).max()), 1.0)
+    pad = 1e-9 * span
+    padded = list(box)
+    for axis in range(3):
+        padded[2 * axis] -= pad
+        padded[2 * axis + 1] += pad
+    cropped = mesh.clip_box(padded, invert=False, crinkle=True)
+    if cropped.n_cells == 0:
+        raise ValueError(f"bounds {tuple(box)} contain no cells of the mesh")
+    _attach_vtu_metadata(cropped, _vtu_metadata(mesh))
+    return cropped
+
+
+def _inside_box(points: np.ndarray, box: Sequence[float] | None) -> np.ndarray:
+    points = np.asarray(points, dtype=float)
+    inside = np.ones(len(points), dtype=bool)
+    if box is None:
+        return inside
+    for axis in range(3):
+        low, high = box[2 * axis], box[2 * axis + 1]
+        if low == high:
+            continue
+        inside &= (points[:, axis] >= low) & (points[:, axis] <= high)
+    return inside
+
+
+def _area_weighted_clim(
+    mesh,
+    scalar_name: str,
+    percentile: float,
+    box: Sequence[float] | None = None,
+) -> tuple[float, float]:
+    """Colour limits at a percentile of |value|, each value weighted by area."""
+
+    percentile = float(percentile)
+    if not 0.0 < percentile <= 100.0:
+        raise ValueError("percentile must be in (0, 100]")
+    data, association = _select_vtu_data(mesh, scalar_name, "auto")
+    values = np.asarray(data[scalar_name], dtype=float)
+    if values.ndim != 1:
+        raise ValueError("colour limits need a scalar field; choose a component")
+
+    sizes = mesh.compute_cell_sizes(
+        length=True, area=True, volume=True, vertex_count=False
+    )
+    measure = (
+        np.abs(np.asarray(sizes.cell_data["Length"]))
+        + np.abs(np.asarray(sizes.cell_data["Area"]))
+        + np.abs(np.asarray(sizes.cell_data["Volume"]))
+    )
+    if association == "point":
+        grid = (
+            mesh
+            if isinstance(mesh, _pyvista().UnstructuredGrid)
+            else mesh.cast_to_unstructured_grid()
+        )
+        counts = np.diff(np.asarray(grid.offset))
+        share = np.repeat(measure / np.maximum(counts, 1), counts)
+        weights = np.zeros(grid.n_points)
+        np.add.at(weights, np.asarray(grid.cell_connectivity), share)
+        positions = np.asarray(mesh.points)
+    else:
+        weights = measure
+        positions = np.asarray(mesh.cell_centers().points)
+
+    keep = np.isfinite(values) & (weights > 0) & _inside_box(positions, box)
+    if not keep.any():
+        raise ValueError(f"no values of '{scalar_name}' to set colour limits from")
+    values, weights = values[keep], weights[keep]
+    low, high = float(values.min()), float(values.max())
+    magnitude = np.abs(values)
+    order = np.argsort(magnitude)
+    covered = np.cumsum(weights[order])
+    index = min(
+        int(np.searchsorted(covered, percentile / 100.0 * covered[-1])), len(order) - 1
+    )
+    limit = float(magnitude[order][index])
+    if low < 0.0 < high:
+        return -limit, limit
+    if low >= 0.0:
+        return low, max(limit, low)
+    return min(-limit, high), high
+
+
+def vtu_clim(
+    vtu,
+    field: str | None = None,
+    *,
+    percentile: float = 98.0,
+    component: str | int | None = None,
+    part: str = "real",
+    source: int | str | None = None,
+    association: str = "auto",
+    bounds: Sequence[float] | None = None,
+) -> tuple[float, float]:
+    """Colour limits that clip a field at a percentile of its size, by area.
+
+    Use this to put several plots on one colour scale: compute the limits once
+    and pass them to each ``plot_vtu(..., clim=...)``. For a single plot,
+    ``plot_vtu(..., clim_percentile=98)`` does the same in one step.
+
+    Every value counts in proportion to the area it covers (the volume in 3D,
+    the length on line outputs), not once per mesh point. Solver meshes put
+    many small cells near sources, receivers and interfaces, where the field
+    is often strongest, so a plain percentile over points is set by those few
+    small cells. With ``percentile=98`` about 2 % of the picture is drawn in the
+    end colours, however the mesh is graded.
+
+    A field that takes both signs gets symmetric limits ``(-p, p)``, where
+    ``p`` is the percentile of the absolute value. A field that is never
+    negative gets ``(minimum, p)``; one that is never positive, ``(-p,
+    maximum)``.
+
+    Args:
+        vtu: VTU file path or mesh object.
+        field, component, part, source, association: Select the plotted
+            values, as in :func:`plot_vtu`.
+        percentile: Percentile of the absolute value, between 0 and 100.
+        bounds: Optional window, as in :func:`plot_vtu`; only values inside
+            it count.
+
+    Returns:
+        ``(low, high)`` colour limits.
+    """
+
+    source_mesh = _as_vtu_mesh(vtu)
+    mesh = source_mesh.copy(deep=True)
+    _attach_vtu_metadata(mesh, _vtu_metadata(source_mesh))
+    fields = _vtu_field_names(mesh, association)
+    if not fields:
+        raise ValueError("VTU file does not contain point or cell data arrays")
+    scalar_name, _ = _resolve_vtu_scalar(
+        mesh,
+        field or fields[0],
+        association=association,
+        component=component,
+        part=part,
+        source=source,
+        label=None,
+        units=None,
+    )
+    box = None
+    if bounds is not None:
+        box = _vtu_box(mesh, bounds)
+        mesh = _crop_to_box(mesh, box)
+    return _area_weighted_clim(mesh, scalar_name, percentile, box)
+
+
+def _clip_actors_to_box(actors, box: Sequence[float], scale: Sequence[float]) -> None:
+    """Cut the drawing at the faces of ``box`` without changing the data.
+
+    The cropped mesh keeps whole cells, and those reach past the window; the
+    clipping planes trim what is drawn to the window itself.
+    """
+
+    from vtkmodules.vtkCommonDataModel import vtkPlane
+
+    for actor in actors:
+        mapper = actor.GetMapper()
+        for axis in range(3):
+            low, high = box[2 * axis], box[2 * axis + 1]
+            if low == high:
+                continue
+            for value, sign in ((low, 1.0), (high, -1.0)):
+                plane = vtkPlane()
+                origin = [0.0, 0.0, 0.0]
+                origin[axis] = value * scale[axis]
+                normal = [0.0, 0.0, 0.0]
+                normal[axis] = sign
+                plane.SetOrigin(origin)
+                plane.SetNormal(normal)
+                mapper.AddClippingPlane(plane)
+
+
+def _frame_box(
+    plotter,
+    box: Sequence[float],
+    *,
+    exaggeration: float,
+    scalar_bar_args: Mapping[str, Any] | None,
+) -> None:
+    """Frame a planar box with a parallel projection, clear of the colour bar."""
+
+    camera = plotter.camera
+    plotter.enable_parallel_projection()
+    corners = np.array([[x, y, box[4]] for x in box[:2] for y in box[2:4]], dtype=float)
+    corners[:, 1] *= exaggeration
+    center = corners.mean(axis=0)
+    plotter.reset_camera(
+        bounds=[*box[:2], box[2] * exaggeration, box[3] * exaggeration, box[4], box[5]]
+    )
+    up = np.asarray(camera.GetViewUp(), dtype=float)
+    direction = np.asarray(camera.GetDirectionOfProjection(), dtype=float)
+    right = np.cross(direction, up)
+    width = float(np.ptp(corners @ right))
+    height = float(np.ptp(corners @ up))
+
+    viewport = plotter.renderer.GetViewport()
+    window = plotter.window_size
+    aspect = ((viewport[2] - viewport[0]) * window[0]) / max(
+        (viewport[3] - viewport[1]) * window[1], 1e-12
+    )
+    reserve_x = reserve_y = 0.0
+    if scalar_bar_args is not None:
+        if scalar_bar_args.get("vertical"):
+            reserve_x = min(
+                0.5, max(0.0, 1.0 - float(scalar_bar_args.get("position_x", 0.9)))
+            )
+        else:
+            bar_top = float(scalar_bar_args.get("position_y", 0.0)) + float(
+                scalar_bar_args.get("height", 0.0)
+            )
+            if bar_top < 0.5:
+                reserve_y = min(0.5, bar_top + 0.07)  # room for the title above the bar
+    margin = 1.06
+    scale = (
+        0.5
+        * margin
+        * max(height / (1.0 - reserve_y), width / (aspect * (1.0 - reserve_x)))
+    )
+    focal = center - reserve_y * scale * up + reserve_x * scale * aspect * right
+    position = focal - direction * np.linalg.norm(
+        np.asarray(camera.position) - np.asarray(camera.focal_point)
+    )
+    camera.focal_point = tuple(focal)
+    camera.position = tuple(position)
+    camera.parallel_scale = scale
+
+
 def plot_vtu(
     vtu,
     field: str | None = None,
@@ -809,8 +1135,11 @@ def plot_vtu(
     slice: str | Mapping[str, Any] | bool | None = None,
     cmap: str = "RdBu_r",
     clim: tuple[float, float] | None = None,
+    clim_percentile: float | None = None,
     vmin: float | None = None,
     vmax: float | None = None,
+    bounds: Sequence[float] | None = None,
+    vertical_exaggeration: float | None = None,
     show_edges: bool = False,
     edge_color: str = "black",
     edge_width: float = 1.0,
@@ -852,8 +1181,24 @@ def plot_vtu(
             plotting.
         cmap: Matplotlib/PyVista colormap name.
         clim: Explicit color limits.
+        clim_percentile: Set the color limits from a percentile of the plotted
+            values instead, for example ``98``: about 2 % of the picture is
+            then drawn in the end colours, so a strong source does not wash
+            out the rest. Values count by the area they cover, not once per
+            mesh point, so the small cells of a graded mesh do not dominate.
+            Signed fields get symmetric limits. Only the plotted component,
+            part and window count. See :func:`vtu_clim` to share one scale
+            between several plots.
         vmin: Lower color limit when ``clim`` is not provided.
         vmax: Upper color limit when ``clim`` is not provided.
+        bounds: Show only a rectangular window, ``(xmin, xmax, zmin, zmax)``
+            for 2D outputs (``z`` is depth, the second VTU coordinate) or
+            ``(xmin, xmax, ymin, ymax, zmin, zmax)`` for 3D outputs, in the
+            mesh's coordinate units (metres by default). Cells that reach into
+            the window are kept whole, and 2D views are framed on the window
+            with a parallel projection, leaving room for the colour bar.
+        vertical_exaggeration: Stretch the depth axis by this factor (the
+            second coordinate of 2D outputs, ``z`` in 3D) for display.
         show_edges: If true, overlay edges from ``extract_all_edges()`` on the
             scalar plot. This is useful for inspecting higher-order quad/hex
             topology without relying on VTK/PyVista's rendered surface edges.
@@ -871,7 +1216,9 @@ def plot_vtu(
         window_size: Optional PyVista window size.
         screenshot: Optional output path for a screenshot.
         show: Whether to display the PyVista window.
-        plotter: Existing PyVista plotter to draw into.
+        plotter: Existing PyVista plotter to draw into, for example one
+            subplot of a multi-panel figure. ``plot_vtu`` draws into its
+            active renderer and leaves it open.
         return_mesh: Whether to return ``(plotter, mesh)``.
         **add_mesh_kwargs: Extra keyword arguments forwarded to
             ``plotter.add_mesh``.
@@ -901,6 +1248,16 @@ def plot_vtu(
         units=units,
     )
     display_mesh = _apply_vtu_slice(mesh, slice)
+    box = None
+    if bounds is not None:
+        box = _vtu_box(display_mesh, bounds)
+        display_mesh = _crop_to_box(display_mesh, box)
+    if clim_percentile is not None:
+        if clim is not None or vmin is not None or vmax is not None:
+            raise ValueError(
+                "clim_percentile cannot be combined with clim, vmin or vmax"
+            )
+        clim = _area_weighted_clim(display_mesh, scalar_name, clim_percentile, box)
     if clim is None and (vmin is not None or vmax is not None):
         scalar_data, _ = _select_vtu_data(display_mesh, scalar_name, "auto")
         scalar_values = np.asarray(scalar_data[scalar_name])
@@ -925,10 +1282,11 @@ def plot_vtu(
     if show_scalar_bar:
         mesh_kwargs["scalar_bar_args"] = scalar_bar_args
 
-    if plotter is None:
+    owns_plotter = plotter is None
+    if owns_plotter:
         plotter = pv.Plotter(window_size=window_size, notebook=True)
     plotter.set_background(background)
-    plotter.add_mesh(display_mesh, **mesh_kwargs)
+    actors = [plotter.add_mesh(display_mesh, **mesh_kwargs)]
     _set_vtu_view(plotter, view)
 
     if show_edges:
@@ -940,7 +1298,30 @@ def plot_vtu(
                 "line_width": edge_width,
                 **add_mesh_kwargs,
             }
-            plotter.add_mesh(edge_mesh, **mesh_kwargs)
+            actors.append(plotter.add_mesh(edge_mesh, **mesh_kwargs))
+
+    exaggeration = 1.0
+    if vertical_exaggeration is not None:
+        exaggeration = float(vertical_exaggeration)
+        if not exaggeration > 0.0:
+            raise ValueError("vertical_exaggeration must be positive")
+        planar = np.ptp(np.asarray(display_mesh.points)[:, 2]) == 0
+        plotter.set_scale(**{"yscale" if planar else "zscale": exaggeration})
+    if box is not None:
+        planar = box[4] == box[5]
+        scale = (1.0, exaggeration, 1.0) if planar else (1.0, 1.0, exaggeration)
+        _clip_actors_to_box(actors, box, scale)
+        if planar:
+            _frame_box(
+                plotter,
+                box,
+                exaggeration=exaggeration,
+                scalar_bar_args=scalar_bar_args if show_scalar_bar else None,
+            )
+        else:
+            scaled = list(box)
+            scaled[4:] = [box[4] * exaggeration, box[5] * exaggeration]
+            plotter.reset_camera(bounds=scaled)
 
     if zoom is not None:
         if zoom <= 0:
@@ -953,7 +1334,7 @@ def plot_vtu(
         plotter.show()
     if return_mesh:
         return plotter, display_mesh
-    else:
+    if owns_plotter:
         plotter.close()
     return
 
