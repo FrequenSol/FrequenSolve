@@ -976,6 +976,36 @@ def test_native_vtu_display_name_and_units_produce_one_scalar_bar_unit(
         plotter.close()
 
 
+def test_vtu_units_survive_clip_box_and_caller_plotter_stays_open(tmp_path):
+    pv = pytest.importorskip("pyvista")
+    path = _write_source_indexed_pressure_vtu(tmp_path)
+    path.write_text(
+        path.read_text().replace(
+            'Name="pressure_1_abs"', 'Name="pressure_1_abs" fs_units="Pa"'
+        )
+    )
+    mesh = read_vtu(path)
+    clipped = mesh.clip_box(mesh.bounds, invert=False)
+    plotter = pv.Plotter(off_screen=True, shape=(1, 2))
+    try:
+        for column, dataset in enumerate((mesh, clipped)):
+            plotter.subplot(0, column)
+            plot_vtu(
+                dataset,
+                field="pressure",
+                source=1,
+                part="abs",
+                show=False,
+                plotter=plotter,
+            )
+            assert any("[Pa]" in title for title in plotter.scalar_bars.keys())
+        # A caller's plotter is never closed by plot_vtu.
+        assert plotter.render_window is not None
+        assert not plotter._closed
+    finally:
+        plotter.close()
+
+
 def test_vtu_plot_accepts_source_number_for_source_indexed_fields(tmp_path):
     path = _write_multi_source_strain_vtu(tmp_path)
 

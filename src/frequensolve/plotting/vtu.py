@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -91,9 +92,19 @@ def _rasterize_planar_field(mesh, scalar: str, resolution: int = 600):
     return raster
 
 
+_VTU_METADATA_FIELD = "_frequensolve_vtu_metadata"
+
+
 def _attach_vtu_metadata(mesh, metadata: Mapping[str, Any] | None):
+    # Field data follows the mesh through VTK filters such as clip_box and
+    # slice; the attribute keeps the parsed copy for the mesh itself.
+    metadata = dict(metadata or {})
     try:
-        mesh._frequensolve_vtu_metadata = dict(metadata or {})
+        mesh._frequensolve_vtu_metadata = metadata
+    except Exception:
+        pass
+    try:
+        mesh.field_data[_VTU_METADATA_FIELD] = [json.dumps(metadata)]
     except Exception:
         pass
     return mesh
@@ -192,7 +203,15 @@ def _format_vtu_display_name(name: str) -> str:
 
 
 def _vtu_metadata(mesh) -> Mapping[str, Mapping[str, Mapping[str, Any]]]:
-    return getattr(mesh, "_frequensolve_vtu_metadata", {}) or {}
+    metadata = getattr(mesh, "_frequensolve_vtu_metadata", None)
+    if metadata:
+        return metadata
+    try:
+        stored = mesh.field_data[_VTU_METADATA_FIELD]
+        metadata = json.loads(str(np.asarray(stored).ravel()[0]))
+    except Exception:
+        return {}
+    return metadata if isinstance(metadata, Mapping) else {}
 
 
 def _vtu_array_metadata(mesh, association: str, field: str) -> Mapping[str, Any]:
@@ -871,7 +890,7 @@ def plot_vtu(
         window_size: Optional PyVista window size.
         screenshot: Optional output path for a screenshot.
         show: Whether to display the PyVista window.
-        plotter: Existing PyVista plotter to draw into.
+        plotter: Existing PyVista plotter to draw into. It is never closed.
         return_mesh: Whether to return ``(plotter, mesh)``.
         **add_mesh_kwargs: Extra keyword arguments forwarded to
             ``plotter.add_mesh``.
@@ -925,7 +944,8 @@ def plot_vtu(
     if show_scalar_bar:
         mesh_kwargs["scalar_bar_args"] = scalar_bar_args
 
-    if plotter is None:
+    owns_plotter = plotter is None
+    if owns_plotter:
         plotter = pv.Plotter(window_size=window_size, notebook=True)
     plotter.set_background(background)
     plotter.add_mesh(display_mesh, **mesh_kwargs)
@@ -953,7 +973,8 @@ def plot_vtu(
         plotter.show()
     if return_mesh:
         return plotter, display_mesh
-    else:
+    if owns_plotter:
+        # A plotter the caller passed in stays open for further drawing.
         plotter.close()
     return
 
