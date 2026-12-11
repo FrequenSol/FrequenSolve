@@ -1341,3 +1341,24 @@ def test_gather_axis_uses_receiver_group_coordinates(tmp_path):
     assert axis.label == "X [m]"
     source = gather.fs.source_coordinates
     np.testing.assert_allclose(source.to("km").magnitude, [0.1, 0.025])
+
+
+@pytest.mark.parametrize(
+    "stored, requested", [("vp", "Vp"), ("Vp", "vp"), ("Subdomain", "Rank")]
+)
+def test_vtu_property_lookup_ignores_case_and_reads_the_former_rank_name(
+    stored, requested
+):
+    pv = pytest.importorskip("pyvista")
+    mesh = pv.ImageData(dimensions=(3, 3, 1)).cast_to_unstructured_grid()
+    mesh.cell_data[stored] = np.arange(mesh.n_cells, dtype=float)
+    plotter = pv.Plotter(off_screen=True)
+    try:
+        _, plotted = plot_vtu(
+            mesh, requested, show=False, plotter=plotter, return_mesh=True
+        )
+        np.testing.assert_allclose(
+            plotted.cell_data[stored], np.arange(mesh.n_cells, dtype=float)
+        )
+    finally:
+        plotter.close()

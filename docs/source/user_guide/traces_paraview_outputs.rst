@@ -371,7 +371,7 @@ under the solver's ``Outputs.ParaView`` contract.
            fs.VtkOutput.domain(
                name="pv",
                fields=["pressure"],
-               properties=["vp", "rho", "Subdomain"],
+               properties=["vp", "rho", "Domain", "Rank"],
                show_pml=True,
                upscale=1,
                order=2,
@@ -400,6 +400,25 @@ need to be transferred explicitly:
 
    site.fetch_vtk(job)
    job.vtk_outputs
+
+Besides material properties, two element labels can be requested:
+``Domain`` is the model domain (layer or material region) id of each element,
+and ``Rank`` is the MPI rank that owns it (all zeros on one rank). Outputs
+written by older solvers call ``Rank`` ``Subdomain``; ``plot_vtu`` reads either
+name, and matches property names such as ``Vp`` and ``vp`` without regard to
+case. VTU point coordinates are always in metres, whatever length unit the
+model was authored in.
+
+``execute_on`` chooses when a domain output is written: ``"solve"`` (the
+default, also ``"final"``) after each solve, or ``"adapt"`` once per mesh
+adaptation pass. With ``"adapt"`` the first file shows the root mesh, already
+including the PML refinement when ``show_pml=True``, and the last file shows the
+final mesh. ``"initial"``, ``"special"`` and ``"none"`` are also accepted; any
+other value is rejected when the output is created.
+
+.. code-block:: python
+
+   fs.VtkOutput.domain(name="mesh_passes", properties=["Vp"], execute_on="adapt")
 
 ``order`` controls the :term:`polynomial order` used when exporting fields for
 visualization. The domain and surface helpers accept ``upscale`` values from 0

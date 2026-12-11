@@ -569,6 +569,25 @@ def _ambiguous_source_indexed_field_error(
     )
 
 
+# "Rank" (the MPI rank owning each element) was written as "Subdomain".
+_VTU_FIELD_ALIASES = {"rank": {"rank", "subdomain"}, "subdomain": {"rank", "subdomain"}}
+
+
+def _matched_vtu_field(mesh, field: str, association: str) -> str:
+    """Return the array a field name means, ignoring case for unique matches.
+
+    Property arrays are ``Vp`` in frequency-domain outputs and may be ``vp``
+    in others, and ``Rank`` was formerly ``Subdomain``. An exact name always
+    wins; otherwise one case-insensitive (or alias) match is used.
+    """
+    names = _vtu_field_names(mesh, association)
+    if field in names:
+        return field
+    wanted = _VTU_FIELD_ALIASES.get(field.lower(), {field.lower()})
+    matches = [name for name in names if name.lower() in wanted]
+    return matches[0] if len(matches) == 1 else field
+
+
 def _resolve_vtu_scalar(
     mesh,
     field: str,
@@ -581,7 +600,9 @@ def _resolve_vtu_scalar(
     units: Any,
 ) -> tuple[str, str]:
     part = _validate_vtu_part(part)
-    lookup_field = _source_indexed_vtu_base(field, source)
+    lookup_field = _matched_vtu_field(
+        mesh, _source_indexed_vtu_base(field, source), association
+    )
     candidate_fields = [lookup_field]
     if part == "real":
         candidate_fields.extend([f"{lookup_field}_real", f"{lookup_field}_re"])

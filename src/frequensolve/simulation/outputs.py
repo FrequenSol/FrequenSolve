@@ -720,6 +720,10 @@ class VtkItem(ExtraFieldsMixin):
 ParaViewItem = VtkItem
 
 
+# Stages at which Sauce writes a ParaView output (IO/ParaView/output_manager).
+_VTK_EXECUTE_ON = {"solve", "final", "adapt", "initial", "special", "none"}
+
+
 @dataclass(kw_only=True)
 class VtkOutput(Output):
     """VTK/ParaView visualization output request.
@@ -764,7 +768,20 @@ class VtkOutput(Output):
             selection coordinates.
         writer: Optional explicit writer payload.
         source: Optional source-selection payload.
-        **kwargs: Additional solver-facing output fields.
+        **kwargs: Additional solver-facing output fields. ``execute_on``
+            chooses when the output is written: ``"solve"`` (default, also
+            ``"final"``) after each solve; ``"adapt"`` once per mesh
+            adaptation pass, the first file showing the root mesh (with any
+            PML refinement when ``show_pml=True``) and the last the final
+            mesh; ``"initial"`` before adaptation; ``"special"``; or
+            ``"none"``.
+
+    VTU point coordinates are always in metres, whatever length unit the model
+    was authored in. Property arrays include ``Domain``, the model domain
+    (layer or material region) id of each element, and on request ``Rank``,
+    the MPI rank that owns each element (all zeros on one rank; outputs
+    written before the rename call it ``Subdomain``, and ``plot_vtu`` reads
+    either name).
 
     Raises:
         ValueError: If mutually exclusive item/field options conflict or any
@@ -901,6 +918,14 @@ class VtkOutput(Output):
         }
         if upscale is not None:
             self._set_target_upscale(upscale)
+        if "execute_on" in kwargs:
+            stage = str(kwargs["execute_on"]).lower()
+            if stage not in _VTK_EXECUTE_ON:
+                raise ValueError(
+                    f"execute_on must be one of {sorted(_VTK_EXECUTE_ON)}, "
+                    f"got {kwargs['execute_on']!r}"
+                )
+            kwargs["execute_on"] = stage
         self._init_extra(None, **kwargs)
 
     @classmethod
