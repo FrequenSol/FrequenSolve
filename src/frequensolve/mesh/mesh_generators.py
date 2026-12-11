@@ -363,8 +363,11 @@ class HexMeshGenerator(BaseMeshGenerator):
     Args:
         l_bound: Lower coordinate bounds of the mesh box.
         u_bound: Upper coordinate bounds of the mesh box.
-        n: Element counts in each mesh direction. When omitted, a small default
-            is inferred from the number of bounds.
+        n: Element counts in each mesh direction, vertical last. The vertical
+            count sets a target row height, the mesh height divided by it, and
+            each layer gets the whole number of rows closest to that target
+            (see ``LayeredModel.hex_mesh_generator``). When omitted, 8 elements
+            per horizontal axis and one row per layer.
         units: Coordinate units for the bounds.
         system: Coordinate-system name for the bounds.
         clip_to_envelope: Whether to clip the mesh to the model envelope.
@@ -406,7 +409,7 @@ class HexMeshGenerator(BaseMeshGenerator):
         )
 
         if self.n is None:
-            self.n = [8] * len(self.l_bound)
+            self.n = [8] * (len(self.l_bound) - 1) + [1]
 
         if self.core_type not in (None, "prism", "hex"):
             raise ValueError("Borehole core_type must be 'prism' or 'hex'")
