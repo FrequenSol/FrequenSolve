@@ -1493,3 +1493,35 @@ def test_invalid_windowed_phase_selection(tmp_path, fake, selection, message):
             observed=observed,
             kernel_derivative=selection,
         )
+
+
+@pytest.mark.parametrize("policy", ["assume", "error"])
+def test_imaging_jobs_follow_the_project_missing_units_policy(tmp_path, fake, policy):
+    import warnings
+
+    import frequensolve as fs
+    from frequensolve.units import MissingUnitsError, MissingUnitsWarning
+
+    project = fs.Project(name="p", path=tmp_path / "project", missing_units=policy)
+    sim = layered_simulation(project.path, save=False)
+    project += sim
+    problem = ImagingProblem(
+        sim,
+        controls=_space(),
+        observed={"surface": tmp_path / "observed.h5"},
+        frequencies=[4, 6] * u.Hz,
+        site=fake,
+        name="fwi",
+    )
+    # The working copy stays in the caller's project instead of cloning it.
+    assert problem._shared.simulation._project is project
+    job = problem._linearize_job(problem.space, None, gradient=True)
+    assert "f_list" not in [m.path for m in job.check_units()]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", MissingUnitsWarning)
+        if policy == "error":
+            # The fixture's model values are bare numbers.
+            with pytest.raises(MissingUnitsError):
+                problem.linearize()
+        else:
+            problem.linearize()

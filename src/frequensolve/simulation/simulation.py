@@ -134,6 +134,22 @@ class BaseSimulation(SimulationConfig):
     discretization: Discretization = field(default_factory=Discretization)
     _project: Optional["Project"] = None
 
+    def __deepcopy__(self, memo: Dict[int, Any]) -> "BaseSimulation":
+        """Copy the simulation; the copy stays in the same project.
+
+        ``_project`` is a back-reference to the owning project, not part of
+        the simulation, so it is shared rather than cloned.
+        """
+
+        clone = self.__class__.__new__(self.__class__)
+        memo[id(self)] = clone
+        project = self.__dict__.get("_project")
+        if project is not None:
+            memo.setdefault(id(project), project)
+        for key, value in self.__dict__.items():
+            clone.__dict__[key] = copy.deepcopy(value, memo)
+        return clone
+
     def __post_init__(self):
         """Normalize member objects supplied as mappings or generators."""
 
@@ -466,6 +482,9 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         file = self.save()
         sim_copy = self.__class__.load(file)
         sim_copy.name = name
+        # Reloading drops the project binding; the copy stays in this project
+        # so its jobs follow the project's settings, such as missing_units.
+        sim_copy._project = self._project
 
         for key, value in kwargs.items():
             setattr(sim_copy, key, value)
