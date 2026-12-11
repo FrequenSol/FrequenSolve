@@ -120,6 +120,22 @@ def _jet_order(order: int) -> int:
     return int(order)
 
 
+def _check_nyquist(f: np.ndarray, dt: float, count: int) -> None:
+    """Reject frequencies above the Nyquist frequency of a recording clock.
+
+    Clocks rebuilt from a frequency sweep, for example ``1 / df`` periods
+    split into ``2 (n - 1)`` samples with ``df`` taken from the solved
+    frequencies, put their Nyquist frequency up to about ``n`` ulps away from
+    the sweep's own top frequency. The bound therefore allows one ulp per
+    sample; that stays far below one frequency bin, ``2 / count`` of the
+    Nyquist frequency.
+    """
+
+    nyquist = 0.5 / dt
+    if np.any(f > nyquist * (1.0 + max(8, count) * np.finfo(float).eps)):
+        raise ValueError("Requested frequency exceeds recording Nyquist")
+
+
 def _finite(values: np.ndarray) -> np.ndarray:
     if not np.all(np.isfinite(values)):
         raise ValueError("Spectral evaluation overflowed or produced nonfinite values")
@@ -405,9 +421,7 @@ class SampledWavelet(TransferFunction):
         batch_bytes: int = 64 * 1024**2,
     ) -> np.ndarray:
         f, z = _coordinates(frequencies, laplace)
-        nyquist = 0.5 / self.dt
-        if np.any(f > nyquist + 8 * np.finfo(float).eps * nyquist):
-            raise ValueError("Requested frequency exceeds recording Nyquist")
+        _check_nyquist(f, self.dt, len(self.samples))
         if not isinstance(batch_bytes, int) or batch_bytes <= 0:
             raise ValueError("batch_bytes must be a positive integer")
         count = len(self.samples)
@@ -450,9 +464,7 @@ class SampledWavelet(TransferFunction):
         """Exact raw derivatives: the time moments sum x[n] (-2 pi i t[n])^k exp(-2 pi i z t[n])."""
         order = _jet_order(order)
         f, z = _coordinates(frequencies, laplace)
-        nyquist = 0.5 / self.dt
-        if np.any(f > nyquist + 8 * np.finfo(float).eps * nyquist):
-            raise ValueError("Requested frequency exceeds recording Nyquist")
+        _check_nyquist(f, self.dt, len(self.samples))
         time = self.times
         work = np.array(
             [self.samples * (-2j * np.pi * time) ** k for k in range(order + 1)]
