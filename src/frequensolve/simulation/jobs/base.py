@@ -558,7 +558,14 @@ class BaseJob(
                 setattr(simulation, attribute, cls.from_fs(payload))
             elif key in unit_keys:
                 unit_overrides[key] = value
-            elif key in {"physics", "dimension", "axisymmetric", "azimuthal_mode"}:
+            elif key in {
+                "physics",
+                "dimension",
+                "axisymmetric",
+                "azimuthal_mode",
+                "line_length",
+            }:
+                # Serialization validates the combination once every override is applied.
                 setattr(simulation, key, value)
             elif key == "global_coordinate_system":
                 from frequensolve.geometry.frame import CoordinateSystem

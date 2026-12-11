@@ -391,9 +391,11 @@ class Project:
             dimension (int | float | str): The simulation dimension, accepting
                 2D, 2.5D, and 3D forms.
             **kwargs: Simulation options. Recognized keys include
-                ``axisymmetric``, ``azimuthal_mode``, ``units``, ``unit_config``, and
-                ``default_units``; remaining keys are passed through as
-                simulation ``extra`` fields.
+                ``axisymmetric``, ``azimuthal_mode``, ``line_length``, ``units``,
+                ``unit_config``, and ``default_units``; remaining keys are passed
+                through as simulation ``extra`` fields. ``line_length`` is the
+                out-of-plane length L of a plain 2D simulation (default 1 km):
+                each 2D point source of strength A loads the line density A/L.
 
         Returns:
             Newly created and project-bound ``SeismicSimulation``.
@@ -459,6 +461,7 @@ class Project:
             dimension=dimension,
             axisymmetric=options["axisymmetric"],
             azimuthal_mode=options["azimuthal_mode"],
+            line_length=options["line_length"],
             project_path=self.path,
             extra=options["extra"],
         )
@@ -1139,6 +1142,7 @@ class Project:
         extra = dict(options.pop("extra", {}) or {})
         axisymmetric = options.pop("axisymmetric", False)
         azimuthal_mode = options.pop("azimuthal_mode", None)
+        line_length = options.pop("line_length", None)
         default_units = options.pop("default_units", None)
         units = options.pop("units", None)
         unit_config = options.pop("unit_config", None)
@@ -1157,6 +1161,7 @@ class Project:
         return {
             "axisymmetric": axisymmetric,
             "azimuthal_mode": azimuthal_mode,
+            "line_length": line_length,
             "default_units": default_units,
             "unit_config": unit_config,
             "extra": extra,

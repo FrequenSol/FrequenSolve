@@ -314,6 +314,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             dimension=self.dimension,
         )
         self._validate_azimuthal_mode()
+        self._validate_line_length()
         if self.project_path is None:
             raise ValueError(
                 "When initializing a simulation, you now must either call project.new_simulation() "
@@ -374,6 +375,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             dimension=dimension,
             axisymmetric=axisymmetric,
             azimuthal_mode=data.pop("azimuthal_mode", None),
+            line_length=data.pop("line_length", None),
             project_path=project_path,
         )
 
