@@ -8,7 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from frequensolve.orchestrator.sites.base import JobStatus, RunFailedError, RunHandle
+from frequensolve.orchestrator.sites.base import (
+    JobStatus,
+    RunFailedError,
+    RunHandle,
+    RunResult,
+)
 from frequensolve.orchestrator.sites.local import LocalSite, run_task
 from frequensolve.orchestrator.sites.local import site as local_module
 from frequensolve.orchestrator.sites.local.dask_logging import (
@@ -213,6 +218,32 @@ def test_local_poll_reports_finished_futures_without_failed_count(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("workflow", ["transient", "frequency"])
+def test_local_failed_run_reports_the_solver_error_and_log_directory(
+    monkeypatch, tmp_path, workflow
+):
+    # Jobs without a postprocess step (a TransientJob) used to report only counts.
+    site, _closed = make_site(monkeypatch)
+    job = DummyJob()
+    job.workflow = workflow
+    log = tmp_path / "logs" / "task_1.log"
+    failed = {
+        "task_id": 0,
+        "status": "error",
+        "error": "Sauce task reported failed status with code 3: bad mechanism",
+        "stdout": str(log),
+    }
+    run = make_run(site, job, [DummyFuture(failed)], shutdown_on_completion=False)
+
+    status = site._poll_local_run(run)
+
+    assert status.state == "failed"
+    assert "bad mechanism" in status.message
+    assert str(log.parent) in status.message
+    with pytest.raises(RunFailedError, match="bad mechanism"):
+        RunResult(job=job, status=status).raise_for_status()
+
+
 def test_ensure_dask_retains_finished_futures_until_run_finalization(monkeypatch):
     site, _closed = make_site(monkeypatch)
     site.n_workers = 1
@@ -250,6 +281,33 @@ def test_local_wait_releases_futures_and_closes_by_default(monkeypatch, capsys):
     assert closed == [{"wait": True, "retire": True}]
     captured = capsys.readouterr()
     assert captured.out == ""
+
+
+@pytest.mark.parametrize("tolerate_failures", [0, 4])
+def test_local_wait_names_failed_task_errors_and_logs(
+    monkeypatch, tmp_path, tolerate_failures
+):
+    site, _closed = make_site(monkeypatch)
+    job = DummyJob()
+    log = tmp_path / "logs" / "task_1.log"
+    failed = {
+        "task_id": 0,
+        "status": "error",
+        "error": "Sauce task reported failed status with code 3: bad mechanism",
+        "stdout": str(log),
+    }
+    run = make_run(site, job, [DummyFuture(failed)])
+    run.backend["tolerate_failures"] = tolerate_failures
+    monkeypatch.setattr(
+        local_module, "wait", lambda futures, timeout=None: SimpleNamespace(not_done=[])
+    )
+
+    result = site._wait_local_run(run)
+
+    # Exceeding the tolerance fails the run; within it, the run completes.
+    assert result.successful == bool(tolerate_failures)
+    assert "bad mechanism" in result.status.message
+    assert str(log.parent) in result.status.message
 
 
 def test_wait_all_uses_custom_wait_finalizer(monkeypatch):
@@ -1961,7 +2019,9 @@ def test_local_wait_reports_failed_frequency_tasks_without_failing_run(
 
     assert result.successful
     assert result.status.state == "completed"
-    assert result.status.message == "tasks: 1 succeeded, 1 failed, 2 complete, 2 total"
+    assert result.status.message == (
+        "tasks: 1 succeeded, 1 failed, 2 complete, 2 total; failed tasks: task 2"
+    )
     assert result.status.raw["task_summary"] == {
         "total": 2,
         "complete": 2,

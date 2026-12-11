@@ -155,7 +155,8 @@ def update_progress(run: Any, status: Any) -> Any:
     summary = progress_summary(status.raw["time_progress"])
     # Preserve diagnostics on failure; task counts remain available in raw status.
     if status.is_complete and not status.is_successful and status.message:
-        if not status.message.endswith(summary):
+        # A run that failed before reporting a step has no progress to add.
+        if completed is not None and not status.message.endswith(summary):
             status.message = f"{status.message}; {summary}"
     else:
         status.message = summary
