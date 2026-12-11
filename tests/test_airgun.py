@@ -69,9 +69,5 @@ def test_reject_ambiguous_conventions():
         AirgunSignature(
             SampledWavelet([0, 1, 0], dt=0.1, units="bar*m"), ghost="included"
         )
-    with pytest.raises(ValueError, match="line_length"):
-        signature().acquisition(
-            [[0, 1]], frequencies=[1], out_of_plane_thickness=100 * u.m
-        )
     with pytest.raises(ValueError, match="nonzero complex frequency"):
         signature().volume_rate().at_frequencies([0])

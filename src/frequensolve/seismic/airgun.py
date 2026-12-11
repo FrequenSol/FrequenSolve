@@ -154,7 +154,6 @@ class AirgunSignature:
         *,
         frequencies: Any,
         laplace: Any = (0.0,),
-        out_of_plane_thickness: Any = None,
     ) -> Acquisition:
         """Create acoustic volume sources with this shared calibrated signature.
 
@@ -164,19 +163,11 @@ class AirgunSignature:
         ``project.new_simulation(..., dimension=2, line_length=100 * u.m)``.
         Coordinate values retain the usual acquisition coordinate units.
         Receivers/encoding can be added to the returned Acquisition normally.
-
-        ``out_of_plane_thickness`` is no longer accepted: it moved to the
-        simulation's ``line_length``.
         """
         from frequensolve.seismic.acquisition import Acquisition
         from frequensolve.seismic.source_signature import SourceSignature
         from frequensolve.seismic.sources import SourceGeometry
 
-        if out_of_plane_thickness is not None:
-            raise ValueError(
-                "out_of_plane_thickness moved to the simulation: pass "
-                "line_length=<thickness> to project.new_simulation(...) and omit it here"
-            )
         coordinates = np.atleast_2d(getattr(coords, "magnitude", coords))
         if coordinates.ndim != 2 or coordinates.shape[1] not in (2, 3):
             raise ValueError("coords must contain planar 2D or Cartesian 3D points")

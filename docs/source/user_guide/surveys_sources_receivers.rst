@@ -42,9 +42,7 @@ airgun's total volume rate. A plain 2D simulation spreads it over the
 simulation's ``line_length`` (default 1 km; see
 :ref:`simulation dimensions <user-guide-simulation-dimensions>`), for example
 ``project.new_simulation(..., dimension=2, line_length=100 * u.m)``. This does
-not equate 2D line-source spreading with a 3D airgun at every range.
-``out_of_plane_thickness`` moved to the simulation's ``line_length`` and is
-rejected here. These sources currently require acoustic physics and
+not equate 2D line-source spreading with a 3D airgun at every range. These sources currently require acoustic physics and
 frequency-domain/frequency-synthesis jobs.
 
 To calibrate a synthetic shape, use ``AirgunSignature.from_wavelet(shape,
