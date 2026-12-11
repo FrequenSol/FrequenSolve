@@ -553,6 +553,39 @@ def test_run_metadata_filters_output_files(tmp_path):
     ]
 
 
+def test_run_device_reports_whether_any_committed_solve_ran_on_a_gpu(tmp_path):
+    def commit(path, misc):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"status": {"state": "success"}, "misc": misc}))
+
+    operation = tmp_path / "_fs_run" / "operations" / "transient" / "result.json"
+    commit(task_result_path(tmp_path, 1), {"mg_grids": 3})
+    commit(task_result_path(tmp_path, 2), {"gpu_solve_start_ranks": 0})
+    commit(operation, {"transient_device_state_rank0": 0})
+
+    def device(tasks=(), operations=()):
+        metadata = RunMetadata(
+            result_path=tmp_path,
+            task_status={task: "success" for task in tasks},
+            operation_status={name: "success" for name in operations},
+        )
+        return RunResult(
+            job=object(),
+            status=JobStatus(state="completed", return_code=0),
+            run_metadata=metadata,
+        ).device
+
+    assert device(tasks=(1, 2), operations=("transient",)) == "cpu"
+    assert device(tasks=(3,)) is None  # nothing committed
+    commit(task_result_path(tmp_path, 2), {"gpu_solve_start_ranks": 1})
+    assert device(tasks=(1, 2)) == "gpu"
+    commit(operation, {"transient_device_state_rank0": 1})
+    assert device(operations=("transient",)) == "gpu"
+    commit(operation, {"transient_gpu_volume": 1})
+    assert device(operations=("transient",)) == "gpu"
+    assert RunResult(job=object(), status=JobStatus(state="completed")).device is None
+
+
 def test_trace_manifest_prefers_producer_reported_task_artifact(tmp_path):
     _, sim = _project_with_trace_simulation(tmp_path)
     job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[10.0])

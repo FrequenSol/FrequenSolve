@@ -35,6 +35,7 @@ from frequensolve.simulation.artifact_contract import (
     ArtifactRequest,
     load_operation_result,
     operation_result_path,
+    task_result_path,
 )
 from frequensolve.simulation.task_index import (
     TaskIndex,
@@ -52,6 +53,35 @@ __all__ = [
     "TraceOutputSpec",
     "WavefieldOutputHandle",
 ]
+
+
+# Solver counters that are positive only when a solve or time step ran on a GPU:
+# the resident FS_MG solve, the implicit transient device state and the
+# explicit device volume.
+_GPU_COUNTERS = (
+    "gpu_solve_start_ranks",
+    "transient_device_state_rank0",
+    "transient_gpu_volume",
+)
+
+
+def _result_device(path: Path) -> Optional[str]:
+    """Return the device one committed task or operation result ran on."""
+
+    try:
+        result = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(result, Mapping):
+        return None
+    misc = result.get("misc")
+    if not isinstance(misc, Mapping):
+        return "cpu"
+    gpu = any(
+        isinstance(misc.get(key), (int, float)) and misc[key] > 0
+        for key in _GPU_COUNTERS
+    )
+    return "gpu" if gpu else "cpu"
 
 
 @dataclass(frozen=True)
@@ -138,6 +168,29 @@ class RunMetadata:
         return bool(statuses) and all(
             status in {"success", "skipped"} for status in statuses
         )
+
+    @property
+    def device(self) -> Optional[str]:
+        """Return the device the solver ran on: ``"gpu"``, ``"cpu"`` or ``None``.
+
+        ``"gpu"`` means at least one committed task or operation ran its
+        solves or time steps on a GPU, ``"cpu"`` that every committed result
+        ran on the CPU, and ``None`` that no committed result could be read.
+        ``SolverConfig(execution=...)`` chooses the device; with ``"auto"``
+        the solver uses a GPU when its build and the machine have one.
+        """
+
+        if self.result_path is None:
+            return None
+        paths = [task_result_path(self.result_path, task) for task in self.task_status]
+        paths += [
+            operation_result_path(self.result_path, operation)
+            for operation in self.operation_status
+        ]
+        devices = {device for device in map(_result_device, paths) if device}
+        if not devices:
+            return None
+        return "gpu" if "gpu" in devices else "cpu"
 
     def output_files(
         self,

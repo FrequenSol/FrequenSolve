@@ -320,6 +320,10 @@ works:
 
    sim += fs.SolverConfig(execution="cpu")
 
+A finished run reports the device it used as ``result.device`` (``"gpu"``,
+``"cpu"``, or ``None`` when no local solver result was read), for example
+``site.submit(job).wait().device``.
+
 Set the multigrid traversal with ``cycle`` and the smoothing sweeps with
 ``pre_smooth`` and ``post_smooth``. These settings can also be updated on
 ``sim.solver``. Additional keywords such as ``grids`` and

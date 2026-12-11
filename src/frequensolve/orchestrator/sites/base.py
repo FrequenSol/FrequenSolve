@@ -612,6 +612,16 @@ class RunResult:
 
         return self.status.is_successful
 
+    @property
+    def device(self) -> Optional[str]:
+        """Return the device the solver ran on: ``"gpu"``, ``"cpu"`` or ``None``.
+
+        Read from the committed solver results (see ``RunMetadata.device``);
+        ``None`` when the site returned no local run metadata.
+        """
+
+        return getattr(self.run_metadata, "device", None)
+
     def raise_for_status(self) -> None:
         """Raise ``RunFailedError`` if the run did not succeed."""
 
