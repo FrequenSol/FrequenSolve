@@ -19,6 +19,7 @@ from frequensolve.simulation.artifact_contract import (
     operation_result_path,
     task_result_path,
 )
+from frequensolve.simulation.jobs.artifacts import RunMetadata
 from frequensolve.simulation.jobs.base import BaseJob
 from frequensolve.simulation.jobs.run_state import SkipPolicy, TaskRunPlan
 from frequensolve.simulation.outputs import JobOutputs, Output
@@ -1600,6 +1601,20 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     @property
     def result_manifest_file(self) -> Path:
         return self.task_manifest_file(1)
+
+    @property
+    def run_metadata(self) -> RunMetadata:
+        """Return solver and Python metadata, including transient artifacts.
+
+        A single-trajectory run commits its artifacts as the ``transient``
+        operation; an azimuthal-mode run commits them per task.
+        """
+
+        return RunMetadata.read(
+            self._result_path,
+            tasks=range(1, self.n_tasks + 1),
+            operations=("transient",) if self.n_modes is None else (),
+        )
 
     def _control_artifact(self, name: str) -> Path:
         result = self.operation_result()

@@ -1184,6 +1184,41 @@ def test_relocated_result_reader(tmp_path):
     assert data.read("pressure").sizes["time"] == 3
 
 
+def test_run_metadata_lists_transient_operation_artifacts(tmp_path):
+    job = job_at(tmp_path, outputs=fs.TraceOutput())
+    assert job.run_metadata.output_files() == []
+    payload = commit(job)
+    root = job._result_path
+    paraview = []
+    for name in ("ParaView/ps.pvd", "ParaView/ps_00000.vtu", "ParaView/ps_00001.vtu"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("vtk")
+        paraview.append(
+            dict(
+                id=name,
+                role="visualization",
+                representation=name.rsplit(".", 1)[-1],
+                schema="vtk-1",
+                path=name,
+                retention="durable",
+                bytes=3,
+            )
+        )
+    payload["artifacts"] += paraview
+    job.result_manifest_file.write_text(json.dumps(payload))
+
+    for metadata in (job.run_metadata, fs.BaseJob.load(job.job_file).run_metadata):
+        assert metadata.operation_status == {"transient": "success"}
+        assert metadata.output_files(base="ps", suffix=".pvd", existing=True) == [
+            root / "ParaView/ps.pvd"
+        ]
+        assert len(metadata.output_files(base="ps", suffix=".vtu")) == 2
+        assert (
+            len(metadata.output_files(kind="simulated_traces"))
+            == len(payload["artifacts"]) - len(paraview) - 1
+        )
+
+
 def test_pending_run_state_does_not_report_failure(tmp_path):
     job = job_at(tmp_path)
     job.write_run_state("submitted")

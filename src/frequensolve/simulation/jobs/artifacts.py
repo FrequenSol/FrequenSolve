@@ -33,6 +33,8 @@ from frequensolve.simulation.artifact_contract import (
     ArtifactContractError,
     ArtifactRecord,
     ArtifactRequest,
+    load_operation_result,
+    operation_result_path,
 )
 from frequensolve.simulation.task_index import (
     TaskIndex,
@@ -61,12 +63,29 @@ class RunMetadata:
     artifacts: tuple[ArtifactRecord, ...] = ()
     task_status: Dict[int, str] = field(default_factory=dict)
     tasks: Mapping[int, TaskIndexEntry] = field(default_factory=dict)
+    operation_status: Dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def read(
-        cls, result_path: Union[str, Path], *, tasks: Iterable[int] = ()
+        cls,
+        result_path: Union[str, Path],
+        *,
+        tasks: Iterable[int] = (),
+        operations: Iterable[str] = (),
     ) -> "RunMetadata":
-        """Read the fixed task index and Python state without discovery."""
+        """Read the fixed task index and Python state without discovery.
+
+        Args:
+            result_path: Job result directory.
+            tasks: One-based solver tasks whose committed results to read.
+            operations: Non-frequency operations, such as ``"transient"``,
+                whose committed results to read from their fixed paths. An
+                operation that has not committed a result is skipped.
+
+        Returns:
+            Run metadata with the artifacts of every committed task and
+            operation.
+        """
 
         result_path = _as_path(result_path)
         state_path = result_path / "_fs_python_run.json"
@@ -93,22 +112,31 @@ class RunMetadata:
             artifacts = index.artifacts
             task_status = {task: entry.status for task, entry in index.tasks.items()}
             indexed_tasks = index.tasks
+        operation_status = {}
+        for operation in dict.fromkeys(operations):
+            if not operation_result_path(result_path, operation).is_file():
+                continue
+            committed = load_operation_result(result_path, operation)
+            artifacts = artifacts + committed.artifacts
+            operation_status[operation] = committed.state
         return cls(
             state=dict(state),
             result_path=result_path,
             artifacts=artifacts,
             task_status=task_status,
             tasks=indexed_tasks,
+            operation_status=operation_status,
         )
 
     @property
     def successful(self) -> bool:
-        """Return whether Python state or every indexed task is successful."""
+        """Return whether Python state or every task and operation succeeded."""
 
         if self.state:
             return self.state.get("status") in {"completed", "skipped"}
-        return bool(self.task_status) and all(
-            status in {"success", "skipped"} for status in self.task_status.values()
+        statuses = [*self.task_status.values(), *self.operation_status.values()]
+        return bool(statuses) and all(
+            status in {"success", "skipped"} for status in statuses
         )
 
     def output_files(
