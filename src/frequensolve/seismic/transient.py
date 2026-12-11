@@ -296,7 +296,7 @@ class TransientDataset:
             output.attrs.update(sample_axis="time", time_units="s")
             return output
 
-    def resolve_source(self, group: Any, source: Any) -> Any:
+    def resolve_source(self, group: Any, source: Any) -> int:
         """Return the source id selected by a source name or id."""
         if not isinstance(source, (str, bytes, np.bytes_)):
             return source

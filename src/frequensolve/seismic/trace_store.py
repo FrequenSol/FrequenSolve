@@ -151,7 +151,7 @@ class _SourceNames:
     by_id: Dict[int, str]
     stored: bool
 
-    def resolve(self, source: Any, group: str) -> Any:
+    def resolve(self, source: Any, group: str) -> int:
         """Return the source id selected by a source name or id."""
 
         if isinstance(source, (bytes, np.bytes_)):
@@ -586,7 +586,7 @@ class TraceStore:
         by_id = self._source_name_table(group).by_id
         return [by_id.get(int(value)) for value in self.sources(group)]
 
-    def resolve_source(self, group: str, source: Any) -> Any:
+    def resolve_source(self, group: str, source: Any) -> int:
         """Return the source id selected by a source name or id.
 
         Args:
