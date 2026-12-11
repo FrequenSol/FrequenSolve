@@ -2374,7 +2374,11 @@ state) or by conjugate gradients on the Gauss-Newton normal equations
 typically run over :class:`~frequensolve.imaging.GridParameters` or
 reflectivity blocks. Older saved states without an objective residual must
 be regenerated before LSQR; CG can still use them. Quadratic regularization terms keep
-their reference model in both solvers.
+their reference model in both solvers. Both solvers call ``callback`` with the
+image after every iteration and record ``info["relative_residual_history"]``,
+the normal-equation residual relative to its right-hand side; LSQR also records
+``info["relative_misfit_history"]``, the damped data residual relative to its
+initial value, which decreases monotonically.
 
 Kernel and RTM images come back with coordinates in the units of the requested
 grid (the model length units for a unitless grid), as
