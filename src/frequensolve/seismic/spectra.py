@@ -17,6 +17,8 @@ import numpy as np
 from numpy.typing import ArrayLike, DTypeLike
 from xarray import DataArray
 
+from frequensolve.units import _magnitude_in
+
 __all__ = [
     "SampledWavelet",
     "TabulatedSpectrum",
@@ -103,8 +105,10 @@ def _taper_loud_ends(
 def _coordinates(
     frequencies: ArrayLike, laplace: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    f = _axis(frequencies, "frequencies", nonnegative=True)
-    laplace = float(laplace)
+    f = _axis(
+        _magnitude_in(frequencies, "Hz", "frequencies"), "frequencies", nonnegative=True
+    )
+    laplace = float(_magnitude_in(laplace, "Hz", "laplace"))
     if not np.isfinite(laplace) or laplace > 0:
         raise ValueError("laplace must be a nonpositive imaginary frequency in Hz")
     return f, f + 1j * laplace
@@ -170,7 +174,7 @@ class TransferFunction:
 class GainDelay(TransferFunction):
     """Transfer function for constant complex gain and delay in seconds.
 
-    Positive delay is later.
+    Positive delay is later. ``delay`` may be a time quantity.
 
     A constant phase offset can be represented explicitly by a complex gain.
     A complex gain need not represent a real impulse response at DC/Nyquist.
@@ -180,7 +184,8 @@ class GainDelay(TransferFunction):
     delay: float = 0.0
 
     def __post_init__(self) -> None:
-        gain, delay = complex(self.gain), float(self.delay)
+        gain = complex(self.gain)
+        delay = float(_magnitude_in(self.delay, "s", "delay"))
         if not np.isfinite(gain) or not np.isfinite(delay):
             raise ValueError("gain and delay must be finite")
         object.__setattr__(self, "gain", gain)
@@ -273,6 +278,7 @@ class SampledWavelet(TransferFunction):
     ``normalization='dft'`` matches Sauce trace-store Fourier extraction;
     ``'integral'`` approximates the continuous transform by multiplying by dt.
     No peak normalization, window, phase conversion, or resampling is implicit.
+    ``dt`` and ``t0`` are seconds, or time quantities.
     """
 
     samples: np.ndarray
@@ -291,7 +297,8 @@ class SampledWavelet(TransferFunction):
         units: str = "1",
     ) -> None:
         samples = _axis(samples, "samples")
-        dt, t0 = float(dt), float(t0)
+        dt = float(_magnitude_in(dt, "s", "dt"))
+        t0 = float(_magnitude_in(t0, "s", "t0"))
         if not np.isfinite(dt) or dt <= 0 or not np.isfinite(t0):
             raise ValueError("dt must be positive and t0 finite, in seconds")
         if normalization not in {"dft", "integral"}:

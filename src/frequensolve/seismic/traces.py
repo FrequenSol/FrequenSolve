@@ -634,6 +634,9 @@ class TraceDataset:
             interpolation_time_shift: Optional linear-phase removal time in
                 seconds for Hermite interpolation.
             **kwargs: Additional ``TraceStore.read_TD`` options.
+
+        Times and frequencies may be Pint quantities; bare numbers are seconds
+        and hertz.
         """
 
         return self.store.read_TD(

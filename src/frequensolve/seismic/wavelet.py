@@ -9,6 +9,7 @@ import numpy as np
 
 from frequensolve._optional import optional_dependency_error
 from frequensolve.seismic.spectra import SampledWavelet, _readonly
+from frequensolve.units import _magnitude_in
 from frequensolve.util.fft import get_fft_backend
 
 __all__ = [
@@ -77,10 +78,13 @@ class BlackmanWindow(WindowFunction):
     """Blackman window function implementation.
 
     Attributes:
-        T (float): Duration (in seconds) of the window.
+        T (float): Duration of the window in seconds, or a time quantity.
     """
 
     T: float
+
+    def __post_init__(self) -> None:
+        self.T = _magnitude_in(self.T, "s", "T")
 
     def get(self, times, n: int) -> np.ndarray:
         """Generate a zero-phase Blackman taper matching the signal length.
@@ -136,6 +140,14 @@ def _zero_phase_times(times: np.ndarray) -> np.ndarray:
     indices = np.arange(n, dtype=float)
     indices[indices > n // 2] -= n
     return indices * dt
+
+
+def _window_in_seconds(window: Any) -> Any:
+    """Return a ``(kind, width)`` window with its width in seconds."""
+
+    if isinstance(window, tuple) and len(window) == 2:
+        return (window[0], _magnitude_in(window[1], "s", "window width"))
+    return window
 
 
 def _apply_taper(signal: np.ndarray, taper: Optional[Callable[[int], np.ndarray]]):
@@ -209,12 +221,13 @@ class Wavelet:
         """Create a wavelet definition.
 
         Subclasses provide the actual sample-generation formula through
-        ``_generate`` and set ``f_max`` during post-initialization.
+        ``_generate`` and set ``f_max`` during post-initialization. Frequencies
+        and times may be Pint quantities; bare numbers are hertz and seconds.
         """
 
-        self.f = f
-        self._center = float(center)
-        self.window = window
+        self.f = _magnitude_in(f, "Hz", "f")
+        self._center = float(_magnitude_in(center, "s", "center"))
+        self.window = _window_in_seconds(window)
         self._causal = bool(causal)
         self._scale = float(scale)
         self._times = None
@@ -254,7 +267,7 @@ class Wavelet:
             times: The new time samples.
         """
 
-        times = np.asarray(times, dtype=float)
+        times = np.asarray(_magnitude_in(times, "s", "times"), dtype=float)
         if (
             times.ndim != 1
             or len(times) < 2
@@ -306,7 +319,7 @@ class Wavelet:
             Regenerated time-domain signal.
         """
 
-        self._center = float(center)
+        self._center = float(_magnitude_in(center, "s", "center"))
         if times is not None:
             self._generate_for_times(np.asarray(times), invalidate_frequencies=True)
         elif self._times is not None:
@@ -513,10 +526,10 @@ class Wavelet:
         self._evaluate_initial()
 
         assert self.times is not None and self.signal is not None
-        f_max = kwargs.pop("f_max", self.f_max)
+        f_max = _magnitude_in(kwargs.pop("f_max", self.f_max), "Hz", "f_max")
 
         # Axis limit kwargs
-        Tf = kwargs.pop("T_max", 25.0 / f_max)
+        Tf = _magnitude_in(kwargs.pop("T_max", 25.0 / f_max), "s", "T_max")
         if Tf > self.times[-1]:
             dt = self.times[1] - self.times[0]
             self.times = np.arange(0.0, Tf + dt, dt)
@@ -625,20 +638,24 @@ class RickerWavelet(Wavelet):
         """Create a Ricker wavelet.
 
         Args:
-            f: Central frequency. A one-item sequence is accepted for
-                compatibility with analytical-signal frequency lists.
-            center: Peak center time. Defaults to one period, ``1 / f``.
+            f: Central frequency in hertz, or a frequency quantity. A one-item
+                sequence is accepted for compatibility with analytical-signal
+                frequency lists.
+            center: Peak center time in seconds, or a time quantity. Defaults
+                to one period, ``1 / f``.
             window: Optional taper specification.
             causal: Whether to generate causal placement.
             scale: Amplitude multiplier.
         """
 
+        f = _magnitude_in(f, "Hz", "f")
         f0 = f[0] if isinstance(f, (list, tuple, np.ndarray)) else f
         f0 = float(f0)
         if f0 <= 0.0:
             raise ValueError("Ricker wavelet frequency must be positive")
         if center is None:
             center = 1.0 / f0
+        center = _magnitude_in(center, "s", "center")
 
         super().__init__(
             f=f0,
@@ -671,8 +688,9 @@ class OrmsbyWavelet(Wavelet):
     """Band-limited Ormsby wavelet.
 
     Args:
-        f: Four corner frequencies ``[f1, f2, f3, f4]``.
-        center: Center time in seconds.
+        f: Four corner frequencies ``[f1, f2, f3, f4]`` in hertz, or a
+            frequency quantity array.
+        center: Center time in seconds, or a time quantity.
         window: Optional taper specification.
         causal: Whether to generate a causal signal.
         scale: Amplitude scale.
@@ -728,8 +746,9 @@ class KlauderWavelet(Wavelet):
     """Klauder linear-sweep wavelet.
 
     Args:
-        f: Sweep frequency range ``[f0, f1]``.
-        center: Center time in seconds.
+        f: Sweep frequency range ``[f0, f1]`` in hertz, or a frequency
+            quantity array.
+        center: Center time in seconds, or a time quantity.
         window: Optional taper specification.
         causal: Whether to generate a causal signal.
         scale: Amplitude scale.

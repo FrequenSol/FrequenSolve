@@ -25,6 +25,7 @@ from frequensolve.seismic.spectra import (
 )
 from frequensolve.seismic.wavelet import Wavelet
 from frequensolve.simulation.sampling import UniformSweepSampling
+from frequensolve.units import _magnitude_in
 from frequensolve.util.fft import get_fft_backend
 
 __all__: list[str] = []
@@ -2876,7 +2877,9 @@ class TraceStore:
                 ``SampledWavelet`` is treated as a continuous signal, so trace
                 amplitudes do not depend on its ``dt`` or ``normalization``.
             upscale: Time-sampling refinement factor; preserves trace amplitudes.
-            T_max: Optional maximum time to return.
+            T_max: Optional maximum time to return, in seconds or as a time
+                quantity. ``target_df``, ``high_frequency_taper`` (a width)
+                and ``interpolation_time_shift`` likewise accept quantities.
             laplace_compensation: ``"auto"``, ``"on"``, ``"off"``, or boolean
                 compatibility value controlling Laplace damping compensation.
             reconstruction: ``"standard"`` or derivative-assisted ``"hermite"``.
@@ -2896,6 +2899,14 @@ class TraceStore:
         """
 
         source = self.resolve_source(group, source)
+        T_max = _magnitude_in(T_max, "s", "T_max")
+        target_df = _magnitude_in(target_df, "Hz", "target_df")
+        high_frequency_taper = _magnitude_in(
+            high_frequency_taper, "Hz", "high_frequency_taper"
+        )
+        interpolation_time_shift = _magnitude_in(
+            interpolation_time_shift, "s", "interpolation_time_shift"
+        )
         self._check_source_filter(
             self._physical_value_attrs(group, component, source),
             wavelet,
@@ -3117,9 +3128,15 @@ class TraceStore:
             tf: End time of the flat window.
             taper: Taper duration on each side.
 
+        Times are seconds, or time quantities.
+
         Returns:
             Window ``DataArray`` indexed by time.
         """
+
+        t0 = _magnitude_in(t0, "s", "t0")
+        tf = _magnitude_in(tf, "s", "tf")
+        taper = _magnitude_in(taper, "s", "taper")
 
         sampling = UniformSweepSampling(
             f_min=0.0,
@@ -3180,6 +3197,7 @@ class TraceStore:
         """
 
         source = self.resolve_source(group, source)
+        T_max = _magnitude_in(T_max, "s", "T_max")
         sampling = UniformSweepSampling(
             f_min=0.0,
             f_max=self.metadata["f_max"],

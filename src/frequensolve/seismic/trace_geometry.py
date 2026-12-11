@@ -13,6 +13,7 @@ import xarray as xr
 # exports during initialization.
 import frequensolve.seismic.trace_record as _trace_record  # noqa: F401
 from frequensolve.geometry.grids import CartesianGrid
+from frequensolve.units import _magnitude_in
 
 
 @dataclass(frozen=True)
@@ -147,7 +148,8 @@ def select_time(trace: xr.DataArray, t_max: float | None = None) -> xr.DataArray
 
     Args:
         trace: Time-domain trace array.
-        t_max: Optional final time.
+        t_max: Optional final time, in the time coordinate's units or as a
+            time quantity.
 
     Returns:
         Trace sliced through ``t_max``.
@@ -156,7 +158,8 @@ def select_time(trace: xr.DataArray, t_max: float | None = None) -> xr.DataArray
     if t_max is None:
         return trace
     require_dims(trace, "time")
-    return trace.sel(time=slice(None, t_max))
+    units = str(trace.coords["time"].attrs.get("units") or "s")
+    return trace.sel(time=slice(None, _magnitude_in(t_max, units, "T_max")))
 
 
 def select_frequency(

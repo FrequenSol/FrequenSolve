@@ -185,6 +185,23 @@ def _scalar_in_units(value: Any, units: str, name: str) -> float:
     return _KnownReal(value) if known else float(value)
 
 
+def _magnitude_in(value: Any, units: str, name: str) -> Any:
+    """Return a quantity's magnitude in ``units``; other values pass unchanged.
+
+    For analysis and plotting options, where a bare number already means
+    ``units``. Lists and tuples may mix quantities and bare numbers.
+    """
+
+    if is_quantity(value):
+        try:
+            return value.to(units).magnitude
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must have units compatible with {units}") from exc
+    if isinstance(value, (list, tuple)) and any(is_quantity(item) for item in value):
+        return type(value)(_magnitude_in(item, units, name) for item in value)
+    return value
+
+
 def _frequencies_in_hz(values: Any) -> list:
     """Convert frequencies to Hz, preserving complex Laplace samples.
 
