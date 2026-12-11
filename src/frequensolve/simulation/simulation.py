@@ -872,6 +872,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
                         source_project_path=source_project_path,
                         target_project_path=target_project_path,
                     )
+        _bind_property_project_root(self.model, target_project_path)
 
         if not self.acquisition:
             return
@@ -1111,6 +1112,44 @@ def _relocate_owned_file_references(
                     ),
                 )
             elif (not name.startswith("_") or name == "_storage") and name != "extra":
+                visit(item)
+
+    visit(owner)
+
+
+def _bind_property_project_root(owner: Any, project_path: Path) -> None:
+    """Let the model's lazy file properties read project-relative paths.
+
+    Saved gridded properties load as references relative to the project root
+    (``simulations/<name>/<name>.h5``); sampling them, e.g. to plot the model,
+    reads the file from this root without changing their serialization.
+    """
+
+    from frequensolve.model.property import Property
+
+    seen = set()
+
+    def visit(value: Any) -> None:
+        if value is None or isinstance(value, (str, bytes, Path)):
+            return
+        if id(value) in seen:
+            return
+        seen.add(id(value))
+        if isinstance(value, Mapping):
+            for item in value.values():
+                visit(item)
+            return
+        if isinstance(value, (list, tuple, set)):
+            for item in value:
+                visit(item)
+            return
+        if not type(value).__module__.startswith("frequensolve."):
+            return
+        if isinstance(value, Property):
+            value._project_root = project_path
+            value.__dict__.pop("_file_data", None)
+        for name, item in vars(value).items():
+            if not name.startswith("_") and name != "extra":
                 visit(item)
 
     visit(owner)
