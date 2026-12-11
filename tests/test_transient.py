@@ -1491,7 +1491,7 @@ def test_volume_injection_reports_the_initial_derivative(tmp_path):
     job = job_at(tmp_path)
     job.simulation.acquisition.add_sources(kind="volume_injection", coords=[[0.5, 0.5]])
     # The Ricker value passes the quiet-start check at this delay, but its slope fails.
-    job.source = fs.TimeFunction.ricker(10, delay=150 * fs.ureg.ms)
+    job.source = fs.TimeFunction.ricker(10, delay=115 * fs.ureg.ms)
     with pytest.raises(ValueError, match=r"volume_injection.*first derivative"):
         job.validate_outputs()
 

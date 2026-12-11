@@ -242,7 +242,7 @@ def test_transient_reports_the_source_with_an_active_waveform(tmp_path):
     message = str(exc.value)
     assert "time.start=0 s" in message
     assert "ricker waveform's value" in message
-    assert "above the limit 1e-08" in message
+    assert "above the limit 0.0001" in message
     assert "source delay is 0.1 s" in message
     assert "Decrease time.start or increase the source delay" in message
 

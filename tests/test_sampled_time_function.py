@@ -163,3 +163,14 @@ def test_sampled_schema_validates_payload_and_rejects_mixed_fields():
     assert list(
         validator.iter_errors({"kind": "constant", "samples": [0, 1], "dt": 0.1})
     )
+
+
+@pytest.mark.parametrize("f", [5.0, 20.0])
+def test_ricker_delayed_by_common_onsets_starts_quietly(f):
+    # A 1.2/f delay leaves about 2e-5 of the peak at t = 0, a 1.25/f delay
+    # quiets the second derivative too; a 1/f delay leaves 1e-3.
+    fs.TimeFunction.ricker(f, delay=1.2 / f).require_quiet_start(0.0)
+    fs.TimeFunction.ricker(f, delay=1.2 / f).require_quiet_start(0.0, derivative=1)
+    fs.TimeFunction.ricker(f, delay=1.25 / f).require_quiet_start(0.0, derivative=2)
+    with pytest.raises(ValueError, match="initially quiet"):
+        fs.TimeFunction.ricker(f, delay=1.0 / f).require_quiet_start(0.0)

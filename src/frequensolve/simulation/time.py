@@ -1414,7 +1414,13 @@ class TimeFunction(UnitInputs):
         derivative: int = 0,
         source: str = "Transient source",
     ) -> None:
-        """Reject an initial load inconsistent with the backend's zero state."""
+        """Reject an initial load inconsistent with the backend's zero state.
+
+        The waveform (or the checked derivative, scaled by its angular rate)
+        must be within ``SAMPLED_END_TOLERANCE`` of the peak amplitude at
+        ``time``, the same bound that treats sampled-wavelet ends as quiet. A
+        Ricker delayed by ``1.2 / f`` starts at about ``2e-5`` of its peak.
+        """
         start = _scalar_in_units(time, "s", "start")
         value = abs(float(self.evaluate(start, derivative=derivative)))
         rate = (
@@ -1426,7 +1432,7 @@ class TimeFunction(UnitInputs):
         if self.wavelet is not None:
             rate = 1 / self.wavelet.dt
             scale *= np.max(np.abs(self.wavelet.samples))
-        limit = 1e-8 * scale * rate**derivative
+        limit = SAMPLED_END_TOLERANCE * scale * rate**derivative
         if value <= limit:
             return
         delay = cast(float, self.delay)
