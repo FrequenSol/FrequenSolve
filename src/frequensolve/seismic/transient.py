@@ -296,6 +296,16 @@ class TransientDataset:
             output.attrs.update(sample_axis="time", time_units="s")
             return output
 
+    def resolve_source(self, group: Any, source: Any) -> Any:
+        """Return the source id selected by a source name or id."""
+        if not isinstance(source, (str, bytes, np.bytes_)):
+            return source
+        from frequensolve.seismic.trace_store import _source_names
+
+        family, _ = self._groups[group]
+        with h5py.File(family["metadata"].path, "r") as meta:
+            return _source_names(meta).resolve(source, group)
+
     def time_domain(
         self,
         group: Any,
@@ -304,7 +314,11 @@ class TransientDataset:
         *,
         steps: Any = None,
     ) -> Any:
-        """Read native time samples, optionally selecting dense labels."""
+        """Read native time samples, optionally selecting dense labels.
+
+        ``source`` may be a source name given to the acquisition or a source id.
+        """
+        source = self.resolve_source(group, source)
         data = self.read(group, steps=steps)
         selectors = {
             key: value
@@ -414,6 +428,7 @@ class ModalTransientDataset:
         steps: Any = None,
         delta_theta: Any = 0.0,
     ) -> Any:
+        source = self.datasets[0].resolve_source(group, source)
         data = self.read(group, steps=steps, delta_theta=delta_theta)
         return data.sel(
             **{

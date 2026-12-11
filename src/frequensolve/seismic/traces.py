@@ -512,6 +512,17 @@ class TraceDataset:
 
         return self.store.sources(group)
 
+    def source_names(self, group: str) -> List[Optional[str]]:
+        """Return source names aligned with ``sources(group)``.
+
+        Names are the ones given to the acquisition (for example
+        ``Acquisition.add_sources(..., names=[...])``); any of them can be
+        passed as ``source=`` to the trace readers. Entries are ``None`` for
+        sources the trace file does not name.
+        """
+
+        return self.store.source_names(group)
+
     def receivers(self, group: str):
         """Return receiver coordinate metadata for a group."""
 
@@ -574,7 +585,7 @@ class TraceDataset:
         self,
         group: str,
         component: str,
-        source: int = 1,
+        source: Union[int, str] = 1,
         wavelet: Optional[Wavelet | TransferFunction] = None,
         **kwargs,
     ):
@@ -583,7 +594,7 @@ class TraceDataset:
         Args:
             group: Receiver group name.
             component: Component name.
-            source: One-based source id.
+            source: Source name or one-based source id.
             wavelet: Optional wavelet used to scale the frequency-domain data.
             **kwargs: Additional ``TraceStore.read_FD`` options.
         """
@@ -594,7 +605,7 @@ class TraceDataset:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
         upscale: int = 1,
         T_max: Optional[float] = None,
@@ -610,7 +621,7 @@ class TraceDataset:
         Args:
             group: Receiver group name.
             component: Component name.
-            source: One-based source id.
+            source: Source name or one-based source id.
             wavelet: Wavelet used for inverse transform.
             upscale: Reconstruction upscaling factor.
             T_max: Optional maximum time to return.
@@ -644,7 +655,7 @@ class TraceDataset:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
         upscale: int = 1,
         T_max: Optional[float] = None,
@@ -666,7 +677,7 @@ class TraceDataset:
         self,
         group: str,
         component: str,
-        source: int = 1,
+        source: Union[int, str] = 1,
         wavelet: Optional[Wavelet | TransferFunction] = None,
         **kwargs,
     ):
@@ -684,7 +695,7 @@ class TraceDataset:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
         upscale: int = 1,
         T_max: Optional[float] = None,
@@ -716,7 +727,7 @@ class TraceDataset:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
         upscale: int = 1,
         T_max: Optional[float] = None,
