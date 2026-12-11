@@ -12,8 +12,9 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple, Union, overload
 import numpy as np
 import xarray as xr
 
+from frequensolve._property_names import PROPERTY_UNITS
 from frequensolve.model.property import Property
-from frequensolve.units import is_quantity, unit_expression, ureg
+from frequensolve.units import _is_unitless, is_quantity, unit_expression, ureg
 
 
 def _property_units(prop: Property) -> Optional[str]:
@@ -24,6 +25,21 @@ def _property_units(prop: Property) -> Optional[str]:
         if units:
             return unit_expression(units)
     return None
+
+
+def _value_units(prop: Property, name: str) -> Optional[str]:
+    """Return the units a material property's values are in.
+
+    Declared units win. A bare value is in the units the SDK reads bare
+    numbers of that property in (``PROPERTY_UNITS``, as ``check_units``
+    reports), so it can be converted alongside layers that declare units.
+    """
+
+    units = _property_units(prop)
+    if units is not None or not _is_unitless(prop.darr):
+        return units
+    bare = PROPERTY_UNITS.get(name)
+    return unit_expression(bare) if bare else None
 
 
 def _axis_units(units: Optional[Mapping[str, Any]]) -> Dict[str, Optional[str]]:

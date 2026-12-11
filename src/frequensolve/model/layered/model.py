@@ -49,7 +49,7 @@ from ._utils import (
     _convert_dataarray_units,
     _convert_surface_value,
     _convert_units,
-    _property_units,
+    _value_units,
 )
 from .authoring import LayeredAuthoringMixin
 from .borehole import (
@@ -311,21 +311,24 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
         return z0, z1
 
     def property_units(self, property: str) -> Optional[str]:
-        """Return the first declared units for a model property.
+        """Return the units of the first subdomain that defines a property.
+
+        A bare value counts in the units the SDK reads bare numbers of that
+        property in, such as ``km/s`` for ``vp``.
 
         Args:
             property: Property name or alias.
 
         Returns:
-            Unit expression string, or ``None`` if no subdomain declares units
-            for the property.
+            Unit expression string, or ``None`` if no subdomain's values have
+            known units.
         """
 
         property = canonical_property_name(property)
         for subdomain in self.subdomains:
             if property not in subdomain.properties:
                 continue
-            units = _property_units(subdomain.properties[property])
+            units = _value_units(subdomain.properties[property], property)
             if units:
                 return units
         return None
@@ -386,7 +389,7 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
                 continue
             prop = subdomain.properties[property]
             prop_min, prop_max = prop.extrema
-            source_units = _property_units(prop)
+            source_units = _value_units(prop, property)
             prop_min = float(prop_min)
             prop_max = float(prop_max)
             prop_min = float(_convert_units(prop_min, source_units, target_units))

@@ -32,6 +32,7 @@ from ._utils import (
     _convert_surface_depth,
     _convert_units,
     _property_units,
+    _value_units,
 )
 from .borehole import Borehole, BoreholePart
 from .surfaces import SimpleSurface
@@ -144,7 +145,7 @@ class LayeredSamplingMixin:
                     field_cache=field_cache,
                 )
                 target_units = gridded[name].attrs.get("units")
-                source_units = data.attrs.get("units") or _property_units(prop)
+                source_units = data.attrs.get("units") or _value_units(prop, name)
                 if target_units is None and source_units is not None:
                     target_units = source_units
                     gridded[name].attrs["units"] = target_units
@@ -1306,7 +1307,7 @@ class LayeredSamplingMixin:
                         field_cache=field_cache,
                     )
                     target_units = gridded[name].attrs.get("units")
-                    source_units = data.attrs.get("units") or _property_units(prop)
+                    source_units = data.attrs.get("units") or _value_units(prop, name)
                     if target_units is None and source_units is not None:
                         target_units = source_units
                         gridded[name].attrs["units"] = target_units

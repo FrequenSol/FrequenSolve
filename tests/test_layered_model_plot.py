@@ -164,3 +164,40 @@ def test_model_plot_font_size_does_not_leak_into_global_style(monkeypatch):
         assert plt.rcParams["font.size"] == before
     finally:
         plt.close("all")
+
+
+@pytest.mark.parametrize(
+    ("upper", "lower", "units", "values", "label"),
+    [
+        (1.5 * u.km / u.s, 2500.0 * u.m / u.s, None, [1.5, 2.5], "km/s"),
+        (1500.0 * u.m / u.s, 2.5 * u.km / u.s, None, [1500.0, 2500.0], "m/s"),
+        # A bare vp is read in km/s, the units check_units reports for it.
+        (1.5, 2500.0 * u.m / u.s, None, [1.5, 2.5], "km/s"),
+        (1500.0 * u.m / u.s, 2.5, None, [1500.0, 2500.0], "m/s"),
+        (1.5, 2500.0 * u.m / u.s, "m/s", [1500.0, 2500.0], "m/s"),
+    ],
+)
+def test_layers_in_mixed_units_share_one_colourbar_unit(
+    upper, lower, units, values, label
+):
+    model = LayeredModel(dimension=2, x_limits=[0.0, 1000.0] * u.m)
+    model.add_surface(name="top", depth=0.0 * u.m)
+    model.add_layer(name="upper", properties={"vp": upper})
+    model.add_surface(name="middle", depth=500.0 * u.m)
+    model.add_layer(name="lower", properties={"vp": lower})
+    model.add_surface(name="bottom", depth=1000.0 * u.m)
+
+    fig, ax = plt.subplots()
+    try:
+        image = model.plot(
+            "vp", resolution=[3, 4], ax=ax, **({"units": units} if units else {})
+        )
+        column = np.asarray(image.get_array())[:, 0]
+        colourbar_label = image.colorbar.ax.get_ylabel()
+        limits = image.get_clim()
+    finally:
+        plt.close(fig)
+
+    np.testing.assert_allclose(column, [values[0]] * 2 + [values[1]] * 2)
+    np.testing.assert_allclose(limits, values)
+    assert colourbar_label == f"vp [{label}]"
