@@ -1552,10 +1552,14 @@ def test_acquisition_accepts_array_quantity_receiver_coordinates():
     }
 
 
-def test_ricker_wavelet_defaults_center_to_one_period():
+def test_ricker_wavelet_defaults_center_to_the_transient_quiet_onset():
+    from frequensolve.simulation.time import TimeFunction
+
     wavelet = RickerWavelet(f=10.0)
 
-    assert wavelet.center == pytest.approx(0.1)
+    # Frequency-domain synthesis and transient traces share the default delay.
+    assert wavelet.center == TimeFunction.ricker(10.0).delay
+    assert wavelet.center == pytest.approx(0.124)
 
     times = np.linspace(0.0, 0.5, 501)
     signal = wavelet.evaluate(times)

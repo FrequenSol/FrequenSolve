@@ -57,8 +57,9 @@ extra is installed.
 Optional postprocessing wavelets are applied when :term:`time-domain` traces are reconstructed. For
 ``RickerWavelet``, the peak is placed at physical time zero while the generated
 signal still includes pre-zero-time samples. If ``center`` is not supplied,
-``RickerWavelet(f=...)`` uses one period of center padding,
-``1 / f``.
+``RickerWavelet(f=...)`` uses the quiet-onset center ``1.24 / f``, the same
+default delay as ``TimeFunction.ricker``, so its traces line up with transient
+runs.
 
 Trace values are the response to the source's physical strength, not to a unit
 source. When a source gives no amplitude, the solver assumes the default

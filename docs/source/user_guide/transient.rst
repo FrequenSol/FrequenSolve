@@ -594,7 +594,11 @@ unsupported.
 ``delay`` is a physical time in seconds or a time quantity. A Ricker or Gaussian
 pulse peaks at that time on the simulation clock. For example,
 ``fs.TimeFunction.ricker(10, delay=200 * fs.ureg.ms)`` peaks at 0.2 seconds.
-A sampled waveform starts at its first-sample time plus ``delay``.
+Without ``delay``, ``ricker`` and ``gaussian`` use the smallest delay at which
+the value and its first two derivatives are quiet at time zero: ``1.24 / f``
+for a Ricker and ``4.98 * width`` for a Gaussian. ``fs.RickerWavelet`` uses the
+same default center, so frequency-domain synthesis lines up with transient
+traces. A sampled waveform starts at its first-sample time plus ``delay``.
 
 Fresh runs start from a zero wavefield. FrequenSolve checks the effective
 waveform for each authored source before export. If a source is active above

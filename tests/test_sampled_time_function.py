@@ -1,5 +1,6 @@
 """Recorded transient signatures preserve clocks, amplitudes and serialization."""
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -189,3 +190,22 @@ def test_minimum_delay_is_the_quiet_start_threshold(derivative, start):
         fs.TimeFunction.ricker(10, delay=0.99 * minimum).require_quiet_start(
             start, derivative=derivative
         )
+
+
+@pytest.mark.parametrize(
+    "pulse",
+    [
+        fs.TimeFunction.ricker(10),
+        fs.TimeFunction.ricker(37 * fs.ureg.Hz),
+        fs.TimeFunction.gaussian(0.02),
+    ],
+    ids=["ricker", "ricker-quantity", "gaussian"],
+)
+def test_default_delay_is_the_smallest_quiet_one(pulse):
+    for derivative in (0, 1, 2):
+        pulse.require_quiet_start(0.0, derivative=derivative)
+    # Minimal: 1 % earlier, the loudest channel fails, naming the minimum.
+    early = dataclasses.replace(pulse, delay=0.99 * pulse.delay)
+    with pytest.raises(ValueError, match=r"use delay >= [0-9.e-]+ s"):
+        early.require_quiet_start(0.0, derivative=2)
+    assert not fs.check_units(fs.TimeFunction.ricker(10 * fs.ureg.Hz))

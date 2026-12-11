@@ -31,7 +31,7 @@ def test_ricker_wavelet_accepts_frequency_and_time_quantities():
     assert quantity.center == pytest.approx(0.2)
     assert quantity.window == ("blackman", pytest.approx(0.3))
     np.testing.assert_allclose(_signal(quantity), _signal(bare))
-    assert RickerWavelet(f=0.01 * u.kHz).center == pytest.approx(0.1)
+    assert RickerWavelet(f=0.01 * u.kHz).center == RickerWavelet(f=10.0).center
     np.testing.assert_allclose(
         _signal(RickerWavelet(f=10.0), TIMES * 1000 * u.ms),
         _signal(RickerWavelet(f=10.0)),

@@ -617,7 +617,8 @@ class RickerWavelet(Wavelet):
     Attributes:
         f (float): Central frequency of the Ricker wavelet.
         center (float): Time shift used to place the wavelet peak in sampled
-            traces. Defaults to one period, ``1 / f``.
+            traces. Defaults to the quiet onset of ``TimeFunction.ricker``,
+            ``1.24 / f``.
         window (Optional[Union[WindowFunction,Tuple[Literal["gaussian", "blackman"], float]]]):
             Window function to apply to the wavelet.
         causal (bool): Whether to make the wavelet causal.
@@ -642,7 +643,8 @@ class RickerWavelet(Wavelet):
                 sequence is accepted for compatibility with analytical-signal
                 frequency lists.
             center: Peak center time in seconds, or a time quantity. Defaults
-                to one period, ``1 / f``.
+                to ``1.24 / f``, the delay ``TimeFunction.ricker`` uses, so
+                frequency-domain synthesis and transient traces line up.
             window: Optional taper specification.
             causal: Whether to generate causal placement.
             scale: Amplitude multiplier.
@@ -654,7 +656,9 @@ class RickerWavelet(Wavelet):
         if f0 <= 0.0:
             raise ValueError("Ricker wavelet frequency must be positive")
         if center is None:
-            center = 1.0 / f0
+            from frequensolve.simulation.time import TimeFunction
+
+            center = TimeFunction.ricker(f0).delay
         center = _magnitude_in(center, "s", "center")
 
         super().__init__(

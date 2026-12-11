@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import math
 import warnings
-from dataclasses import KW_ONLY, InitVar, dataclass, field
+from dataclasses import KW_ONLY, InitVar, dataclass, field, replace
 from fractions import Fraction
-from functools import cached_property
+from functools import cache, cached_property
 from numbers import Integral, Real
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, cast
@@ -28,7 +28,7 @@ from frequensolve.simulation._transient_compat import (
     _LegacyTimeOutputAPI,
     _LegacyTimeOutputOptions,
 )
-from frequensolve.units import UnitInputs, _scalar_in_units, is_quantity
+from frequensolve.units import UnitInputs, _known, _scalar_in_units, is_quantity
 from frequensolve.util.mixins import ExtraFieldsMixin
 
 if TYPE_CHECKING:
@@ -1350,7 +1350,11 @@ class TimeFunction(UnitInputs):
     """Shared source multiplier evaluated in physical seconds.
 
     ``delay`` accepts seconds or a time quantity and shifts the function on the
-    simulation clock. A Ricker or Gaussian pulse peaks at ``delay``.
+    simulation clock. A Ricker or Gaussian pulse peaks at ``delay``; when
+    ``ricker`` or ``gaussian`` gets no delay it uses the smallest delay whose
+    value and first two derivatives are quiet at time zero (see
+    ``require_quiet_start``): ``1.24 / frequency`` for a Ricker and
+    ``4.98 * width`` for a Gaussian.
 
     Acoustic scalar/pressure monopoles and forces load its value, volume rates its first derivative, and
     isotropic moments its second derivative times local compressibility.
@@ -1473,15 +1477,41 @@ class TimeFunction(UnitInputs):
 
     @classmethod
     def ricker(
-        cls, frequency: float, *, delay: float | Quantity, amplitude: float = 1.0
+        cls,
+        frequency: float | Quantity,
+        *,
+        delay: float | Quantity | None = None,
+        amplitude: float = 1.0,
     ) -> TimeFunction:
-        return cls("ricker", amplitude, delay, frequency=frequency)
+        """Ricker pulse of peak ``frequency``, peaking at ``delay``.
+
+        ``delay`` defaults to the quiet onset, ``1.24 / frequency``: the
+        smallest delay (rounded up to 0.01 periods) at which the value and its
+        first two derivatives are quiet at time zero.
+        """
+        function = cls("ricker", amplitude, 0.0, frequency=frequency)
+        if delay is None:
+            # A derived default, not a bare user input.
+            delay = _known(_quiet_onset("ricker") / cast(float, function.frequency))
+        return replace(function, delay=delay)
 
     @classmethod
     def gaussian(
-        cls, width: float, *, delay: float | Quantity, amplitude: float = 1.0
+        cls,
+        width: float | Quantity,
+        *,
+        delay: float | Quantity | None = None,
+        amplitude: float = 1.0,
     ) -> TimeFunction:
-        return cls("gaussian", amplitude, delay, width=width)
+        """Gaussian pulse of standard deviation ``width``, peaking at ``delay``.
+
+        ``delay`` defaults to the quiet onset, ``4.98 * width``, defined as for
+        ``ricker``.
+        """
+        function = cls("gaussian", amplitude, 0.0, width=width)
+        if delay is None:
+            delay = _known(_quiet_onset("gaussian") * cast(float, function.width))
+        return replace(function, delay=delay)
 
     @classmethod
     def sine(
@@ -1594,19 +1624,8 @@ class TimeFunction(UnitInputs):
             scale *= np.max(np.abs(self.wavelet.samples))
         return float(SAMPLED_END_TOLERANCE * scale * rate**derivative)
 
-    def minimum_delay(
-        self, start: float | Quantity = 0.0, *, derivative: int = 0
-    ) -> float | None:
-        """Smallest source delay, in seconds, that is quiet at ``start``.
-
-        This is the delay ``require_quiet_start`` accepts for a Ricker or
-        Gaussian waveform (its value, or the given derivative, within
-        ``SAMPLED_END_TOLERANCE`` of the peak), rounded up to four significant
-        digits. Other waveforms return None.
-        """
-        if self.kind not in {"ricker", "gaussian"}:
-            return None
-        start = _scalar_in_units(start, "s", "start")
+    def _quiet_offset(self, derivative: int) -> float:
+        """Seconds before a Ricker or Gaussian peak beyond which the channel is quiet."""
         delay = cast(float, self.delay)
         limit = self._quiet_limit(derivative)
         period = (
@@ -1622,7 +1641,7 @@ class TimeFunction(UnitInputs):
         grid = np.linspace(0.0, 20 * period, 4001)
         noisy = np.nonzero(loud(grid))[0]
         if noisy.size == 0:
-            return start
+            return 0.0
         low, high = grid[noisy[-1]], grid[min(noisy[-1] + 1, grid.size - 1)]
         for _ in range(60):
             middle = 0.5 * (low + high)
@@ -1630,7 +1649,22 @@ class TimeFunction(UnitInputs):
                 low = middle
             else:
                 high = middle
-        minimum = start + high
+        return float(high)
+
+    def minimum_delay(
+        self, start: float | Quantity = 0.0, *, derivative: int = 0
+    ) -> float | None:
+        """Smallest source delay, in seconds, that is quiet at ``start``.
+
+        This is the delay ``require_quiet_start`` accepts for a Ricker or
+        Gaussian waveform (its value, or the given derivative, within
+        ``SAMPLED_END_TOLERANCE`` of the peak), rounded up to four significant
+        digits. Other waveforms return None.
+        """
+        if self.kind not in {"ricker", "gaussian"}:
+            return None
+        start = _scalar_in_units(start, "s", "start")
+        minimum = start + self._quiet_offset(derivative)
         if minimum <= 0:
             return minimum
         unit = 10 ** (math.floor(math.log10(minimum)) - 3)
@@ -1709,6 +1743,22 @@ class TimeFunction(UnitInputs):
         elif {"samples", "dt", "t0"} & data.keys():
             raise ValueError("samples, dt and t0 are only used by sampled sources")
         return cls(**{"kind": "constant", **data})
+
+
+@cache
+def _quiet_onset(kind: str) -> float:
+    """Quiet-onset delay in Ricker periods or Gaussian widths.
+
+    The smallest delay at which a unit pulse's value and first two
+    derivatives pass ``require_quiet_start`` at time zero, rounded up to 0.01.
+    """
+    pulse = (
+        TimeFunction("ricker", frequency=1.0)
+        if kind == "ricker"
+        else TimeFunction("gaussian", width=1.0)
+    )
+    offset = max(pulse._quiet_offset(derivative) for derivative in (0, 1, 2))
+    return math.ceil(round(offset * 100, 9)) / 100
 
 
 @dataclass(frozen=True)
