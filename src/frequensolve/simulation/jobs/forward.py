@@ -37,7 +37,14 @@ import numpy as np
 from frequensolve.simulation.jobs.base import BaseJob
 from frequensolve.simulation.outputs import JobOutputs, Output
 from frequensolve.simulation.simulation import BaseSimulation
-from frequensolve.units import _carry_units, _frequencies_in_hz
+from frequensolve.units import (
+    _carry_units,
+    _frequencies_in_hz,
+    _is_unitless,
+    _known,
+    _scalar_in_units,
+    reading_solver_input,
+)
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import ExportContext
 
@@ -538,6 +545,13 @@ class TimeDomainJob(BaseJob):
             with ``damping_factor``.
         df: Frequency spacing. Mutually exclusive with ``T_max``.
         T_max: Time-domain period used to derive ``df`` as ``1 / T_max``.
+
+        Frequencies (``f_max``, ``f_min``, ``df``, ``laplace``,
+        ``high_frequency_taper``) and times (``T_max``,
+        ``interpolation_time_shift``) may be Pint quantities; bare numbers are
+        hertz and seconds. The generated ``f_list`` counts as having units when
+        every nonzero sweep input (``f_max``, ``f_min``, ``df`` or ``T_max``,
+        ``laplace``) had units; otherwise ``check_units`` reports it.
         outputs: Optional output request or output collection.
         k_list: Optional signed physical Fourier wavenumbers for 2.5D jobs.
         k_weights: Optional quadrature weights paired with ``k_list``.
@@ -594,6 +608,19 @@ class TimeDomainJob(BaseJob):
             raise ValueError("Specify only one of damping_factor or laplace")
         if df is None and T_max is None:
             raise ValueError("TimeDomainJob requires either df or T_max")
+        # The sweep is derived from these inputs, so it has units exactly when
+        # each nonzero input that shapes it had units.
+        sweep_has_units = not any(
+            _is_unitless(value) for value in (f_max, f_min, df, T_max, laplace)
+        )
+        f_max = _scalar_in_units(f_max, "Hz", "f_max")
+        f_min = _scalar_in_units(f_min, "Hz", "f_min")
+        if df is not None:
+            df = _scalar_in_units(df, "Hz", "df")
+        if T_max is not None:
+            T_max = _scalar_in_units(T_max, "s", "T_max")
+        if laplace is not None:
+            laplace = _scalar_in_units(laplace, "Hz", "laplace")
         if T_max is not None:
             if df is not None:
                 raise ValueError("Specify only one of df or T_max")
@@ -617,9 +644,9 @@ class TimeDomainJob(BaseJob):
             raise ValueError("sample_every must be an integer of at least one")
         if reconstruction == "standard" and sample_every != 1:
             raise ValueError("sample_every is only used by Hermite reconstruction")
-        interpolation_time_shift = float(interpolation_time_shift)
-        if not np.isfinite(interpolation_time_shift):
-            raise ValueError("interpolation_time_shift must be finite")
+        interpolation_time_shift = float(
+            _scalar_in_units(interpolation_time_shift, "s", "interpolation_time_shift")
+        )
         if reconstruction == "standard" and interpolation_time_shift != 0.0:
             raise ValueError(
                 "interpolation_time_shift is only used by Hermite reconstruction"
@@ -627,8 +654,10 @@ class TimeDomainJob(BaseJob):
         if isinstance(high_frequency_taper, (bool, np.bool_)):
             high_frequency_taper = bool(high_frequency_taper)
         else:
-            high_frequency_taper = float(high_frequency_taper)
-            if not np.isfinite(high_frequency_taper) or high_frequency_taper < 0.0:
+            high_frequency_taper = float(
+                _scalar_in_units(high_frequency_taper, "Hz", "high_frequency_taper")
+            )
+            if high_frequency_taper < 0.0:
                 raise ValueError(
                     "high_frequency_taper width must be finite and non-negative"
                 )
@@ -667,7 +696,9 @@ class TimeDomainJob(BaseJob):
             name=name,
             simulation=simulation,
             workflow=workflow,
-            f_list=f_list,
+            f_list=(
+                [_known(f) for f in f_list.tolist()] if sweep_has_units else f_list
+            ),
             simulation_overrides=(
                 {} if simulation_overrides is None else simulation_overrides
             ),
@@ -708,6 +739,7 @@ class TimeDomainJob(BaseJob):
         return payload
 
     @classmethod
+    @reading_solver_input()
     def from_fs(
         cls,
         d: dict,
@@ -785,7 +817,7 @@ class TimeDomainJob(BaseJob):
                 reconstruction.get("interpolation_time_shift", 0.0)
             ),
         )
-        job.f_list = f_list.tolist()
+        job.f_list = _frequencies_in_hz(f_list.tolist())
         job._restore_simulation_overrides(d)
         job.preserve_task_outputs = d.get("preserve_task_outputs", False)
         if not isinstance(job.preserve_task_outputs, bool):

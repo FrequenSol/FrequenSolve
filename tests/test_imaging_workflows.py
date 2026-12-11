@@ -163,6 +163,31 @@ def problem(tmp_path, fake):
 # ---------------------------------------------------------------------------
 
 
+def test_stage_and_continuation_frequencies_accept_quantities():
+    from frequensolve.units import ureg as u
+
+    stages = Stage.bands([[3] * u.Hz, [3 * u.Hz, 5000 * u.mHz]], 2)
+    assert [s.frequencies for s in stages] == [(3.0,), (3.0, 5.0)]
+    assert Stage([4 + 1j] * u.Hz, 1).frequencies == (4 - 1j,)
+
+    laplace = Stage.frequency_laplace_bands(
+        [
+            {
+                "name": "low",
+                "frequencies_hz": [3, 4] * u.Hz,
+                "laplace_damping_hz": [1 * u.Hz, 0 * u.Hz],
+            }
+        ],
+        iterations=1,
+    )
+    assert laplace[0].frequencies == (complex(3.0, -1.0), complex(4.0, -1.0))
+    joint = ContinuationSchedule.joint_frequency_laplace(
+        [[3] * u.Hz, [3, 5] * u.Hz], [500, 0] * u.mHz
+    )
+    assert joint.stages[0].frequencies == (complex(3.0, -0.5),)
+    assert ContinuationStage("s", [2, 3] * u.Hz).frequencies == (2 + 0j, 3 + 0j)
+
+
 def test_stage_constructors_and_validation():
     stages = Stage.bands([[3.0], [3.0, 5.0], [5.0, 8.0]], [10, 10, 15], active="vp")
     assert [s.frequencies for s in stages] == [(3.0,), (3.0, 5.0), (5.0, 8.0)]

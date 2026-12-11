@@ -135,6 +135,7 @@ from frequensolve.inversion.trust_region import (
     GaussNewtonResult,
     minimize_gauss_newton_trust_region,
 )
+from frequensolve.units import _frequencies_in_hz
 from frequensolve.util.atomic import atomic_output_path
 
 __all__ = [
@@ -169,11 +170,14 @@ _LEGACY_CHECKPOINT_SCHEMAS = ("fs-imaging-fwi-checkpoint-1",)
 
 
 def _stage_frequencies(values: Any) -> Tuple[Any, ...]:
-    """Normalize a stage frequency list (floats, or complex Laplace samples)."""
+    """Normalize a stage frequency list (floats, or complex Laplace samples).
+
+    Values may be Pint quantities; bare numbers are hertz.
+    """
 
     if np.isscalar(values):
         values = [values]
-    array = np.asarray(list(values))
+    array = np.asarray(_frequencies_in_hz(values))
     if array.size == 0:
         raise ValueError("a stage requires at least one frequency")
     out: List[Any] = []

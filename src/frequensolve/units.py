@@ -215,6 +215,22 @@ def _frequencies_in_hz(values: Any) -> list:
     ]
 
 
+def _solver_frequencies_in_hz(values: Any) -> list:
+    """Convert frequencies to Hz in the solver's Laplace convention.
+
+    Real samples become floats. When any sample is complex, every sample
+    becomes complex with a nonpositive imaginary (Laplace) part. Values
+    converted from quantities remember that they had units.
+    """
+    frequencies = _frequencies_in_hz(values)
+    if any(isinstance(value, complex) for value in frequencies):
+        return [
+            _carry_units(value, complex(value.real, -abs(value.imag)))
+            for value in frequencies
+        ]
+    return [_carry_units(value, float(value)) for value in frequencies]
+
+
 def _python(value: Any) -> Any:
     return value.item() if isinstance(value, np.generic) else value
 

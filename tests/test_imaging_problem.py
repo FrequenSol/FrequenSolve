@@ -23,6 +23,7 @@ from frequensolve.imaging._artifacts import (
     ControlVectorSetFile,
 )
 from frequensolve.model.parameterization import ParameterizedProperty
+from frequensolve.units import ureg as u
 from tests.imaging_fakes import FakeImagingSite, layered_simulation
 
 pytestmark = pytest.mark.unit
@@ -69,6 +70,33 @@ def _surrogate(fake, lin):
 # ---------------------------------------------------------------------------
 # construction
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("frequencies", "has_units"),
+    [
+        ([4, 6] * u.Hz, True),
+        ([4 * u.Hz, 6000 * u.mHz], True),
+        (np.array([4.0, 6.0]), False),
+    ],
+    ids=["array", "list", "bare"],
+)
+def test_problem_frequencies_accept_quantities(tmp_path, fake, frequencies, has_units):
+    _, problem = _problem(tmp_path, fake, frequencies=frequencies)
+
+    assert problem.frequencies == pytest.approx(FREQUENCIES)
+    assert problem.restrict(frequencies=[6 * u.Hz]).frequencies == [6.0]
+    job = problem._linearize_job(problem.space, None, gradient=True)
+    assert job.f_list == pytest.approx(FREQUENCIES)
+    assert ("f_list" in [m.path for m in job.check_units()]) is not has_units
+
+
+def test_problem_complex_frequencies_accept_quantities(tmp_path, fake):
+    _, problem = _problem(tmp_path, fake, frequencies=[4 + 0.1j, 6 + 0.1j] * u.Hz)
+
+    assert problem.frequencies == [4 - 0.1j, 6 - 0.1j]
+    job = problem._linearize_job(problem.space, None, gradient=True)
+    assert "f_list" not in [m.path for m in job.check_units()]
 
 
 def test_control_gradient_outputs_follow_gradient_jobs_and_views(tmp_path, fake):

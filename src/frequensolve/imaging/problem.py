@@ -140,6 +140,7 @@ from frequensolve.solver import (
     KERNEL_DERIVATIVE_NORMAL_DIRECTIONS,
     solver_backend_selection,
 )
+from frequensolve.units import _solver_frequencies_in_hz
 
 __all__ = ["ImagingProblem", "Linearization"]
 
@@ -222,14 +223,16 @@ def _mechanism_blocks(space: ControlSpace) -> List[str]:
 
 
 def _normalize_frequencies(values: Iterable[Any]) -> List[Any]:
-    """Normalize Laplace samples like :class:`FWIOperatorJob` does."""
+    """Normalize Laplace samples like :class:`FWIOperatorJob` does.
 
-    array = np.asarray(list(values))
-    if array.size == 0:
+    Values may be Pint quantities (an array or a list of them); bare numbers
+    are hertz.
+    """
+
+    frequencies = _solver_frequencies_in_hz(values)
+    if not frequencies:
         raise ValueError("an imaging problem requires at least one frequency")
-    if np.iscomplexobj(array):
-        return [complex(value.real, -abs(value.imag)) for value in array]
-    return array.astype(float).tolist()
+    return frequencies
 
 
 def _project_path(simulation: Any) -> Path:

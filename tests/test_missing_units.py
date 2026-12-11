@@ -123,6 +123,50 @@ def test_reloaded_simulation_trusts_values_the_sdk_converted(tmp_path):
     assert not restored.check_units()
 
 
+def test_time_domain_job_sweep_with_units_is_unit_known(tmp_path):
+    _, sim = _simulation(tmp_path, rho=2.0 * u.g / u.cm**3)
+    bare = fs.TimeDomainJob("bare", sim, f_max=25.0, T_max=2.0)
+    job = fs.TimeDomainJob("td", sim, f_max=25 * u.Hz, T_max=2000 * u.ms)
+    by_df = fs.TimeDomainJob("df", sim, f_max=0.025 * u.kHz, df=500 * u.mHz)
+    damped = fs.TimeDomainJob(
+        "damped",
+        sim,
+        f_min=1 * u.Hz,
+        f_max=25 * u.Hz,
+        T_max=2 * u.s,
+        laplace=0.5 * u.Hz,
+    )
+
+    assert job.f_list == pytest.approx(bare.f_list)
+    assert by_df.f_list == pytest.approx(bare.f_list)
+    assert job.target_df == pytest.approx(0.5)
+    assert damped.f_list[0] == pytest.approx(1.0 - 0.5j)
+    for unit_job in (job, by_df, damped):
+        assert not unit_job.check_units()
+    assert [(m.path, m.assumed) for m in bare.check_units()] == [("f_list", "Hz")]
+    mixed = fs.TimeDomainJob("mixed", sim, f_max=25 * u.Hz, T_max=2.0)
+    assert [m.path for m in mixed.check_units()] == ["f_list"]
+
+    hermite = fs.TimeDomainJob(
+        "hermite",
+        sim,
+        f_max=25 * u.Hz,
+        T_max=2 * u.s,
+        reconstruction="hermite",
+        high_frequency_taper=500 * u.mHz,
+        interpolation_time_shift=100 * u.ms,
+    )
+    assert hermite.high_frequency_taper == pytest.approx(0.5)
+    assert hermite.interpolation_time_shift == pytest.approx(0.1)
+
+    job.save()
+    assert not fs.TimeDomainJob.load(job.job_file).check_units()
+    assert not fs.TimeDomainJob.from_fs(job.to_fs()).check_units()
+
+    with pytest.raises(ValueError, match="compatible with s"):
+        fs.TimeDomainJob("bad", sim, f_max=25 * u.Hz, T_max=2 * u.Hz)
+
+
 def test_project_setting_validates_and_persists(tmp_path):
     with pytest.raises(ValueError, match="missing_units"):
         fs.Project(name="p", path=tmp_path / "bad", missing_units="ignore")
