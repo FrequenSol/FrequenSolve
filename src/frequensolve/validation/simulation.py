@@ -220,7 +220,62 @@ def _validate_model(model: Any, ctx: _ValidationContext) -> None:
                 )
             seen_ids.add(mesh_block_id)
         _validate_property_map(getattr(subdomain, "properties", {}), sub_path, ctx)
+        _validate_parameter_space(subdomain, sub_path, ctx)
     _validate_property_space_artifacts(model, ctx)
+
+
+# Moduli/velocity spaces of Sauce's acoustic and isotropic elastic
+# parameterizations (problems/Physics/{Acoustic,Elastic}/physics.f90). Every
+# accepted set takes its names from one space and forbids the other spaces'.
+_PARAMETER_SPACES = {
+    "acoustic": ({"vp"}, {"sp"}, {"k"}, {"beta"}),
+    "elastic": (
+        {"vp", "vs"},
+        {"sp", "ss"},
+        {"k", "ks"},
+        {"kp", "ks"},
+        {"lambda", "mu"},
+    ),
+}
+
+
+def _parameter_family(physics: Any) -> Optional[str]:
+    name = str(physics or "").casefold()
+    if name in {"acoustic", "acoustic_axisym"}:
+        return "acoustic"
+    if name == "elastic" or name.startswith("elastic_"):
+        return "elastic"
+    return None
+
+
+def _validate_parameter_space(
+    subdomain: Any, path: str, ctx: _ValidationContext
+) -> None:
+    """Reject material properties that mix parameter spaces, which no solver set accepts."""
+
+    family = _parameter_family(
+        getattr(subdomain, "physics", None) or getattr(ctx.simulation, "physics", None)
+    )
+    if family is None:
+        return
+    spaces = _PARAMETER_SPACES[family]
+    known = set().union(*spaces)
+    names = {
+        canonical_property_name(name)
+        for name in (getattr(subdomain, "properties", None) or {})
+    }
+    used = names & known
+    if used and not any(used <= space for space in spaces):
+        accepted = ", ".join("+".join(sorted(space)) + "+rho" for space in spaces)
+        ctx.report.error(
+            "model.property_set.mixed",
+            f"{family.capitalize()} material properties {sorted(used)} mix "
+            "parameterizations; the solver accepts one of: "
+            f"{accepted}.",
+            path=f"{path}.properties",
+            hint="Give the material in a single parameterization, for example "
+            "vp, vs and rho.",
+        )
 
 
 def _validate_property_space_artifacts(model: Any, ctx: _ValidationContext) -> None:

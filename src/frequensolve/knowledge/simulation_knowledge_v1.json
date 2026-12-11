@@ -2078,6 +2078,13 @@
       "remediation": "Use valid physical units appropriate for the model property."
     },
     {
+      "code": "model.property_set.mixed",
+      "severity": "error",
+      "path": "model.subdomains[*].properties",
+      "explanation": "An acoustic or elastic material mixes properties from different parameterizations (for example vp with mu); no solver parameterization accepts the set.",
+      "remediation": "Give each material in one parameterization: vp/vs, Sp/Ss, K/Ks, Kp/Ks or lambda/mu (elastic), or vp, Sp, K or beta (acoustic), each with rho."
+    },
+    {
       "code": "model.property_space.artifact.unsupported",
       "severity": "error",
       "path": "model.property_spaces.*.artifact",
