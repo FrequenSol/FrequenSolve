@@ -1559,3 +1559,59 @@ def test_rebuilt_job_save_keeps_committed_tasks_current(tmp_path):
 
     assert rebuilt._file.read_bytes() == committed_bytes
     assert rebuilt.current_tasks() == [1, 2]
+
+
+def test_successful_run_without_receivers_needs_no_trace_artifacts(tmp_path):
+    from types import SimpleNamespace
+
+    from frequensolve.orchestrator.sites.base import JobStatus, RunHandle
+    from frequensolve.simulation.artifact_contract import task_result_path
+
+    project = fs.Project(name="p", path=tmp_path / "p")
+    sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
+    sim.acquisition.add_sources(kind="scalar", coords=[[0.25, 0.025]])
+    job = fs.FrequencyDomainJob(
+        name="vtk",
+        simulation=sim,
+        f_list=[5.0],
+        outputs=fs.VtkOutput.domain(name="pv", fields=["pressure"]),
+    )
+    job.save()
+    assert job.trace_outputs.groups == []
+    # The committed task lists only its ParaView output, as Sauce writes it.
+    vtu = job._result_path / "ParaView" / "pv_00000.vtu"
+    vtu.parent.mkdir(parents=True)
+    vtu.write_text("vtk")
+    result_file = task_result_path(job._result_path, 1)
+    result_file.parent.mkdir(parents=True)
+    result_file.write_text(
+        json.dumps(
+            {
+                "schema": "fs-task-result-2",
+                "partition": {
+                    "task": 1,
+                    "task_count": 1,
+                    "frequency": {"real": 5.0, "imag": 0.0},
+                },
+                "fingerprints": job._artifact_contract_fingerprints(),
+                "status": {"state": "success", "code": 0},
+                "artifacts": [
+                    {
+                        "id": "visualization:pv:0",
+                        "role": "visualization",
+                        "representation": "vtu",
+                        "schema": "vtk-unstructured-grid-1",
+                        "path": "ParaView/pv_00000.vtu",
+                        "retention": "durable",
+                        "bytes": 3,
+                    }
+                ],
+            }
+        )
+    )
+
+    run = RunHandle(site=SimpleNamespace(), job=job, id="run", mode="local")
+    result = run._make_result(JobStatus(state="completed", return_code=0))
+    assert result.status.is_successful
+    assert result.trace_manifest is None
+    assert result.output_files(suffix=".vtu") == [vtu]

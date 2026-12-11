@@ -762,6 +762,17 @@ class RunResult:
         return fetched
 
 
+def _writes_receiver_traces(job: Any) -> bool:
+    """Return whether a job requests receiver traces (any receiver group)."""
+
+    try:
+        outputs = getattr(job, "trace_outputs", None)
+    except Exception:
+        # The manifest read reports any configuration error itself.
+        return True
+    return outputs is None or bool(getattr(outputs, "groups", True))
+
+
 class RunFailedError(RuntimeError):
     """Raised when a run reaches an unsuccessful terminal status."""
 
@@ -883,7 +894,10 @@ class RunHandle:
         )
         trace_manifest = (
             getattr(self.job, "trace_manifest", None)
-            if status.is_successful and not failed_tasks and not remote
+            if status.is_successful
+            and not failed_tasks
+            and not remote
+            and _writes_receiver_traces(self.job)
             else None
         )
         return RunResult(
