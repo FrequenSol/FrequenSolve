@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
+from numpy.typing import ArrayLike
+
 import numpy as np
 import xarray as xr
 
@@ -266,84 +268,69 @@ def _plot_layered_model_2d(model: Any, property: str, resolution: List[int], **k
     save = kwargs.pop("save", None)
     dpi = kwargs.pop("dpi", None)
 
-    plt.rcParams.update({"font.size": fontsize})
+    # A local style keeps the font size from leaking into later figures.
+    with plt.rc_context({"font.size": fontsize}):
+        show = True
+        if "ax" in kwargs:
+            ax = kwargs.pop("ax")
+            show = False
+        else:
+            fig = plt.figure(**({"figsize": figsize} if figsize is not None else {}))
+            ax = fig.gca()
 
-    show = True
-    if "ax" in kwargs:
-        ax = kwargs.pop("ax")
-        show = False
-    else:
-        fig = plt.figure(**({"figsize": figsize} if figsize is not None else {}))
-        ax = fig.gca()
+        _annotate_samples(samples, units, label, axes_names, axes_units)
 
-    _annotate_samples(samples, units, label, axes_names, axes_units)
-
-    vmin, vmax = _plot_value_limits(
-        model,
-        property_key,
-        samples,
-        units,
-        kwargs.pop("vmin", None),
-        kwargs.pop("vmax", None),
-    )
-
-    samples = samples.clip(min=vmin, max=vmax)
-    image = samples.plot.imshow(
-        ax=ax,
-        x="x",
-        vmin=vmin,
-        vmax=vmax,
-        extend="neither",
-        add_colorbar=add_colorbar,
-        **kwargs,
-    )
-
-    if show_surfaces:
-        x_units = axes_units.get("x") if axes_units else None
-        y_units = axes_units.get("y") if axes_units else None
-        limits = {
-            "x": list(
-                model.x_limits_in(x_units)
-                if hasattr(model, "x_limits_in")
-                else model.x_limits
-            )
-        }
-        if model.y_limits is not None:
-            limits["y"] = list(
-                model.y_limits_in(y_units)
-                if hasattr(model, "y_limits_in")
-                else model.y_limits
-            )
-        for surface in model.surfaces:
-            surface.plot(
-                limits=limits,
-                ax=ax,
-                units=axes_units.get("z") if axes_units else None,
-                **surface_kwargs,
-            )
-
-    if show_boreholes and getattr(model, "boreholes", None):
-        _plot_boreholes(model, ax, axes_units=axes_units, **borehole_kwargs)
-
-    if acquisition is not None:
-        _plot_acquisition(
-            model, acquisition, ax, axes_units=axes_units, **scatter_kwargs
+        vmin, vmax = _plot_value_limits(
+            model,
+            property_key,
+            samples,
+            units,
+            kwargs.pop("vmin", None),
+            kwargs.pop("vmax", None),
         )
-    if aspect == "equal":
-        ax.set_aspect("equal")
-    if origin == "upper":
-        ax.invert_yaxis()
-    if save is not None:
-        plt.savefig(
-            save,
-            bbox_inches="tight",
-            **({"dpi": dpi} if dpi is not None else {}),
+
+        samples = samples.clip(min=vmin, max=vmax)
+        image = samples.plot.imshow(
+            ax=ax,
+            x="x",
+            vmin=vmin,
+            vmax=vmax,
+            extend="neither",
+            add_colorbar=add_colorbar,
+            **kwargs,
         )
-        plt.close()
+
+        if show_surfaces:
+            # Evaluate each surface on the image's x samples, as sample_uniform
+            # does, so a surface tabulated in other units lands in plot units.
+            x_units, z_units = _plot_axis_units(model, axes_units)
+            x_plot = np.asarray(samples.coords["x"].values, dtype=float)
+            for surface in model.surfaces:
+                depths = _surface_depths(model, surface, x_plot, x_units, z_units)
+                ax.plot(x_plot, depths, **surface_kwargs)
+
+        if show_boreholes and getattr(model, "boreholes", None):
+            _plot_boreholes(model, ax, axes_units=axes_units, **borehole_kwargs)
+
+        if acquisition is not None:
+            _plot_acquisition(
+                model, acquisition, ax, axes_units=axes_units, **scatter_kwargs
+            )
+        if aspect == "equal":
+            ax.set_aspect("equal")
+        if origin == "upper":
+            ax.invert_yaxis()
+        if save is not None:
+            plt.savefig(
+                save,
+                bbox_inches="tight",
+                **({"dpi": dpi} if dpi is not None else {}),
+            )
+            plt.close()
+            return image
+        if show:
+            plt.show()
         return image
-    if show:
-        plt.show()
-    return image
 
 
 def _length_value(value: Any, units: str | None = None) -> float:
@@ -392,6 +379,26 @@ def _surface_by_ref(model: Any, ref: Any) -> Any:
     raise ValueError(f"Unknown borehole extent surface reference: {ref!r}")
 
 
+def _surface_depths(
+    model: Any,
+    surface: Any,
+    x: ArrayLike,
+    x_units: str | None = None,
+    units: str | None = None,
+) -> np.ndarray:
+    """Evaluate a surface's depth at ``x`` (in ``x_units``) in ``units``."""
+
+    x = np.atleast_1d(np.asarray(x, dtype=float))
+    coord_attrs = {"units": x_units} if x_units is not None else {}
+    coords = xr.DataArray(dims=["x"], coords={"x": ("x", x, coord_attrs)})
+    depth = model._property_on_samples(surface.depth, coords)
+    values = np.broadcast_to(np.asarray(depth.values, dtype=float), x.shape)
+    source_units = surface.depth.units or depth.attrs.get("units")
+    if units is not None and source_units is not None:
+        values = (values * ureg(source_units)).to(units).magnitude
+    return np.array(values, dtype=float)
+
+
 def _surface_depth_at_x(
     model: Any,
     surface: Any,
@@ -399,16 +406,7 @@ def _surface_depth_at_x(
     x_units: str | None = None,
     units: str | None = None,
 ) -> float:
-    coord_attrs = {"units": x_units} if x_units is not None else {}
-    coords = xr.DataArray(dims=["x"], coords={"x": ("x", [x], coord_attrs)})
-    depth = model._property_on_samples(surface.depth, coords)
-    value = float(np.asarray(depth.values).reshape(-1)[0])
-    source_units = surface.depth.units or depth.attrs.get("units")
-    if units is not None and source_units is not None:
-        from frequensolve.units import ureg
-
-        value = float((value * ureg(source_units)).to(units).magnitude)
-    return value
+    return float(_surface_depths(model, surface, [x], x_units, units)[0])
 
 
 def _plot_boreholes(

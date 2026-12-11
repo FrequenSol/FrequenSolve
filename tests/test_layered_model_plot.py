@@ -7,6 +7,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
+import xarray as xr
 
 from frequensolve.model.layered import LayeredModel
 from frequensolve.seismic.acquisition import Acquisition
@@ -113,3 +114,53 @@ def test_acquisition_legend_stays_inside_the_axes():
         ]
     finally:
         plt.close(fig)
+
+
+@pytest.mark.parametrize("length", ["ft", "m"])
+def test_tabulated_surfaces_are_drawn_in_the_requested_axes_units(length):
+    # The interface is tabulated on its own x axis in the model's units.
+    x = np.linspace(0.0, 6000.0, 61)
+    interface = xr.DataArray(
+        1200.0 + 0.1 * x,
+        dims=["x"],
+        coords={"x": ("x", x, {"units": length})},
+        attrs={"units": length},
+    )
+    model = LayeredModel(dimension=2, x_limits=[0.0, 6000.0] * u(length))
+    model.add_surface(name="top", depth=0.0 * u(length))
+    model.add_layer(name="upper", properties={"Vp": 2000.0 * u.m / u.s})
+    model.add_surface(name="interface", depth=interface)
+    model.add_layer(name="lower", properties={"Vp": 3000.0 * u.m / u.s})
+    model.add_surface(name="bottom", depth=3000.0 * u(length))
+
+    km = (1.0 * u(length)).to("km").magnitude
+    fig, ax = plt.subplots()
+    try:
+        image = model.plot(
+            "vp",
+            resolution=[7, 4],
+            ax=ax,
+            axes_units={"x": "km", "z": "km"},
+            aspect="equal",
+        )
+        x_min, x_max, z_max, z_min = image.get_extent()
+        interface_line = ax.lines[1].get_xydata()
+        assert ax.get_xlim() == pytest.approx((x_min, x_max))
+    finally:
+        plt.close(fig)
+
+    np.testing.assert_allclose(interface_line[[0, -1], 0], [0.0, 6000.0 * km])
+    np.testing.assert_allclose(interface_line[[0, -1], 1], [1200.0 * km, 1800.0 * km])
+
+
+def test_model_plot_font_size_does_not_leak_into_global_style(monkeypatch):
+    before = plt.rcParams["font.size"]
+    monkeypatch.setattr(plt, "show", lambda: None)
+    try:
+        _model().plot("vp", resolution=[4, 4], fontsize=before + 5)
+        fig = plt.gcf()
+        fig.canvas.draw()
+        assert fig.axes[0].xaxis.label.get_size() == before + 5
+        assert plt.rcParams["font.size"] == before
+    finally:
+        plt.close("all")
