@@ -2,11 +2,12 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, Generator, List, Mapping, Optional, Tuple, cast
+from typing import Any, Dict, Generator, List, Mapping, Optional, Tuple, Union, cast
 
 import numpy as np
 import xarray as xr
 
+from frequensolve.units import is_quantity, unit_expression
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.mixins import TypeTaggedMixin
 
@@ -71,6 +72,28 @@ class Grid(TypeTaggedMixin, ABC):
         return cls.dispatch_from_fs(data, class_registry)
 
 
+def _same_dimensionality(units: List[str]) -> bool:
+    """Return whether unit expressions are mutually convertible."""
+
+    from frequensolve.units import ureg
+
+    dimensions = {ureg.Unit(item).dimensionality for item in units}
+    return len(dimensions) == 1
+
+
+def _quantity_items(values: Any) -> List[Any]:
+    """Split one bounds or spacing argument into per-dimension items."""
+
+    if is_quantity(values):
+        magnitude = np.asarray(values.magnitude)
+        if magnitude.ndim == 0:
+            return [values]
+        return [values[index] for index in range(magnitude.shape[0])]
+    if isinstance(values, (list, tuple, np.ndarray)):
+        return list(values)
+    return [] if values is None else [values]
+
+
 # ----------------------------------------------------------------------
 # Cartesian Grid
 # ----------------------------------------------------------------------
@@ -88,7 +111,10 @@ class CartesianGrid(Grid):
             ``x0``, ``x1``, and ``n``.
         dims: Optional xarray dimension names. Defaults to ``["x"]``,
             ``["x", "z"]``, or ``["x", "y", "z"]``.
-        units: Optional coordinate units.
+        units: Optional coordinate units for plain ``x0``/``x1``/``dx``
+            values, either one unit or one per dimension. Pint quantities are
+            converted to these units; without ``units``, each dimension keeps
+            the units of its first quantity and they are recorded here.
         system: Optional coordinate-system name.
     """
 
@@ -97,12 +123,13 @@ class CartesianGrid(Grid):
     x1: List[float] = field(default_factory=list)
     dx: List[float] = field(default_factory=list)
     dims: List[str] = field(default_factory=list)
-    units: Optional[str] = None
+    units: Optional[Union[str, List[str]]] = None
     system: Optional[str] = None
 
     def __post_init__(self) -> None:
         """Derive missing spacing, endpoint, count, and default dimension names."""
 
+        self._absorb_quantities()
         if len(self.x1) == 0:
             self.x1 = [x0 + (n - 1) * dx for x0, n, dx in zip(self.x0, self.n, self.dx)]
         elif len(self.dx) == 0:
@@ -121,6 +148,61 @@ class CartesianGrid(Grid):
                 self.dims = ["x", "z"]
             elif len(self.n) == 3:
                 self.dims = ["x", "y", "z"]
+
+    def _absorb_quantities(self) -> None:
+        """Store Pint bounds and spacing as plain values with recorded units."""
+
+        if isinstance(self.units, (list, tuple)):
+            self.units = [unit_expression(units) for units in self.units]
+        elif self.units is not None:
+            self.units = unit_expression(self.units)
+        columns = {
+            name: _quantity_items(getattr(self, name)) for name in ("x0", "x1", "dx")
+        }
+        if not any(is_quantity(item) for items in columns.values() for item in items):
+            return
+        count = max(len(items) for items in columns.values())
+        if isinstance(self.units, list):
+            if len(self.units) != count:
+                raise ValueError(
+                    f"CartesianGrid units has {len(self.units)} entries for "
+                    f"{count} dimensions"
+                )
+            axis_units: List[Optional[str]] = list(self.units)
+        else:
+            axis_units = [self.units] * count
+        for axis in range(count):
+            if axis_units[axis] is not None:
+                continue
+            for items in columns.values():
+                if axis < len(items) and is_quantity(items[axis]):
+                    axis_units[axis] = unit_expression(items[axis].units)
+                    break
+        known = [units for units in axis_units if units is not None]
+        if self.units is None and _same_dimensionality(known):
+            # One unit for every axis keeps ``units`` a plain expression.
+            axis_units = [known[0]] * count
+        elif None in axis_units:
+            raise ValueError(
+                "CartesianGrid mixes plain values with quantities of different "
+                "dimensionality; pass units= for the plain dimensions"
+            )
+        for name, items in columns.items():
+            if items:
+                setattr(
+                    self,
+                    name,
+                    [
+                        (
+                            float(item.to(axis_units[axis]).magnitude)
+                            if is_quantity(item)
+                            else item
+                        )
+                        for axis, item in enumerate(items)
+                    ],
+                )
+        resolved = cast(List[str], axis_units)
+        self.units = resolved[0] if len(set(resolved)) == 1 else resolved
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, CartesianGrid):
