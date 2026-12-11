@@ -10,6 +10,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -91,6 +92,22 @@ DASK_LOGGING_PRELOAD = "frequensolve.orchestrator.sites.local.dask_logging"
 
 # TODO: print this when running job
 # print("Dask dashboard:", site.dashboard_url or "not available")
+
+
+def _elapsed_clock() -> float:
+    """Return monotonic seconds that keep counting while the machine sleeps.
+
+    Task durations are wall-clock times, as the solver reports them. On macOS
+    and Linux ``time.monotonic`` and ``time.perf_counter`` stop during system
+    sleep, so a task frozen by a laptop sleep would report only its awake time.
+    """
+
+    if sys.platform == "darwin":
+        return time.clock_gettime(time.CLOCK_MONOTONIC)
+    boottime = getattr(time, "CLOCK_BOOTTIME", None)
+    if boottime is not None:
+        return time.clock_gettime(boottime)
+    return time.monotonic()
 
 
 def _task_log_name(task_id: int) -> str:
@@ -696,7 +713,7 @@ def run_task(
         stdout_file = os.path.join(stdout_dir, _task_log_name(task_id))
     else:
         stdout_file = None
-    started = time.perf_counter()
+    started = _elapsed_clock()
     started_at = time.time()
     manifest_path: Optional[Path] = None
     solver_convergence: Optional[Dict[str, object]] = None
@@ -730,7 +747,7 @@ def run_task(
                     "status": "success" if successful else "error",
                     "complete": contract is not None,
                     "returncode": return_code,
-                    "duration_seconds": time.perf_counter() - started,
+                    "duration_seconds": _elapsed_clock() - started,
                     "n_ranks": n_ranks // frequency_groups,
                     "threads_per_rank": threads_per_rank,
                     "core_count": core_count // frequency_groups,
@@ -770,7 +787,7 @@ def run_task(
             "status": "error" if solver_failed else "success",
             "complete": True,
             "returncode": return_code,
-            "duration_seconds": time.perf_counter() - started,
+            "duration_seconds": _elapsed_clock() - started,
             "n_ranks": n_ranks,
             "threads_per_rank": threads_per_rank,
             "core_count": core_count,
@@ -836,7 +853,7 @@ def run_task(
             "status": "error",
             "complete": task_result is not None,
             "error": error,
-            "duration_seconds": time.perf_counter() - started,
+            "duration_seconds": _elapsed_clock() - started,
             "n_ranks": n_ranks,
             "threads_per_rank": threads_per_rank,
             "core_count": core_count,

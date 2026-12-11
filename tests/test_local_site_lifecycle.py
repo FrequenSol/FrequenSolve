@@ -360,6 +360,42 @@ def test_run_task_local_preparation_skips_sizing(monkeypatch, tmp_path, mesh_onl
     ]
 
 
+@pytest.mark.parametrize(
+    ("platform", "clock"), [("darwin", "CLOCK_MONOTONIC"), ("linux", "CLOCK_BOOTTIME")]
+)
+def test_task_durations_use_a_clock_that_counts_sleep(monkeypatch, platform, clock):
+    # time.monotonic/perf_counter stop while macOS sleeps or Linux suspends.
+    clock_id = getattr(local_module.time, clock, 7)
+    monkeypatch.setattr(local_module.sys, "platform", platform)
+    monkeypatch.setattr(local_module.time, clock, clock_id, raising=False)
+    calls = []
+    monkeypatch.setattr(
+        local_module.time, "clock_gettime", lambda which: calls.append(which) or 5.0
+    )
+
+    assert local_module._elapsed_clock() == 5.0
+    assert calls == [clock_id]
+
+
+def test_run_task_reports_elapsed_clock_duration(monkeypatch, tmp_path):
+    ticks = iter([100.0, 1379.0])
+
+    class FakeProcess:
+        def wait(self):
+            return 0
+
+    job_file = tmp_path / "job.json"
+    job_file.write_text("{}")
+    monkeypatch.setattr(
+        local_module.subprocess, "Popen", lambda args, **_: FakeProcess()
+    )
+    monkeypatch.setattr(local_module, "_elapsed_clock", lambda: next(ticks))
+
+    result = run_task(str(job_file), 0, "/solver", {}, stdout_dir=None)
+
+    assert result["duration_seconds"] == pytest.approx(1279.0)
+
+
 def test_run_task_adds_fresh_flag(monkeypatch, tmp_path):
     captured = {}
 

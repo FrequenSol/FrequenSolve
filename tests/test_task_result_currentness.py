@@ -46,6 +46,7 @@ def _write_task_result(
     fingerprints: dict[str, str] | None = None,
     write_payload: bool = True,
     declared_bytes: int | None = None,
+    timings: dict[str, float] | None = None,
 ) -> tuple[Path, Path]:
     relative_payload = Path("payload") / f"generation-a-task-{task}.bin"
     payload = job._result_path / relative_payload
@@ -91,6 +92,7 @@ def _write_task_result(
                         ),
                     }
                 ],
+                **({} if timings is None else {"timings": timings}),
             }
         ),
         encoding="utf-8",
@@ -331,3 +333,18 @@ def test_currentness_loads_the_consolidated_index_once(tmp_path, monkeypatch):
 
     assert job.current_tasks() == [1, 2]
     assert job.task_run_plan()["pending_indices"] == []
+
+
+def test_frequency_status_duration_is_the_solver_elapsed_time(tmp_path):
+    # Sauce's ``elapsed`` already contains the phases; a laptop sleep during the
+    # solve is part of the task's wall-clock time.
+    job = _saved_job(tmp_path, [3.0, 4.0])
+    timings = {"assembly": 1.0, "setup": 0.1, "solve_forward": 1277.9}
+    _write_task_result(job, 1, timings={**timings, "elapsed": 1279.2})
+    _write_task_result(job, 2, timings=timings)
+
+    rows = job.frequency_status()
+
+    assert rows[0]["duration_seconds"] == pytest.approx(1279.2)
+    assert rows[0]["metadata"]["duration_seconds"] == pytest.approx(1279.2)
+    assert rows[1]["duration_seconds"] == pytest.approx(1279.0)
