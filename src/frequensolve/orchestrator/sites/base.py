@@ -633,6 +633,8 @@ class RunResult:
         if self.site is not None:
             site = cast(_TraceFetchingSite, self.site)
             return site.fetch_traces(self.job, upscale=upscale)
+        if getattr(self.job, "workflow", None) == "transient":
+            return self.job.traces.open(upscale)
         from frequensolve.seismic.traces import TraceDataset
 
         return TraceDataset.from_job(self.job, upscale=upscale)

@@ -1168,6 +1168,20 @@ def test_remote_restart_stages_complete_directory(tmp_path):
     )
 
 
+def test_run_result_traces_open_transient_samples(tmp_path):
+    from frequensolve.orchestrator.sites.base import JobStatus, RunResult
+    from frequensolve.orchestrator.sites.local.site import LocalSite
+
+    job = job_at(
+        tmp_path, outputs=fs.TraceOutput(), output_schedule=fs.TimeOutput(stride=5)
+    )
+    commit(job)
+    result = RunResult(job=job, status=JobStatus(state="completed", return_code=0))
+    assert result.traces().read("pressure").sizes["time"] == 3
+    site = LocalSite.__new__(LocalSite)
+    assert site.fetch_traces(job).read("pressure").sizes["time"] == 3
+
+
 def test_relocated_result_reader(tmp_path):
     import shutil
 

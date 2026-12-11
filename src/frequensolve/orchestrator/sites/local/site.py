@@ -2247,6 +2247,9 @@ class LocalSite(BaseSite):
 
         project_path = Path(path).resolve() if path is not None else None
         if isinstance(job, BaseJob):
+            if getattr(job, "workflow", None) == "transient":
+                # Transient traces are native time samples, not a frequency pack.
+                return job.traces.open(upscale, project_path=project_path)
             db = TraceDataset.from_job(job, upscale, project_path=project_path)
             return db
         if combine:
