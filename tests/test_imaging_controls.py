@@ -1374,9 +1374,27 @@ def test_to_xarray_exposes_block_coordinates(simulation):
         "grid.rho",
         "salt",
         "refl.ip",
+        "src.position",
+        "src.signature",
     }
-    with pytest.raises(ValueError, match="per_source"):
-        vector.to_xarray("src.1.signature")
+    # Source quantities stack their per-source blocks; signatures stay complex.
+    per_source = vector.per_source()
+    signature = vector.to_xarray("src.signature")
+    assert signature.dims == ("source", "signature_component")
+    np.testing.assert_array_equal(signature.coords["source"], [1, 2])
+    np.testing.assert_array_equal(
+        signature.values, [per_source[1]["signature"], per_source[2]["signature"]]
+    )
+    position = vector.to_xarray("src.2.position")
+    assert position.dims == ("source", "position_component")
+    np.testing.assert_array_equal(position.coords["position_component"], ["x", "z"])
+    np.testing.assert_array_equal(position.values[0], per_source[2]["position"])
+    xr.testing.assert_identical(dataset["src.signature"], signature)
+    # A key holding several blocks returns them all; unknown keys list the blocks.
+    assert set(vector.to_xarray("src").data_vars) == {"src.position", "src.signature"}
+    assert set(vector.to_xarray("grid").data_vars) == {"grid.vp", "grid.rho"}
+    with pytest.raises(KeyError, match="blocks: vp, rho, grid.vp"):
+        vector.to_xarray("signature")
     state = im.ControlState.from_simulation(bound)
     assert set(state.to_xarray().data_vars) == set(dataset.data_vars)
 

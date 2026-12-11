@@ -4273,37 +4273,107 @@ class ControlVector:
         return table
 
     def to_xarray(self, key: Optional[str] = None, *, frozen: Any = np.nan) -> Any:
-        """Render material blocks as xarray objects.
+        """Render blocks as xarray objects.
 
-        A single-block address returns a :class:`xarray.DataArray` with the
-        block's coordinates; ``None`` returns a :class:`xarray.Dataset` of
-        every representable block.  Frozen DOFs are filled with ``frozen``.
-        Mesh blocks are not representable and raise.  The ``units`` attribute
+        Material blocks carry their lattice or profile coordinates. Source
+        blocks of one address (``"src.signature"``: one block per source)
+        form one array over ``source`` and ``<quantity>_component``;
+        complex quantities stay complex. ``key`` selects as
+        :meth:`ControlSpace.block` does; when it addresses one block or one
+        source quantity the result is a :class:`xarray.DataArray`, otherwise
+        (``None``, or a key such as ``"src"`` holding several quantities) an
+        :class:`xarray.Dataset` named by address. Frozen DOFs are filled with
+        ``frozen``. Mesh blocks have no lattice (use :meth:`to_mesh`): a key
+        naming one raises and ``None`` leaves them out. The ``units`` attribute
         is that of the coefficients (``km/s`` for an identity ``vp`` in km/s,
         ``s/km`` for its inverse, ``dimensionless`` for log and logit; absent
         when unknown) and the coordinates carry the length units.
         """
 
-        if key is not None:
-            block = self.space.block(key)
-            return self._block_to_xarray(block, frozen)
-        representable = [
-            block
-            for block in self.space.resolved_blocks
-            if block.kind in {"profile", "grid", "reflectivity", "interface"}
-            and block.coords
-        ]
-        addresses = [block.address for block in representable]
-        unique = len(set(addresses)) == len(addresses)
-        arrays = {
-            (block.address if unique else block.name): self._block_to_xarray(
-                block, frozen
-            )
-            for block in representable
-        }
+        if key is None:
+            blocks = list(self.space.resolved_blocks)
+        else:
+            try:
+                blocks = self.space._select(key)
+            except KeyError:
+                names = ", ".join(dict.fromkeys(self._xarray_names()))
+                raise KeyError(
+                    f"control space has no block {key!r}; blocks: {names}"
+                ) from None
+        arrays = self._xarray_arrays(blocks, frozen, skip_mesh=key is None)
         if not arrays:
             raise ValueError("the space has no xarray-representable blocks")
+        if key is not None and len(arrays) == 1:
+            return next(iter(arrays.values()))
         return xr.Dataset(arrays)
+
+    def _xarray_names(self) -> List[str]:
+        """Return the addresses :meth:`to_xarray` accepts, one per array."""
+
+        names = []
+        for block in self.space.resolved_blocks:
+            names.append(block.address)
+            if block.kind == "source" and block.source_id is not None:
+                names.append(f"{block.key}.{block.source_id}.{block.quantity}")
+        return names
+
+    def _xarray_arrays(
+        self, blocks: Sequence[ResolvedBlock], frozen: Any, *, skip_mesh: bool
+    ) -> Dict[str, xr.DataArray]:
+        """Return one array per material block and per source quantity."""
+
+        sources: Dict[str, List[ResolvedBlock]] = {}
+        materials: List[ResolvedBlock] = []
+        order: List[Tuple[str, Any]] = []
+        for block in blocks:
+            if block.kind == "source":
+                if block.address not in sources:
+                    sources[block.address] = []
+                    order.append(("source", block.address))
+                sources[block.address].append(block)
+            elif not (skip_mesh and (block.kind == "mesh" or not block.coords)):
+                materials.append(block)
+                order.append(("material", block))
+        addresses = [block.address for block in materials]
+        unique = len(set(addresses)) == len(addresses) and not set(addresses) & set(
+            sources
+        )
+        arrays: Dict[str, xr.DataArray] = {}
+        for kind, item in order:
+            if kind == "source":
+                arrays[item] = self._sources_to_xarray(sources[item], frozen)
+            else:
+                name = item.address if unique else item.name
+                arrays[name] = self._block_to_xarray(item, frozen)
+        return arrays
+
+    def _sources_to_xarray(
+        self, blocks: Sequence[ResolvedBlock], frozen: Any
+    ) -> xr.DataArray:
+        """Render one source quantity, one row per source."""
+
+        quantity = blocks[0].quantity or "value"
+        rows = []
+        for block in blocks:
+            values = self._block_values(block, frozen)
+            rows.append(_deinterleave(values) if block.complex else values)
+        width = len(rows[0])
+        if any(len(row) != width for row in rows):
+            raise ValueError(f"source blocks of {blocks[0].address!r} differ in size")
+        dim = f"{quantity}_component"
+        coords: Dict[str, Any] = {"source": [int(b.source_id or 0) for b in blocks]}
+        components = tuple(blocks[0].components or ())
+        if len(components) == width and all(
+            tuple(b.components or ()) == components for b in blocks
+        ):
+            coords[dim] = list(components)
+        return xr.DataArray(
+            np.vstack(rows),
+            dims=("source", dim),
+            coords=coords,
+            name=blocks[0].address,
+            attrs={"quantity": quantity, "transform": blocks[0].transform},
+        )
 
     def _block_to_xarray(self, block: ResolvedBlock, frozen: Any) -> xr.DataArray:
         if block.kind == "mesh":
@@ -4311,7 +4381,7 @@ class ControlVector:
                 f"mesh block {block.name!r} has no lattice; use ControlVector.to_mesh"
             )
         if block.kind == "source":
-            raise ValueError(f"source block {block.name!r}: use per_source()")
+            return self._sources_to_xarray([block], frozen)
         if not block.coords:
             raise ValueError(f"block {block.name!r} carries no coordinates")
         full = self.space.to_sauce_vector(self)
