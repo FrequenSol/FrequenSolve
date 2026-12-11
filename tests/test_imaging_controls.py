@@ -1479,6 +1479,26 @@ def plt():
     pyplot.close("all")
 
 
+def test_plot_value_labels_carry_coefficient_units(simulation, plt):
+    from types import SimpleNamespace
+
+    from frequensolve.imaging.controls import _value_label
+
+    bound = _full_space().bind(simulation)
+    vector = bound.random(3)
+
+    ax = vector.plot("vp")  # log coefficients
+    assert ax.get_xlabel() == "vp [dimensionless]"
+    ax = vector.plot("grid.vp")
+    colorbar_axes = ax.figure.axes[-1]
+    assert colorbar_axes.get_ylabel().startswith("grid.vp")
+    # The binding records value units on ResolvedBlock.value_units (imaging-fixes).
+    block = SimpleNamespace(address="grid.vp", transform="identity", value_units="km/s")
+    assert _value_label(block) == "grid.vp [km/s]"
+    block = SimpleNamespace(address="grid.vp", transform="identity")
+    assert _value_label(block) == "grid.vp"
+
+
 def test_plot_renders_profile_lattice_interface_and_source_blocks(simulation, plt):
     bound = _full_space().bind(simulation)
     mask = np.ones(bound.sizes["model.vp"], dtype=bool)

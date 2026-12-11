@@ -3942,6 +3942,20 @@ def _axis_label(name: str, block: ResolvedBlock) -> str:
     return f"{name} [{block.units}]" if block.units else name
 
 
+def _value_label(block: ResolvedBlock) -> str:
+    """Label for a block's coefficient values: its address and their units.
+
+    ``block.units`` are the units of the coordinates. The coefficient units
+    come from ``value_units`` when the binding records them; log and logit
+    coefficients are dimensionless whatever the property.
+    """
+
+    units = getattr(block, "value_units", None)
+    if not units and block.transform in ("log", "logit"):
+        units = "dimensionless"
+    return f"{block.address} [{units}]" if units else block.address
+
+
 def _draw_block_group(
     vector: "ControlVector",
     ax: Any,
@@ -3964,19 +3978,19 @@ def _draw_block_group(
             # coordinate down (larger depth lower when it grows downwards).
             (line,) = ax.plot(values, coords, **kwargs)
             ax.set_ylabel(_axis_label(block.axis_label or axis, block))
-            ax.set_xlabel(block.address)
+            ax.set_xlabel(_value_label(block))
             if block.downward and not ax.yaxis_inverted():
                 ax.invert_yaxis()
         else:
             (line,) = ax.plot(coords, values, **kwargs)
             ax.set_xlabel(_axis_label(axis, block))
-            ax.set_ylabel(block.address)
+            ax.set_ylabel(_value_label(block))
         ax.set_title(block.name)
         return line
     kwargs.setdefault("marker", "o")
     (line,) = ax.plot(np.arange(values.size), values, **kwargs)
     ax.set_xlabel("center" if block.kind == "interface" else "coefficient")
-    ax.set_ylabel(block.address)
+    ax.set_ylabel(_value_label(block))
     ax.set_title(block.name)
     return line
 
@@ -4018,7 +4032,7 @@ def _draw_lattice(
     if vertical in _VERTICAL_AXES and not ax.yaxis_inverted():
         ax.invert_yaxis()
     ax.set_title(block.name)
-    ax.figure.colorbar(mesh, ax=ax, label=block.address)
+    ax.figure.colorbar(mesh, ax=ax, label=_value_label(block))
     return mesh
 
 
