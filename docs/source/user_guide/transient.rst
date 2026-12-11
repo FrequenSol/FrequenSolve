@@ -195,8 +195,8 @@ method as follows.
 
 Omitting both selectors chooses Radau-3. Use ``scheme="gauss"`` for Gauss-4.
 
-Use ``scheme="generalized_alpha"`` with an explicit ``dt`` for second-order
-implicit stepping on the CPU. ``rho_infinity`` controls high-frequency
+Use ``scheme="generalized_alpha"`` with an explicit ``dt``, ``period_error`` or
+``window_error`` for second-order implicit stepping on the CPU. ``rho_infinity`` controls high-frequency
 damping and defaults to 0.8. Choose 1 for average-acceleration coefficients,
 as required with stretching PML or GSLS. The scheme also supports reduced
 fracture carriers and checkpoints with the same spectral radius.
@@ -290,7 +290,8 @@ Selection uses the exact harmonic amplification phase for the chosen scheme,
 rounds the step count upward, and sets ``dt=(end-start)/steps``. It also enforces
 at least two samples per highest-frequency period. This is fixed-step selection
 performed once before submission, not runtime adaptivity. Custom Newmark
-coefficients require explicit ``dt``.
+coefficients require explicit ``dt``. Generalized-alpha selection uses its
+``rho_infinity``.
 
 For a five-second window with ``f_max=4`` and ``window_error=0.05``,
 Radau-3, Radau-5 and Radau-7 select 219, 78 and 43 steps, respectively.
@@ -300,8 +301,24 @@ These are undamped
 harmonic temporal-dispersion estimates, not bounds on total wavefield error:
 spatial discretization, iterative solves, source sampling, attenuation and PML
 introduce other errors. ``estimated_period_error`` and ``estimated_window_error``
-are available when ``f_max`` is supplied; they return ``None`` for custom Newmark
-coefficients or timesteps above the two-samples-per-period limit.
+are available when ``f_max`` and ``dt`` are known, for every implicit and explicit
+scheme; they return ``None`` for a CFL-selected explicit step before the run,
+for an unstable step, or for an implicit step above the two-samples-per-period
+limit. A negative value is a phase lead, as for central differences.
+
+``TimeIntegration.amplification(steps_per_period)`` returns the complex factor
+``lam`` by which one step multiplies an undamped oscillation with that many
+steps per period (exact value ``exp(2j*pi/N)``), using the scheme's own
+coefficients; it is NaN where the step is unstable. The phase error per period
+is ``1 - np.angle(lam) * N / (2*pi)`` and the amplitude lost per period is
+``1 - np.abs(lam)**N``:
+
+.. code-block:: python
+
+   N = np.geomspace(2, 100, 200)
+   lam = fs.TimeIntegration.implicit(0, 1, 0.01, scheme="radau").amplification(N)
+   phase_error = 1 - np.angle(lam) * N / (2 * np.pi)
+   amplitude_loss = 1 - np.abs(lam) ** N
 
 Saving a job retains the selection target in frontend ``time_selection``
 metadata. Sauce receives the resolved method, timestep and any requested
@@ -346,8 +363,13 @@ listed times. The default ``align="auto"`` selects the nearest completed step
 for a specified time and the nearest regular step stride for an interval.
 ``align="exact"`` requires a grid that can preserve the authored cadence.
 For automatic timesteps, physical output times can reduce the accuracy or CFL
-step by up to 10 percent. Use a step stride to select samples on the resolved
-grid without imposing a physical-time alignment constraint.
+step by up to 10 percent. With the default alignment the adjusted step also
+divides ``end - start``, so the run still reaches ``end``; when no such step is
+within 10 percent, the automatic grid is kept and samples go to the nearest
+steps. An ``interval`` shorter than the integration step is rejected: use an
+interval of at least ``dt``, or a smaller ``dt``. Use a step stride to select
+samples on the resolved grid without imposing a physical-time alignment
+constraint.
 
 Python arguments ``output_schedule``, ``trace_schedule``, ``output_stride``,
 and ``write_initial`` are deprecated and will be removed from the Python API.
@@ -577,8 +599,12 @@ A sampled waveform starts at its first-sample time plus ``delay``.
 Fresh runs start from a zero wavefield. FrequenSolve checks the effective
 waveform for each authored source before export. If a source is active above
 the startup tolerance, the error identifies the source, the value or derivative
-that failed, the limit, the start time, and the delay. Start earlier to preserve
-the pulse's timing, or increase its delay to move the pulse later.
+that failed, the limit, the start time, the delay and, for Ricker and Gaussian
+pulses, the smallest delay that passes. Start earlier to preserve the pulse's
+timing, or increase its delay to move the pulse later.
+``TimeFunction.minimum_delay(start, derivative=...)`` returns that smallest
+delay; a Ricker needs about ``1.12/f`` for its value, ``1.18/f`` for its first
+derivative and ``1.24/f`` for its second derivative.
 
 Recorded signatures reuse the existing ``SampledWavelet`` through
 ``TimeFunction.sampled``; synthetic ``KlauderWavelet`` definitions can also be

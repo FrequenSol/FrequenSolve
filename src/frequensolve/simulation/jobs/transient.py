@@ -582,8 +582,8 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         )
         if not quanta["preferred"]:
             return self.time
-        dt = _aligned_timestep(cap, quanta)
-        return self.time.with_dt(dt)
+        dt = _aligned_timestep(cap, quanta, self.time.end - self.time.start)
+        return self.time if dt is None else self.time.with_dt(dt)
 
     @property
     def resolved_time(self) -> TimeIntegration:

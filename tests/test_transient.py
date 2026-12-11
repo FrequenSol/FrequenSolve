@@ -2057,3 +2057,22 @@ def test_wavefield_adaptive_explicit_losses(tmp_path, scheme, physics, pml, gsls
     )
     job.save()
     assert fs.TransientJob.load(job.job_file).time == time
+
+
+def test_output_interval_below_the_step_is_rejected_and_the_grid_reaches_end(
+    tmp_path,
+):
+    job = job_at(tmp_path)
+    job.time = fs.TimeIntegration.implicit(
+        0, 2, scheme="gauss", f_max=12, period_error=1e-3
+    )
+    automatic = job.time.dt
+    job += fs.VtkOutput(
+        name="pressure", fields=["pressure"], schedule=fs.TimeOutput(interval=0.03)
+    )
+    assert job.resolved_time.dt == automatic
+    assert job.resolved_time.actual_end == 2
+
+    job.outputs.vtk[0].schedule = fs.TimeOutput(interval=0.004)
+    with pytest.raises(ValueError, match="shorter than the integration step"):
+        job.to_fs()

@@ -174,3 +174,18 @@ def test_ricker_delayed_by_common_onsets_starts_quietly(f):
     fs.TimeFunction.ricker(f, delay=1.25 / f).require_quiet_start(0.0, derivative=2)
     with pytest.raises(ValueError, match="initially quiet"):
         fs.TimeFunction.ricker(f, delay=1.0 / f).require_quiet_start(0.0)
+
+
+@pytest.mark.parametrize("derivative", [0, 1, 2])
+@pytest.mark.parametrize("start", [0.0, 0.05])
+def test_minimum_delay_is_the_quiet_start_threshold(derivative, start):
+    minimum = fs.TimeFunction.ricker(10, delay=0.1).minimum_delay(
+        start, derivative=derivative
+    )
+    fs.TimeFunction.ricker(10, delay=minimum).require_quiet_start(
+        start, derivative=derivative
+    )
+    with pytest.raises(ValueError, match="use delay >="):
+        fs.TimeFunction.ricker(10, delay=0.99 * minimum).require_quiet_start(
+            start, derivative=derivative
+        )

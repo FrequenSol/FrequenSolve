@@ -187,6 +187,115 @@ def _period_lag(x: float, scheme: str, b: float = 1 / 12) -> float:
     return 1 - 2 * math.atan2(x / 2, denominator) / x
 
 
+def _pade_exp(z: np.ndarray, m: int, n: int) -> np.ndarray:
+    """The [m/n] Padé approximant of exp(z)."""
+
+    def coefficient(j: int, k: int) -> float:
+        return (
+            math.factorial(m + n - j)
+            * math.factorial(k)
+            / (math.factorial(m + n) * math.factorial(j) * math.factorial(k - j))
+        )
+
+    numerator = sum(coefficient(j, m) * z**j for j in range(m + 1))
+    denominator = sum(coefficient(j, n) * (-z) ** j for j in range(n + 1))
+    return numerator / denominator
+
+
+def _newmark_root(
+    w: np.ndarray, beta: float, gamma: float, alpha_m: float, explicit: bool = False
+) -> np.ndarray:
+    """Oscillating eigenvalue of a Newmark-family step on (u, dt*v, dt^2*a)."""
+    roots = []
+    for w2 in w**2:
+        # (1 - alpha_m) a1 + alpha_m a0 = -w^2 u0 (explicit) or -w^2 u1 (implicit).
+        if explicit:
+            a1 = -np.array([w2, 0.0, alpha_m]) / (1 - alpha_m)
+        else:
+            a1 = -np.array([w2, w2, alpha_m + w2 * (0.5 - beta)]) / (
+                1 - alpha_m + beta * w2
+            )
+        step = np.array(
+            [[1.0, 1.0, 0.5 - beta], [0.0, 1.0, 1.0 - gamma], [0.0, 0.0, 0.0]]
+        ) + np.outer([beta, gamma, 1.0], a1)
+        eig = np.linalg.eigvals(step)
+        roots.append(
+            eig[np.argmax(eig.imag)] if np.abs(eig).max() <= 1 + 1e-9 else np.nan
+        )
+    return np.array(roots, dtype=complex)
+
+
+def _central_root(a: np.ndarray) -> np.ndarray:
+    """Root a + i*sqrt(1 - a^2) of a central-difference recurrence."""
+    return np.where(
+        np.abs(a) <= 1, a + 1j * np.sqrt(np.clip(1 - a**2, 0, None)), np.nan
+    )
+
+
+def _amplification(
+    w: Any,
+    scheme: str,
+    *,
+    b: float = 1 / 12,
+    beta: float = 0.25,
+    gamma: float = 0.5,
+    rho_infinity: float = 0.8,
+    rho_b: float = 0.5,
+) -> np.ndarray:
+    """Per-step amplification of u'' = -omega^2 u at w = omega*dt for a method name.
+
+    Gauss and Radau IIA are the [s/s] and [s-1/s] Padé approximants of exp(z),
+    the Newmark family is the oscillating eigenvalue of its 3 x 3 step matrix,
+    and the explicit schemes are polynomials. NaN marks an unstable step.
+    """
+    w = np.atleast_1d(np.asarray(w, dtype=float))
+    z = 1j * w
+    if scheme == "gauss4":
+        lam = (1 + z / 2 + b * z**2) / (1 - z / 2 + b * z**2)
+    elif scheme[:5] in ("gauss", "radau"):
+        stages = (int(scheme[5:]) + 1) // 2
+        lam = (
+            _pade_exp(z, stages, stages)
+            if scheme.startswith("gauss")
+            else _pade_exp(z, stages - 1, stages)
+        )
+    elif scheme == "newmark":
+        lam = _newmark_root(w, beta, gamma, 0.0)
+    elif scheme == "generalized_alpha":
+        # Wood-Bossak-Zienkiewicz alpha_m with second-order beta and gamma.
+        alpha_m = (rho_infinity - 1) / (rho_infinity + 1)
+        lam = _newmark_root(w, 0.25 * (1 - alpha_m) ** 2, 0.5 - alpha_m, alpha_m)
+    elif scheme == "central_difference":
+        lam = _central_root(1 - w**2 / 2)
+    elif scheme == "central_difference4":
+        lam = _central_root(1 - w**2 / 2 + w**4 / 24)
+    elif scheme == "explicit_generalized_alpha":
+        # Hulbert-Chung explicit generalized-alpha.
+        alpha_m = (2 * rho_b - 1) / (1 + rho_b)
+        lam = _newmark_root(
+            w,
+            (5 - 3 * rho_b) / ((1 + rho_b) ** 2 * (2 - rho_b)),
+            1.5 - alpha_m,
+            alpha_m,
+            explicit=True,
+        )
+    elif scheme in ("rk4", "imex4"):
+        lam = sum(z**k / math.factorial(k) for k in range(5))
+        if scheme == "imex4":
+            # Explicit tableau of ARK4(3)6L[2]SA.
+            lam = lam + z**5 / 135 + z**6 / 1250
+    else:
+        raise ValueError(f"No amplification factor for {scheme!r}")
+    lam = np.asarray(lam, dtype=complex)
+    return np.where(np.abs(lam) <= 1 + 1e-9, lam, np.nan)
+
+
+def _amplification_lag(x: float, scheme: str, **coefficients: float) -> float:
+    """Fractional phase lag 1 - arg(lambda)/x from the amplification factor."""
+    lam = _amplification(x, scheme, **coefficients)[0]
+    return math.nan if np.isnan(lam) else 1 - float(np.angle(lam)) / x
+
+
 @dataclass(frozen=True)
 class WavefieldBand:
     """Resolution above a fraction of the instantaneous field peak.
@@ -673,8 +782,6 @@ class TimeIntegration(UnitInputs):
                 )
                 if not 0 <= rho <= 1:
                     raise ValueError("rho_infinity must be in [0, 1]")
-                if self.dt is None:
-                    raise ValueError("Generalized-alpha requires an explicit dt")
                 object.__setattr__(self, "rho_infinity", rho)
             if order is None or (scheme == "radau" and order == 4):
                 order = orders[0]
@@ -729,7 +836,8 @@ class TimeIntegration(UnitInputs):
                 raise ValueError("Error-based timestep selection requires f_max in Hz")
             if self._custom_newmark:
                 raise ValueError(
-                    "Error-based selection requires average-acceleration Newmark, Gauss or Radau"
+                    "Error-based selection requires average-acceleration Newmark, "
+                    "generalized-alpha, Gauss or Radau"
                 )
             if self.period_error is not None:
                 target = _number(self.period_error, "period_error")
@@ -745,9 +853,20 @@ class TimeIntegration(UnitInputs):
             # is a one-time authoring cost and needs no solver or SciPy objects.
             low, high = 0.0, math.pi
             name = self.method_name
+            if name == "generalized_alpha":
+                rho = cast(float, self.rho_infinity)
+
+                def lag(x: float) -> float:
+                    return _amplification_lag(x, name, rho_infinity=rho)
+
+            else:
+
+                def lag(x: float) -> float:
+                    return _period_lag(x, name)
+
             for _ in range(80):
                 middle = (low + high) / 2
-                if _period_lag(middle, name) <= target:
+                if lag(middle) <= target:
                     low = middle
                 else:
                     high = middle
@@ -964,15 +1083,22 @@ class TimeIntegration(UnitInputs):
 
     @property
     def estimated_period_error(self) -> float | None:
-        """Fractional phase lag at f_max; None without a supported estimate."""
-        if (
-            self.f_max is None
-            or self._custom_newmark
-            or self.cfl is not None
-            or self.scheme == "generalized_alpha"
-        ):
+        """Fractional phase lag at f_max; None without a supported estimate.
+
+        A negative value is a phase lead (explicit central differences). The
+        estimate needs ``f_max`` and a known ``dt``; a CFL-selected explicit
+        step is known only after the run (see ``TransientJob.result_time``).
+        """
+        if self.f_max is None or self.dt is None:
             return None
         x = 2 * math.pi * self.f_max * cast(float, self.dt)
+        if (
+            self.scheme in _EXPLICIT_SCHEMES
+            or self.scheme == "generalized_alpha"
+            or self._custom_newmark
+        ):
+            error = _amplification_lag(x, self.method_name, **self._coefficients())
+            return None if math.isnan(error) else error
         if self.theta_0 and self.method_name != "gauss4" and 0 < x <= math.pi:
             from ._phase_fit import phase_error
 
@@ -990,6 +1116,54 @@ class TimeIntegration(UnitInputs):
             _period_lag(x, self.method_name, b if b is not None else 1 / 12)
             if x <= math.pi
             else None
+        )
+
+    def _coefficients(self) -> dict[str, float]:
+        """Propagator coefficients of this method for ``_amplification``."""
+        values: dict[str, float] = {}
+        if self.method_name == "gauss4" and self.dt is not None:
+            values["b"] = cast(float, self.b)
+        if self.scheme == "newmark":
+            values.update(beta=cast(float, self.beta), gamma=cast(float, self.gamma))
+        if self.rho_infinity is not None:
+            values["rho_infinity"] = self.rho_infinity
+        if self.rho_b is not None:
+            values["rho_b"] = self.rho_b
+        return values
+
+    def amplification(self, steps_per_period: Any) -> np.ndarray:
+        """Complex amplification per step of an undamped oscillation.
+
+        One step multiplies a harmonic mode by ``lambda``; the exact value is
+        ``exp(2j*pi/N)`` for ``N = steps_per_period`` (scalar or array, the
+        period divided by ``dt``). This method's scheme and coefficients are
+        used: ``rho_infinity``, ``rho_b``, Newmark ``beta``/``gamma``, and a
+        Gauss-4 ``f_0`` tuning once ``dt`` is known.
+
+        The phase error per period, as in ``estimated_period_error``, is
+        ``1 - np.angle(lam) * N / (2*pi)`` (negative for a phase lead), and the
+        amplitude lost per period is ``1 - np.abs(lam)**N``.
+
+        Args:
+            steps_per_period: Steps per oscillation period, greater than zero.
+
+        Returns:
+            Complex array of amplification factors, NaN where the step is
+            unstable.
+
+        Raises:
+            ValueError: For phase-fitted Gauss or Radau of order above four,
+                whose propagator depends on the fit.
+        """
+        if self.dt is not None and self.theta_0 and self.method_name != "gauss4":
+            raise ValueError(
+                "amplification does not cover phase-fitted Gauss or Radau above order 4"
+            )
+        steps = np.asarray(steps_per_period, dtype=float)
+        if np.any(~(steps > 0)):
+            raise ValueError("steps_per_period must be positive")
+        return _amplification(
+            2 * np.pi / steps, self.method_name, **self._coefficients()
         )
 
     @property
@@ -1407,6 +1581,61 @@ class TimeFunction(UnitInputs):
             value = np.where((q == 0) | (q == last), 0.0, value)
         return np.where(inside, value, 0.0)
 
+    def _quiet_limit(self, derivative: int) -> float:
+        """Largest magnitude of the checked channel that counts as quiet."""
+        rate = (
+            2 * np.pi * cast(float, self.frequency)
+            if self.frequency is not None
+            else (1 / self.width if self.width is not None else 1)
+        )
+        scale = abs(self.amplitude)
+        if self.wavelet is not None:
+            rate = 1 / self.wavelet.dt
+            scale *= np.max(np.abs(self.wavelet.samples))
+        return float(SAMPLED_END_TOLERANCE * scale * rate**derivative)
+
+    def minimum_delay(
+        self, start: float | Quantity = 0.0, *, derivative: int = 0
+    ) -> float | None:
+        """Smallest source delay, in seconds, that is quiet at ``start``.
+
+        This is the delay ``require_quiet_start`` accepts for a Ricker or
+        Gaussian waveform (its value, or the given derivative, within
+        ``SAMPLED_END_TOLERANCE`` of the peak), rounded up to four significant
+        digits. Other waveforms return None.
+        """
+        if self.kind not in {"ricker", "gaussian"}:
+            return None
+        start = _scalar_in_units(start, "s", "start")
+        delay = cast(float, self.delay)
+        limit = self._quiet_limit(derivative)
+        period = (
+            1 / cast(float, self.frequency)
+            if self.kind == "ricker"
+            else cast(float, self.width)
+        )
+
+        def loud(offset: Any) -> Any:
+            # The waveform at `offset` seconds before its peak.
+            return np.abs(self.evaluate(delay - offset, derivative=derivative)) > limit
+
+        grid = np.linspace(0.0, 20 * period, 4001)
+        noisy = np.nonzero(loud(grid))[0]
+        if noisy.size == 0:
+            return start
+        low, high = grid[noisy[-1]], grid[min(noisy[-1] + 1, grid.size - 1)]
+        for _ in range(60):
+            middle = 0.5 * (low + high)
+            if loud(np.asarray(middle)):
+                low = middle
+            else:
+                high = middle
+        minimum = start + high
+        if minimum <= 0:
+            return minimum
+        unit = 10 ** (math.floor(math.log10(minimum)) - 3)
+        return float(f"{math.ceil(minimum / unit) * unit:.4g}")
+
     def require_quiet_start(
         self,
         time: float | Quantity,
@@ -1423,16 +1652,7 @@ class TimeFunction(UnitInputs):
         """
         start = _scalar_in_units(time, "s", "start")
         value = abs(float(self.evaluate(start, derivative=derivative)))
-        rate = (
-            2 * np.pi * cast(float, self.frequency)
-            if self.frequency is not None
-            else (1 / self.width if self.width is not None else 1)
-        )
-        scale = abs(self.amplitude)
-        if self.wavelet is not None:
-            rate = 1 / self.wavelet.dt
-            scale *= np.max(np.abs(self.wavelet.samples))
-        limit = SAMPLED_END_TOLERANCE * scale * rate**derivative
+        limit = self._quiet_limit(derivative)
         if value <= limit:
             return
         delay = cast(float, self.delay)
@@ -1445,7 +1665,10 @@ class TimeFunction(UnitInputs):
         elif self.kind in {"constant", "sine"}:
             guidance = "Use a waveform with a quiet onset."
         else:
-            guidance = "Decrease time.start or increase the source delay."
+            minimum = self.minimum_delay(start, derivative=derivative)
+            guidance = "Decrease time.start or increase the source delay" + (
+                "." if minimum is None else f": use delay >= {minimum:.4g} s."
+            )
         raise ValueError(
             f"{source} must be initially quiet for a fresh transient run. "
             f"At time.start={start:.9g} s, the {self.kind} waveform's {channel} "
@@ -1618,15 +1841,18 @@ class TimeOutput(UnitInputs, _LegacyTimeOutputAPI):
                 )
             steps = np.clip(steps, 0, time.steps)
         else:
+            dt = cast(float, time.dt)
+            if self.interval is not None and self.interval < dt * (1 - _GRID_RTOL):
+                raise ValueError(
+                    f"TimeOutput interval {self.interval:.6g} s is shorter than the "
+                    f"integration step dt = {dt:.6g} s; use interval >= {dt:.6g} s, "
+                    "or a smaller dt (TimeIntegration dt or period_error)"
+                )
             stride = (
                 aligned(self.interval)
                 if self.interval is not None
                 else (self.stride or 1)
             )
-            if exact and stride < 1:
-                raise ValueError(
-                    "Output interval must be at least one integration step"
-                )
             stride = max(1, stride)
             steps = range(stride, time.steps + 1, stride)
         return steps
@@ -1720,19 +1946,41 @@ def _schedule_quanta(
     return {"preferred": float(preferred), "exact": float(exact)}
 
 
-def _aligned_timestep(cap: float, quanta: Mapping[str, float]) -> float:
-    """Find the largest compatible step within the 10% adjustment budget."""
-    for key in ("preferred", "exact"):
-        quantum = quanta[key]
-        if quantum <= 0:
-            continue
-        ratio = quantum / cap
+def _aligned_timestep(
+    cap: float, quanta: Mapping[str, float], window: float
+) -> float | None:
+    """Find the largest step within the 10% budget that divides outputs and window.
+
+    Preferred outputs only take a step that also divides the window, so the
+    run reaches ``end``; exact output times fall back to a step that divides
+    them alone. Returns None when no step qualifies, so the caller keeps its
+    automatic grid, which divides the window.
+    """
+    span = Fraction(format(window, ".15g"))
+
+    def within_budget(quantum: Fraction) -> float | None:
+        ratio = float(quantum) / cap
         count = max(1, round(ratio) if _grid_integer(ratio) else math.ceil(ratio))
-        candidate = min(cap, quantum / count)
-        if candidate >= 0.9 * cap:
-            return candidate
+        candidate = min(cap, float(quantum) / count)
+        return candidate if candidate >= 0.9 * cap else None
+
+    for key in ("preferred", "exact"):
+        if quanta[key] <= 0:
+            continue
+        quantum = Fraction(format(quanta[key], ".15g"))
+        common = Fraction(
+            math.gcd(
+                quantum.numerator * span.denominator,
+                span.numerator * quantum.denominator,
+            ),
+            quantum.denominator * span.denominator,
+        )
+        for value in (common, quantum) if key == "exact" else (common,):
+            candidate = within_budget(value)
+            if candidate is not None:
+                return candidate
     if quanta["exact"] > 0:
         raise ValueError(
             "Exact output times require a compatible dt within 10% of the timestep cap"
         )
-    return cap
+    return None
