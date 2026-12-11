@@ -566,10 +566,10 @@ class TraceDataset:
         *,
         colorize: Optional[bool] = None,
         file: Optional[Any] = None,
-    ) -> TraceSummary:
-        """Print and return a trace summary."""
+    ) -> None:
+        """Print the trace summary; :attr:`summary` returns it."""
 
-        return self.store.print_summary(colorize=colorize, file=file)
+        self.store.print_summary(colorize=colorize, file=file)
 
     def open_frequency_domain(self, group: str):
         """Open a raw frequency-domain xarray object for ``group``."""

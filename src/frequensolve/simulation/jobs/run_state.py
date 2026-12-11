@@ -480,14 +480,13 @@ class JobRunStateMixin:
             summary["unassigned_failures"] = unassigned_failures
         return summary
 
-    def print_frequency_summary(self, file: Optional[Any] = None) -> Dict[str, int]:
-        """Print and return a concise frequency status summary.
+    def print_frequency_summary(self, file: Optional[Any] = None) -> None:
+        """Print a concise frequency status summary.
+
+        :meth:`frequency_summary` returns the counts as a mapping.
 
         Args:
             file: Optional text stream passed to ``print``.
-
-        Returns:
-            Same summary mapping returned by :meth:`frequency_summary`.
         """
 
         summary = self.frequency_summary()
@@ -503,7 +502,6 @@ class JobRunStateMixin:
                 "to a frequency task.",
                 file=file,
             )
-        return summary
 
     def run_state(self) -> Dict[str, Any]:
         """Return the persisted Python-side run state.

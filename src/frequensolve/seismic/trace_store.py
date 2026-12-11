@@ -856,16 +856,13 @@ class TraceStore:
         *,
         colorize: Optional[bool] = None,
         file: Optional[Any] = None,
-    ) -> TraceSummary:
-        """Print and return a trace summary.
+    ) -> None:
+        """Print the trace summary; :attr:`summary` returns it.
 
         Args:
             colorize: Whether to include ANSI color codes. Defaults to terminal
                 detection.
             file: Optional text stream.
-
-        Returns:
-            Printed ``TraceSummary``.
         """
 
         file = sys.stdout if file is None else file
@@ -874,7 +871,6 @@ class TraceStore:
             colorize = bool(isatty()) if callable(isatty) else False
         summary = self.format_summary(colorize=colorize)
         print(str(summary), end="" if str(summary).endswith("\n") else "\n", file=file)
-        return summary
 
     def __str__(self) -> str:
         return str(self.summary)

@@ -4876,10 +4876,9 @@ def test_trace_summary_is_not_ansi_escaped_in_notebook_repr(tmp_path, capsys):
     assert not repr(summary).startswith(("'", '"'))
     assert "\x1b[38;5;248mReceivers\x1b[0m" in traces.format_summary(colorize=True)
 
-    returned = traces.print_summary()
+    assert traces.print_summary() is None
     captured = capsys.readouterr()
 
-    assert returned == summary
     assert captured.out == str(summary)
     assert captured.err == ""
 

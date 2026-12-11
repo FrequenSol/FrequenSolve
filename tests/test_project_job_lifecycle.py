@@ -1011,10 +1011,9 @@ def test_job_frequency_status_summary_and_task_timings(tmp_path, capsys):
         "not_run": 1,
     }
 
-    returned = job.print_frequency_summary()
+    assert job.print_frequency_summary() is None
     captured = capsys.readouterr()
 
-    assert returned["failed"] == 1
     assert "Job freq: 1/3 frequencies succeeded; 1 failed; 1 not run." in captured.out
     assert job.task_timings() == [
         {
