@@ -25,13 +25,16 @@ from frequensolve.units import ureg as u
 pytestmark = pytest.mark.integration
 
 
-def _run(tmp_path, method, density, source_units, airgun=None):
+def _run(tmp_path, method, density, source_units, airgun=None, line_length=None):
     executable = os.environ.get("FS_SAUCE_EXECUTABLE")
     if not executable:
         pytest.skip("set FS_SAUCE_EXECUTABLE to a local solver")
     solver = Path(executable)
     project = Project(name="volume-rate", path=tmp_path / method)
-    sim = project.new_simulation(name="acoustic", physics="acoustic", dimension=2)
+    options = {} if line_length is None else {"line_length": line_length}
+    sim = project.new_simulation(
+        name="acoustic", physics="acoustic", dimension=2, **options
+    )
     model = LayeredModel(dimension=2, x_limits=[0, 1])
     model.add_surface(name="top", depth=0)
     model.add_layer(name="fluid", properties={"vp": 1.5, "rho": density})
@@ -65,9 +68,7 @@ def _run(tmp_path, method, density, source_units, airgun=None):
     if airgun is None:
         acq.source_signature = SourceSignature(signature, frequencies=frequencies)
     else:
-        acq = airgun.acquisition(
-            [[0.25, 0.5]], frequencies=frequencies, out_of_plane_thickness=400 * u.m
-        )
+        acq = airgun.acquisition([[0.25, 0.5]], frequencies=frequencies)
         signature = airgun.volume_rate()
     node = ReceiverNode(
         name="hydrophone",
@@ -93,22 +94,26 @@ def _run(tmp_path, method, density, source_units, airgun=None):
     assert result.successful
     with result.traces() as traces:
         gather = traces.fd("line", "p", source=1).load()
+    rate = 1.0 if airgun is not None else source_units.to("m^3/s").magnitude
     assert gather.attrs["source_strength_units"] == "m^3/s"
-    np.testing.assert_allclose(gather.attrs["source_strength"], 0.0025, rtol=1e-6)
+    np.testing.assert_allclose(gather.attrs["source_strength"], rate, rtol=1e-6)
     omega = 2 * np.pi * frequencies
-    # Planar 2D spreads Q over a fixed 1 m thickness, giving line rate Q / 1 m.
-    # exp(+i omega t): outgoing H_0^(2), pressure = rho*omega*(Q / 1 m)/4 * H_0^(2).
+    # Planar 2D spreads Q over the simulation's line length L, giving line rate Q / L.
+    # exp(+i omega t): outgoing H_0^(2), pressure = rho*omega*(Q / L)/4 * H_0^(2).
+    length = 1000.0 if line_length is None else line_length.to("m").magnitude
     expected = (
         density
         * 1000
         * omega[:, None]
-        * 0.0025
+        * (rate / length)
         / 4
         * hankel2(0, omega[:, None] / 1500 * np.array([200, 400]))
     )
     expected *= signature.at_frequencies(frequencies)[:, None]
     actual = gather.transpose("frequency", "receiver").values
-    np.testing.assert_allclose(actual, expected, rtol=0.015, atol=1e-5)
+    np.testing.assert_allclose(
+        actual, expected, rtol=0.015, atol=5e-6 * np.abs(expected).max()
+    )
     return actual
 
 
@@ -120,11 +125,15 @@ def test_airgun_signature_against_planar_green_function(tmp_path):
         ghost="excluded",
         water_density=1025 * u.kg / u.m**3,
     )
-    _run(tmp_path, "DPG", 1.025, 0.0025 * u.m**3 / u.s, airgun=airgun)
+    # The total airgun rate spread over 400 m gives the line rate 0.0025 m^2/s.
+    _run(tmp_path, "DPG", 1.025, None, airgun=airgun, line_length=400 * u.m)
 
 
 @pytest.mark.parametrize("density", [1.0, 2.2])
 def test_absolute_amplitude_phase_and_formulation_agreement(tmp_path, density):
+    # The default line length and an explicit 1 km must agree.
     first = _run(tmp_path, "Galerkin", density, 0.0025 * u.m**3 / u.s)
-    second = _run(tmp_path, "DPG", density, 2500 * u.cm**3 / u.s)
-    np.testing.assert_allclose(first, second, rtol=0.003, atol=1e-5)
+    second = _run(tmp_path, "DPG", density, 2500 * u.cm**3 / u.s, line_length=1 * u.km)
+    np.testing.assert_allclose(
+        first, second, rtol=0.003, atol=5e-6 * np.abs(first).max()
+    )

@@ -53,14 +53,12 @@ def test_synthetic_strength(measure, expected):
 
 
 def test_acquisition_exports_existing_volume_rate_contract(tmp_path):
-    acq = signature().acquisition(
-        [[0.2, 0.3]], frequencies=[2, 4], out_of_plane_thickness=100 * u.m
-    )
+    acq = signature().acquisition([[0.2, 0.3]], frequencies=[2, 4])
     payload = acq.to_fs(ExportContext(tmp_path))
     geometry = payload["source_geometry"]
     assert geometry["kind"] == "volume_injection"
-    # SourceGeometry serializes the physical amplitude through its ordinary path.
-    assert geometry["defaults"]["amplitude"]["value"] == pytest.approx(0.01)
+    # The total rate: a plain 2D simulation spreads it over its line_length.
+    assert geometry["defaults"]["amplitude"]["value"] == 1
     assert payload["source_signature"]["frequency_derivative_dataset"] == "q_f"
     three = signature().acquisition([[0.2, 0.3, 0.4]], frequencies=[2])
     assert three.source_geometry.to_fs()["defaults"]["amplitude"]["value"] == 1
@@ -71,11 +69,9 @@ def test_reject_ambiguous_conventions():
         AirgunSignature(
             SampledWavelet([0, 1, 0], dt=0.1, units="bar*m"), ghost="included"
         )
-    with pytest.raises(ValueError, match="thickness"):
-        signature().acquisition([[0, 1]], frequencies=[1])
-    with pytest.raises(ValueError, match="only valid"):
+    with pytest.raises(ValueError, match="line_length"):
         signature().acquisition(
-            [[0, 1, 2]], frequencies=[1], out_of_plane_thickness=u.m
+            [[0, 1]], frequencies=[1], out_of_plane_thickness=100 * u.m
         )
     with pytest.raises(ValueError, match="nonzero complex frequency"):
         signature().volume_rate().at_frequencies([0])
