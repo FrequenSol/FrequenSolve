@@ -307,6 +307,36 @@ class TraceStoreRef:
 
 ObservedRef = Union[Path, TraceStoreRef]
 
+_TRACE_STORE_SCHEMA = "fs_seismic_trace_store_v1"
+
+
+def _is_trace_store_file(path: Path) -> bool:
+    """Whether ``path`` is an existing trace store (``convert_traces``), not a packed trace root.
+
+    Sauce reads a plain observed path as a packed FrequenSolve trace root
+    (``fs-traces-packed-1``) and opens the receiver group's dataset in it; a
+    trace store must be sent as an ``HDF5TraceStore`` descriptor instead.
+    """
+
+    if path.suffix.lower() not in {".h5", ".hdf5"} or not path.is_file():
+        return False
+    import h5py
+
+    try:
+        with h5py.File(path, "r") as h5:
+            schema = h5.get("survey/schema_version")
+            if not isinstance(schema, h5py.Dataset):
+                return False
+            value = np.asarray(schema[()]).reshape(-1)
+    except OSError:
+        return False
+    if value.size == 0:
+        return False
+    first = value[0]
+    if isinstance(first, bytes):
+        first = first.decode("utf-8", "replace")
+    return str(first) == _TRACE_STORE_SCHEMA
+
 
 def _observed_ref_from_value(value: Any) -> ObservedRef:
     if isinstance(value, TraceStoreRef):
@@ -317,7 +347,8 @@ def _observed_ref_from_value(value: Any) -> ObservedRef:
         text = str(value).strip()
         if not text:
             raise ValueError("observed trace reference must be non-empty")
-        return Path(text)
+        path = Path(text)
+        return TraceStoreRef(path) if _is_trace_store_file(path) else path
     raise TypeError(
         "observed trace references must be a path stem, a TraceStoreRef, or an "
         "HDF5TraceStore mapping"
@@ -580,6 +611,8 @@ def _normalize_source(value: Any, *, label: str) -> _ObservedSource:
         text = str(value).strip()
         if not text:
             raise ValueError(f"{label} path must be non-empty")
+        if _is_trace_store_file(Path(text)):
+            return _ObservedSource(kind="ref", ref=TraceStoreRef(Path(text)))
         return _ObservedSource(kind="stem", stem=Path(text))
     raise TypeError(
         f"{label} must be a forward job, a path stem, a mapping of receiver group "
@@ -608,6 +641,8 @@ class ObservedData:
       group;
     * a mapping from receiver group name to a path stem, ``.h5`` file,
       :class:`TraceStoreRef`, or ``HDF5TraceStore`` mapping;
+    * in either path form, an existing trace store (``convert_traces``
+      output) is referenced as a :class:`TraceStoreRef`;
     * a :class:`~frequensolve.seismic.traces.TraceDataset` whose packed trace
       root and frequency map are used;
     * a :class:`TraceStoreRef` shared by every receiver group.
