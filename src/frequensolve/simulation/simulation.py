@@ -245,6 +245,19 @@ class BaseSimulation(SimulationConfig):
             ),
         }
         mesh = payload.get("Mesh")
+        adapt_hp = None
+        if isinstance(mesh, dict) and isinstance(mesh.get("adapt"), dict):
+            adapt_hp = mesh["adapt"].pop("hp", None)
+        if adapt_hp is not None:
+            # Sauce reads adaptive hp p-order rules only from Solver/hp, so
+            # MeshManager.set_adapt(hp=...) is written there.
+            solver = payload.setdefault("Solver", {})
+            if "hp" in solver and solver["hp"] != adapt_hp:
+                raise ValueError(
+                    "hp is set both by mesh.set_adapt(hp=...) and by the solver "
+                    "settings with different values; set it in one place"
+                )
+            solver["hp"] = adapt_hp
         if mesh is not None and self.BCs:
             adapt = mesh["adapt"]
             if "absorbing_resolution" not in adapt:

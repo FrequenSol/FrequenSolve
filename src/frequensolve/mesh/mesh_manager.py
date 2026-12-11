@@ -669,7 +669,8 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
         f_high: High frequency used for adaptation.
         f_adapt: Explicit physical frequency in hertz or a Pint quantity.
             Required and positive for transient wave simulations.
-        adapt_order: Whether to adapt element order.
+        adapt_order: Kept for compatibility; the solver ignores it. Element
+            orders follow ``order`` and the ``hp`` rules.
         source_grading: Optional distance grading around sources.
         receiver_grading: Optional distance grading around receivers.
         surface_gradings: Optional surface grading rules.
@@ -1110,7 +1111,8 @@ class MeshManager:
             f_high: High frequency used for adaptation.
             f_adapt: Explicit physical frequency in hertz or a Pint quantity.
                 Required and positive for transient wave simulations.
-            adapt_order: Whether to adapt element order.
+            adapt_order: Kept for compatibility; the solver ignores it.
+                Element orders follow ``order`` and the ``hp`` rules.
             source_grading: Optional distance grading around sources; replaces
                 an earlier source grading.
             receiver_grading: Optional distance grading around receivers;

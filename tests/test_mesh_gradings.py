@@ -143,3 +143,19 @@ def test_set_adapt_gradings_replace_or_extend_earlier_ones():
     mesh.set_adapt(epw=2.0)
     assert mesh.adapt.surface_gradings == []
     assert mesh.adapt.receiver_grading is receiver
+
+
+def test_set_adapt_hp_reaches_the_solver_hp_rules(tmp_path):
+    import frequensolve as fs
+
+    project = fs.Project(name="p", path=tmp_path / "p")
+    sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
+    sim.mesh.set_adapt(elems_per_wave=2.0, f_adapt=10.0, hp={"order": 3})
+    payload = sim.to_fs()
+    assert payload["Solver"]["hp"] == {"order": 3}
+    assert "hp" not in payload["Mesh"]["adapt"]
+
+    sim.solver = fs.SolverConfig(hp={"order": 4})
+    with pytest.raises(ValueError, match="set it in one place"):
+        sim.to_fs()
+
