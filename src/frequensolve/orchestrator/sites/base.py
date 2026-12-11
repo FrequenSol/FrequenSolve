@@ -1364,6 +1364,8 @@ class BaseSite:
         if hasattr(job, "save"):
             job.save()
             self._require_solver_features(job)
+            if hasattr(project, "_save_for_submission"):
+                project._save_for_submission()
         if sync_project and project is not None and hasattr(self, "sync"):
             self.sync(project)
         return job

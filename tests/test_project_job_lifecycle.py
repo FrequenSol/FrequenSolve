@@ -1615,3 +1615,22 @@ def test_successful_run_without_receivers_needs_no_trace_artifacts(tmp_path):
     assert result.status.is_successful
     assert result.trace_manifest is None
     assert result.output_files(suffix=".vtu") == [vtu]
+
+
+def test_preparing_a_job_writes_a_loadable_project(tmp_path):
+    from frequensolve.orchestrator.sites.base import BaseSite
+
+    project = fs.Project(name="p", path=tmp_path / "p")
+    sim = project.new_simulation(name="w", physics="acoustic", dimension=2)
+    job = fs.FrequencyDomainJob(name="j", simulation=sim, f_list=[5.0])
+    BaseSite().prepare_job(job, validate=False)
+    assert [s.name for s in fs.Project.load(project.path).simulations] == ["w"]
+
+    custom = tmp_path / "custom"
+    project = fs.Project(name="q", path=custom)
+    sim = project.new_simulation(name="w", physics="acoustic", dimension=2)
+    project.save(file="survey.json")
+    BaseSite().prepare_job(
+        fs.FrequencyDomainJob(name="j", simulation=sim, f_list=[5.0]), validate=False
+    )
+    assert sorted(path.name for path in custom.glob("*.json")) == ["survey.json"]

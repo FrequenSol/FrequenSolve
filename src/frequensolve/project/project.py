@@ -334,6 +334,18 @@ class Project:
         self._write_json_file(project_file, payload, indent=indent, **json_kwargs)
         return project_file
 
+    def _save_for_submission(self) -> None:
+        """Write the project JSON a submitted job needs to be reloaded.
+
+        The default ``<name>.json`` is written, or rewritten so it lists every
+        attached simulation. A project saved under another file name is left as
+        it is, so submitting never adds a second project file.
+        """
+
+        default = self._project_local_path(f"{self.name}.json")
+        if default.exists() or not any(self.path.glob("*.json")):
+            self.save()
+
     def as_json(self, **kwargs) -> str:
         """Return the project payload as formatted JSON.
 
