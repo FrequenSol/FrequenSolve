@@ -334,7 +334,7 @@ def assert_backend_paraview_validation(job, root):
                 str(root / f"invalid_results_{index}/ParaView/invalid_000000000000.vtu")
             )
             reader.Update()
-            assert reader.GetOutput().GetPointData().GetArray("Vp") is not None
+            assert reader.GetOutput().GetPointData().GetArray("vp") is not None
 
 
 def assert_paraview(job, steps, field):
@@ -365,7 +365,7 @@ def assert_paraview(job, steps, field):
             assert {
                 grid.GetPointData().GetArrayName(i)
                 for i in range(grid.GetPointData().GetNumberOfArrays())
-            } == {f"{field}_{source}_re" for source in selected}
+            } == {f"{field}_{source}" for source in selected}
             np.testing.assert_allclose(
                 grid.GetFieldData().GetArray("TimeValue").GetValue(0), time, atol=1e-15
             )
@@ -389,7 +389,7 @@ def assert_paraview(job, steps, field):
             for dataset in ("Coords", "Objects"):
                 assert step[f"geometry/{dataset}"].id == geometry[dataset].id
             assert set(step["fields"]) == {
-                f"{field}_{source}_re" for source in range(1, sources + 1)
+                f"{field}_{source}" for source in range(1, sources + 1)
             }
             xml = ET.parse(root / entry.attrib["href"])
             assert float(xml.find(".//Time").attrib["Value"]) == pytest.approx(time)
@@ -462,8 +462,7 @@ def test_native_helmholtz_vtu_uses_current_time(tmp_path):
         grid = reader.GetOutput()
         assert grid.GetPointData().GetNumberOfArrays() == 3
         values = [
-            vtk_to_numpy(grid.GetPointData().GetArray(f"{field}_1_re"))
-            for field in fields
+            vtk_to_numpy(grid.GetPointData().GetArray(f"{field}_1")) for field in fields
         ]
         assert all(np.isfinite(value).all() for value in values)
         error = np.linalg.norm(values[0] - values[1] - values[2])

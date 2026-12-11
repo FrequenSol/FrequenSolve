@@ -407,8 +407,14 @@ Besides material properties, two element labels can be requested:
 and ``Rank`` is the MPI rank that owns it (all zeros on one rank). Outputs
 written by older solvers call ``Rank`` ``Subdomain``; ``plot_vtu`` reads either
 name, and matches property names such as ``Vp`` and ``vp`` without regard to
-case. VTU point coordinates are always in metres, whatever length unit the
-model was authored in.
+case. Material arrays take the lowercase property name, so a request for
+``"Vp"`` writes ``vp``. Frequency-domain field arrays are named
+``<field>_<source>_re``, ``_im`` and ``_abs``; transient samples are real and
+are named ``<field>_<source>``, such as ``pressure_1``.
+
+VTU point coordinates are always in metres, whatever length unit the model was
+authored in. 2D meshes (``.vtu``) and grids (``.vtr``) both lie in the x-y
+plane, with the model's vertical axis along y, so they overlay in ParaView.
 
 ``execute_on`` chooses when a domain output is written: ``"solve"`` (the
 default, also ``"final"``) after each solve, or ``"adapt"`` once per mesh

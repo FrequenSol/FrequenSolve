@@ -738,11 +738,13 @@ class VtkOutput(Output):
         path: Output directory relative to the job result directory.
         fields: Solution fields to output.
         properties: Material properties to output. Omit to let the solver
-            choose: frequency-domain outputs then write the model's active
-            ``Vp``, ``Vs`` and ``Rho`` (an acoustic model has no ``Vs``) with
-            ``Domain`` and ``Order``; transient outputs write none. Pass ``[]``
+            choose: frequency-domain outputs then write whichever of ``vp``,
+            ``vs`` and ``rho`` the model supplies (an acoustic model has no
+            ``vs``; a poroelastic model given by ``k_dry``/``mu_dry`` has none)
+            with ``Domain`` and ``Order``; transient outputs write none. Pass ``[]``
             to write no properties. A requested property the physics does not
-            define is skipped with a solver warning.
+            define is skipped with a solver warning. Material arrays take the
+            lowercase property name (``"Vp"`` writes ``vp``).
         items: Explicit ``VtkItem`` objects or serialized item mappings.
         sources: Source ids to output. Omit or pass ``"all"`` to let the
             solver output every source.
@@ -777,7 +779,11 @@ class VtkOutput(Output):
             ``"none"``.
 
     VTU point coordinates are always in metres, whatever length unit the model
-    was authored in. Property arrays include ``Domain``, the model domain
+    was authored in; 2D meshes and grids lie in the x-y plane, with the model's
+    vertical axis along y. Frequency-domain field arrays are named
+    ``<field>_<source>_re``, ``_im`` and ``_abs``; transient samples are real
+    and are named ``<field>_<source>``. Property arrays include ``Domain``, the
+    model domain
     (layer or material region) id of each element, and on request ``Rank``,
     the MPI rank that owns each element (all zeros on one rank; outputs
     written before the rename call it ``Subdomain``, and ``plot_vtu`` reads
