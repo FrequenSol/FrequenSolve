@@ -1280,8 +1280,13 @@ class FWIOperatorJob(_ImagingJobBase):
             postprocess to the covector task parts.
         weights: Optional per-frequency weights for that postprocess.
         control_active: Unqualified names for ``control_sensitivities.active``.
-        sensitivity_quadrature: Defaults to ``"auto"``: unweighted tensor-node sensitivities for pullbacks.
-            Explicit ``"material_intersections"`` selects approximate continuous pullbacks.
+        sensitivity_quadrature: Pullback rule. The default ``"wavefield"``
+            integrates gradients, VJPs and receiver VJPs with the quadrature
+            of the JVP and normal actions, so ``vjp`` is the exact transpose
+            of ``jvp`` for every control basis. ``"auto"`` asks Sauce for its
+            approximate unweighted tensor-node sensitivities on degree-one
+            tensor lattices (images, not exact covectors); explicit
+            ``"material_intersections"`` selects approximate continuous pullbacks.
         gram_derivative: Optional ``control_sensitivities.gram_derivative``.
         outputs: Optional output requests.
     """
@@ -1541,9 +1546,12 @@ class FWIOperatorJob(_ImagingJobBase):
         if gram_derivative is not None and gram_derivative not in {"frozen", "total"}:
             raise ValueError("gram_derivative must be 'frozen' or 'total'")
         self.gram_derivative = gram_derivative
-        self._sensitivity_quadrature_explicit = sensitivity_quadrature is not None
+        # Sauce's own default ("auto") samples degree-one tensor lattices at
+        # their nodes for pullbacks only, which is not the transpose of the JVP;
+        # operator jobs request the shared discrete rule explicitly.
+        self._sensitivity_quadrature_explicit = True
         if sensitivity_quadrature is None:
-            sensitivity_quadrature = "auto"
+            sensitivity_quadrature = "wavefield"
         if sensitivity_quadrature not in {
             "auto",
             "wavefield",
@@ -2116,9 +2124,13 @@ class FWIOperatorJob(_ImagingJobBase):
         return _task_path(self.receiver_vector, task)
 
     def _uses_control_sensitivities(self) -> bool:
+        pullbacks = {"linearize", "vjp", "receiver_vjp"}
+        if self.sensitivity_quadrature != "wavefield":
+            # WRI gradients follow an explicitly selected approximate rule too.
+            pullbacks.add("wri")
         return (
             self._sensitivity_quadrature_explicit
-            and self.action in {"linearize", "vjp", "receiver_vjp", "wri"}
+            and self.action in pullbacks
             and self.extension is None
         ) or any(
             value is not None
@@ -2870,6 +2882,10 @@ class FWIOperatorJob(_ImagingJobBase):
             k_weights=data.get("k_weights"),
             k_units=data.get("k_units"),
         )
+        if "quadrature" not in sensitivities and job._uses_control_sensitivities():
+            # A pullback saved without a rule ran Sauce's default; keep it implicit.
+            job.sensitivity_quadrature = "auto"
+            job._sensitivity_quadrature_explicit = False
         cls._finish_load(job, data)
         return job
 

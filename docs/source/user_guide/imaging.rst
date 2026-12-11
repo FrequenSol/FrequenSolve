@@ -1339,10 +1339,13 @@ use a tight solver tolerance and the raw ``gradient``. Configured smoothing
 and optimizer preconditioning do not alter this derivative. PML elements are excluded from sensitivities; the PML
 uses the outward extension of the boundary model, which is held fixed.
 
-For meshed materials, low-level ``FWIOperatorJob`` and ``ControlGradientJob``
-default to ``sensitivity_quadrature="auto"``, which retains wavefield quadrature
-for meshed materials and consistent discrete Jacobian actions. Tensor volume
-pullbacks instead default to nodal sensitivities (see below). Explicit
+``FWIOperatorJob``, and with it every ``ImagingProblem`` gradient, JVP, VJP and
+normal action, defaults to ``sensitivity_quadrature="wavefield"``: pullbacks
+integrate with the quadrature of the JVP, so ``J.H`` is the exact transpose of
+``J`` for every control basis, including degree-one ``GridParameters``
+lattices. ``ControlGradientJob`` RTM images default to ``"auto"``, which keeps
+wavefield quadrature for meshed materials and samples degree-one tensor
+lattices at their nodes (see below). Explicit
 ``"material_intersections"`` evaluates volume pullbacks on wavefield/material-cell
 intersections. This experimental option leaves forward
 assembly, JVPs, face quadrature and wavefield DOFs unchanged, so its covector is
@@ -2909,17 +2912,18 @@ are automatically discarded and are separate from persistent checkpoints.
 Tensor-point sensitivities
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The default ``sensitivity_quadrature="auto"`` samples tensor-hat volume
-sensitivities at control nodes without cell-volume weights for RTM and FWI
-pullbacks. The gridded-image mapper supports curved elements and averages shared
+``sensitivity_quadrature="auto"`` (the ``ControlGradientJob`` RTM default, and
+an explicit opt-in for ``FWIOperatorJob`` pullbacks) samples tensor-hat volume
+sensitivities at control nodes without cell-volume weights. The gridded-image mapper supports curved elements and averages shared
 samples. These are approximate nodal sensitivities, not integrated coefficient
 covectors, expressed per physical km^D rather than solver-coordinate volume.
 Tensor controls must be full-dimensional Cartesian grids sharing one
 layout per material layer. Depth-only layers keep native quadrature; mixed
 tensor/depth controls within a layer are rejected pending strip integration.
 
-Use explicit ``"wavefield"`` for discrete coefficient derivatives and transpose
-tests. Auto keeps Born/JVP, normal and WRI curvature actions discrete. Forward
+Their Euclidean dot product with a direction is not the JVP, so they fail a
+transpose test against it; ``"wavefield"`` gives discrete coefficient
+derivatives. Auto keeps Born/JVP, normal and WRI curvature actions discrete. Forward
 assembly and face terms are unchanged. Smoothing generated tensor sensitivities
 uses nodal input; explicit input vectors retain their configured input role.
 
