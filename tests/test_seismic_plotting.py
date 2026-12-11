@@ -196,6 +196,57 @@ def test_plot_gather_preserves_all_wavenumbers_and_shared_scale(
         plt.close(fig)
 
 
+def test_plot_gather_applies_time_gain_and_percentile_clip():
+    trace = _time_trace()
+    time = trace.time.values - 0.1
+    trace = trace.assign_coords(time=("time", time, trace.time.attrs))
+    gained = trace.values * np.maximum(time, 0.0)[:, None]
+    limit = float(np.percentile(np.abs(gained), 97))
+    fig, ax = plot_gather(trace, time_gain=1, clip_percentile=97)
+    try:
+        np.testing.assert_allclose(ax.images[0].get_array(), gained)
+        assert ax.images[0].get_clim() == pytest.approx((-limit, limit))
+    finally:
+        plt.close(fig)
+
+    fig, ax = plot_gather(trace)
+    try:
+        np.testing.assert_array_equal(ax.images[0].get_array(), trace.values)
+        maximum = float(np.abs(trace).max())
+        assert ax.images[0].get_clim() == (-maximum, maximum)
+    finally:
+        plt.close(fig)
+
+    with pytest.raises(ValueError, match="either A or clip_percentile"):
+        plot_gather(trace, A=1.0, clip_percentile=97)
+
+
+def test_plot_gather_shares_gain_and_clip_across_wavenumbers():
+    base = _time_trace()
+    trace = xr.concat([base, -4 * base], dim="wavenumber")
+    trace = trace.assign_coords(wavenumber=[-0.01, 0.01])
+    gained = trace.values * trace.time.values[None, :, None]
+    limit = float(np.percentile(np.abs(gained), 90))
+    fig, axes = plot_gather(trace, time_gain=1.0, clip_percentile=90)
+    try:
+        for i, axis in enumerate(axes):
+            np.testing.assert_allclose(axis.images[0].get_array(), gained[i])
+            assert axis.images[0].get_clim() == pytest.approx((-limit, limit))
+    finally:
+        plt.close(fig)
+
+
+def test_plot_gather_accepts_time_quantities():
+    trace = _time_trace()
+    fig, ax = plot_gather(trace, T_max=400 * u.ms)
+    try:
+        np.testing.assert_array_equal(
+            ax.images[0].get_array(), trace.sel(time=slice(None, 0.4)).values
+        )
+    finally:
+        plt.close(fig)
+
+
 def test_plot_gather_rejects_ambiguous_wavenumber_axes():
     trace = xr.concat([_time_trace(), _time_trace()], dim="wavenumber")
     with pytest.raises(ValueError, match="explicit wavenumber coordinates"):
