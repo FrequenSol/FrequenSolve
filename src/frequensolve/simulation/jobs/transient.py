@@ -76,15 +76,19 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     if the new run will write to that same directory.
 
     Set ``control_sensitivities={"observed": trace_store, "active": ["vp"]}``
-    to compute a lossless acoustic objective and a native model-control
-    covector. This route uses fixed pressure acquisition, Dirac sources, and
-    CPU checkpoint replay. Optional keys are ``current`` for a
-    baseline control vector, ``slots`` and ``ram_slots`` for replay, and
-    result-relative ``gradient`` and ``objective`` filenames. The optional
-    ``misfit`` mapping selects ``comparison="wasserstein"`` or the default
-    ``"waveform"``. It accepts ``band_hz`` and time ``windows`` containing
-    ``start``, ``end``, and optional ``taper`` in seconds. Waveform misfit
-    accepts an imaging ``Loss`` as its ``objective``.
+    to compute a lossless acoustic or elastic objective and a native
+    model-control covector (the low-level form of transient FWI; see
+    ``imaging.ImagingProblem`` for the workflow API). This route uses fixed
+    acquisition, Dirac sources, and CPU checkpoint replay. Optional keys are
+    ``current`` for a baseline control vector, ``slots`` and ``ram_slots`` for
+    replay, and result-relative ``gradient`` and ``objective`` filenames. The
+    optional ``misfit`` mapping selects ``comparison="wasserstein"`` or the
+    default ``"waveform"``. It accepts ``band_hz`` and time ``windows``
+    containing ``start``, ``end``, and optional ``taper`` in seconds. Waveform
+    misfit accepts an imaging ``Loss`` as its ``objective``. Solvers that
+    advertise ``imaging.transient.waveform`` also accept ``value_only`` and the
+    registry-discovery outputs ``state_output``/``manifest`` with
+    ``min_support``.
     """
 
     frequency_independent = True
@@ -177,6 +181,10 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 "misfit",
                 "slots",
                 "ram_slots",
+                "value_only",
+                "state_output",
+                "manifest",
+                "min_support",
             },
             "control_sensitivities",
         )
@@ -209,6 +217,26 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             raise ValueError(
                 "The control gradient and objective need distinct output files"
             )
+        for name in ("state_output", "manifest"):
+            if name in config:
+                path = _path(config[name], f"control_sensitivities.{name}")
+                if Path(path).is_absolute():
+                    raise ValueError(
+                        f"control_sensitivities.{name} must be a result-relative file"
+                    )
+                config[name] = path
+        if "value_only" in config:
+            if not isinstance(config["value_only"], bool):
+                raise ValueError("control_sensitivities.value_only must be a boolean")
+        if "min_support" in config:
+            support = _number(
+                config["min_support"], "control_sensitivities.min_support"
+            )
+            if support < 0:
+                raise ValueError(
+                    "control_sensitivities.min_support must be nonnegative"
+                )
+            config["min_support"] = support
         for name, minimum in (("slots", 1), ("ram_slots", 0)):
             if name in config:
                 config[name] = _count(
@@ -1034,12 +1062,13 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         sim: Any = self.effective_simulation
         if self.control_sensitivities is not None:
             if (
-                sim.physics != "acoustic"
+                sim.physics not in {"acoustic", "elastic"}
                 or sim.axisymmetric
                 or self.n_modes is not None
             ):
                 raise ValueError(
-                    "Transient material sensitivities require Cartesian acoustic physics"
+                    "Transient material sensitivities require Cartesian acoustic "
+                    "or elastic physics"
                 )
             if self.point_source != "dirac" or self.source_motion is not None:
                 raise ValueError(

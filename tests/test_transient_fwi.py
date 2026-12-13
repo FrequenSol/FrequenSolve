@@ -1,0 +1,531 @@
+"""Transient (time-domain) FWI through the everyday imaging API, with a fake solver."""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List
+
+import h5py
+import numpy as np
+import pytest
+
+import frequensolve as fs
+from frequensolve import imaging as im
+from frequensolve.imaging._artifacts import ControlVectorFile
+from frequensolve.inversion.continuation import ContinuationStage
+from frequensolve.orchestrator.sites.base import (
+    BaseSite,
+    JobStatus,
+    RunHandle,
+    RunResult,
+)
+from frequensolve.solver import SolverCapabilities
+from tests.imaging_fakes import layered_simulation
+
+u = fs.ureg
+DT = 0.004
+TIME = fs.TimeIntegration(0.0, 0.4, dt=DT, scheme="newmark", f_max=20.0)
+WAVELET = fs.TimeFunction.ricker(10.0, delay=0.15)
+
+
+class TransientFWISite(BaseSite):
+    """Runs transient FWI jobs as ``0.5 |m - target|^2`` at the installed point."""
+
+    def __init__(self, operations=None):
+        super().__init__()
+        self.operations = operations
+        self.jobs: List[Any] = []
+        self.options: List[Dict[str, Any]] = []
+        self.problem: Any = None
+        self.results: Dict[str, Any] = {}
+        self.target: Any = None
+        self.current: Any = None
+
+    def solver_capabilities(self, **_: Any) -> Any:
+        if self.operations is None:
+            return None
+        return SolverCapabilities("fs2d_s", frozenset(self.operations))
+
+    def submit(self, job: Any, *, check: bool = False, **options: Any) -> RunHandle:
+        self.jobs.append(job)
+        self.options.append(options)
+        request = job.control_sensitivities
+        space = self.problem._shared.space
+        residual = self.current - self.target
+        value = 0.5 * float(residual @ residual)
+        gradient = None
+        if not request.get("value_only", False):
+            path = Path(job._result_path) / "fake_gradient.h5"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            blocks = {}
+            for name, sl in space.full_slices.items():
+                blocks[name] = residual[sl]
+            ControlVectorFile(blocks, native=True).write(path)
+            gradient = path
+        self.results[job.name] = (value, gradient)
+        job._job_id = f"fake:{job.name}"
+        now = datetime.now()
+        status = JobStatus(
+            state="completed",
+            return_code=0,
+            job_id=job._job_id,
+            message="fake transient",
+            start_time=now,
+            end_time=now,
+        )
+        handle = RunHandle(
+            site=self, job=job, id=job._job_id, mode="fake", poll_interval=0.0
+        )
+        handle._last_status = status
+        handle._result = RunResult(job=job, status=status, site=self)
+        return handle
+
+    def cancel_job(self, job_id: str) -> bool:
+        return False
+
+
+@pytest.fixture
+def fake_results(monkeypatch):
+    """Read objective and gradient from the fake site instead of result manifests."""
+
+    sites: List[TransientFWISite] = []
+    install = im.TransientImagingProblem._sync_simulation
+
+    def sync(problem, state):
+        # The point whose coefficients the job's simulation carries.
+        for site in sites:
+            site.current = np.array(state.values, copy=True)
+        install(problem, state)
+
+    def lookup(job):
+        for site in sites:
+            if job.name in site.results:
+                return site.results[job.name]
+        raise FileNotFoundError(job.name)
+
+    def gradient_file(job):
+        path = lookup(job)[1]
+        if path is None:
+            raise FileNotFoundError("value-only job")
+        return path
+
+    monkeypatch.setattr(
+        fs.TransientJob,
+        "control_objective_value",
+        property(lambda job: lookup(job)[0]),
+    )
+    monkeypatch.setattr(
+        fs.TransientJob, "control_gradient_file", property(gradient_file)
+    )
+    monkeypatch.setattr(im.TransientImagingProblem, "_sync_simulation", sync)
+    return sites
+
+
+def _store(path: Path, *, dt: float = DT, samples: int = 101) -> Path:
+    data = np.zeros((3, samples), dtype=np.float32)
+    data[:, samples // 2] = 1.0
+    return fs.convert_traces(
+        data,
+        path,
+        dims=("receiver", "time"),
+        dt=dt,
+        t0=0.0,
+        component="p",
+        overwrite=True,
+    )
+
+
+def _problem(tmp_path, fake_results, *, operations=None, **options):
+    site = TransientFWISite(operations)
+    fake_results.append(site)
+    simulation = layered_simulation(tmp_path / "project")
+    options.setdefault("misfit", im.Misfit.l2())
+    problem = im.ImagingProblem(
+        simulation,
+        controls=im.DepthProfile("vp", "sediment", count=4),
+        observed=_store(tmp_path / "observed.h5"),
+        time=TIME,
+        source=WAVELET,
+        site=site,
+        name="tfwi",
+        **options,
+    )
+    site.problem = problem
+    site.target = problem.state.values + np.array([60.0, -40.0, 25.0, 10.0])
+    return problem, site
+
+
+def test_time_traces_build_a_transient_problem(tmp_path, fake_results, caplog):
+    with caplog.at_level(logging.INFO):
+        problem, _ = _problem(tmp_path, fake_results)
+    assert isinstance(problem, im.TransientImagingProblem)
+    assert problem.propagation_domain == "time"
+    assert problem.frequencies == []
+    assert problem.band is None
+    assert "procs_per_job=1" in caplog.text
+    report = problem.capabilities()
+    assert report["ok"], report["errors"]
+    assert report["route"] is None
+
+
+def test_gradient_and_value_follow_the_solver_route(tmp_path, fake_results):
+    problem, site = _problem(tmp_path, fake_results)
+    view = problem.restrict(band=(2, 8) * u.Hz)
+    assert view.band == (2.0, 8.0)
+    gradient = view.gradient()
+    np.testing.assert_allclose(gradient.values, problem.state.values - site.target)
+    request = site.jobs[-1].control_sensitivities
+    assert request["misfit"] == {"comparison": "waveform", "band_hz": [2.0, 8.0]}
+    assert request["active"] == ["vp"]
+    assert "value_only" not in request
+    assert site.options[-1]["procs_per_job"] == 1
+    # The cached full evaluation answers the value at the same point.
+    count = len(site.jobs)
+    assert view.value() == pytest.approx(0.5 * float(gradient.values @ gradient.values))
+    assert len(site.jobs) == count
+    # Older solvers have no value-only request: a trial also returns its gradient.
+    trial = view.linearize(view.state.values + 1.0, gradient=False)
+    assert trial.gradient is not None and trial.route == "full"
+    assert "value_only" not in site.jobs[-1].control_sensitivities
+
+
+def test_native_route_sends_value_only_trials(tmp_path, fake_results):
+    problem, site = _problem(
+        tmp_path, fake_results, operations={"imaging.transient.waveform"}
+    )
+    assert problem.capabilities()["route"] == "native"
+    trial = problem.linearize(problem.state.values + 1.0, gradient=False)
+    assert trial.gradient is None and trial.route == "native"
+    assert site.jobs[-1].control_sensitivities["value_only"] is True
+    with pytest.raises(ValueError, match="imaging.transient.wasserstein"):
+        problem.restrict(misfit=im.Misfit.wasserstein(), band=(2, 8))
+
+
+def test_wasserstein_windows_and_robust_losses_reach_the_request(
+    tmp_path, fake_results
+):
+    window = im.TimeWindow(0.05 * u.s, 0.35 * u.s, taper=20 * u.ms)
+    problem, site = _problem(
+        tmp_path, fake_results, misfit=im.Misfit.wasserstein(windows=[window])
+    )
+    problem.gradient()
+    misfit = site.jobs[-1].control_sensitivities["misfit"]
+    assert misfit == {
+        "comparison": "wasserstein",
+        "windows": [{"start": 0.05, "end": 0.35, "taper": 0.02}],
+    }
+    huber = problem.restrict(misfit=im.Misfit.huber(delta=0.1), band=None)
+    huber.gradient()
+    misfit = site.jobs[-1].control_sensitivities["misfit"]
+    assert misfit["comparison"] == "waveform"
+    assert misfit["objective"]["kind"] == "huber"
+
+
+@pytest.mark.parametrize(
+    "change, match",
+    [
+        (dict(band=(2, 200)), "Nyquist"),
+        (
+            dict(misfit=im.Misfit.l2(windows=[im.TimeWindow(0.1, 0.9)])),
+            "outside the record",
+        ),
+        (
+            dict(misfit=im.Misfit.l2(comparison="phase_derivative")),
+            "waveforms or Wasserstein",
+        ),
+        (dict(misfit=im.Misfit.l2(normalization="observed_rms")), "physical units"),
+    ],
+)
+def test_unsupported_stage_settings_fail_before_any_job(
+    tmp_path, fake_results, change, match
+):
+    problem, site = _problem(tmp_path, fake_results)
+    with pytest.raises(ValueError, match=match):
+        problem.restrict(band=change.pop("band", None), **change)
+    assert site.jobs == []
+
+
+@pytest.mark.parametrize(
+    "options, match",
+    [
+        (dict(frequencies=[4.0]), "omit frequencies="),
+        (dict(smoothing=0.5), "does not regularize"),
+        (dict(submit_options={"procs_per_job": 4}), "one CPU rank"),
+        (dict(point_source="gaussian"), "point_source='dirac'"),
+    ],
+)
+def test_unsupported_problem_settings_name_the_fix(
+    tmp_path, fake_results, options, match
+):
+    with pytest.raises(ValueError, match=match):
+        _problem(tmp_path, fake_results, **options)
+
+
+def test_observed_clock_must_match_the_simulation(tmp_path, fake_results):
+    site = TransientFWISite()
+    simulation = layered_simulation(tmp_path / "project")
+    with pytest.raises(ValueError, match="simulation clock"):
+        im.ImagingProblem(
+            simulation,
+            controls=im.DepthProfile("vp", "sediment", count=4),
+            observed=_store(tmp_path / "observed.h5", dt=0.002, samples=201),
+            time=TIME,
+            source=WAVELET,
+            site=site,
+        )
+    with pytest.raises(ValueError, match="pass source="):
+        im.ImagingProblem(
+            simulation,
+            controls=im.DepthProfile("vp", "sediment", count=4),
+            observed=_store(tmp_path / "observed.h5", samples=101),
+            time=TIME,
+            site=site,
+        )
+
+
+def test_explicit_generalized_alpha_has_no_adjoint(tmp_path, fake_results):
+    problem, _ = _problem(tmp_path, fake_results)
+    problem.template.time = fs.TimeIntegration(
+        0.0, 0.4, dt=DT, scheme="explicit_generalized_alpha", f_max=20.0
+    )
+    assert any("no adjoint" in error for error in problem.capabilities()["errors"])
+
+
+def test_gsls_attenuation_is_rejected(tmp_path, fake_results):
+    problem, _ = _problem(tmp_path, fake_results)
+    problem._shared.simulation.model.attenuation_model = "gsls"
+    errors = problem.capabilities()["errors"]
+    assert any("lossless" in error and "gsls" in error for error in errors)
+
+
+def test_fwi_runs_passband_stages_and_switches_misfit(tmp_path, fake_results):
+    problem, site = _problem(tmp_path, fake_results)
+    stages = im.Stage.passbands([(2, 5), (2, 8)] * u.Hz, iterations=3) + [
+        im.Stage(band=(2, 12) * u.Hz, iterations=2, misfit=im.Misfit.wasserstein())
+    ]
+    start = problem.value()
+    result = im.FWI(problem, stages, optimizer=im.LBFGS(memory=5)).run()
+    assert result.problem.value() < 0.05 * start
+    bands = [job.control_sensitivities["misfit"].get("band_hz") for job in site.jobs]
+    assert [2.0, 5.0] in bands and [2.0, 12.0] in bands
+    comparisons = {
+        job.control_sensitivities["misfit"]["comparison"] for job in site.jobs
+    }
+    assert comparisons == {"waveform", "wasserstein"}
+
+
+@pytest.mark.parametrize(
+    "fwi, match",
+    [
+        (dict(optimizer=im.GaussNewton()), "im.LBFGS"),
+        (dict(regularization=im.Tikhonov(1.0)), "does not regularize"),
+        (dict(scaling="curvature"), "curvature"),
+    ],
+)
+def test_fwi_rejects_curvature_and_regularization(tmp_path, fake_results, fwi, match):
+    problem, site = _problem(tmp_path, fake_results)
+    fwi.setdefault("optimizer", im.LBFGS())
+    with pytest.raises(ValueError, match=match):
+        im.FWI(problem, [im.Stage(band=(2, 8), iterations=1)], **fwi)
+    assert site.jobs == []
+
+
+def test_frequency_stages_cannot_drive_a_transient_problem(tmp_path, fake_results):
+    problem, _ = _problem(tmp_path, fake_results)
+    with pytest.raises(ValueError, match="band="):
+        im.FWI(problem, [im.Stage([4.0], iterations=1)], optimizer=im.LBFGS())
+
+
+def test_jacobian_products_point_to_lbfgs(tmp_path, fake_results):
+    problem, _ = _problem(tmp_path, fake_results)
+    with pytest.raises(ValueError, match="im.LBFGS"):
+        problem.normal()
+    with pytest.raises(ValueError, match="im.LBFGS"):
+        problem.linearize().jacobian
+
+
+def test_dry_run_describes_the_request_without_running(tmp_path, fake_results):
+    problem, site = _problem(tmp_path, fake_results)
+    payload = problem.restrict(band=(2, 8)).dry_run()
+    assert payload["route"] == "full"
+    assert payload["capabilities"]["ok"]
+    assert site.jobs == []
+
+
+def test_stage_band_accepts_quantities_and_rejects_frequencies():
+    stage = im.Stage(band=(2000, 8000) * u.mHz, iterations=4)
+    assert stage.band == (2.0, 8.0)
+    selected = stage.to_continuation_stage()
+    assert selected.domain == "time"
+    assert selected.frequencies == ()
+    assert selected.maximum_real_frequency == 8.0
+    assert ContinuationStage.from_fs(selected.to_fs()) == selected
+    with pytest.raises(ValueError, match="not both"):
+        im.Stage([4.0], iterations=4, band=(2.0, 8.0))
+    with pytest.raises(ValueError):
+        im.Stage(band=(8.0, 2.0), iterations=4)
+    stages = im.Stage.passbands([(2, 5), (2, 8)], iterations=3, name="low")
+    assert [s.band for s in stages] == [(2.0, 5.0), (2.0, 8.0)]
+
+
+def test_time_window_units_and_validation():
+    window = im.TimeWindow(200 * u.ms, 1.8, taper=50 * u.ms)
+    assert window.to_fs() == {"start": 0.2, "end": 1.8, "taper": 0.05}
+    with pytest.raises(ValueError):
+        im.TimeWindow(1.0, 0.5)
+    with pytest.raises(ValueError):
+        im.TimeWindow(0.0, 1.0, taper=0.6)
+    assert im.Misfit.huber(windows=[(0.1, 0.3)]).windows == (im.TimeWindow(0.1, 0.3),)
+
+
+def test_frequency_problems_reject_time_domain_misfits(tmp_path):
+    from tests.imaging_fakes import FakeImagingSite
+
+    simulation = layered_simulation(tmp_path / "project")
+    problem = im.ImagingProblem(
+        simulation,
+        controls=im.DepthProfile("vp", "sediment", count=4),
+        observed={"surface": tmp_path / "observed.h5"},
+        frequencies=[4.0],
+        site=FakeImagingSite(),
+    )
+    assert not isinstance(problem, im.TransientImagingProblem)
+    with pytest.raises(ValueError, match="time-domain"):
+        problem.restrict(misfit=im.Misfit.wasserstein())
+
+
+@pytest.mark.parametrize("density", ["softplus", "signed_energy"])
+def test_wasserstein_trace_covector_matches_finite_difference(density):
+    rng = np.random.default_rng(492)
+    times = np.cumsum(rng.uniform(0.003, 0.004, 81))
+    data = rng.normal(size=(3, times.size))
+    predicted = rng.normal(size=data.shape)
+    direction = rng.normal(size=data.shape)
+    data[-1] = 0
+    objective = im.TraceWasserstein(density=density)
+    value, dual = objective.value_and_gradient(predicted, data, times=times)
+    eps = 1e-6
+    plus = objective.value_and_gradient(predicted + eps * direction, data, times=times)
+    minus = objective.value_and_gradient(predicted - eps * direction, data, times=times)
+    assert value > 0
+    assert (plus[0] - minus[0]) / (2 * eps) == pytest.approx(
+        np.sum(dual * direction), rel=1e-6
+    )
+    np.testing.assert_array_equal(dual[-1], 0.0)
+    matched, matched_dual = objective.value_and_gradient(data, data, times=times)
+    assert matched == 0.0
+    np.testing.assert_allclose(matched_dual, 0.0, atol=1e-15)
+
+
+def test_transient_job_accepts_optional_native_keys(tmp_path):
+    simulation = layered_simulation(tmp_path / "project")
+    store = _store(tmp_path / "observed.h5")
+    job = fs.TransientJob(
+        "grad",
+        simulation,
+        time=TIME,
+        source=WAVELET,
+        point_source="dirac",
+        control_sensitivities={
+            "observed": store,
+            "active": ["vp"],
+            "value_only": True,
+            "state_output": "baseline.h5",
+            "manifest": "registry.json",
+            "min_support": 0.1,
+        },
+    )
+    request = job.control_sensitivities
+    assert request["value_only"] is True and request["min_support"] == 0.1
+    with pytest.raises(ValueError, match="value_only"):
+        fs.TransientJob(
+            "bad",
+            simulation,
+            time=TIME,
+            source=WAVELET,
+            point_source="dirac",
+            control_sensitivities={"observed": store, "value_only": "yes"},
+        )
+
+
+def test_observed_transient_job_reports_time_domain(tmp_path):
+    simulation = layered_simulation(tmp_path / "project")
+    job = fs.TransientJob("observed", simulation, time=TIME, source=WAVELET)
+    observed = im.ObservedData(job)
+    assert observed.domain == "time"
+    assert observed.transient_job is job
+
+
+def test_from_forward_takes_the_clock_from_the_template(tmp_path, fake_results):
+    simulation = layered_simulation(tmp_path / "project")
+    forward = fs.TransientJob(
+        "forward", simulation, time=TIME, source=WAVELET, point_source="dirac"
+    )
+    problem = im.ImagingProblem.from_forward(
+        forward,
+        controls=im.DepthProfile("vp", "sediment", count=4),
+        observed=_store(tmp_path / "observed.h5"),
+        site=TransientFWISite(),
+    )
+    assert isinstance(problem, im.TransientImagingProblem)
+    assert problem.template.source == WAVELET
+    with pytest.raises(ValueError, match="from the template"):
+        im.ImagingProblem.from_forward(
+            forward,
+            controls=im.DepthProfile("vp", "sediment", count=4),
+            observed=_store(tmp_path / "observed.h5"),
+            time=TIME,
+        )
+
+
+def test_observed_job_traces_are_converted_on_the_clock(tmp_path, monkeypatch):
+    import xarray as xr
+
+    simulation = layered_simulation(tmp_path / "project")
+    job = fs.TransientJob(
+        "observed", simulation, time=TIME, source=WAVELET, point_source="dirac"
+    )
+    times = np.arange(101) * DT
+    traces = xr.DataArray(
+        np.random.default_rng(3).normal(size=(2, 1, 3, 101)),
+        dims=("source", "component", "receiver", "time"),
+        coords={"time": times, "component": ["p"]},
+    )
+    reader = SimpleNamespace(read=lambda name: traces)
+    monkeypatch.setattr(
+        type(job), "traces", property(lambda _: SimpleNamespace(open=lambda: reader))
+    )
+    site = TransientFWISite()
+    problem = im.ImagingProblem(
+        simulation,
+        controls=im.DepthProfile("vp", "sediment", count=4),
+        observed=job,
+        site=site,
+        name="from_job",
+    )
+    assert isinstance(problem, im.TransientImagingProblem)
+    assert problem.time.dt == pytest.approx(DT)
+    with h5py.File(problem.observed_store, "r") as h5:
+        assert h5["data/time/value"].shape == (6, 101)
+        assert float(h5["data/time/dt"][()]) == pytest.approx(DT)
+
+
+def test_checkpoint_resume_checks_the_stage_band(tmp_path, fake_results):
+    problem, _ = _problem(tmp_path, fake_results)
+    checkpoint = tmp_path / "checkpoint"
+    im.FWI(
+        problem,
+        [im.Stage(band=(2, 5), iterations=1)],
+        optimizer=im.LBFGS(),
+        checkpoint=checkpoint,
+    ).run()
+    with pytest.raises(ValueError, match="passband"):
+        im.FWI(
+            problem,
+            [im.Stage(band=(2, 8), iterations=1)],
+            optimizer=im.LBFGS(),
+            checkpoint=checkpoint,
+        ).run(resume=True)
