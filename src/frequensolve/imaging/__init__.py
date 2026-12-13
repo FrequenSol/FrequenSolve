@@ -127,3 +127,7 @@ __all__ += ["RWILinearization", "RWIProblem"]
 from .weighted_objective import WeightedObjective
 
 __all__ += ["WeightedObjective"]
+
+from .wri import WRIBalance, WRILinearization, WRIProblem, WRIReport
+
+__all__ += ["WRIBalance", "WRILinearization", "WRIProblem", "WRIReport"]
