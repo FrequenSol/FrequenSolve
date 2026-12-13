@@ -149,6 +149,66 @@ def _source_coordinates_in_output_units(
     raise ValueError("source reference coordinates must be a single vector")
 
 
+def _segy_coordinate_scalar(values: np.ndarray) -> tuple[int, float]:
+    """Return the SEG-Y coordinate scalar and the factor applied before rounding.
+
+    The coarsest of 1, 0.1, 0.01 and 0.001 units that represents every value
+    is chosen; negative scalars divide, as the SEG-Y standard defines.
+    """
+
+    values = np.asarray(values, dtype=float)
+    for scalar, factor in ((1, 1.0), (-10, 10.0), (-100, 100.0)):
+        scaled = values * factor
+        if np.allclose(scaled, np.round(scaled), rtol=0.0, atol=1e-6):
+            return scalar, factor
+    return -1000, 1000.0
+
+
+def _gather_receiver_coordinates(
+    td: DataArray,
+    accessor: "TraceAccessor",
+    *,
+    units_in: str,
+    output_unit: Any,
+    ureg: Any,
+) -> np.ndarray:
+    """Return ``(n_receiver, n_axis)`` receiver positions in output units."""
+
+    names = [name for name in ("x", "y", "z") if name in td.coords]
+    if names and all(td.coords[name].dims == ("receiver",) for name in names):
+        units = {td.coords[name].attrs.get("units") for name in names}
+        if len(units) == 1:
+            return _coordinates_in_output_units(
+                np.column_stack([td.coords[name].values for name in names]),
+                units=units.pop(),
+                default_units=units_in,
+                output_unit=output_unit,
+                ureg=ureg,
+            )
+    receiver_group = accessor.receiver_group
+    coordinates = _coordinates_in_output_units(
+        receiver_group.coordinates.get(None),
+        units=getattr(receiver_group.coordinates, "units", None),
+        default_units=units_in,
+        output_unit=output_unit,
+        ureg=ureg,
+    )
+    ids = np.asarray(td.coords["receiver"].values)
+    if (
+        np.issubdtype(ids.dtype, np.integer)
+        and len(coordinates) >= td.sizes["receiver"]
+    ):
+        if ids.min() >= 1 and ids.max() <= len(coordinates):
+            return coordinates[ids - 1]
+    if len(coordinates) != td.sizes["receiver"]:
+        raise ValueError(
+            "SEG-Y export cannot match the gather's receivers to the receiver "
+            f"group coordinates ({td.sizes['receiver']} receivers, "
+            f"{len(coordinates)} coordinates)"
+        )
+    return coordinates
+
+
 @register_dataarray_accessor("fs")
 class TraceAccessor:
     """FrequenSolve helpers for trace ``DataArray`` objects.
@@ -199,19 +259,33 @@ class TraceAccessor:
     ) -> Path:
         """Write a time-domain trace gather to a SEG-Y file.
 
+        One SEG-Y trace is written per receiver of the gather, in gather order.
+        ``FieldRecord`` is the gather's source id (one record per shot), and
+        ``TraceNumber`` the receiver id within it. Receiver positions come from
+        the gather's ``x``/``y``/``z`` coordinates when it carries them (so a
+        receiver subset or DAS gauge centres export as read), otherwise from
+        the receiver-group definition. Coordinates are rounded to the
+        coarsest of 1, 0.1, 0.01 or 0.001 output units that holds them,
+        recorded by ``SourceGroupScalar`` and ``ElevationScalar``. Depths are
+        written positive down to ``SourceDepth`` and
+        ``ReceiverGroupElevation``. SEG-Y stores the first-sample time
+        (``DelayRecordingTime``) in whole milliseconds and the sample interval
+        in whole microseconds; other values are rounded, with a warning.
+
         Args:
             file: Destination SEG-Y file path.
             units_in: Assumed input coordinate units when trace metadata does
                 not provide units.
             units_out: Output coordinate units, either ``"m"`` or ``"ft"``.
-            **kwargs: Optional export controls, including ``T_max`` and
-                ``preview``.
+            **kwargs: Optional export controls: ``T_max``, ``preview`` and
+                ``field_record`` (overrides the source id).
 
         Returns:
             Path to the written SEG-Y file.
         """
 
         import datetime
+        import warnings
 
         import pint
 
@@ -231,36 +305,61 @@ class TraceAccessor:
         t_max = kwargs.get("T_max", None)
         preview = kwargs.get("preview", False)
         td = trace.sel(time=slice(None, t_max)) if t_max is not None else trace
+        td = td.transpose("time", "receiver")
         n_samples = td.shape[0]
-
-        receiver_group = self.receiver_group
-        source_coordinates = _source_coordinates(trace, preserve_metadata=True)
 
         ureg: pint.UnitRegistry = pint.UnitRegistry()
         coordinate_units, output_unit = _segy_output_unit(units_out, ureg)
-        receiver_coords = _coordinates_in_output_units(
-            receiver_group.coordinates.get(None),
-            units=getattr(receiver_group.coordinates, "units", None),
-            default_units=units_in,
-            output_unit=output_unit,
-            ureg=ureg,
+        receiver_coords = _gather_receiver_coordinates(
+            td, self, units_in=units_in, output_unit=output_unit, ureg=ureg
         )
         source_coords = _source_coordinates_in_output_units(
-            source_coordinates,
+            _source_coordinates(trace, preserve_metadata=True),
             default_units=units_in,
             output_unit=output_unit,
             ureg=ureg,
         )
+        n_traces = td.sizes["receiver"]
+        receiver_ids = np.asarray(td.coords["receiver"].values)
+        if not np.issubdtype(receiver_ids.dtype, np.integer):
+            receiver_ids = np.arange(1, n_traces + 1)
+        field_record = int(kwargs.get("field_record", _source_index(trace)))
 
-        n_traces = receiver_group.size
-        t0 = td.coords["time"].values[0]
-        dt = td.coords["time"].values[1] - td.coords["time"].values[0]
-        sample_interval = int(dt * 1e6)
-        time_samples = td.coords["time"].values
+        time_samples = np.asarray(td.coords["time"].values, dtype=float)
+        t0 = float(time_samples[0])
+        dt = float(np.mean(np.diff(time_samples)))
+        if not np.allclose(np.diff(time_samples), dt, rtol=1e-6, atol=0.0):
+            raise ValueError("SEG-Y export requires uniformly sampled time")
+        sample_interval = int(round(dt * 1e6))
+        delay_ms = int(round(t0 * 1e3))
+        if abs(sample_interval - dt * 1e6) > 1e-6 * max(1.0, dt * 1e6):
+            warnings.warn(
+                f"SEG-Y stores whole microseconds; the {dt:g} s sample interval "
+                f"is written as {sample_interval} us.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        if abs(delay_ms - t0 * 1e3) > 1e-6:
+            warnings.warn(
+                f"SEG-Y stores the first-sample time in whole milliseconds; "
+                f"t0 = {t0:g} s is written as {delay_ms} ms.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
+        positions = np.concatenate(
+            [np.asarray(source_coords, dtype=float).ravel(), receiver_coords.ravel()]
+        )
+        scalar, factor = _segy_coordinate_scalar(positions)
+
+        def scaled(value: float) -> int:
+            return int(round(float(value) * factor))
+
+        three_d = receiver_coords.shape[1] == 3
         now = datetime.datetime.now()
-        source_x = int(source_coords[0])
-        source_elev = -int(source_coords[-1])
+        source_x = scaled(source_coords[0])
+        source_y = scaled(source_coords[1]) if len(source_coords) == 3 else 0
+        source_depth = scaled(source_coords[-1])
 
         spec = segyio.spec()
         spec.format = 5
@@ -274,24 +373,27 @@ class TraceAccessor:
             f.bin[segyio.BinField.Interval] = sample_interval
 
             for itrace in range(n_traces):
-                recv_x = int(receiver_coords[itrace, 0])
-                recv_elev = -int(receiver_coords[itrace, -1])
+                receiver = receiver_coords[itrace]
                 f.header[itrace].update(
                     {
                         segyio.TraceField.TRACE_SEQUENCE_LINE: itrace + 1,
                         segyio.TraceField.TRACE_SEQUENCE_FILE: itrace + 1,
-                        segyio.TraceField.FieldRecord: 1,
-                        segyio.TraceField.TraceNumber: itrace + 1,
+                        segyio.TraceField.FieldRecord: field_record,
+                        segyio.TraceField.TraceNumber: int(receiver_ids[itrace]),
                         segyio.TraceField.TRACE_SAMPLE_COUNT: n_samples,
                         segyio.TraceField.TRACE_SAMPLE_INTERVAL: sample_interval,
                         segyio.TraceField.CoordinateUnits: coordinates["length"],
-                        segyio.TraceField.DelayRecordingTime: int(t0 * 1000),
+                        segyio.TraceField.SourceGroupScalar: scalar,
+                        segyio.TraceField.ElevationScalar: scalar,
+                        segyio.TraceField.DelayRecordingTime: delay_ms,
                         segyio.TraceField.SourceX: source_x,
-                        segyio.TraceField.SourceY: 0,
-                        segyio.TraceField.SourceDepth: -source_elev,
-                        segyio.TraceField.GroupX: recv_x,
-                        segyio.TraceField.GroupY: 0,
-                        segyio.TraceField.ReceiverGroupElevation: -recv_elev,
+                        segyio.TraceField.SourceY: source_y,
+                        segyio.TraceField.SourceDepth: source_depth,
+                        segyio.TraceField.GroupX: scaled(receiver[0]),
+                        segyio.TraceField.GroupY: (
+                            scaled(receiver[1]) if three_d else 0
+                        ),
+                        segyio.TraceField.ReceiverGroupElevation: scaled(receiver[-1]),
                         segyio.TraceField.YearDataRecorded: now.year,
                         segyio.TraceField.DayOfYear: now.timetuple().tm_yday,
                         segyio.TraceField.HourOfDay: now.hour,
@@ -299,8 +401,8 @@ class TraceAccessor:
                         segyio.TraceField.SecondOfMinute: now.second,
                     }
                 )
-                f.trace[itrace] = (
-                    td.sel(receiver=(itrace + 1)).data.copy().astype(np.float32)
+                f.trace[itrace] = np.asarray(
+                    td.isel(receiver=itrace).values, dtype=np.float32
                 )
 
         if preview:
