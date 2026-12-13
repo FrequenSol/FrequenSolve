@@ -27,7 +27,7 @@ except ModuleNotFoundError as exc:
         error=exc,
     ) from exc
 
-from .cognito import CognitoAuth
+from .cognito import CognitoAuth, _decode_jwt_payload
 
 logger = logging.getLogger(__name__)
 _SAFE_ADMISSION_REASONS = frozenset(
@@ -633,6 +633,43 @@ class GraphQLClient:
             )
         if response.get("error"):
             raise RuntimeError("Cloud returned an inconsistent cancellation response")
+
+    def result_owner(self) -> tuple[str, str]:
+        """Read the tenant and subject for comparison with an AppSync-owned run."""
+        claims = _decode_jwt_payload(self.auth.get_id_token())
+        account, user = claims.get("custom:accountId"), claims.get("sub")
+        if (
+            not isinstance(account, str)
+            or not account
+            or not isinstance(user, str)
+            or not user
+        ):
+            raise RuntimeError("Cloud result location does not match the requested run")
+        return account, user
+
+    def get_legacy_result_details(self, simulation_id: str) -> Dict[str, Any]:
+        """Require an owned legacy run before using a relocated project's key."""
+        query = """
+            query LegacyResult($id: ID!) {
+                getSimulation(id: $id) {
+                    id userId accountId projectId projectKey projectName
+                    simulationName jobName jobFileDataS3Key resultPrefix
+                    outputIdentity strictRetryFingerprint
+                }
+            }
+        """
+        details = self.execute(query, {"id": simulation_id}).get("getSimulation")
+        account, user = self.result_owner()
+        if (
+            not isinstance(details, dict)
+            or details.get("accountId") != account
+            or details.get("userId") != user
+            or details.get("id") != simulation_id
+            or "projectId" not in details
+            or details["projectId"] is not None
+        ):
+            raise RuntimeError("Cloud result location does not match the requested run")
+        return details
 
     def get_simulation_status_details(self, simulation_id: str) -> Dict[str, Any]:
         """Get simulation status and customer-safe failure details by ID.
