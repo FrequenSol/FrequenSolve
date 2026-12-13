@@ -314,15 +314,16 @@ class JobRunStateMixin:
         """
 
         fingerprints = self._artifact_contract_fingerprints()
+        traces = self._expects_receiver_traces()
         rows: Dict[int, Dict[str, Any]] = {}
         for task in range(1, self.n_tasks + 1):
             result = self._committed_task_result(task)
-            artifact = self._current_task_artifact(
+            current, artifact = self._current_task_outputs(
                 task,
                 fingerprints=fingerprints,
                 result=result,
+                traces=traces,
             )
-            current = artifact is not None
             trace_file = artifact.path if artifact is not None else None
             status = "succeeded" if current else "not_run"
             if result is not None and not result.successful:
@@ -332,7 +333,7 @@ class JobRunStateMixin:
                 "frequency": self._canonical_frequency_value(self.f_list[task - 1]),
                 "status": status,
                 "trace_file": trace_file,
-                "trace_exists": current,
+                "trace_exists": artifact is not None,
                 "current": current,
                 "duration_seconds": None,
                 "metadata": (
@@ -693,20 +694,37 @@ class JobRunStateMixin:
                 return {"compatibility": digest}
         return self._artifact_contract_fingerprints()
 
-    def _current_task_artifact(
+    def _expects_receiver_traces(self) -> bool:
+        """Return whether each committed task must carry receiver traces.
+
+        A job whose simulation has no receiver groups, such as one run only for
+        its ParaView meshes, commits no ``simulated_traces`` artifact. Its tasks
+        are current from their committed results and durable outputs alone.
+        """
+
+        outputs = getattr(self, "outputs", None)
+        if getattr(outputs, "trace_enabled", True) is False:
+            return False
+        try:
+            spec = getattr(self, "trace_outputs")
+        except Exception:
+            # Keep the receiver requirement; trace reads report the error.
+            return True
+        return bool(getattr(spec, "groups", True))
+
+    def _current_task_catalog(
         self,
         task: int,
         *,
         fingerprints: Optional[Mapping[str, str]] = None,
         result: Optional[TaskResult] = None,
         catalog: Optional[TaskCatalog] = None,
-    ) -> Optional[ArtifactRecord]:
-        """Return a verified durable receiver artifact for one current task.
+    ) -> Optional[TaskCatalog]:
+        """Return the catalog proving one task's commit record is current.
 
-        Validation is control-plane only: the fixed JSON commit record is
-        checked against exact task identity and input fingerprints, then the
-        declared payload is checked with one stat call. HDF5 payloads are never
-        opened and no filename or directory scan participates in currentness.
+        The fixed JSON commit record (or consolidated index entry) is checked
+        against exact task identity and input fingerprints. ``None`` means the
+        task has no current committed result.
         """
 
         if self.preserve_task_outputs:
@@ -769,14 +787,81 @@ class JobRunStateMixin:
                 for name, digest in fingerprints.items()
             ):
                 return None
+        return catalog
+
+    def _current_task_artifact(
+        self,
+        task: int,
+        *,
+        fingerprints: Optional[Mapping[str, str]] = None,
+        result: Optional[TaskResult] = None,
+        catalog: Optional[TaskCatalog] = None,
+    ) -> Optional[ArtifactRecord]:
+        """Return a verified durable receiver artifact for one current task.
+
+        Validation is control-plane only: the fixed JSON commit record is
+        checked against exact task identity and input fingerprints, then the
+        declared payload is checked with one stat call. HDF5 payloads are never
+        opened and no filename or directory scan participates in currentness.
+        """
+
+        current = self._current_task_catalog(
+            task, fingerprints=fingerprints, result=result, catalog=catalog
+        )
+        if current is None:
+            return None
         try:
-            artifact = catalog.require_one(_RECEIVER_TRACE_REQUEST, task=task)
+            artifact = current.require_one(_RECEIVER_TRACE_REQUEST, task=task)
             stat = artifact.path.stat()
         except (ArtifactContractError, OSError):
             return None
         if not artifact.path.is_file() or stat.st_size != artifact.bytes:
             return None
         return artifact
+
+    def _current_task_outputs(
+        self,
+        task: int,
+        *,
+        fingerprints: Optional[Mapping[str, str]] = None,
+        result: Optional[TaskResult] = None,
+        catalog: Optional[TaskCatalog] = None,
+        traces: Optional[bool] = None,
+    ) -> tuple[bool, Optional[ArtifactRecord]]:
+        """Return ``(current, trace_artifact)`` for one task.
+
+        Jobs with receivers are current when their receiver trace artifact is
+        (see :meth:`_current_task_artifact`). Jobs without receivers are
+        current when the task's commit record is and every durable artifact it
+        declares is still present; ``trace_artifact`` is then any receiver
+        trace the task committed anyway, usually ``None``.
+        """
+
+        if traces is None:
+            traces = self._expects_receiver_traces()
+        if traces:
+            artifact = self._current_task_artifact(
+                task, fingerprints=fingerprints, result=result, catalog=catalog
+            )
+            return artifact is not None, artifact
+        current = self._current_task_catalog(
+            task, fingerprints=fingerprints, result=result, catalog=catalog
+        )
+        if current is None:
+            return False, None
+        for artifact in current.artifacts_for_task(task):
+            if artifact.retention != "durable":
+                continue
+            try:
+                stat = artifact.path.stat()
+            except OSError:
+                return False, None
+            if artifact.path.is_file() and stat.st_size != artifact.bytes:
+                return False, None
+        try:
+            return True, current.require_one(_RECEIVER_TRACE_REQUEST, task=task)
+        except ArtifactContractError:
+            return True, None
 
     def is_task_current(
         self,
@@ -800,7 +885,7 @@ class JobRunStateMixin:
         # ``state`` and ``manifest`` remain accepted for API compatibility but
         # are deliberately not authoritative in task-result v2.
         del state, manifest
-        return self._current_task_artifact(task) is not None
+        return self._current_task_outputs(task)[0]
 
     def current_tasks(self) -> List[int]:
         """Return one-based frequency tasks that are current for this job.
@@ -811,15 +896,16 @@ class JobRunStateMixin:
 
         fingerprints = self._artifact_contract_fingerprints()
         catalog = self._load_task_catalog(range(1, self.n_tasks + 1))
+        traces = self._expects_receiver_traces()
         return [
             task
             for task in range(1, self.n_tasks + 1)
-            if self._current_task_artifact(
+            if self._current_task_outputs(
                 task,
                 fingerprints=fingerprints,
                 catalog=catalog,
-            )
-            is not None
+                traces=traces,
+            )[0]
         ]
 
     def _simulation_hash_for_policy(self, policy: SkipPolicy) -> str:
@@ -943,7 +1029,7 @@ class JobRunStateMixin:
     def _current_task_record(
         self,
         task: int,
-        path: Path,
+        path: Optional[Path],
     ) -> Dict[str, Any]:
         return {
             "task": task,
@@ -954,7 +1040,7 @@ class JobRunStateMixin:
                 task,
                 SkipPolicy.compatible(),
             ),
-            "path": self._stored_trace_path(path),
+            "path": None if path is None else self._stored_trace_path(path),
         }
 
     def plan_tasks(
@@ -1009,14 +1095,20 @@ class JobRunStateMixin:
         fingerprints = self._artifact_contract_fingerprints()
         catalog = self._load_task_catalog(range(1, self.n_tasks + 1))
         current_records = []
+        traces = self._expects_receiver_traces()
         for task in range(1, self.n_tasks + 1):
-            artifact = self._current_task_artifact(
+            current, artifact = self._current_task_outputs(
                 task,
                 fingerprints=fingerprints,
                 catalog=catalog,
+                traces=traces,
             )
-            if artifact is not None:
-                current_records.append(self._current_task_record(task, artifact.path))
+            if current:
+                current_records.append(
+                    self._current_task_record(
+                        task, None if artifact is None else artifact.path
+                    )
+                )
 
         current_task_numbers = {
             int(record["task"])
@@ -1134,12 +1226,14 @@ class JobRunStateMixin:
         files = []
         task_rows = []
         fingerprints = self._artifact_contract_fingerprints()
+        traces = self._expects_receiver_traces()
         for task in range(1, self.n_tasks + 1):
             committed = self._committed_task_result(task)
-            current_artifact = self._current_task_artifact(
+            previously_current, current_artifact = self._current_task_outputs(
                 task,
                 fingerprints=fingerprints,
                 result=committed,
+                traces=traces,
             )
             reported_artifact = None
             if committed is not None:
@@ -1169,7 +1263,6 @@ class JobRunStateMixin:
             raw_status = str(result.get("status", "")).strip().lower().replace(" ", "_")
             accepted_by_policy = raw_status in {"accepted", "accepted_failed"}
             task_status = self._normalized_task_status(result.get("status"))
-            previously_current = current_artifact is not None
             if not result and previously_current:
                 result = dict(previous_by_task.get(task, {}))
                 raw_status = (
@@ -1852,6 +1945,9 @@ class JobRunStateMixin:
     def _reusable_task_outputs_from_state(
         self, state: Mapping[str, Any]
     ) -> List[Dict[str, Any]]:
+        if not self._expects_receiver_traces():
+            # Cross-slot reuse copies receiver trace files; there are none.
+            return []
         manifest = self.trace_manifest
         records = self._state_task_records(state)
         source_by_fingerprint: Dict[str, Path] = {}
