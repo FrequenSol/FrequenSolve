@@ -308,9 +308,13 @@ class JobRunStateMixin:
         metadata available beside the results. Task numbers are one-based to
         match solver task IDs and trace filenames.
 
+        Each row also gives the task's problem size on its finest mesh,
+        ``dofs`` (unknowns) and ``elements``, or ``None`` before the task has
+        committed a result.
+
         Returns:
             List of rows containing task number, frequency, status, trace path,
-            current-output flag, duration, and raw metadata.
+            current-output flag, duration, problem size, and raw metadata.
         """
 
         fingerprints = self._artifact_contract_fingerprints()
@@ -328,6 +332,7 @@ class JobRunStateMixin:
             status = "succeeded" if current else "not_run"
             if result is not None and not result.successful:
                 status = "failed"
+            size = self._problem_size(result)
             rows[task] = {
                 "task": task,
                 "frequency": self._canonical_frequency_value(self.f_list[task - 1]),
@@ -336,6 +341,8 @@ class JobRunStateMixin:
                 "trace_exists": artifact is not None,
                 "current": current,
                 "duration_seconds": None,
+                "dofs": size["dofs"],
+                "elements": size["elements"],
                 "metadata": (
                     {}
                     if result is None
@@ -456,6 +463,59 @@ class JobRunStateMixin:
         """
 
         return self.failed_tasks(include_metadata=include_metadata)
+
+    @staticmethod
+    def _problem_size(result: Any) -> Dict[str, Optional[int]]:
+        """Return a committed result's finest-mesh ``dofs`` and ``elements``."""
+
+        metadata = getattr(result, "metadata", None)
+        misc = metadata.get("misc") if isinstance(metadata, Mapping) else None
+        size: Dict[str, Optional[int]] = {"dofs": None, "elements": None}
+        if not isinstance(misc, Mapping):
+            return size
+        for name, key in (
+            ("dofs", "fine_grid_dofs"),
+            ("elements", "fine_grid_elements"),
+        ):
+            value = misc.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                size[name] = int(value)
+        return size
+
+    def _problem_size_results(self) -> List[tuple[int, Any]]:
+        """Return ``(task, committed result)`` pairs that record a problem size."""
+
+        pairs = []
+        for task in range(1, self.n_tasks + 1):
+            result = self._committed_task_result(task)
+            if result is not None:
+                pairs.append((task, result))
+        return pairs
+
+    def task_dofs(self) -> Dict[int, int]:
+        """Return each committed task's problem size in unknowns (DOFs).
+
+        The count is the solver's total degrees of freedom on the task's
+        finest (adapted) mesh. Frequency tasks adapt their own meshes, so the
+        counts can differ between frequencies. Tasks without a committed
+        result are left out.
+
+        Example::
+
+            result = site.submit(job).wait()
+            print(job.task_dofs())  # {1: 10721, 2: 38214}
+            print(result.dofs)  # 38214, the largest
+
+        Returns:
+            Mapping from one-based task number to its DOF count.
+        """
+
+        sizes = {}
+        for task, result in self._problem_size_results():
+            dofs = self._problem_size(result)["dofs"]
+            if dofs is not None:
+                sizes[task] = dofs
+        return sizes
 
     def frequency_summary(self) -> Dict[str, int]:
         """Count succeeded, failed, and not-yet-run frequencies.

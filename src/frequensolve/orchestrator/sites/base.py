@@ -684,6 +684,32 @@ class RunResult:
             self.site.fetch_outputs(self.job)
         return self.job.results
 
+    @property
+    def dofs(self) -> Optional[int]:
+        """Return the run's problem size in unknowns (DOFs), or ``None``.
+
+        The solver's total degrees of freedom on the finest (adapted) mesh.
+        Frequency tasks adapt their own meshes; this is the largest of them,
+        and ``job.task_dofs()`` (or the ``dofs`` column of
+        ``job.frequency_status()`` and ``job.task_timings()``) gives each
+        task's count. ``None`` when no committed task result is available
+        locally.
+
+        Example::
+
+            result = site.submit(job).wait()
+            print(f"{result.dofs:,} unknowns")
+        """
+
+        task_dofs = getattr(self.job, "task_dofs", None)
+        if not callable(task_dofs):
+            return None
+        try:
+            sizes = task_dofs()
+        except (OSError, ValueError):
+            return None
+        return max(sizes.values()) if sizes else None
+
     def output_files(
         self,
         *,

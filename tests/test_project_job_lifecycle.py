@@ -1025,6 +1025,7 @@ def test_job_frequency_status_summary_and_task_timings(tmp_path, capsys):
             "core_hours": None,
             "status": "succeeded",
             "trace_file": trace_file,
+            "dofs": None,
         },
         {
             "task": 2,
@@ -1034,6 +1035,7 @@ def test_job_frequency_status_summary_and_task_timings(tmp_path, capsys):
             "core_hours": None,
             "status": "failed",
             "trace_file": None,
+            "dofs": None,
         },
     ]
 
