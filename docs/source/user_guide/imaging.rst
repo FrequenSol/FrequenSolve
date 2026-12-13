@@ -1357,35 +1357,118 @@ geometry is cached with bounded per-worker storage; uncut elements keep the
 ordinary rule. Coarse material meshes generally incur only the tree lookup,
 while cut-element work grows with the number of intersected leaves.
 
-Transient FWI with meshed controls
-----------------------------------
+Transient FWI
+-------------
 
-Use a :class:`~frequensolve.TransientJob` with the same parameterized material
-properties used by harmonic imaging, including tensor grids and named property
-meshes. The result is a covector in the control coordinates and a scalar pressure
-L2 objective.
-The observed trace store should contain pressure in Pa on the integration clock.
+Time-domain FWI uses the same objects as frequency-domain FWI. When the
+observed data are time traces, :class:`~frequensolve.imaging.ImagingProblem`
+builds a time-domain problem
+(:class:`~frequensolve.imaging.TransientImagingProblem`); each objective
+evaluation is one :class:`~frequensolve.TransientJob` that steps the wave
+equation, compares the traces and replays the adjoint from checkpoints.
+Stages select a trace passband with ``band=`` instead of frequencies:
 
 .. code-block:: python
 
-   job = fs.TransientJob(
-       "transient_gradient", simulation, time=time, source=source,
-       point_source="dirac",
-       control_sensitivities={"observed": "pressure.h5", "active": ["vp", "rho"]},
+   observed_job = fs.TransientJob(
+       "observed", true_sim, time=time, source=wavelet, point_source="dirac"
    )
-   site.run(job, check=True)
-   objective = job.control_objective_value
-   gradient_file = job.control_gradient_file
+   site.submit(observed_job).wait()
 
-Transient material sensitivities support lossless Cartesian acoustics on one
-CPU rank. Newmark and the complex Gauss and Radau schemes accept fixed and free
-boundaries and PML with fixed outer termination. Implicit generalized-alpha,
-centered differences of orders two and four, RK4, and lossless IMEX4 accept fixed
-and free boundaries. The explicit routes use the global GLL timestep and a fixed
-mesh. Checkpoint replay uses ``slots`` and
-``ram_slots`` from ``control_sensitivities``. A subsequent job can load the next
-coefficient vector through ``control_sensitivities.current`` while reusing the
-same property-space artifact.
+   problem = im.ImagingProblem(
+       start_sim,
+       controls=im.DepthProfile("vp", "sediment", count=8),
+       observed=im.ObservedData(observed_job),
+       misfit=im.Misfit.wasserstein(
+           windows=[im.TimeWindow(0.2 * u.s, 1.8 * u.s, taper=50 * u.ms)]
+       ),
+       site=site,
+       name="tfwi",
+   )
+   gradient = problem.restrict(band=(2, 8) * u.Hz).gradient()
+
+   stages = im.Stage.passbands([(2, 5), (2, 8)] * u.Hz, iterations=8) + [
+       im.Stage(band=(2, 12) * u.Hz, iterations=6, misfit=im.Misfit.l2())
+   ]
+   result = im.FWI(problem, stages, optimizer=im.LBFGS(memory=5)).run()
+
+The observed job supplies the clock, the wavelet and the point-source
+treatment, and its traces are written once to a trace store in the problem's
+work directory. Recorded data instead come from a store written by
+:func:`~frequensolve.convert_traces` on the simulation clock; pass the clock
+and wavelet yourself:
+
+.. code-block:: python
+
+   fs.convert_traces(traces, "observed.h5", dt=0.002, t0=0.0, component="p")
+   problem = im.ImagingProblem(
+       start_sim, controls=controls, observed="observed.h5",
+       time=time, source=wavelet,
+   )
+
+:meth:`ImagingProblem.from_forward(job, controls=..., observed=...)
+<frequensolve.imaging.ImagingProblem.from_forward>` is the explicit form: it
+takes the clock, wavelet and job settings from a ``TransientJob`` template
+(and frequencies from a ``FrequencyDomainJob``).
+
+Misfits are the usual :class:`~frequensolve.imaging.Misfit` objects:
+``im.Misfit.l2()`` (the default), robust losses such as
+``im.Misfit.huber(delta=...)``, or ``im.Misfit.wasserstein()``, a 1D
+optimal-transport distance between each predicted trace and its observed
+trace (see :class:`~frequensolve.imaging.TraceWasserstein` for a NumPy
+reference). All of them take ``windows=`` with
+:class:`~frequensolve.imaging.TimeWindow` intervals. Stages may switch the
+misfit, and ``problem.restrict(band=..., misfit=...)`` gives the same views
+outside ``FWI``. Checkpoints record each stage's band; resuming with a
+different band raises.
+
+Transient FWI computes objective values and gradients only, so it runs with
+:class:`~frequensolve.imaging.LBFGS`. ``problem.capabilities()`` and
+``problem.dry_run()`` report every unsupported setting before any job runs,
+naming the object and the fix. The current scope is:
+
+- Lossless Cartesian acoustic or elastic media (``attenuation_model="gsls"`` is
+  rejected), fixed mesh and fixed ``dt``, stationary unfiltered receivers,
+  Dirac point sources.
+- Newmark, implicit generalized-alpha, Gauss, Radau, centered differences of
+  orders two and four, RK4 and IMEX4.
+- Material controls (``DepthProfile``, ``GridParameters``; ``MeshParameters``
+  needs a solver that advertises ``imaging.transient.waveform``). No
+  regularization or smoothing: Sauce's transient workflow does not accept
+  control regularization yet.
+- One CPU rank: the problem sets ``procs_per_job=1`` and logs it; an explicit
+  ``procs_per_job`` above one raises.
+- Every receiver group uses the same misfit, without weights, normalization,
+  projection or preprocessing hooks; ``band=`` must stay below the Nyquist
+  frequency of the clock.
+
+The problem queries the solver catalog. Solvers that list
+``imaging.transient.waveform`` evaluate line-search trials without the
+adjoint sweep (``value_only``). Older solvers compute the gradient on every
+evaluation, and the optimizer reuses a trial's gradient when it accepts the
+step. ``capabilities()["route"]`` reports ``"native"`` or ``"full"``.
+
+.. note::
+
+   The low-level form is a single job with ``control_sensitivities``. It
+   returns the scalar objective and a covector in the control coordinates:
+
+   .. code-block:: python
+
+      job = fs.TransientJob(
+          "transient_gradient", simulation, time=time, source=source,
+          point_source="dirac",
+          control_sensitivities={
+              "observed": "pressure.h5", "active": ["vp", "rho"],
+              "misfit": {"comparison": "waveform", "band_hz": [2.0, 8.0]},
+          },
+      )
+      site.run(job, check=True)
+      objective = job.control_objective_value
+      gradient_file = job.control_gradient_file
+
+   ``slots`` and ``ram_slots`` set the checkpoint budget of the replay, and
+   ``current`` loads a coefficient vector on the same control layout.
 
 Regularization, smoothing and preconditioning
 ---------------------------------------------

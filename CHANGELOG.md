@@ -5,6 +5,17 @@ prepared.
 
 ## Unreleased
 
+- Time-domain FWI uses the frequency-domain vocabulary. `im.ImagingProblem`
+  with time-domain observed data (a `TransientJob`, or a trace store with
+  `time=` and `source=`) builds a `TransientImagingProblem`;
+  `ImagingProblem.from_forward(job, ...)` is the explicit form. Stages select
+  a trace passband with `Stage(band=(2, 8) * u.Hz)`, `Stage.passbands(...)`
+  or `problem.restrict(band=...)`. `im.Misfit.wasserstein()` and
+  `windows=[im.TimeWindow(...)]` (on every misfit) select the trace
+  comparison and time intervals. Unsupported settings raise before any job
+  runs. Line-search trials skip the adjoint only on solvers that advertise
+  `imaging.transient.waveform`. `TransientJob(control_sensitivities=...)`
+  accepts elastic physics.
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks
