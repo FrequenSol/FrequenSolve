@@ -35,6 +35,7 @@ __all__ = [
     "Layer",
     "LayerBounds",
     "Fracture",
+    "depth_curve",
     "dipping_plane_2d",
     "dipping_plane_3d",
 ]
@@ -150,6 +151,114 @@ def _axis_dataarray(
     if units is not None:
         coord.attrs["units"] = units
     return coord
+
+
+def _length_array(values: Any, units: Optional[str], name: str) -> tuple:
+    """Return ``(magnitudes, units)`` of lengths given as Pint or bare values."""
+
+    from frequensolve.units import ureg
+
+    target = _sequence_length_units(values) or units
+    if target is not None:
+        try:
+            (1.0 * ureg(target)).to("m")
+        except Exception as exc:
+            raise ValueError(f"{name} must have length units, not {target!r}") from exc
+    data = _coerce_length_values(values, target)
+    if not np.all(np.isfinite(data)):
+        raise ValueError(f"{name} must be finite")
+    return data, target
+
+
+def _depth_dataarray(
+    depth: Any,
+    *,
+    x: Any,
+    y: Any = None,
+    units: Optional[Any] = None,
+    name: Optional[str] = None,
+) -> xr.DataArray:
+    """Tabulate depth values on ``x`` (and ``y``) as a unit-carrying DataArray."""
+
+    default = unit_expression(units) if units is not None else None
+    x_values, x_units = _length_array(x, default, "x")
+    if x_values.ndim != 1 or x_values.size < 2:
+        raise ValueError("x must be one-dimensional with at least two values")
+    if np.any(np.diff(x_values) <= 0):
+        raise ValueError("x must be strictly increasing")
+    axes = [("x", x_values, x_units)]
+    if y is not None:
+        y_values, y_units = _length_array(y, default, "y")
+        if y_values.ndim != 1 or y_values.size < 2:
+            raise ValueError("y must be one-dimensional with at least two values")
+        if np.any(np.diff(y_values) <= 0):
+            raise ValueError("y must be strictly increasing")
+        axes.append(("y", y_values, y_units))
+    values, depth_units = _length_array(depth, default, "depth")
+    shape = tuple(len(axis[1]) for axis in axes)
+    if values.ndim == 0:
+        values = np.full(shape, float(values))
+    if values.shape != shape:
+        raise ValueError(
+            f"depth has shape {values.shape}; x{' and y' if y is not None else ''} "
+            f"need shape {shape}"
+        )
+    coords = {
+        dim: (dim, axis, {"units": axis_units} if axis_units else {})
+        for dim, axis, axis_units in axes
+    }
+    out = xr.DataArray(
+        values,
+        dims=[dim for dim, _, _ in axes],
+        coords=coords,
+        name=name or "depth",
+    )
+    if depth_units is not None:
+        out.attrs["units"] = depth_units
+    return out
+
+
+def depth_curve(
+    x: Any,
+    depth: Any,
+    *,
+    units: Optional[Any] = None,
+    name: Optional[str] = None,
+) -> xr.DataArray:
+    """Return a 2D depth curve ``z = f(x)`` for surfaces, fractures and gaps.
+
+    ``x`` and ``depth`` are Pint length arrays (each keeps its own units) or
+    bare arrays in ``units`` (kilometres when ``units`` is omitted, as for
+    every bare model length). The result is the ``xarray.DataArray`` that
+    :meth:`LayeredModel.add_surface`, ``add_fracture(depth=..., gap=...)``
+    and other depth inputs accept, with the units recorded on the values and
+    on the ``x`` coordinate.
+
+    Example:
+        >>> x = np.linspace(0, 2, 201) * u.km
+        >>> dome = 0.5 * u.km - 0.15 * u.km * np.exp(-(((x - 1 * u.km) / (0.35 * u.km)) ** 2))
+        >>> model.add_surface(name="anticline", depth=fs.depth_curve(x, dome))
+
+    :meth:`LayeredModel.add_surface` also takes the same pair directly:
+    ``model.add_surface(name="anticline", x=x, depth=dome)``.
+
+    Args:
+        x: Strictly increasing horizontal positions.
+        depth: Depth (or any length, such as a fracture aperture) at each
+            ``x``; a scalar gives a flat curve.
+        units: Units of bare ``x`` and ``depth`` values. Pint inputs keep
+            their own units.
+        name: Optional ``DataArray`` name.
+
+    Returns:
+        A one-dimensional ``DataArray`` over ``x``.
+
+    Raises:
+        ValueError: If the inputs are not finite lengths, ``x`` is not strictly
+            increasing, or the shapes differ.
+    """
+
+    return _depth_dataarray(depth, x=x, units=units, name=name)
 
 
 def dipping_plane_2d(
@@ -582,7 +691,8 @@ class Layer(ModelSubdomain):
             nu: Smoothness parameter passed to the stochastic-field generator.
             anisotropy: Optional anisotropic stretching factor per dimension.
             grid: Optional grid used to generate the perturbation. Defaults to
-                the layer's property grid.
+                the layer's property grid; a constant property needs one, such
+                as ``model.sampling_grid(10 * u.m)``.
             seed: Optional random seed for reproducible perturbations.
             **kwargs: Legacy aliases. ``xarr`` is accepted as a grid alias.
 
