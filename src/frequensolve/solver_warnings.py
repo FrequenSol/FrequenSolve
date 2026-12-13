@@ -6,6 +6,11 @@ run directory of every task and operation under ``results/_fs_run``.  When a
 run finishes, sites collect these files and the run handle emits each
 distinct message once as a :class:`SolverWarning`, with how often and where
 the solver reported it.
+
+Solver warnings that only confirm an explicit choice are kept on the run result
+but not emitted. A simulation's ``physics`` uses the material properties it
+needs and ignores the rest (``vs`` in an acoustic copy of an elastic
+simulation), so models stay portable across physics.
 """
 
 from __future__ import annotations
@@ -31,6 +36,9 @@ _WARNING_FILE = re.compile(_RUN_DIRECTORY + r"/warnings(?:_R[0-9]+)?\.json")
 _RESULT_FILE = re.compile(_RUN_DIRECTORY + r"/result\.json")
 _TASK_SOURCE = re.compile(r"task ([0-9]+)")
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
+# Codes reporting the documented effect of an explicit SDK choice, not a
+# problem: the requested physics ignores material properties it does not use.
+_CONFIRMATION_CODES = frozenset({"FS_MATERIAL_PHYSICS_SUPERSET"})
 
 
 class SolverWarning(UserWarning):
@@ -48,7 +56,10 @@ class SolverWarning(UserWarning):
 
     The same objects are available afterwards from
     :attr:`RunResult.solver_warnings
-    <frequensolve.orchestrator.sites.base.RunResult.solver_warnings>`.
+    <frequensolve.orchestrator.sites.base.RunResult.solver_warnings>`, which
+    also lists the warnings that only confirm an explicit choice and are not
+    emitted, such as material properties the simulation's physics ignores
+    (code ``"FS_MATERIAL_PHYSICS_SUPERSET"``).
 
     Args:
         message: Warning text written by the solver.
@@ -169,11 +180,16 @@ def read_solver_warnings(
 
 
 def warn(solver_warnings: Iterable[SolverWarning]) -> None:
-    """Emit solver warnings at the first caller outside FrequenSolve."""
+    """Emit solver warnings at the first caller outside FrequenSolve.
+
+    Warnings that only confirm an explicit choice, such as material properties
+    the requested physics ignores, are not emitted.
+    """
 
     stacklevel = _external_stacklevel()
     for warning in solver_warnings:
-        warnings.warn(warning, stacklevel=stacklevel)
+        if warning.code not in _CONFIRMATION_CODES:
+            warnings.warn(warning, stacklevel=stacklevel)
 
 
 def _run_directories(run_root: Path) -> Iterator[Tuple[Path, str]]:
