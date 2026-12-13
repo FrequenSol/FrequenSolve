@@ -565,7 +565,7 @@ def test_qualified_ordering_follows_authoring_and_restrict(simulation):
         "model.rho",
         "model.grid_vp",
         "model.grid_rho",
-        "model.salt_top",
+        "model.salt",
         "source.1.position",
         "source.2.position",
         "source.1.signature",
@@ -578,7 +578,7 @@ def test_qualified_ordering_follows_authoring_and_restrict(simulation):
     assert stage.blocks == (
         "source.1.signature",
         "source.2.signature",
-        "model.salt_top",
+        "model.salt",
         "model.vp",
         "reflectivity.ip",
     )
@@ -1055,7 +1055,7 @@ def test_bind_installs_controls_into_a_copy_that_validates(simulation):
     assert water.properties["rho"].id == "grid_rho"
     assert isinstance(water.properties["vp"].control, TensorHatControl)
     salt = bound.simulation.model.implicit_surfaces["salt_top"]
-    assert salt.control.id == "salt_top"
+    assert salt.control.id == "salt"
     assert salt.control.maximum_displacement == 150.0
     assert simulation.model.implicit_surfaces["salt_top"].control is None
 

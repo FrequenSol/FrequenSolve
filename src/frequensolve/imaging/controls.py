@@ -106,6 +106,13 @@ _SOURCE_QUANTITIES: Tuple[str, ...] = (
     "signature_df",
 )
 _REFLECTIVITY_PARAMETERIZATIONS = ("vp_ip", "vp_vs_ip", "ip_is_rho")
+# Coordinates of each reflectivity chart, in Sauce's axis order
+# (wave_coordinates_m): ip = vp * rho and is = vs * rho are impedances.
+_REFLECTIVITY_AXES = {
+    "vp_ip": ("vp", "ip"),
+    "vp_vs_ip": ("vp", "vs", "ip"),
+    "ip_is_rho": ("ip", "is", "rho"),
+}
 _DEFAULT_LENGTH_UNITS = "km"  # Sauce's default model coordinate unit
 # Lateral samples per axis (2D, 3D) and depth samples used to evaluate a
 # varying reference property along the iso-lines of profile nodes.
@@ -1262,6 +1269,15 @@ class _BindContext:
         names = [s.name for s in self.model.implicit_surfaces]
         raise KeyError(f"model has no implicit surface {surface!r}; known: {names}")
 
+    def surface_control_id(self, surface: str, default: str) -> str:
+        """Return the control id already on ``surface``, else ``default``."""
+
+        for candidate in self.model.implicit_surfaces:
+            if candidate.name == surface:
+                existing = getattr(candidate, "control", None)
+                return existing.id if existing is not None else default
+        return default
+
     def register_property_space(self, name: str, space: MeshPropertySpace) -> None:
         if name in self.model.property_spaces or name in self.property_spaces:
             raise ValueError(f"property space {name!r} is already declared")
@@ -2253,7 +2269,9 @@ class InterfaceParameters(_BlockSpec):
         feasibility_band: Feasibility band (Sauce defaults to the support
             radius).
         id: Control id (``model.<id>``); defaults to the surface's existing
-            control id, else the surface name.
+            control id, else the space key, as for every other block:
+            ``ControlSpace(salt=InterfaceParameters("salt_boundary"))`` names
+            the block ``model.salt``.
     """
 
     surface: str
@@ -2279,9 +2297,13 @@ class InterfaceParameters(_BlockSpec):
         return self.id or self.surface
 
     def block_id(self, key: str) -> str:
-        return self.id or self.surface
+        return self.id or key
 
     def resolve(self, key: str, ctx: Optional[_BindContext]) -> List[ResolvedBlock]:
+        if self.id is None and ctx is not None:
+            # Name the block, like every other, by its space key.
+            spec = replace(self, id=ctx.surface_control_id(self.surface, key))
+            return spec.resolve(key, ctx)
         if ctx is None:
             raise UnresolvedControlError("InterfaceParameters needs a simulation")
         displacement = (
@@ -2429,17 +2451,25 @@ class SourceParameters(_BlockSpec):
 class ReflectivityField:
     """One ``fwi_operator.reflectivity.fields[]`` entry.
 
+    ``ReflectivityField("ip", layer="sediment", basis="vp")`` is a contrast in
+    the ``ip`` coordinate of the chart, in the layer named ``sediment``, on the
+    spatial basis of the ``vp`` block.
+
     Args:
         name: Field name, registered as ``reflectivity.<name>``.
-        layer: One-based material layer index.
-        axis: One-based axis of the parameterization chart.
+        layer: Material layer (model subdomain) name, or its one-based index.
+        axis: Chart coordinate the field perturbs, by name or one-based
+            index: ``vp``/``ip`` for ``vp_ip``, ``vp``/``vs``/``ip`` for
+            ``vp_vs_ip`` and ``ip``/``is``/``rho`` for ``ip_is_rho`` (``ip``
+            and ``is`` are the P and S impedances). Defaults to ``name`` when
+            that is a chart coordinate.
         basis: Borrow the spatial basis of this material block id.
         control: Independent hat or B-spline control (or its mapping).
     """
 
     name: str
-    layer: int
-    axis: int
+    layer: Union[int, str]
+    axis: Union[int, str, None] = None
     basis: Optional[str] = None
     control: Any = None
 
@@ -2448,12 +2478,26 @@ class ReflectivityField:
         if not name or not (name[0].isalpha() and name.replace("_", "").isalnum()):
             raise ValueError("reflectivity field name must match [A-Za-z][A-Za-z0-9_]*")
         object.__setattr__(self, "name", name)
-        layer = int(self.layer)
-        axis = int(self.axis)
-        if layer < 1:
-            raise ValueError("reflectivity layer is one-based and positive")
-        if not 1 <= axis <= 3:
-            raise ValueError("reflectivity axis must be between 1 and 3")
+        if isinstance(self.layer, str):
+            layer: Union[int, str] = self.layer.strip()
+            if not layer:
+                raise ValueError("reflectivity layer name must not be empty")
+        else:
+            layer = int(self.layer)
+            if layer < 1:
+                raise ValueError("reflectivity layer is one-based and positive")
+        axis: Union[int, str, None] = self.axis
+        if isinstance(axis, str):
+            axis = axis.strip().lower()
+            if axis not in {a for axes in _REFLECTIVITY_AXES.values() for a in axes}:
+                raise ValueError(
+                    f"reflectivity axis {self.axis!r} is not a chart coordinate; "
+                    "use vp, vs, ip, is or rho"
+                )
+        elif axis is not None:
+            axis = int(axis)
+            if not 1 <= axis <= 3:
+                raise ValueError("reflectivity axis must be between 1 and 3")
         object.__setattr__(self, "layer", layer)
         object.__setattr__(self, "axis", axis)
         if (self.basis is None) == (self.control is None):
@@ -2496,6 +2540,18 @@ class ReflectivityField:
                 )
             object.__setattr__(self, "control", control)
 
+    def layer_index(self, ctx: Optional[_BindContext] = None) -> int:
+        """Return the one-based model subdomain index of the field's layer."""
+
+        if isinstance(self.layer, int):
+            return self.layer
+        if ctx is None:
+            raise UnresolvedControlError(
+                f"reflectivity field {self.name!r} names layer {self.layer!r}; "
+                "bind the space to a simulation to resolve it"
+            )
+        return ctx.layer_index(self.layer)
+
     def resolve_control(
         self, ctx: Optional[_BindContext]
     ) -> Union[HatControl, BSplineControl]:
@@ -2511,10 +2567,10 @@ class ReflectivityField:
         if isinstance(control, DepthProfile):
             if ctx is not None and ctx.is_layered:
                 index = ctx.layer_index(control.subdomain)
-                if index != self.layer:
+                if index != self.layer_index(ctx):
                     raise ValueError(
                         f"reflectivity field {self.name!r} applies to layer "
-                        f"{self.layer} but its DepthProfile lives in "
+                        f"{self.layer!r} but its DepthProfile lives in "
                         f"{control.subdomain!r} (layer {index})"
                     )
             resolved, _datum, _extent = control.build_control(ctx)
@@ -2528,9 +2584,14 @@ class ReflectivityField:
         id and an own :class:`DepthProfile` map to its hat/B-spline map.
         """
 
+        if not isinstance(self.axis, int):
+            raise ValueError(
+                f"reflectivity field {self.name!r} resolves its axis "
+                f"{self.axis!r} in ReflectivityParameters"
+            )
         payload: Dict[str, Any] = {
             "name": self.name,
-            "layer": self.layer,
+            "layer": self.layer_index(ctx),
             "axis": self.axis,
         }
         if self.basis is not None:
@@ -2540,6 +2601,32 @@ class ReflectivityField:
         else:
             payload["control"] = self.resolve_control(ctx).to_fs()
         return payload
+
+
+def _chart_axis(field: ReflectivityField, parameterization: str) -> ReflectivityField:
+    """Return ``field`` with its axis as the chart's one-based index."""
+
+    axes = _REFLECTIVITY_AXES[parameterization]
+    axis = field.axis
+    if axis is None:
+        if field.name.lower() not in axes:
+            raise ValueError(
+                f"reflectivity field {field.name!r} needs axis=, one of "
+                f"{', '.join(axes)} for {parameterization}"
+            )
+        axis = field.name.lower()
+    if isinstance(axis, str):
+        if axis not in axes:
+            raise ValueError(
+                f"reflectivity axis {axis!r} is not a coordinate of "
+                f"{parameterization}; use one of {', '.join(axes)}"
+            )
+        axis = axes.index(axis) + 1
+    if axis > len(axes):
+        raise ValueError(
+            f"reflectivity axis must be <= {len(axes)} for {parameterization}"
+        )
+    return field if axis == field.axis else replace(field, axis=axis)
 
 
 @dataclass(frozen=True)
@@ -2575,12 +2662,7 @@ class ReflectivityParameters(_BlockSpec):
         names = [f.name for f in fields]
         if len(set(names)) != len(names):
             raise ValueError("reflectivity field names must be unique")
-        max_axis = 2 if parameterization == "vp_ip" else 3
-        for f in fields:
-            if f.axis > max_axis:
-                raise ValueError(
-                    f"reflectivity axis must be <= {max_axis} for {parameterization}"
-                )
+        fields = tuple(_chart_axis(f, parameterization) for f in fields)
         object.__setattr__(self, "fields", fields)
         if self.workspace_mb is not None:
             warnings.warn(WORKSPACE_DEPRECATION, DeprecationWarning, stacklevel=3)
