@@ -27,6 +27,15 @@ def _scalar(h5: Any, key: Any) -> Any:
     return value.item()
 
 
+def _job_receiver_group(job: Any, group: Any) -> Any:
+    """Return the job's definition of receiver ``group``, or ``None``."""
+    try:
+        groups = job.effective_simulation.acquisition.receiver_groups
+    except Exception:
+        return None
+    return next((g for g in groups if g.name == group), None)
+
+
 # Per-sample shards (fs-time-step-1) and held block shards (fs-time-steps-1),
 # whose payloads carry a leading sample axis matching the time_step vector.
 _TIME_SCHEMAS = ("fs-time-step-1", "fs-time-steps-1")
@@ -183,7 +192,10 @@ class TransientDataset:
         """Read one group and optional completed steps as a physical xarray."""
         import xarray as xr
 
-        from frequensolve.seismic.trace_store import TraceStore
+        from frequensolve.seismic.trace_store import (
+            TraceStore,
+            _receiver_position_coords,
+        )
 
         family, path = self._groups[group]
         selected = (
@@ -277,15 +289,15 @@ class TransientDataset:
                                 "Sparse trace table does not match payload"
                             )
                         output = output.assign_coords({key: ("trace", values)})
-            receiver_path = f"survey/receiver_groups/{group}/receivers/coordinates"
-            if "receiver" in dims and receiver_path in meta:
-                xyz = np.asarray(meta[receiver_path][()]).T
-                if xyz.ndim == 2 and xyz.shape[0] == output.sizes["receiver"]:
-                    axes = ("x", "z") if xyz.shape[1] == 2 else ("x", "y", "z")
-                    output = output.assign_coords(
-                        {axis: ("receiver", xyz[:, i]) for i, axis in enumerate(axes)}
-                    )
             if "receiver" in dims:
+                output = output.assign_coords(
+                    _receiver_position_coords(
+                        meta,
+                        group,
+                        output.sizes["receiver"],
+                        _job_receiver_group(self.job, group),
+                    )
+                )
                 from frequensolve.simulation._acquisition_motion import (
                     receiver_trace_coordinates,
                 )

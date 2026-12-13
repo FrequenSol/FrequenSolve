@@ -252,6 +252,84 @@ def _trace_data_dims(dset) -> list[str]:
     return ["frequency", *dims]
 
 
+def _stored_receiver_positions(
+    h5: Any, group: str, n_receiver: int
+) -> Optional[tuple[np.ndarray, list[str], str]]:
+    """Read one dense group's receiver positions from the survey catalog.
+
+    Returns ``(positions, axes, units)`` with ``positions`` shaped
+    ``(n_receiver, n_axis)``, or ``None`` when the store has no positions
+    matching the receiver axis.
+    """
+
+    path = f"survey/receiver_groups/{group}/receivers/coordinates"
+    rows: Any = slice(None)
+    if path not in h5:
+        # Fall back to the flat receiver catalog, filtered to this group.
+        catalog = "survey/receiver_groups/_catalog/group_name"
+        path = "survey/receivers/coordinates"
+        member = "survey/receivers/receiver_group"
+        if path not in h5 or member not in h5 or catalog not in h5:
+            return None
+        names = _dataset_strings(h5, catalog)
+        if group not in names:
+            return None
+        rows = _dataset_ints(h5, member) == names.index(group) + 1
+    dset = h5[path]
+    values = np.asarray(dset[()], dtype=float)
+    if values.ndim != 2:
+        return None
+    # Solvers write (receiver, coord) in Fortran order: (coord, receiver) here.
+    values = values.T[rows]
+    axes = _attr_strings(dset.attrs.get("coord", [])) or (
+        ["x", "z"] if values.shape[1] == 2 else ["x", "y", "z"]
+    )
+    if values.shape != (n_receiver, len(axes)):
+        return None
+    units = _attr_strings(dset.attrs.get("units", []))
+    return values, axes, units[0] if len(units) == 1 else ""
+
+
+def _receiver_position_coords(
+    h5: Any, group: str, n_receiver: int, receiver_group: Any = None
+) -> Dict[str, Any]:
+    """Return ``x``/``y``/``z`` (and DAS ``distance``) receiver coordinates."""
+
+    from frequensolve.seismic.trace_geometry import receiver_position_coords
+
+    stored = _stored_receiver_positions(h5, group, n_receiver)
+    if stored is None:
+        return {}
+    values, axes, units = stored
+    return receiver_position_coords(
+        values, axes=axes, units=units, receiver_group=receiver_group
+    )
+
+
+def _receiver_group_from_simulation(
+    simulation: Any, group: str, project: Any = None
+) -> Any:
+    """Return a receiver group from a simulation JSON file, or ``None``."""
+
+    from frequensolve.seismic.receivers import ReceiverGroup
+
+    try:
+        with open(simulation, "r") as file:
+            groups = json.load(file)["Acquisition"]["receiver_groups"]
+        payload = next(item for item in groups if item.get("name") == group)
+        coordinates = payload.get("coordinates")
+        if (
+            isinstance(coordinates, dict)
+            and coordinates.get("_type") == "CoordsFromFile"
+            and project is not None
+            and not Path(coordinates["file"]).is_absolute()
+        ):
+            coordinates["file"] = str(Path(project) / coordinates["file"])
+        return ReceiverGroup.from_fs(payload)
+    except Exception:
+        return None
+
+
 def _copy_h5_attrs(source, target) -> None:
     for key, value in source.attrs.items():
         target.attrs[key] = value
@@ -1537,6 +1615,14 @@ class TraceStore:
 
         with h5py.File(self._trace_file_for_group(group), "r") as h5:
             survey = self._read_h5_group(h5["survey"]) if "survey" in h5 else {}
+            position_units = {
+                path: _attr_strings(h5[path].attrs.get("units", []))
+                for path in (
+                    f"survey/receiver_groups/{group}/receivers/coordinates",
+                    "survey/receivers/coordinates",
+                )
+                if path in h5
+            }
         receiver_group = survey.get("receiver_groups", {}).get(group, {})
         trace_table = receiver_group.get("traces", {})
         trace_count = dset.sizes["trace"]
@@ -1585,8 +1671,13 @@ class TraceStore:
         gather = dset.isel(trace=selected).rename({"trace": "receiver"})
 
         receiver_catalog = receiver_group.get("receivers", {})
+        units = position_units.get(
+            f"survey/receiver_groups/{group}/receivers/coordinates", []
+        )
         if "coordinates" not in receiver_catalog:
             receiver_catalog = survey.get("receivers", {})
+            units = position_units.get("survey/receivers/coordinates", [])
+        position_attrs = {"units": units[0]} if len(units) == 1 else {}
         catalog_ids = np.asarray(receiver_catalog.get("receiver_id", []))
         coordinates = np.asarray(receiver_catalog.get("coordinates", []), dtype=float)
         if coordinates.ndim == 2 and coordinates.shape[1] == len(catalog_ids):
@@ -1612,6 +1703,7 @@ class TraceStore:
                         coordinates[rows[int(receiver_ids[index])], axis]
                         for index in selected
                     ],
+                    {"long_name": name.upper(), **position_attrs},
                 )
                 for axis, name in enumerate(names[: coordinates.shape[1]])
             }
@@ -1634,10 +1726,39 @@ class TraceStore:
             }
         )
 
+    def _receiver_definition(self, group: str) -> Any:
+        """Return the simulation's definition of ``group`` (cached), or ``None``."""
+
+        cache = self.__dict__.setdefault("_receiver_definitions", {})
+        if group not in cache:
+            cache[group] = _receiver_group_from_simulation(
+                self.metadata.get("simulation"), group, self.metadata.get("project")
+            )
+        return cache[group]
+
+    def _with_receiver_positions(self, h5: Any, group: str, fd: DataArray) -> DataArray:
+        if "receiver" not in fd.dims:
+            return fd
+        coords = _receiver_position_coords(
+            h5, group, fd.sizes["receiver"], self._receiver_definition(group)
+        )
+        return fd.assign_coords(coords) if coords else fd
+
     def read_h5(
         self, group: str, *, frequency_chunk_size: int | None = None
     ) -> DataArray:
         """Open a lazy frequency-domain xarray view for one trace group.
+
+        Dense groups have dimensions ``("frequency", "source", "component",
+        "receiver", "complex")`` in current trace stores; ``complex`` holds the ``"real"`` and
+        ``"imag"`` parts. The ``receiver`` dimension is always named
+        ``"receiver"`` and is labelled by one-based receiver ids; the receiver
+        positions are the non-index coordinates ``x`` and ``z`` (and ``y`` in
+        3D), in the stored length units (``units`` attribute). For DAS fibers
+        these are the gauge centres, and ``distance`` is the arc length along
+        the fiber to each centre (see
+        :func:`frequensolve.seismic.trace_geometry.fiber_channel_centres`).
+        Sparse groups have dimensions ``("frequency", "trace", "complex")``.
 
         Args:
             group: Receiver or wavefield group name.
@@ -1735,7 +1856,7 @@ class TraceStore:
             if laplace.size == fd.sizes["frequency"]:
                 fd = fd.assign_coords(laplace=("frequency", laplace))
             fd = self._filter_expected_frequency_data(fd)
-        return fd
+        return self._with_receiver_positions(h5, group, fd)
 
     @staticmethod
     def _trace_coordinates(
@@ -1934,6 +2055,7 @@ class TraceStore:
             )
             if laplace.size == frequency.size:
                 fd = fd.assign_coords(laplace=("frequency", laplace))
+            fd = self._with_receiver_positions(h5, group, fd)
             fd.attrs.update(
                 self._trace_array_attrs(
                     group,
@@ -2078,6 +2200,7 @@ class TraceStore:
         result = result.assign_coords(
             laplace=("frequency", np.asarray(laplace, dtype=float))
         )
+        result = self._with_receiver_positions(template_h5, group, result)
         return self._filter_expected_frequency_data(result)
 
     def read_FD(

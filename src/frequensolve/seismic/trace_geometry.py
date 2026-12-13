@@ -22,6 +22,7 @@ class AxisInfo:
     values: np.ndarray
     label: str
     coordinate_index: int | None = None
+    units: str = ""
 
 
 def as_trace_array(trace: xr.DataArray, *, caller: str = "trace") -> xr.DataArray:
@@ -214,24 +215,325 @@ def sampling_rate(trace: xr.DataArray) -> float:
     return 1.0 / float(np.mean(np.diff(times)))
 
 
+#: Receiver position coordinates attached to gathers along ``receiver``, in
+#: lookup order: solver trace stores give ``x``/``y``/``z``; sparse gathers
+#: give ``receiver_x``/``receiver_y``/``receiver_z``.
+_POSITION_COORDS = (("x", "y", "z"), ("receiver_x", "receiver_y", "receiver_z"))
+
+
+def _length_quantity(value: Any, default_units: str | None) -> Any:
+    """Return a length as a Pint quantity, or ``None`` when its units are unknown."""
+
+    from frequensolve.units import Q_, is_quantity
+
+    if value is None:
+        return None
+    if isinstance(value, Mapping) and set(value) >= {"value", "units"}:
+        return Q_(value["value"], value["units"])
+    if is_quantity(value):
+        return value
+    if default_units is None:
+        return None
+    return Q_(value, default_units)
+
+
+def _fiber_device(receiver_group: Any) -> Any:
+    from frequensolve.seismic.receivers import ReceiverFiber
+
+    device = getattr(receiver_group, "device", None)
+    return device if isinstance(device, ReceiverFiber) else None
+
+
+def _extend_linear(samples: np.ndarray, at: np.ndarray) -> np.ndarray:
+    """Interpolate ``samples`` (rows at indices 0..n-1) at fractional indices.
+
+    Indices past the last row continue along the last segment.
+    """
+
+    index = np.arange(len(samples), dtype=float)
+    columns = samples.reshape(len(samples), -1)
+    out = np.column_stack([np.interp(at, index, column) for column in columns.T])
+    beyond = at > index[-1]
+    if np.any(beyond) and len(samples) > 1:
+        slope = columns[-1] - columns[-2]
+        out[beyond] = columns[-1] + (at[beyond] - index[-1])[:, None] * slope
+    return out.reshape((len(at), *samples.shape[1:]))
+
+
+def fiber_channel_centres(
+    starts: np.ndarray, units: str, receiver_group: Any
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return DAS gauge centres and their distance along the fiber.
+
+    Solver trace stores locate each DAS channel at the start of its gauge: the
+    first integration sample, at arc length ``k * channel_spacing`` along the
+    cable path. The centre of channel ``k`` lies half a gauge further along
+    the cable. It is interpolated along the stored channel starts (exact for
+    straight fibers and whenever half a gauge is a whole number of channel
+    spacings), continuing along the last segment for the last channels.
+
+    Args:
+        starts: Stored channel positions, ``(n_channel, n_axis)``, in ``units``.
+        units: Length units of ``starts``.
+        receiver_group: Receiver group that defined the fiber.
+
+    Returns:
+        ``(centres, distance)`` in ``units``: centre positions and the arc
+        length from the start of the cable to each centre. ``None`` when the
+        group is not a plain fiber, when its lengths lack units, or when the
+        stored positions do not start at the authored cable path (so the
+        convention cannot be confirmed); the stored positions then stand.
+    """
+
+    device = _fiber_device(receiver_group)
+    if device is None or any(
+        value is not None for value in (device.radius, device.pitch, device.angle)
+    ):
+        return None
+    starts = np.asarray(starts, dtype=float)
+    if starts.ndim != 2 or len(starts) < 2 or not units:
+        return None
+    coordinates: Any = getattr(receiver_group, "coordinates", None)
+    try:
+        path = _length_quantity(
+            np.asarray(coordinates.get(None), dtype=float),
+            getattr(coordinates, "units", None) or "km",
+        )
+        path = np.asarray(path.to(units).magnitude, dtype=float)
+    except Exception:
+        return None
+    if path.ndim != 2 or path.shape[1] != starts.shape[1]:
+        return None
+    chords = np.linalg.norm(np.diff(starts, axis=0), axis=1)
+    distance_along = np.concatenate([[0.0], np.cumsum(chords)])
+    gauge = _length_quantity(device.gauge_length, None)
+
+    if device.coordinate_mode == "gauge_centers":
+        # The authored points are the centres; the stored starts sit half a
+        # gauge before each of them along the cable.
+        if len(path) != len(starts) or gauge is None:
+            return None
+        half = 0.5 * float(gauge.to(units).magnitude)
+        centre_chords = np.linalg.norm(np.diff(path, axis=0), axis=1)
+        return path, half + np.concatenate([[0.0], np.cumsum(centre_chords)])
+
+    tolerance = 1e-6 * max(float(np.median(chords)), 1.0)
+    if np.linalg.norm(starts[0] - path[0]) > tolerance:
+        return None
+    # Half a gauge in channel spacings: unit-free when both lengths are bare.
+    spacing = device.channel_spacing
+    ratio = 0.5
+    if spacing is not None:
+        if (gauge is None) != (_length_quantity(spacing, None) is None):
+            return None
+        gauge_length = _length_quantity(device.gauge_length, "m")
+        spacing_length = _length_quantity(spacing, "m")
+        ratio = 0.5 * float((gauge_length / spacing_length).to("").magnitude)
+    at = np.arange(len(starts), dtype=float) + ratio
+    distance = _extend_linear(distance_along, at)
+    if gauge is not None:
+        # Channel k starts k spacings along the cable: exact arc lengths.
+        half = 0.5 * float(gauge.to(units).magnitude)
+        distance = at / ratio * half
+    return _extend_linear(starts, at), distance
+
+
+def receiver_position_coords(
+    positions: Any,
+    *,
+    axes: Any,
+    units: str,
+    receiver_group: Any = None,
+    dim: str = "receiver",
+) -> dict[str, Any]:
+    """Return receiver position coordinates for a gather's receiver axis.
+
+    Args:
+        positions: Positions, ``(n_receiver, n_axis)``.
+        axes: Axis names, such as ``("x", "z")`` or ``("x", "y", "z")``.
+        units: Length units of ``positions``.
+        receiver_group: Optional receiver group definition. DAS fibers get
+            their gauge centres and a ``distance`` coordinate (arc length
+            along the fiber to each gauge centre), see
+            :func:`fiber_channel_centres`.
+        dim: Receiver dimension name.
+
+    Returns:
+        Mapping suitable for ``DataArray.assign_coords``. Each coordinate
+        carries ``units``, ``long_name`` and a ``description`` saying what the
+        position marks.
+    """
+
+    positions = np.asarray(positions, dtype=float)
+    description = "receiver position"
+    distance = None
+    if _fiber_device(receiver_group) is not None:
+        description = "DAS gauge start"
+        centres = fiber_channel_centres(positions, units, receiver_group)
+        if centres is not None:
+            positions, distance = centres
+            description = "DAS gauge centre"
+    unit_attrs = {"units": units} if units else {}
+    coords: dict[str, Any] = {
+        str(axis): (
+            dim,
+            positions[:, index],
+            {"long_name": str(axis).upper(), **unit_attrs, "description": description},
+        )
+        for index, axis in enumerate(axes)
+    }
+    if distance is not None:
+        coords["distance"] = (
+            dim,
+            distance,
+            {
+                "long_name": "Distance along fiber",
+                **unit_attrs,
+                "description": "arc length from the cable start to the gauge centre",
+            },
+        )
+    return coords
+
+
+def _position_axis_names(trace: xr.DataArray) -> list[str]:
+    for names in _POSITION_COORDS:
+        present = [
+            name
+            for name in names
+            if name in trace.coords and trace.coords[name].dims == ("receiver",)
+        ]
+        if present:
+            return present
+    return []
+
+
+def _axis_from_coordinate(
+    trace: xr.DataArray,
+    name: str,
+    *,
+    units: str,
+    scale: float,
+    coordinate_index: int | None,
+) -> AxisInfo:
+    coord = trace.coords[name]
+    values = np.asarray(to_numpy(coord.data), dtype=float)
+    stored_units = str(coord.attrs.get("units") or "")
+    label_units = units or stored_units
+    if units and stored_units:
+        from frequensolve.units import Q_
+
+        try:
+            values = np.asarray(Q_(values, stored_units).to(units).magnitude)
+        except Exception:
+            # Not a convertible unit pair: ``units`` is only a label.
+            pass
+    label = str(coord.attrs.get("long_name") or name)
+    return AxisInfo(
+        values=values * scale,
+        label=f"{label} [{label_units}]" if label_units else label,
+        coordinate_index=coordinate_index,
+        units=label_units if scale == 1.0 else "",
+    )
+
+
+def _trace_coordinate_axis(
+    trace: xr.DataArray, *, coord: str | None, units: str, scale: float
+) -> AxisInfo | None:
+    """Return a receiver axis from coordinates carried by the gather."""
+
+    positions = _position_axis_names(trace)
+    if coord is not None:
+        if coord == "receiver":
+            return AxisInfo(
+                values=coordinate_values(trace, "receiver", scale=scale),
+                label=coordinate_label(trace, "receiver", "Receiver"),
+            )
+        if coord not in trace.coords or trace.coords[coord].dims != ("receiver",):
+            available = sorted(
+                str(name)
+                for name, value in trace.coords.items()
+                if value.dims == ("receiver",)
+            )
+            raise ValueError(
+                f"Receiver coordinate {coord!r} is not on this gather's receiver "
+                f"axis; available: {', '.join(available) or 'none'}"
+            )
+        index = positions.index(coord) if coord in positions else None
+        return _axis_from_coordinate(
+            trace, coord, units=units, scale=scale, coordinate_index=index
+        )
+    if not positions:
+        return None
+    values = np.column_stack(
+        [
+            np.asarray(to_numpy(trace.coords[name].data), dtype=float)
+            for name in positions
+        ]
+    )
+    span = np.nanmax(values, axis=0) - np.nanmin(values, axis=0)
+    index = int(np.nanargmax(span))
+    if not span[index] > 0:
+        return None
+    return _axis_from_coordinate(
+        trace, positions[index], units=units, scale=scale, coordinate_index=index
+    )
+
+
+def _source_coordinate_in(
+    trace: xr.DataArray, axis: int | None, units: str
+) -> float | None:
+    """Return one source reference coordinate converted to ``units``."""
+
+    if axis is None or not units:
+        return None
+    try:
+        from frequensolve.seismic.receivers import coordinate_array_metadata
+        from frequensolve.seismic.trace_record import _source_coordinates
+        from frequensolve.units import Q_
+
+        values, source_units, _ = coordinate_array_metadata(
+            _source_coordinates(trace, preserve_metadata=True)
+        )
+        values = np.asarray(values, dtype=float).reshape(-1)
+        if axis >= values.size:
+            return None
+        return float(Q_(values[axis], str(source_units or "km")).to(units).magnitude)
+    except Exception:
+        return None
+
+
 def receiver_axis(
     trace: xr.DataArray,
     *,
     units: str = "",
     scale: float = 1.0,
+    coord: str | None = None,
 ) -> AxisInfo:
     """Infer the most useful receiver plotting axis.
 
+    Gathers read from trace stores carry receiver positions (``x``, ``z`` and
+    ``y`` in 3D) along ``receiver``. Without ``coord``, the position that
+    varies most along the gather is used; otherwise the receiver-group
+    definition, and finally the receiver numbers.
+
     Args:
         trace: Trace data array with a receiver dimension.
-        units: Optional display units label.
+        units: Optional display units. When the chosen coordinate carries
+            convertible length units, its values are converted to them;
+            otherwise this is only a label.
         scale: Multiplicative coordinate scale.
+        coord: Optional coordinate to use, such as ``"x"``, ``"z"``,
+            ``"distance"`` (DAS) or any other coordinate along ``receiver``;
+            ``"receiver"`` gives the receiver numbers.
 
     Returns:
         Axis values, label, and optional physical coordinate index.
     """
 
     require_dims(trace, "receiver")
+    from_trace = _trace_coordinate_axis(trace, coord=coord, units=units, scale=scale)
+    if from_trace is not None:
+        return from_trace
     try:
         coords = np.asarray(trace.fs.receiver_group.coordinates, dtype=float)
     except Exception:
@@ -282,7 +584,11 @@ def receiver_offsets(
     """Return receiver offsets relative to the source when possible."""
 
     axis = receiver_axis(trace, units=units, scale=scale)
-    source = source_coordinate(trace, axis.coordinate_index)
+    source = (
+        _source_coordinate_in(trace, axis.coordinate_index, axis.units)
+        if axis.units
+        else source_coordinate(trace, axis.coordinate_index)
+    )
     offsets = (
         axis.values - source if source is not None else axis.values - axis.values[0]
     )
