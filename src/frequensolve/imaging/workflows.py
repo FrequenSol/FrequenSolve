@@ -187,6 +187,19 @@ def _stage_frequencies(values: Any) -> Tuple[Any, ...]:
     return tuple(out)
 
 
+def _no_frequencies(values: Any) -> bool:
+    """Whether a stage frequency argument is empty (a time-domain band stage)."""
+
+    if values is None:
+        return True
+    if np.isscalar(values):
+        return False
+    try:
+        return len(values) == 0
+    except TypeError:
+        return False
+
+
 def _mechanism_scaling(problem: Any) -> Dict[str, float]:
     """Return a problem's mechanism reference scales (``{}`` when none)."""
 
@@ -364,10 +377,14 @@ class Stage:
             until another stage changes it.
         kernel_derivative: Spectral-data selection for this stage, using
             ``residual="derivative"`` or ``"window"``. Defaults to the problem's selection.
+        band: Time-trace passband ``(low, high)`` of a time-domain (transient)
+            stage, a frequency quantity such as ``(2, 8) * u.Hz`` or numbers in
+            Hz; the time-domain twin of ``frequencies``. ``None`` compares the
+            full band. Stages of one problem may switch ``misfit``.
     """
 
-    frequencies: Tuple[Any, ...]
-    iterations: int
+    frequencies: Tuple[Any, ...] = ()
+    iterations: int = 0
     active: Optional[Tuple[str, ...]] = None
     loss: Optional[Loss] = None
     misfit: Optional[Misfit] = None
@@ -386,6 +403,7 @@ class Stage:
     transfer: Optional[Transfer] = None
     patches: Any = None
     curvature: Optional[CurvatureTransfer] = None
+    band: Any = None
 
     def __post_init__(self) -> None:
         if self.curvature is not None and not isinstance(
@@ -417,7 +435,22 @@ class Stage:
             or self.mesh_averaging_wavelengths <= 0
         ):
             raise ValueError("mesh_averaging_wavelengths must be finite and positive")
-        object.__setattr__(self, "frequencies", _stage_frequencies(self.frequencies))
+        if self.band is not None:
+            from frequensolve.imaging.time_window import passband_hz
+
+            object.__setattr__(self, "band", passband_hz(self.band, "Stage band"))
+        if _no_frequencies(self.frequencies):
+            # A time-domain stage selects a passband (or the full band) instead.
+            object.__setattr__(self, "frequencies", ())
+        else:
+            if self.band is not None:
+                raise ValueError(
+                    "Stage takes frequencies= (frequency-domain FWI) or band= "
+                    "(time-domain FWI), not both"
+                )
+            object.__setattr__(
+                self, "frequencies", _stage_frequencies(self.frequencies)
+            )
         iterations = int(self.iterations)
         if iterations < 1:
             raise ValueError("stage iterations must be positive")
@@ -442,6 +475,10 @@ class Stage:
             raise TypeError("stage optimizer must provide solve()")
         if self.weights is not None:
             weights = np.asarray(self.weights, dtype=np.float64).reshape(-1)
+            if not self.frequencies:
+                raise ValueError(
+                    "stage weights are per frequency; a band stage has none"
+                )
             if weights.size != len(self.frequencies):
                 raise ValueError("stage weights must match the stage frequencies")
             if not np.all(np.isfinite(weights)) or np.any(weights < 0.0):
@@ -504,6 +541,43 @@ class Stage:
         return [cls(band, budget, **common) for band, budget in zip(bands, budgets)]
 
     @classmethod
+    def passbands(
+        cls,
+        bands: Any,
+        iterations: Union[int, Sequence[int]],
+        **common: Any,
+    ) -> List["Stage"]:
+        """Return one time-domain stage per trace passband.
+
+        The time-domain twin of :meth:`bands`: ``bands`` is a sequence of
+        ``(low, high)`` pairs, e.g. ``[(2, 5), (2, 8)] * u.Hz`` or numbers in Hz.
+        ``iterations`` is one budget for every band or one per band; every
+        other keyword is passed to each :class:`Stage`.
+        """
+
+        from frequensolve.units import is_quantity
+
+        if is_quantity(bands):
+            magnitudes = np.asarray(bands.to("Hz").magnitude, dtype=np.float64)
+            if magnitudes.ndim != 2 or magnitudes.shape[1] != 2:
+                raise ValueError("Stage.passbands requires (low, high) pairs")
+            pairs: List[Any] = [tuple(row) for row in magnitudes]
+        else:
+            pairs = list(bands)
+        if not pairs:
+            raise ValueError("Stage.passbands requires at least one band")
+        if np.isscalar(iterations):
+            budgets = [int(iterations)] * len(pairs)  # type: ignore[arg-type]
+        else:
+            budgets = [int(v) for v in iterations]  # type: ignore[union-attr]
+            if len(budgets) != len(pairs):
+                raise ValueError("iterations must match the number of bands")
+        return [
+            cls(band=band, iterations=budget, **common)
+            for band, budget in zip(pairs, budgets)
+        ]
+
+    @classmethod
     def from_schedule(
         cls,
         schedule: ContinuationSchedule,
@@ -542,6 +616,7 @@ class Stage:
                     budget,
                     name=stage.name,
                     metadata={**dict(stage.metadata), **shared_metadata},
+                    **({"band": stage.band_hz} if stage.band_hz is not None else {}),
                     **common,
                 )
             )
@@ -624,6 +699,26 @@ class Stage:
             kwargs["kernel_derivative"] = self.kernel_derivative
         if self.patches is not None:
             kwargs["patches"] = self.patches
+        if getattr(problem, "propagation_domain", "frequency") == "time":
+            if self.frequencies:
+                raise ValueError(
+                    f"Stage(frequencies={list(self.frequencies)}) selects solved "
+                    "frequencies, but this problem compares time traces; use "
+                    "Stage(band=(low, high) * u.Hz) for a passband"
+                )
+            return problem.restrict(
+                active=None if self.active is None else list(self.active),
+                support="refresh",
+                band=self.band,
+                **kwargs,
+            )
+        if self.band is not None:
+            raise ValueError(
+                "Stage(band=...) is the time-trace passband of transient FWI; this "
+                "problem solves frequencies, so use Stage(frequencies=...)"
+            )
+        if not self.frequencies:
+            raise ValueError("a frequency-domain Stage requires frequencies=")
         return problem.restrict(
             frequencies=self.frequencies,
             active=None if self.active is None else list(self.active),
@@ -651,9 +746,17 @@ class Stage:
             tuple(complex(v) for v in self.frequencies),
             max_iterations=self.iterations,
             metadata=metadata,
+            domain="frequency" if self.frequencies else "time",
+            band_hz=self.band,
         )
 
     def __repr__(self) -> str:
+        if not self.frequencies:
+            return (
+                f"Stage(band={self.band}, iterations={self.iterations}, "
+                f"active={None if self.active is None else list(self.active)}, "
+                f"name={self.name!r})"
+            )
         return (
             f"Stage(frequencies={list(self.frequencies)}, iterations={self.iterations}, "
             f"active={None if self.active is None else list(self.active)}, "
@@ -1938,6 +2041,18 @@ class FWI:
             self._curvature_policy(s).method != "reset" for s in self.stages
         )
         self.optimizer = LBFGS() if optimizer is None else optimizer
+        if getattr(problem, "propagation_domain", "frequency") == "time":
+            from ._transient_problem import check_transient_fwi
+
+            check_transient_fwi(
+                self,
+                regularization=regularization,
+                preconditioner=preconditioner,
+                smoothing=smoothing,
+                scaling=scaling,
+                patch_updates=patch_updates,
+                uncertainty=uncertainty,
+            )
         if self._transfer_enabled:
             if (
                 patch_updates is not None
@@ -2235,6 +2350,7 @@ class FWI:
             "stage": stage.label(index),
             "stage_index": int(index),
             "frequencies": json.dumps(_frequency_pairs(stage.frequencies)),
+            **({"band_hz": json.dumps(list(stage.band))} if stage.band else {}),
             "active": ",".join(space.blocks),
             "optimizer": getattr(optimizer, "kind", type(optimizer).__name__),
             "regularization": (
@@ -2276,6 +2392,7 @@ class FWI:
             "stage_completed": bool(completed),
             "active": ",".join(space.blocks),
             "frequencies": json.dumps(_frequency_pairs(stage.frequencies)),
+            **({"band_hz": json.dumps(list(stage.band))} if stage.band else {}),
             "support": support,
             "state_path": str(self.state_path),
             "history_iteration": history.iteration_count,
@@ -2728,6 +2845,12 @@ class FWI:
             raise ValueError(
                 f"checkpoint stage {index} frequencies {meta.get('frequencies')} "
                 f"differ from the configured {expected_frequencies}"
+            )
+        expected_band = json.dumps(list(stage.band)) if stage.band else None
+        if meta.get("band_hz") != expected_band:
+            raise ValueError(
+                f"checkpoint stage {index} passband {meta.get('band_hz')} differs "
+                f"from the configured {expected_band}"
             )
         state_path = Path(str(meta.get("state_path", "")))
         if not state_path.is_file():

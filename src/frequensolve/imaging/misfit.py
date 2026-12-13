@@ -36,6 +36,7 @@ import numpy as np
 import xarray as xr
 
 from frequensolve.imaging.data import ObservedGroup
+from frequensolve.imaging.time_window import TimeWindow, time_windows
 from frequensolve.units import is_quantity, unit_expression, value_and_units_to_fs
 from frequensolve.util.mixins import ExportContext
 
@@ -331,10 +332,17 @@ class Comparison:
     ``wavenumber`` compares the instantaneous wavenumber along the receiver
     line (see :meth:`wavenumber`); it takes the same observed inputs as
     ``phase_derivative`` and composes with it in one windowed misfit.
+
+    ``wasserstein`` compares time traces of a transient problem by squared
+    one-dimensional optimal transport (see :meth:`Misfit.wasserstein`).
     """
 
     kind: Literal[
-        "waveform", "phase_derivative", "spectral_derivative", "wavenumber"
+        "waveform",
+        "phase_derivative",
+        "spectral_derivative",
+        "wavenumber",
+        "wasserstein",
     ] = "waveform"
     source_derivative: Literal["frozen", "total"] = "frozen"
     relative_amplitude_floor: float = 0.01
@@ -352,10 +360,11 @@ class Comparison:
             "phase_derivative",
             "spectral_derivative",
             "wavenumber",
+            "wasserstein",
         }:
             raise ValueError(
                 "comparison kind must be 'waveform', 'phase_derivative', "
-                "'spectral_derivative', or 'wavenumber'"
+                "'spectral_derivative', 'wavenumber', or 'wasserstein'"
             )
         measure = str(self.measure).strip().lower()
         if measure not in {"wavenumber", "slowness"}:
@@ -587,8 +596,8 @@ class Comparison:
     def to_fs(self) -> Dict[str, Any]:
         """Serialize as ``comparison`` in the imaging contract."""
 
-        if self.kind == "waveform":
-            return {"kind": "waveform"}
+        if self.kind in {"waveform", "wasserstein"}:
+            return {"kind": self.kind}
         if self.kind == "spectral_derivative":
             return {
                 "kind": self.kind,
@@ -1876,6 +1885,8 @@ class Misfit:
         group_preprocess: Optional receiver-group-local hooks keyed by group.
         include_default_preprocess: Keep Sauce's legacy default hooks in
             addition to ``preprocess``.
+        windows: :class:`~frequensolve.imaging.TimeWindow` intervals of a
+            time-domain (transient) misfit; ``None`` compares the full record.
     """
 
     def __init__(
@@ -1891,7 +1902,9 @@ class Misfit:
         group_preprocess: Optional[Mapping[str, Any]] = None,
         include_default_preprocess: bool = False,
         noise_std: Any = None,
+        windows: Any = None,
     ) -> None:
+        self.windows: Optional[Tuple[TimeWindow, ...]] = time_windows(windows)
         self.noise_std = noise_std
         if noise_std is not None:
             if terms is not None or normalization is not None or weights is not None:
@@ -1982,6 +1995,18 @@ class Misfit:
     def tukey(cls, delta: float, **options: Any) -> "Misfit":
         """Return a bisquare misfit that mutes residuals at the given cutoff."""
         return cls(loss=Loss.tukey(delta), **options)
+
+    @classmethod
+    def wasserstein(cls, windows: Any = None, **options: Any) -> "Misfit":
+        """Return a squared 1D Wasserstein misfit of time traces (transient FWI).
+
+        Each predicted/observed trace pair is scaled by the observed RMS,
+        mapped to positive mass with a softplus and normalized; the misfit is
+        the squared transport distance in seconds squared, summed over traces
+        and ``windows``.
+        """
+
+        return cls(comparison="wasserstein", windows=windows, **options)
 
     @classmethod
     def terms(cls, *terms: ObjectiveTerm, **options: Any) -> "Misfit":
