@@ -1518,7 +1518,24 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
         """Capture the submitted job's result layout without mutating its authoring state."""
         if getattr(job, "_cloud_result_run_id", None) == simulation_id:
             return job
-        return cls._bind_run_snapshot(cls._prepare_run_snapshot(job), simulation_id)
+        snapshot = cls._prepare_run_snapshot(job)
+        # A restored legacy project can have a different directory name. Only
+        # the original, digest-checked staged descriptor can suggest its key.
+        # New submissions and immutable projects never use this recovery path.
+        payload = getattr(snapshot, "_cloud_staged_job_payload", None)
+        if payload and not hasattr(snapshot, "_cloud_project_prefix"):
+            key, _, relative = payload.get("result_path", "").partition("/")
+            if (
+                key != Path(job.project_path).name
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}", key)
+                and not key.startswith("pi_")
+                and relative == f"jobs/{job.simulation.name}/{job.name}/results"
+            ):
+                name, _ = cls._authored_project_metadata(job)
+                if name and snapshot.staged_artifact_fingerprints("AWSSite"):
+                    snapshot._cloud_project_prefix = key
+                    snapshot._cloud_legacy_project_name = name
+        return cls._bind_run_snapshot(snapshot, simulation_id)
 
     def _result_job(self, job: _JobT) -> _JobT:
         """Resolve an owned run's frozen S3 location before downloading any artifacts."""
@@ -1528,22 +1545,51 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
                 "Cloud results require a valid simulation id from submission"
             )
         result = self._snapshot_run_job(job, simulation_id)
-        if getattr(result, "_cloud_output_identity", None) is not None:
+        cached = getattr(result, "_cloud_output_identity", None)
+        legacy_name = getattr(result, "_cloud_legacy_project_name", None)
+        if cached is not None and legacy_name is None:
             return result
         if self.graphql_client is None:
             raise RuntimeError("Authenticated GraphQL client is unavailable")
-        details = self.graphql_client.get_simulation_status_details(simulation_id)
         project = Path(result.project_path).resolve()
         project_prefix = getattr(result, "_cloud_project_prefix", project.name)
         prefix = (
             f"{project_prefix}/{result._result_path.relative_to(project).as_posix()}/"
         )
         expected = f"s3://{self.config.s3_bucket}/{prefix}"
+        if legacy_name is not None:
+            if cached is not None:
+                if (
+                    cached != expected
+                    or self.graphql_client.result_owner() != result._cloud_legacy_owner
+                ):
+                    raise RuntimeError(
+                        "Cloud result location does not match the requested run"
+                    )
+                return result
+            details = self.graphql_client.get_legacy_result_details(simulation_id)
+            job_path = f"{project_prefix}/jobs/{result.simulation.name}/{result.name}"
+            if (
+                details.get("projectKey") != project_prefix
+                or details.get("projectName") != legacy_name
+                or details.get("simulationName") != result.simulation.name
+                or details.get("jobName") != result.name
+                or details.get("jobFileDataS3Key") != f"{job_path}/{result.name}.json"
+                or details.get("resultPrefix") != prefix
+            ):
+                raise RuntimeError(
+                    "Cloud result location does not match the requested run"
+                )
+        else:
+            details = self.graphql_client.get_simulation_status_details(simulation_id)
         if (
             details.get("id") != simulation_id
             or details.get("outputIdentity") != expected
         ):
-            raise RuntimeError("Cloud result location does not match the requested run")
+            raise RuntimeError(
+                "Cloud result location does not match the requested run. "
+                "Reopen the original saved project with its submission staging metadata."
+            )
         strict_retry = details.get("strictRetryFingerprint")
         if strict_retry is not None:
             if not isinstance(strict_retry, str) or not re.fullmatch(
@@ -1564,6 +1610,8 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
                 result._frozen_task_fingerprints = result.staged_task_fingerprints(
                     "AWSSite"
                 )
+        if legacy_name is not None:
+            result._cloud_legacy_owner = (details["accountId"], details["userId"])
         result._cloud_output_identity = expected
         return result
 

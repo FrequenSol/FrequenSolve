@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import traceback
@@ -1910,6 +1911,155 @@ def test_transient_fetch_uses_operation_without_frequency_tasks(tmp_path):
         f"{prefix}/field/step_000000000001.h5",
     ]
     assert not client.paginate_calls
+
+
+def relocated_run(tmp_path):
+    from frequensolve.orchestrator.sites.aws.graphql_client import GraphQLClient
+
+    job, payload, staged = staged_cloud_job(tmp_path)
+    job.simulation._project = SimpleNamespace(name="saved-project")
+    original = "project/jobs/simulation-a/job-a"
+    payload["result_path"] = f"{original}/results"
+    payload["simulation"] = "project/simulations/simulation-a/simulation-a.json"
+    raw = json.dumps(payload, indent=3).encode()
+    staged.write_bytes(raw)
+    prefix = f"{original}/results/runs/simulation-1/"
+    trace = "traces/shards/sample.h5"
+    site = make_site(FakeS3Client({prefix + trace: "saved trace"}))
+    site._emit = lambda *_: None
+    result_api(site, job, "project")
+    # Keep the original local job fingerprint, independently of remote metadata.
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    job._frozen_staged_provenance["AWSSite"]["job"]["digest"] = digest
+    key = prefix + "_fs_run/tasks/task_000001/result.json"
+    task = json.loads(site.s3_client.objects[key])
+    task["fingerprints"]["job"] = digest
+    site.s3_client.objects[key] = json.dumps(task)
+    claims = {"sub": "test-owner", "custom:accountId": "test-account"}
+
+    def token():
+        encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
+        return f"synthetic.{encoded}.synthetic"
+
+    details = {
+        "id": "simulation-1",
+        "accountId": "test-account",
+        "userId": "test-owner",
+        "projectId": None,
+        "projectKey": "project",
+        "projectName": "saved-project",
+        "simulationName": "simulation-a",
+        "jobName": "job-a",
+        "jobFileDataS3Key": f"{original}/job-a.json",
+        "outputIdentity": "s3://bucket/" + prefix,
+        "resultPrefix": prefix,
+        "strictRetryFingerprint": "b" * 64,
+    }
+    api = GraphQLClient("https://example.invalid", SimpleNamespace(get_id_token=token))
+
+    def query(_, variables):
+        assert variables == {"id": "simulation-1"}
+        return {"getSimulation": details.copy()}
+
+    api.execute = query
+    site.graphql_client = api
+    return site, job, details, claims
+
+
+def test_reopen_relocated_legacy_traces_uses_frozen_staging(tmp_path, monkeypatch):
+    site, job, details, _ = relocated_run(tmp_path)
+    run = site.handle(job, job_id="simulation-1")
+    job.simulation._project.name = "edited-after-attachment"
+    monkeypatch.setattr(
+        "frequensolve.orchestrator.sites.aws.aws.TraceDataset.from_job",
+        lambda bound, *args, **kwargs: bound._result_path,
+    )
+    monkeypatch.setattr(
+        "frequensolve.simulation.jobs.artifacts.TraceOutputHandle.open",
+        lambda handle: handle.job.trace_outputs.path,
+    )
+    root = run.traces()
+    assert root == job._result_path / "runs/simulation-1"
+    assert (root / "traces/shards/sample.h5").read_text() == "saved trace"
+    assert site.s3_client.downloads
+    assert all(
+        d["Bucket"] == "bucket" and d["Key"].startswith(details["resultPrefix"])
+        for d in site.s3_client.downloads
+    )
+    assert not hasattr(job, "_cloud_project_prefix")
+
+
+@pytest.mark.parametrize(
+    "field, wrong",
+    [
+        ("id", "other-run"),
+        ("accountId", "another-account"),
+        ("userId", "another-user"),
+        ("projectId", "immutable"),
+        ("projectKey", "another-key"),
+        ("projectName", "another-name"),
+        ("simulationName", "other-simulation"),
+        ("jobName", "other-job"),
+        ("jobFileDataS3Key", "other/job-a.json"),
+        (
+            "outputIdentity",
+            "s3://other/project/jobs/simulation-a/job-a/results/runs/simulation-1/",
+        ),
+        (
+            "outputIdentity",
+            "s3://bucket/project/jobs/simulation-a/job-a/results/runs/other/",
+        ),
+        ("resultPrefix", "project/jobs/simulation-a/job-a/results/"),
+    ],
+)
+def test_relocated_run_rejects_remote_mismatch_before_s3(tmp_path, field, wrong):
+    site, job, details, _ = relocated_run(tmp_path)
+    details[field] = wrong
+    with pytest.raises(RuntimeError, match="Cloud result location"):
+        site.handle(job, job_id="simulation-1").traces()
+    client = site.s3_client
+    assert client.head_calls == client.downloads == client.paginate_calls == []
+
+
+def test_relocated_run_requires_tenant_even_if_metadata_is_missing(tmp_path):
+    site, job, details, claims = relocated_run(tmp_path)
+    del claims["custom:accountId"]
+    del details["accountId"]
+    with pytest.raises(RuntimeError, match="Cloud result location"):
+        site.handle(job, job_id="simulation-1").traces()
+    assert not site.s3_client.head_calls
+
+
+def test_relocated_run_cache_cannot_cross_tenants(tmp_path):
+    site, job, _, claims = relocated_run(tmp_path)
+    bound = site.handle(job, job_id="simulation-1").job
+    site._result_job(bound)
+    claims["custom:accountId"] = "different-account"
+    with pytest.raises(RuntimeError, match="Cloud result location"):
+        site.fetch_traces(bound)
+    assert not site.s3_client.head_calls
+
+
+def test_relocated_run_cannot_guess_a_key_from_remote_metadata(tmp_path):
+    site, job, _, _ = relocated_run(tmp_path)
+    (job._result_path / "_fs_run/remote/AWSSite/job-a.json").unlink()
+    site.graphql_client.get_simulation_status_details = lambda _: {
+        "id": "simulation-1",
+        "outputIdentity": "s3://bucket/project/jobs/simulation-a/job-a/results/runs/simulation-1/",
+    }
+    with pytest.raises(RuntimeError, match="original saved project"):
+        site.handle(job, job_id="simulation-1").traces()
+    assert not site.s3_client.head_calls
+
+
+def test_relocated_run_never_overrides_immutable_identity(tmp_path):
+    from frequensolve.project_identity import ProjectIdentity
+
+    site, job, _, _ = relocated_run(tmp_path)
+    ProjectIdentity.new().save_new(job.project_path)
+    with pytest.raises(ValueError, match="staged result path"):
+        site.handle(job, job_id="simulation-1")
+    assert not site.s3_client.head_calls
 
 
 def test_immutable_cloud_run_rejects_output_under_legacy_folder(tmp_path):
