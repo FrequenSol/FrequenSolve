@@ -14,6 +14,30 @@ prepared.
   `job.check_units()` return the report ahead of time. The setting is saved
   with the project only when it is not the default; solver inputs and task
   fingerprints are unchanged.
+- Model authoring takes tabulated depths with units directly:
+  `model.add_surface(name="dome", x=x, depth=depth)` with Pint arrays, or
+  `fs.depth_curve(x, depth)` for any depth or aperture `DataArray` (also
+  fracture `depth=`/`gap=`). `model.sampling_grid(10 * u.m)` returns the
+  zero grid that `layer.perturb(..., grid=...)` needs for a constant property,
+  which now raises a clear error without one.
+- `MeshManager.set_adapt` names its guided-wave sizing options: `scholte=True`
+  and `gravity_surface=True` (or mappings with `enabled`, `lower_bound`,
+  `normal`, `tangential`), and `krauklis=` / `stoneley=` grading mappings,
+  sent as `Mesh/adapt/<name>` and checked against the keys the solver reads.
+- `TimeFunction.as_wavelet()` turns a Ricker, Gaussian or sampled source
+  function into a wavelet for `time_domain(wavelet=...)`; Ricker and Gaussian
+  spectra are evaluated exactly at real and damped frequencies.
+  `TimeIntegration.dt_quantity` gives the step as a Pint quantity, and a step
+  chosen from `period_error`/`window_error` is no longer reported as a bare
+  input by `check_units`, so `dt=gauss.dt` can be passed on as is.
+- An `InterfaceParameters` block takes its id from its `ControlSpace` key like
+  every other block: `ControlSpace(salt=InterfaceParameters("salt_boundary"))`
+  is `model.salt` in `space.sizes`, not `model.salt_boundary` (an explicit
+  `id=` or a control id already on the surface still wins).
+- `ReflectivityField` takes the layer by name and the chart axis by
+  coordinate name, inferring it from the field name:
+  `ReflectivityField("ip", layer="sediment", basis="vp")`. Integer indices
+  keep working.
 - Solver warnings reach Python. When a run finishes, every site (local, SLURM,
   cloud) reads the warning files the solver writes under `results/_fs_run` and
   emits each distinct message once as the new `fs.SolverWarning` category,
@@ -280,8 +304,11 @@ prepared.
   bounds retained checkpoint bytes. `minimize_proximal_gradient` gains
   `initial_step`, `relative_tolerance` and `curvature_steps`. FWI requests
   receiver probes for `Diagonal(probes="receiver")`; patch FWI rejects them.
-- Deferred the experimental HV and AWI objectives; removed their Python
-  configurations and `ImagingProblem` adapters.
+- Replaced the first experimental HV and AWI objective configurations and
+  their `ImagingProblem` adapters. Both objectives are available again as
+  experimental views: `problem.awi(im.AWI(...))` (band-coupled adaptive
+  waveform inversion) and `problem.hv(im.HV(...))` (native receiver-line HV,
+  with `FS_ENABLE_HV=1` solvers); see the imaging guide.
 - Receiver linearization, JVP and VJP cover multiple groups sharing the same
   PDE solves; group adjoint loads are combined before solving.
 

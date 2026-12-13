@@ -545,6 +545,15 @@ def _annotate_samples(
             samples.coords["z"].attrs["units"] = axes_units["z"]
 
 
+def _receiver_label(name: Any) -> str:
+    """Legend label of a receiver group, without repeating a generic name."""
+
+    name = str(name or "").strip()
+    if name.casefold() in {"", "receiver", "receivers", "rcv", "rcvs"}:
+        return "Receivers"
+    return f"Receivers ({name})"
+
+
 def _receiver_points(
     model: Any, group: Any, axes_units: Dict[str, str] | None
 ) -> np.ndarray:
@@ -613,7 +622,7 @@ def _plot_acquisition(
             coords[:, -1],
             marker=".",
             s=30,
-            label=f"Receivers ({group.name})",
+            label=_receiver_label(group.name),
             zorder=6,
             color=colors[igrp % len(colors)],
             **kwargs,
