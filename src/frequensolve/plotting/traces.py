@@ -97,6 +97,60 @@ def _percentile_limit(values: np.ndarray, percentile: float) -> float:
     return limit if limit > 0 else _amplitude_limit(finite, None)
 
 
+def _time_coordinate_units(trace: xr.DataArray) -> str:
+    if "time" in trace.coords and trace.coords["time"].attrs.get("units"):
+        return str(trace.coords["time"].attrs["units"])
+    return str(trace.attrs.get("time_units") or "s")
+
+
+def _time_limit(trace: xr.DataArray, value: Any) -> Any:
+    """Return a time limit in the gather's time units (quantities converted)."""
+
+    from frequensolve.units import is_quantity
+
+    if value is None or not is_quantity(value):
+        return value
+    return float(value.to(_time_coordinate_units(trace)).magnitude)
+
+
+_TIME_DISPLAY_UNITS = ("s", "ms", "us", "ns", "min", "h")
+
+
+def _time_axis(
+    trace: xr.DataArray, *, T_scale: float = 1.0, time_units: Any = None
+) -> tuple[np.ndarray, str]:
+    """Return displayed time values and their axis label.
+
+    ``time_units`` converts the time coordinate (seconds unless its ``units``
+    attribute says otherwise). Otherwise ``T_scale`` multiplies it and the
+    label names the resulting unit, e.g. ``"Time [ms]"`` for ``T_scale=1e3``.
+    """
+
+    from frequensolve.units import Q_, unit_expression
+
+    values = coordinate_values(trace, "time", require_numeric=True)
+    coord = trace.coords["time"] if "time" in trace.coords else None
+    name = (coord.attrs.get("long_name") if coord is not None else None) or "Time"
+    stored = coord.attrs.get("units") if coord is not None else None
+    base = str(stored or trace.attrs.get("time_units") or "s")
+    if time_units is not None:
+        if T_scale != 1.0:
+            raise ValueError("Pass either T_scale or time_units, not both")
+        label = unit_expression(time_units)
+        factor = float(Q_(1.0, base).to(label).magnitude)
+        return values * factor, f"{name} [{label}]"
+    if T_scale == 1.0:
+        return values, f"{name} [{stored}]" if stored else str(name)
+    for candidate in _TIME_DISPLAY_UNITS:
+        try:
+            factor = float(Q_(1.0, base).to(candidate).magnitude)
+        except Exception:
+            continue
+        if np.isclose(factor, T_scale, rtol=1e-9):
+            return values * T_scale, f"{name} [{candidate}]"
+    return values * T_scale, f"{name} [{1.0 / T_scale:g} {base}]"
+
+
 def _finalize_figure(fig, *, save: str | Path | None, show: bool) -> None:
     fig.tight_layout()
     if save is not None:
@@ -141,7 +195,7 @@ def _prepare_time_gather(
             "plot_gather expects time-domain traces. Use traces.td(...) before "
             "plot_gather, or use plot_xf(...) for frequency-domain traces."
         )
-    trace = select_time(trace, T_max if T_max is not None else Tf)
+    trace = select_time(trace, _time_limit(trace, T_max if T_max is not None else Tf))
     require_dims(trace, "time", "receiver")
     trace = trace.transpose("time", "receiver")
     time = coordinate_values(trace, "time", require_numeric=True)
@@ -306,6 +360,8 @@ def plot_gather(
     colorbar: bool = False,
     time_gain: float | None = None,
     clip_percentile: float | None = None,
+    receiver_coord: str | None = None,
+    time_units: Any = None,
     **imshow_kwargs: Any,
 ):
     """Plot a time-domain trace gather.
@@ -322,6 +378,14 @@ def plot_gather(
     samples are scaled by ``t`` (zero before ``t = 0``) and the color range is
     clipped at the 97th percentile of the gained absolute amplitude.
 
+    The receiver axis shows the receiver position that varies most along the
+    gather (``x``, ``y`` or ``z``, with its units), or the coordinate named by
+    ``receiver_coord``; receiver numbers are the fallback.
+
+    Example:
+        >>> fs.plot_gather(gather, cmap="gray", time_gain=1, clip_percentile=97,
+        ...                aspect=1.5, time_units="ms")
+
     Args:
         trace: Time-domain gather with ``time`` and ``receiver`` dimensions.
         ax: Optional Matplotlib axes, or one axis per wavenumber.
@@ -334,7 +398,9 @@ def plot_gather(
         Tf: Deprecated alias for ``T_max``.
         T_max: Optional final time to show, in the time coordinate's units or
             as a time quantity.
-        T_scale: Time-axis display scale factor.
+        T_scale: Time-axis display scale factor; the axis label names the
+            resulting unit (``"Time [ms]"`` for ``1e3`` on a time axis in
+            seconds).
         aspect: Image aspect setting.
         interpolation: Image interpolation method.
         title: Optional axes title (figure title for wavenumber panels).
@@ -348,6 +414,11 @@ def plot_gather(
         clip_percentile: Optional percentile in ``(0, 100]`` of the (gained)
             absolute amplitude used as the symmetric color limit, shared by
             all wavenumber panels. Mutually exclusive with ``A``.
+        receiver_coord: Optional coordinate along ``receiver`` to label the
+            receiver axis, such as ``"x"``, ``"z"``, ``"distance"`` (DAS) or
+            ``"receiver"`` for receiver numbers.
+        time_units: Optional time display units, such as ``"ms"``; exclusive
+            with ``T_scale``.
         **imshow_kwargs: Additional image keyword arguments.
 
     Returns:
@@ -405,6 +476,8 @@ def plot_gather(
                 cmap=cmap,
                 fontsize=fontsize,
                 T_scale=T_scale,
+                receiver_coord=receiver_coord,
+                time_units=time_units,
                 aspect=aspect,
                 interpolation=interpolation,
                 title=f"{label} = {value:g}",
@@ -419,8 +492,8 @@ def plot_gather(
 
     trace = _apply_time_gain(_prepare_time_gather(trace, T_max=T_max, Tf=Tf), time_gain)
     values = trace_values(trace)
-    x_axis = receiver_axis(trace, units=units)
-    time = coordinate_values(trace, "time", scale=T_scale, require_numeric=True)
+    x_axis = receiver_axis(trace, units=units, coord=receiver_coord)
+    time, time_label = _time_axis(trace, T_scale=T_scale, time_units=time_units)
     if clip_percentile is not None:
         A = _percentile_limit(values, clip_percentile)
     vmin, vmax = _image_clim(values, A, symmetric=True)
@@ -440,7 +513,7 @@ def plot_gather(
         **imshow_kwargs,
     )
     ax.set_xlabel(x_axis.label)
-    ax.set_ylabel(coordinate_label(trace, "time", "Time"))
+    ax.set_ylabel(time_label)
     _decorate_image(fig, ax, image, title=title, grid=grid, colorbar=colorbar)
 
     _finalize_figure(fig, save=save, show=show)
@@ -455,7 +528,7 @@ def diff_gathers(
     A: float | None = None,
     units: str = "",
     cmap: str = "Greys",
-    figsize: tuple[float, float] = (10, 4),
+    figsize: tuple[float, float] | None = None,
     fontsize: float | None = 12,
     Tf: float | None = None,
     T_max: float | None = None,
@@ -470,64 +543,101 @@ def diff_gathers(
     show: bool = False,
     grid: bool = False,
     colorbar: bool = False,
+    time_gain: float | None = None,
+    clip_percentile: float | None = None,
+    receiver_coord: str | None = None,
+    time_units: Any = None,
     **imshow_kwargs: Any,
 ):
-    """Plot baseline, monitor, and difference gathers.
+    """Plot baseline, monitor, and difference gathers on one color scale.
+
+    The three panels share one symmetric color limit: ``A`` when given; with
+    ``clip_percentile``, that percentile of the (gained) absolute baseline
+    amplitude; otherwise the largest absolute amplitude of all three panels.
+    The difference is ``amplify_diff * (monitor - baseline)``.
+
+    Example:
+        >>> fs.diff_gathers(intact, fractured, cmap="gray", time_gain=1,
+        ...                 clip_percentile=97, amplify_diff=5,
+        ...                 titles=("Intact", "Fractured", "Difference x5"),
+        ...                 stack="vertical")
 
     Args:
         baseline: Baseline time-domain gather.
-        monitor: Monitor time-domain gather aligned to ``baseline``.
+        monitor: Monitor time-domain gather aligned to ``baseline``; time and
+            receiver coordinates must match exactly.
         ax: Optional sequence of three Matplotlib axes.
-        A: Optional symmetric amplitude limit.
-        units: Receiver axis display units label.
+        A: Optional symmetric amplitude limit, applied after any gain.
+        units: Receiver axis display units (see :func:`plot_gather`).
         cmap: Matplotlib colormap.
-        figsize: Figure size when creating axes.
+        figsize: Figure size when creating axes. Defaults to ``(10, 4)``
+            side by side and ``(10, 9)`` stacked vertically.
         fontsize: Optional global font size.
         Tf: Deprecated final-time alias.
-        T_max: Optional final time to include.
-        T_scale: Time-axis scale factor.
+        T_max: Optional final time to include, in the time coordinate's units
+            or as a time quantity.
+        T_scale: Time-axis scale factor; the axis label names the unit.
         aspect: Image aspect setting.
         interpolation: Image interpolation method.
         amplify_diff: Multiplicative factor applied to the difference panel.
         titles: Three panel titles.
         title: Optional figure title.
-        stack: ``"horizontal"`` or ``"vertical"`` panel layout.
+        stack: ``"horizontal"`` (side by side) or ``"vertical"`` (one wide
+            panel above the other) layout.
         save: Optional output image path.
         show: Whether to show the figure.
         grid: Whether to draw grid lines on each axes.
         colorbar: Whether to add colorbars.
+        time_gain: Optional display gain power ``p`` applied to every panel:
+            samples are multiplied by ``max(t, 0) ** p``.
+        clip_percentile: Optional percentile in ``(0, 100]`` of the gained
+            absolute baseline amplitude used as the shared color limit.
+            Mutually exclusive with ``A``.
+        receiver_coord: Optional receiver-axis coordinate (see
+            :func:`plot_gather`).
+        time_units: Optional time display units, such as ``"ms"``.
         **imshow_kwargs: Additional image keyword arguments.
 
     Returns:
         ``(fig, axes)``.
     """
 
-    baseline = _prepare_time_gather(baseline, T_max=T_max, Tf=Tf)
-    monitor = _prepare_time_gather(monitor, T_max=T_max, Tf=Tf)
+    _gain_and_clip_options(A, time_gain, clip_percentile)
+    if stack not in {"horizontal", "vertical"}:
+        raise ValueError("stack must be 'horizontal' or 'vertical'")
+    baseline = _apply_time_gain(
+        _prepare_time_gather(baseline, T_max=T_max, Tf=Tf), time_gain
+    )
+    monitor = _apply_time_gain(
+        _prepare_time_gather(monitor, T_max=T_max, Tf=Tf), time_gain
+    )
     baseline, monitor = xr.align(baseline, monitor, join="exact")
 
     data = [trace_values(baseline), trace_values(monitor)]
     data.append(amplify_diff * (data[1] - data[0]))
+    if clip_percentile is not None:
+        A = _percentile_limit(data[0], clip_percentile)
     vmin, vmax = _image_clim(np.stack(data), A, symmetric=True)
-    x_axis = receiver_axis(baseline, units=units)
-    time = coordinate_values(baseline, "time", scale=T_scale, require_numeric=True)
+    x_axis = receiver_axis(baseline, units=units, coord=receiver_coord)
+    time, time_label = _time_axis(baseline, T_scale=T_scale, time_units=time_units)
 
     plt = _pyplot()
     _apply_font_size(fontsize)
+    vertical = stack == "vertical"
     if ax is None:
-        if stack == "vertical":
+        if figsize is None:
+            figsize = (10, 9) if vertical else (10, 4)
+        if vertical:
             fig, axes = plt.subplots(3, 1, figsize=figsize, sharex=True)
-        elif stack == "horizontal":
-            fig, axes = plt.subplots(1, 3, figsize=figsize, sharey=True)
         else:
-            raise ValueError("stack must be 'horizontal' or 'vertical'")
+            fig, axes = plt.subplots(1, 3, figsize=figsize, sharey=True)
     else:
         axes = np.asarray(ax).ravel()
         if axes.size != 3:
             raise ValueError("ax must contain three axes")
         fig = axes[0].figure
 
-    for axis, values, panel_title in zip(axes, data, titles):
+    for index, (axis, values, panel_title) in enumerate(zip(axes, data, titles)):
         image = _imshow(
             axis,
             values,
@@ -549,8 +659,10 @@ def diff_gathers(
             grid=grid,
             colorbar=colorbar,
         )
-        axis.set_xlabel(x_axis.label)
-    axes[0].set_ylabel(coordinate_label(baseline, "time", "Time"))
+        if not vertical or index == len(axes) - 1:
+            axis.set_xlabel(x_axis.label)
+        if vertical or index == 0:
+            axis.set_ylabel(time_label)
     if title is not None:
         fig.suptitle(title)
 

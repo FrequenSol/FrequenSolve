@@ -16,6 +16,7 @@ from frequensolve.seismic.trace_geometry import (
 )
 
 __all__ = [
+    "time_gain",
     "hilbert_envelope",
     "pick_first_arrivals",
     "window_first_arrivals",
@@ -23,6 +24,48 @@ __all__ = [
     "compute_nrms",
     "phase_velocity_transform",
 ]
+
+
+def time_gain(trace: xr.DataArray, power: float = 1.0) -> xr.DataArray:
+    """Return a gather multiplied by ``max(t, 0) ** power``, keeping metadata.
+
+    Unlike ``trace * trace["time"]``, the result keeps the trace attributes
+    (source, receiver group and wavelet metadata) and coordinates; its
+    ``units`` attribute becomes the gained unit (``"Pa*s"`` for ``Pa`` and
+    ``power=1``) and ``time_gain`` records the power.
+
+    Example:
+        >>> gained = fs.time_gain(gather)
+        >>> clip = float(np.percentile(np.abs(gained), 97))
+
+    Args:
+        trace: Gather with a ``time`` dimension, in any dimension order.
+        power: Gain power ``p``; ``1`` is the linear time gain.
+
+    Returns:
+        Gained copy of ``trace``.
+    """
+
+    from frequensolve.units import Q_, unit_expression
+
+    require_dims(trace, "time")
+    if not np.isfinite(float(power)):
+        raise ValueError("power must be finite")
+    time = coordinate_values(trace, "time", require_numeric=True)
+    weights = xr.DataArray(np.maximum(time, 0.0) ** float(power), dims="time")
+    gained = (trace * weights).transpose(*trace.dims)
+    gained.attrs = dict(trace.attrs)
+    gained.attrs["time_gain"] = float(power)
+    units = trace.attrs.get("units")
+    if units is not None:
+        time_units = trace.coords["time"].attrs.get("units", "s")
+        try:
+            gained.attrs["units"] = unit_expression(
+                (Q_(1.0, str(units)) * Q_(1.0, time_units) ** float(power)).units
+            )
+        except Exception:
+            gained.attrs.pop("units")
+    return gained
 
 
 def hilbert_envelope(signal: np.ndarray, axis: int = 0) -> np.ndarray:
@@ -121,6 +164,18 @@ def _aligned_time_pair(
     )
 
 
+def _receiver_coords(trace: xr.DataArray) -> dict:
+    """Return the receiver labels and positions carried along ``receiver``."""
+
+    coords = {
+        name: coord
+        for name, coord in trace.coords.items()
+        if coord.dims == ("receiver",)
+    }
+    coords.setdefault("receiver", np.arange(1, trace.sizes["receiver"] + 1))
+    return coords
+
+
 def compute_timelag(
     baseline: xr.DataArray,
     monitor: xr.DataArray,
@@ -177,12 +232,7 @@ def compute_timelag(
         lag[i] = -float(shifts[int(np.argmax(corr))]) / rate * 1000.0
 
     out = xr.DataArray(
-        lag,
-        dims=("receiver",),
-        coords={
-            "receiver": baseline.coords.get("receiver", np.arange(1, lag.size + 1))
-        },
-        name="timelag",
+        lag, dims=("receiver",), coords=_receiver_coords(baseline), name="timelag"
     )
     out.attrs["units"] = "ms"
     return out
@@ -240,12 +290,7 @@ def compute_nrms(
         where=denominator > 0,
     )
     out = xr.DataArray(
-        nrms,
-        dims=("receiver",),
-        coords={
-            "receiver": reference.coords.get("receiver", np.arange(1, nrms.size + 1))
-        },
-        name="nrms",
+        nrms, dims=("receiver",), coords=_receiver_coords(reference), name="nrms"
     )
     out.attrs["units"] = "%"
     return out
@@ -267,7 +312,10 @@ def phase_velocity_transform(
     trace = trace.transpose("frequency", "receiver")
 
     data = trace_values(trace, complex_=True).copy()
-    offset, _ = receiver_offsets(trace, units=units)
+    # Velocities are in the offset units per second; receiver positions carried
+    # with units are converted to kilometres (the SDK length default) unless
+    # ``units`` names another length.
+    offset, _ = receiver_offsets(trace, units=units or "km")
     data[:, offset < 0] = 0.0
 
     frequencies = coordinate_values(trace, "frequency", require_numeric=True)
