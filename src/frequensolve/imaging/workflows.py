@@ -168,6 +168,25 @@ _LEGACY_CHECKPOINT_SCHEMAS = ("fs-imaging-fwi-checkpoint-1",)
 # ---------------------------------------------------------------------------
 
 
+_PENALTY_ERROR = (
+    "Stage(penalty=...) is the WRI data weight and needs a problem.wri(...) "
+    "problem; use regularization= for model penalties"
+)
+
+
+def _stage_penalty(value: Any) -> float:
+    """Return a finite positive WRI penalty (dimensionless quantities accepted)."""
+
+    if isinstance(value, bool):
+        raise TypeError("stage penalty must be a positive number")
+    if hasattr(value, "to") and hasattr(value, "magnitude"):
+        value = value.to("dimensionless").magnitude
+    number = float(value)
+    if not math.isfinite(number) or number <= 0.0:
+        raise ValueError(f"stage penalty must be finite and positive (got {value!r})")
+    return number
+
+
 def _stage_frequencies(values: Any) -> Tuple[Any, ...]:
     """Normalize a stage frequency list (floats, or complex Laplace samples)."""
 
@@ -364,6 +383,9 @@ class Stage:
             until another stage changes it.
         kernel_derivative: Spectral-data selection for this stage, using
             ``residual="derivative"`` or ``"window"``. Defaults to the problem's selection.
+        penalty: WRI data weight for this stage (``problem.wri(...)`` problems
+            only); ``None`` keeps the previous stage's. The objective scale
+            ``penalty * sum_f w_f E_f`` is fixed per stage.
     """
 
     frequencies: Tuple[Any, ...]
@@ -386,8 +408,11 @@ class Stage:
     transfer: Optional[Transfer] = None
     patches: Any = None
     curvature: Optional[CurvatureTransfer] = None
+    penalty: Optional[float] = None
 
     def __post_init__(self) -> None:
+        if self.penalty is not None:
+            object.__setattr__(self, "penalty", _stage_penalty(self.penalty))
         if self.curvature is not None and not isinstance(
             self.curvature, CurvatureTransfer
         ):
@@ -488,8 +513,9 @@ class Stage:
     ) -> List["Stage"]:
         """Return one stage per frequency band.
 
-        ``iterations`` is one budget for every band or one per band; every
-        other keyword is passed to each :class:`Stage`.
+        ``iterations`` is one budget for every band or one per band;
+        ``penalty`` (WRI) is likewise one value or one per band. Every other
+        keyword is passed to each :class:`Stage`.
         """
 
         bands = list(bands)
@@ -501,7 +527,20 @@ class Stage:
             budgets = [int(v) for v in iterations]  # type: ignore[union-attr]
             if len(budgets) != len(bands):
                 raise ValueError("iterations must match the number of bands")
-        return [cls(band, budget, **common) for band, budget in zip(bands, budgets)]
+        penalty = common.pop("penalty", None)
+        if penalty is None or np.ndim(getattr(penalty, "magnitude", penalty)) == 0:
+            penalties = [penalty] * len(bands)
+        else:
+            penalties = list(penalty)
+            if len(penalties) != len(bands):
+                raise ValueError(
+                    f"penalty must be one value or one per band ({len(bands)} bands, "
+                    f"{len(penalties)} penalties)"
+                )
+        return [
+            cls(band, budget, penalty=value, **common)
+            for band, budget, value in zip(bands, budgets, penalties)
+        ]
 
     @classmethod
     def from_schedule(
@@ -624,6 +663,10 @@ class Stage:
             kwargs["kernel_derivative"] = self.kernel_derivative
         if self.patches is not None:
             kwargs["patches"] = self.patches
+        if self.penalty is not None:
+            if not getattr(problem, "_accepts_stage_penalty", False):
+                raise ValueError(_PENALTY_ERROR)
+            kwargs["penalty"] = self.penalty
         return problem.restrict(
             frequencies=self.frequencies,
             active=None if self.active is None else list(self.active),
@@ -657,7 +700,8 @@ class Stage:
         return (
             f"Stage(frequencies={list(self.frequencies)}, iterations={self.iterations}, "
             f"active={None if self.active is None else list(self.active)}, "
-            f"name={self.name!r})"
+            + ("" if self.penalty is None else f"penalty={self.penalty:g}, ")
+            + f"name={self.name!r})"
         )
 
 
@@ -2064,6 +2108,12 @@ class FWI:
         self._views: Dict[str, ImagingProblem] = {}
         self._problems: Dict[int, ImagingProblem] = {}
         self._stage_inputs: Dict[str, str] = {}
+        # Objective views (e.g. WRI) reject settings they cannot run before any job.
+        check = getattr(problem, "_check_workflow", None)
+        if callable(check):
+            check("FWI", self)
+        elif any(stage.penalty is not None for stage in self.stages):
+            raise ValueError(_PENALTY_ERROR)
 
     def _preconditioner_linearization(
         self, view: Any, objective: "_StageObjective", model: Any
@@ -2338,6 +2388,10 @@ class FWI:
         )
         metadata["state_path"] = str(state_path)
         metadata.update(self._stage_declarations(index, stage, view, space))
+        record = getattr(view, "_checkpoint_record", None)
+        if callable(record):
+            # Objective views pin per-stage settings (WRI normalization) for resume.
+            metadata["objective_record"] = json.dumps(record(), sort_keys=True)
         metadata["uncertainty_config"] = json.dumps(
             None if self.uncertainty is None else dataclasses.asdict(self.uncertainty)
         )
@@ -2729,6 +2783,10 @@ class FWI:
                 f"checkpoint stage {index} frequencies {meta.get('frequencies')} "
                 f"differ from the configured {expected_frequencies}"
             )
+        restore = getattr(stage.view(problem), "_restore_checkpoint_record", None)
+        if callable(restore):
+            recorded = meta.get("objective_record")
+            restore(None if recorded is None else json.loads(recorded))
         state_path = Path(str(meta.get("state_path", "")))
         if not state_path.is_file():
             raise FileNotFoundError(
@@ -4296,6 +4354,9 @@ class LSRTM:
         keep_background: bool = False,
         callback: Optional[Callable[[ControlVector], None]] = None,
     ) -> None:
+        check = getattr(problem, "_check_workflow", None)
+        if callable(check):
+            check("LSRTM", self)
         self.problem = problem
         self.iterations = int(iterations)
         if self.iterations < 1:
