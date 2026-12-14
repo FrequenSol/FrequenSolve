@@ -32,6 +32,12 @@ from .misfit import Loss
 from .operators import Normal
 from .problem import _vector_from_file
 
+# Correction solves from the recomputed stationarity residual before a fit is
+# declared nonstationary. One normally suffices (the check misses only by the
+# wave-solve noise); a second covers a correction that itself lands on the
+# limit. Persistent failure means that noise exceeds the tolerance.
+MAX_REFINEMENTS = 2
+
 
 def _solver_options(value: Mapping[str, Any]) -> dict[str, Any]:
     """Validate the native regularized least-squares solve configuration."""
@@ -682,6 +688,27 @@ class RWIProblem:
         norm = float(np.linalg.norm(stationarity))
         threshold = report["tolerance"]
         stationary = bool(np.isfinite(norm) and norm <= threshold)
+        refinements = 0
+        while not stationary and np.isfinite(norm) and refinements < MAX_REFINEMENTS:
+            # CG stops as soon as its own residual meets the tolerance, so the
+            # independently recomputed gradient (fresh wave solves) can land just
+            # above it. Refine from that true residual: a correction solve
+            # (usually one or two CG steps) and one more linearization.
+            refinements += 1
+            correction, step = system.fit_step(
+                final.gradient.values[system.inner], fitted_values
+            )
+            report["iterations"] += step["iterations"]
+            report["normal_actions"] += step["normal_actions"]
+            fitted = fitted.with_update(fitted.vector(inner) + correction)
+            final = initial.problem._linearize_state(fitted, gradient=True)
+            if not final.space.equivalent(initial.space):
+                raise RuntimeError("RWI control support changed during the inner solve")
+            fitted_values = fitted.vector(inner).values
+            stationarity = final.gradient.values[system.inner] + damping * fitted_values
+            norm = float(np.linalg.norm(stationarity))
+            stationary = bool(np.isfinite(norm) and norm <= threshold)
+        report["stationarity_refinements"] = refinements
         if not stationary:
             message = (
                 f"RWI inner fit is not stationary: residual {norm:.6g} exceeds "

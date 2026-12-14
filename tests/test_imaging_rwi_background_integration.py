@@ -84,7 +84,7 @@ def _recover_background(root, anisotropy, extra=None):
         )
         active = ["vp"] + ([extra] if extra else [])
         rwi = problem.restrict(active=active).rwi(
-            reflectivity=f"refl.{inner}", damping=1e-8
+            reflectivity=f"refl.{inner}", damping=1e-8, relative_tolerance=1e-4
         )
         oracle = rwi.linearize()
         truth = oracle.state.vector(rwi.space)

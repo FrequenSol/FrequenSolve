@@ -2724,8 +2724,10 @@ a different result.
 and ``max_iterations`` (default 200) control both inner fits and curvature
 responses. Fit tolerances use the zero-reflectivity right-hand side as their
 reference, independent of the warm start; response tolerances use the response
-right-hand side. Fits require independently recomputed stationarity; responses require
-a true residual check. An unconverged solve raises before publishing a reduced
+right-hand side. Fits require independently recomputed stationarity; when the
+recomputed residual misses the tolerance, up to two correction solves from it
+(each followed by a linearization) run first, reported as
+``stationarity_refinements``. Responses require a true residual check. An unconverged solve raises before publishing a reduced
 result. With ``require_convergence=False`` it warns instead and returns the
 fixed-reflectivity gradient (``fit.reports[i]["gradient_kind"]``), which is not a
 reduced gradient. ``fit.reports`` records

@@ -428,7 +428,11 @@ def test_native_rwi_shared_fit_and_reduced_gradient(recovery_case):
         problem.full_space.restrict("refl").zeros()
     )
     rwi = problem.rwi(
-        execution="native", reflectivity=["refl.ip"], damping=1e-8, cache_mb=0
+        execution="native",
+        reflectivity=["refl.ip"],
+        damping=1e-8,
+        cache_mb=0,
+        relative_tolerance=1e-4,  # recovery accuracy, below the 1e-3 default
     )
     lin = rwi.linearize()
     assert all(r["converged"] for r in lin.reports)
@@ -515,13 +519,19 @@ def test_native_rwi_batched_storage_and_nonstationarity(reference_recovery_case)
         )
         assert memory.reports[0]["cache_bytes"] > 0
         assert disk.reports[0]["cache_bytes"] == 0
-        with pytest.raises(RuntimeError, match="not stationary"):
+        # Sauce fails the native task ("did not reach stationarity").
+        with pytest.raises(RuntimeError, match="stationarity"):
             view.rwi(
+                execution="native", reflectivity=["refl.ip"], max_iterations=0
+            ).linearize(point)
+        with pytest.warns(RuntimeWarning, match="fixed-reflectivity gradient"):
+            lenient = view.rwi(
                 execution="native",
                 reflectivity=["refl.ip"],
                 max_iterations=0,
                 require_convergence=False,
             ).linearize(point)
+        assert lenient.reports[0]["gradient_kind"] == "fixed_reflectivity"
     finally:
         simulation.acquisition.max_batch = previous
         simulation.save()
@@ -531,10 +541,14 @@ def test_native_rwi_batched_storage_and_nonstationarity(reference_recovery_case)
 def test_sdk_rwi_matches_native_shared_fit_and_reduced_normal(reference_recovery_case):
     root, problem, expected = reference_recovery_case
     view = problem.restrict(weights=[0.5, 1.0, 2.0])
-    portable = view.rwi(reflectivity=["refl.ip"], damping=1e-8)
+    # Recovery accuracy needs fits tighter than the 1e-3 default.
+    portable = view.rwi(reflectivity=["refl.ip"], damping=1e-8, relative_tolerance=1e-4)
     fit = portable.linearize()
     native = view.rwi(
-        reflectivity=["refl.ip"], damping=1e-8, execution="native"
+        reflectivity=["refl.ip"],
+        damping=1e-8,
+        execution="native",
+        relative_tolerance=1e-4,
     ).linearize()
     np.testing.assert_allclose(fit.state["refl.ip"], expected, rtol=0.1, atol=0.007)
     np.testing.assert_allclose(

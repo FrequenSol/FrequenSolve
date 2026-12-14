@@ -285,10 +285,15 @@ def test_recomputed_stationarity_is_required(tmp_path, monkeypatch):
     rwi = problem.rwi(damping=0.2)
     linearize = type(problem)._linearize_state
 
+    noise = np.random.default_rng(8)
+
     def inconsistent(self, state, **kwargs):
+        # Fresh noise per recomputation: correction solves cannot remove it.
         result = linearize(self, state, **kwargs)
         if result.gradient is not None and np.any(result.state["refl"]):
-            result.gradient = result.gradient + 0.1
+            result.gradient = result.gradient + 0.1 * noise.standard_normal(
+                result.gradient.size
+            )
         return result
 
     monkeypatch.setattr(type(problem), "_linearize_state", inconsistent)
@@ -427,3 +432,32 @@ def test_elastic_sdk_fits_all_coordinates_and_reduces_joint_normal(tmp_path, cha
     assert all(job.reflectivity["parameterization"] == chart for job in fake.jobs)
     with pytest.raises(ValueError, match="use execution='sdk'"):
         problem.rwi(execution="native")
+
+
+def test_recomputed_stationarity_miss_is_refined(tmp_path, monkeypatch):
+    from tests.imaging_fakes import FakeImagingSite
+    from tests.test_imaging_reflectivity import _problem
+
+    fake = FakeImagingSite(block_sizes={"reflectivity.ip": 5}, seed=3)
+    _, problem = _problem(tmp_path, fake)
+    rwi = problem.rwi(damping=0.2)
+    linearize = type(problem)._linearize_state
+    calls = []
+
+    def noisy_once(self, state, **kwargs):
+        # The first recomputed gradient carries a wave-solve-like error; the
+        # correction from it, then one from the clean gradient, restore
+        # stationarity.
+        result = linearize(self, state, **kwargs)
+        if result.gradient is not None and np.any(result.state["refl"]):
+            calls.append(1)
+            if len(calls) == 1:
+                result.gradient = result.gradient + 0.05
+        return result
+
+    monkeypatch.setattr(type(problem), "_linearize_state", noisy_once)
+    fit = rwi.linearize()
+    report = fit.reports[0]
+    assert report["gradient_kind"] == "reduced"
+    assert report["stationarity_refinements"] == 2
+    assert report["stationarity_norm"] <= report["tolerance"]
