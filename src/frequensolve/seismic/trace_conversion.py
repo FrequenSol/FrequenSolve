@@ -880,7 +880,7 @@ def write_segy(
     component: str | None = None,
     sources: Iterable[int] | None = None,
     wavelet: Any = None,
-    units_in: str = "km",
+    units_in: str | None = None,
     units_out: str = "m",
     T_max: float | None = None,
     field_records: Sequence[int] | None = None,
@@ -905,7 +905,8 @@ def write_segy(
         component: Component of a ``TraceDataset`` (default: its first).
         sources: Source ids of a ``TraceDataset`` (default: all).
         wavelet: Wavelet passed to ``TraceDataset.td``.
-        units_in: Coordinate units assumed when gathers do not carry them.
+        units_in: Coordinate units assumed when gathers do not carry them;
+            the default length (metres) when omitted.
         units_out: Output coordinate units, ``"m"`` or ``"ft"``.
         T_max: Optional last time written.
         field_records: Optional ``FieldRecord`` per gather.

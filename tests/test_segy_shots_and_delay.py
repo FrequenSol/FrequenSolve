@@ -130,3 +130,25 @@ def test_a_trace_dataset_writes_every_shot_of_its_group(tmp_path):
             == [2] * 3 + [1] * 3
         )
         assert len(sgy.samples) == 3
+
+
+def test_bare_coordinates_default_to_the_sdk_length_like_one_shot(tmp_path):
+    gathers = _gathers(tmp_path)
+    path = tmp_path / "simulation.json"
+    simulation = json.loads(path.read_text(encoding="utf-8"))
+    acquisition = simulation["Acquisition"]
+    for source in acquisition["source_geometry"]["sources"]:
+        source["coordinates"] = source["coordinates"]["value"]
+    del acquisition["receiver_groups"][0]["coordinates"]["units"]
+    path.write_text(json.dumps(simulation), encoding="utf-8")
+
+    def receiver_x(file):
+        with segyio.open(str(file), ignore_geometry=True) as sgy:
+            header = sgy.header[0]
+            scalar = header[segyio.TraceField.SourceGroupScalar] or 1
+            value = header[segyio.TraceField.GroupX]
+            return value / -scalar if scalar < 0 else value * scalar
+
+    line = write_segy(gathers, tmp_path / "line.sgy")
+    shot = gathers[0].fs.to_segy(tmp_path / "shot.sgy")
+    assert receiver_x(line) == receiver_x(shot) == pytest.approx(100.0)
