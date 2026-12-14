@@ -54,6 +54,7 @@ from scipy.sparse.linalg import lsqr
 
 from frequensolve._optional import optional_dependency_error
 from frequensolve._property_names import PROPERTY_UNITS, property_default_units
+from frequensolve.geometry.frame import _is_angle_axis
 from frequensolve.imaging._artifacts import (
     WORKSPACE_DEPRECATION,
     ControlRegistryManifest,
@@ -547,6 +548,16 @@ def _mechanism_components(kind: str, dimension: int) -> int:
     if kind == "tensor":
         return int(dimension) * (int(dimension) + 1) // 2
     raise ValueError(f"unsupported source kind {kind!r} for mechanism controls")
+
+
+def _coordinate_units(control: Any) -> Optional[str]:
+    """Return the one coordinate unit of a control's positions, if it has one.
+
+    A lattice mixing angle and length axes has none.
+    """
+
+    units = getattr(control, "units", None)
+    return units if isinstance(units, str) else None
 
 
 def _axis_names(dimension: int) -> Tuple[str, ...]:
@@ -2001,9 +2012,10 @@ class GridParameters(_BlockSpec):
             edges without extra nodes.
         nodes: Mapping of axis name to strictly increasing breakpoints (at
             least two) in ``coordinate_system``, as numbers in the model's
-            coordinate units or Pint lengths; the mapping order is the
-            coefficient storage order.  Exclusive with ``spacing``, ``shape``
-            and ``grid``.
+            coordinate units or Pint lengths; angle axes (``theta``, ``lon``,
+            ...) take bare angles in the default angle or Pint angles. The
+            mapping order is the coefficient storage order.  Exclusive with
+            ``spacing``, ``shape`` and ``grid``.
         degree: B-spline degree of every axis, or a mapping of axis name to
             degree (missing axes default to 1); 1 to 7.
         coordinate_system: Frame of the ``nodes`` axes (default
@@ -2011,8 +2023,9 @@ class GridParameters(_BlockSpec):
             axis ``x`` and the depth ``z`` below a seabed.  Only meaningful
             with ``nodes``; a ``grid`` carries its own system.
         pin_zero: Mapping of axis name to node coordinates (in the control's
-            coordinate units, or Pint lengths) whose coefficients are fixed at
-            zero.  A value that is not a node coordinate of that axis raises.
+            coordinate units, or Pint lengths and angles) whose coefficients
+            are fixed at zero.  A value that is not a node coordinate of that
+            axis raises.
     """
 
     props: Any
@@ -2186,16 +2199,19 @@ class GridParameters(_BlockSpec):
 
         system = self.coordinate_system or "global"
         axes = tuple(self.nodes)
-        breakpoints: List[np.ndarray] = []
-        units: Optional[str] = None
+        breakpoints: List[Any] = []
+        units: List[Optional[str]] = [None] * len(axes)
         for axis in axes:
             values = self.nodes[axis]
-            if is_quantity(values):
+            # Angle nodes keep their own units; lengths share the model's.
+            if is_quantity(values) and not _is_angle_axis(axis):
                 if ctx is None:
                     raise UnresolvedControlError("unit-bearing nodes need a simulation")
                 values = [ctx.length(value)[0] for value in values]
-                units = ctx.length_units
-            breakpoints.append(np.asarray(values, dtype=np.float64))
+                units = [
+                    None if _is_angle_axis(name) else ctx.length_units for name in axes
+                ]
+            breakpoints.append(values)
         if ctx is not None:
             if system == "global":
                 physical = _axis_names(ctx.dimension)
@@ -2242,8 +2258,13 @@ class GridParameters(_BlockSpec):
                 )
             k = axes.index(axis)
             if is_quantity(values):
-                if control.units is not None:
-                    values = values.to(control.units).magnitude
+                if control.axis_units[k] is not None:
+                    values = values.to(control.axis_units[k]).magnitude
+                elif _is_angle_axis(axis):
+                    # Bare lattice angles are in the default angle.
+                    simulation = None if ctx is None else ctx.simulation
+                    angle = simulation_unit_defaults(simulation).unit_for("angle")
+                    values = values.to(angle).magnitude
                 elif ctx is None:
                     raise UnresolvedControlError(
                         "unit-bearing pin_zero coordinates need a simulation"
@@ -2277,7 +2298,7 @@ class GridParameters(_BlockSpec):
                 spacing=[float(v) for v in grid.dx],
                 coefficients=np.zeros(int(np.prod(grid.n))),
                 coordinate_system=grid.system or "global",
-                units=unit_expression(grid.units) if grid.units else None,
+                units=grid.units or None,
                 extrapolate=self.extrapolate,
             )
         if ctx is None:
@@ -2395,7 +2416,7 @@ class GridParameters(_BlockSpec):
                     upper=upper,
                     dims=tuple(control.axes),
                     coords=coords,
-                    units=control.units,
+                    units=_coordinate_units(control),
                     coordinate_system=control.coordinate_system,
                     baseline=np.zeros(control.size),
                     prop=prop,
@@ -2997,7 +3018,7 @@ class ReflectivityParameters(_BlockSpec):
                     control=control,
                     dims=dims,
                     coords=coords,
-                    units=getattr(control, "units", None),
+                    units=_coordinate_units(control),
                     coordinate_system=getattr(control, "coordinate_system", None),
                     baseline=np.zeros(size),
                     subdomain=subdomains.get(f.name),

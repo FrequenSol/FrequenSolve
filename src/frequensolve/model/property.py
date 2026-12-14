@@ -1748,18 +1748,16 @@ class PropertyMap(UnitInputs, MutableMapping):
                 (".inside", getattr(prop, "inside", None)),
                 (".outside", getattr(prop, "outside", None)),
             ):
-                control = getattr(branch, "control", None)
-                # Mesh controls have no coordinates and no ``units`` attribute.
-                if control is None or getattr(control, "units", None) is not None:
-                    continue
-                if control.to_fs().get("units") is None:
-                    continue  # angular axes stay in radians
-                field = "spacing" if hasattr(control, "spacing") else "knots"
-                yield (
-                    f"[{name!r}]{path}.control.{field}",
-                    length,
-                    getattr(control, field),
+                # Mesh controls have no coordinates and no bare positions.
+                bare = getattr(
+                    getattr(branch, "control", None), "_bare_positions", None
                 )
+                for field, dimension, values in bare() if bare else ():
+                    yield (
+                        f"[{name!r}]{path}.control.{field}",
+                        defaults.unit_for(dimension),
+                        values,
+                    )
             if not self.canonicalize_keys:
                 continue
             units = property_default_units(name, defaults)

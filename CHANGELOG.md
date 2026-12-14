@@ -5,6 +5,16 @@ prepared.
 
 ## Unreleased
 
+- **Material controls on angle axes write their units.** Hat, B-spline and
+  tensor controls on `theta`, `phi`, `lon`, `lat` and the other angle axes
+  now write an angle unit, so bare positions there are degrees (the default
+  angle) instead of being read by the solver as radians. Each axis takes units
+  of its own dimension and a mismatch such as `units="m"` on `theta` raises.
+  Tensor controls that mix angle and length axes take one unit per axis
+  (`units=("m", "deg")`) or Pint quantities per axis, and `axis_units` lists
+  them. Controls loaded from files keep radians where their angle positions
+  had no units. `check_units` reports bare angle positions under the default
+  angle. Per-axis tensor units need a solver with the same change.
 - **Model mesh bounds follow the simulation's default length.** Bounds from
   `LayeredModel.hex_mesh_generator()` and `tet_mesh_generator()` are re-read
   from the model's limits and depths when the simulation is exported or
