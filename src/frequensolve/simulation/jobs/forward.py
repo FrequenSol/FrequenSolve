@@ -14,7 +14,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Iterable,
-    Iterator,
     List,
     Literal,
     Mapping,
@@ -85,6 +84,12 @@ class FrequencyDomainJob(BaseJob):
             source_motion; ordinary stationary jobs retain their acquisition spectra.
         source_motion: Cartesian path and optional rotations, with quadrature_dt
             in seconds. The job owns compilation without modifying the simulation.
+        receiver_times: Recording times, in seconds or as a Pint quantity, at
+            which moving receiver groups are sampled. Required when a receiver
+            group has ``motion``; read the traces with
+            ``result.traces().time_domain(group, component, source)`` or
+            :meth:`moving_receiver_trace`. Start an undamped ``f_list`` at
+            ``df``; a damped one may start at ``-1j*sigma``.
 
         phase_derivatives: Highest physical-frequency derivative to compute,
             from zero (the default) through four. A positive value selects the
@@ -258,69 +263,26 @@ class FrequencyDomainJob(BaseJob):
     def moving_receiver_trace(
         self, group: str, component: str, *, source: int = 1, weights: Any = None
     ) -> DataArray:
-        """Stream frequency slices into a trace. Weights follow the job's frequency order."""
-        import xarray as xr
+        """Stream frequency slices into a trace. Weights follow the job's frequency order.
 
-        from frequensolve.simulation._acquisition_motion import synthesize_samples
-
-        receiver_times = self.receiver_times
-        if receiver_times is None:
+        Default weights need a uniform grid of spacing ``df`` starting at
+        ``df`` (the zero-frequency term is treated as zero) or at zero, with
+        one shared Laplace damping. A damped grid may start at the regular
+        zero-frequency sample ``-1j*sigma``, which keeps the mean of the
+        damped trace; undamped grids start at ``df``.
+        """
+        if self.receiver_times is None:
             raise ValueError("This job has no receiver recording times")
         sim = cast(
             "SeismicSimulation",
             self._simulation_with_overrides(super()._simulation_overrides_payload()),
         )
-        authored = sim.acquisition.receiver_groups[group]
-        if authored.motion is None:
+        if sim.acquisition.receiver_groups[group].motion is None:
             raise ValueError("The requested receiver group is stationary")
         with self.traces.open() as traces:
-            fd = traces.frequency_domain(
-                group, component, source, fill_missing=False, frequency_chunk_size=1
+            return traces.moving_receiver_trace(
+                group, component, source=source, weights=weights
             )
-            frequencies = np.asarray(fd.frequency) + 1j * np.asarray(
-                fd.coords["laplace"]
-            )
-
-            expected = np.asarray(self.f_list, dtype=complex)
-            stored_order = np.argsort(frequencies, kind="stable")
-            expected_order = np.argsort(expected, kind="stable")
-            if len(frequencies) != len(expected) or not np.allclose(
-                frequencies[stored_order], expected[expected_order]
-            ):
-                raise ValueError(
-                    "Moving receiver synthesis requires every requested frequency"
-                )
-            if weights is not None:
-                weights = np.asarray(weights, dtype=float)
-                if weights.shape != expected.shape:
-                    raise ValueError("Synthesis weights must match the job frequencies")
-                ordered_weights = np.empty_like(weights)
-                ordered_weights[stored_order] = weights[expected_order]
-                weights = ordered_weights
-
-            def samples() -> Iterator[np.ndarray]:
-                for k in range(len(frequencies)):
-                    yield np.asarray(fd.isel(frequency=k)).reshape(
-                        len(receiver_times), authored.size
-                    )
-
-            values = synthesize_samples(
-                frequencies, receiver_times, samples(), weights=weights
-            )
-        from frequensolve.simulation._acquisition_motion import (
-            receiver_trace_coordinates,
-        )
-
-        return xr.DataArray(
-            values,
-            dims=("time", "receiver"),
-            coords={
-                "time": receiver_times,
-                "receiver": np.arange(1, authored.size + 1),
-                **receiver_trace_coordinates(self, group, receiver_times),
-            },
-            attrs={"receiver_group": group, "component": component},
-        )
 
     def _legacy_motion_overrides_payload(self) -> dict:
         """Compile job-owned source loads without modifying the shared simulation."""
@@ -537,8 +499,11 @@ class TimeDomainJob(BaseJob):
         name: Job name used in project paths and serialized payloads.
         simulation: Simulation object to run.
         f_max: Maximum frequency in the sweep.
-        f_min: Minimum frequency in the sweep. A zero minimum is advanced to
-            the first positive frequency increment.
+        f_min: Minimum frequency in the sweep. Without damping a zero minimum
+            is advanced to the first positive frequency increment. With
+            damping the sweep keeps the zero-frequency sample ``-1j*sigma``,
+            whose regular solve restores the mean of the damped trace; pass
+            ``f_min=df`` to omit it.
         damping_factor: Optional time-domain damping factor converted to a
             Laplace value.
         laplace: Optional explicit Laplace damping value. Mutually exclusive
@@ -671,7 +636,11 @@ class TimeDomainJob(BaseJob):
             laplace = -np.log(float(damping_factor)) / (2.0 * np.pi * period)
 
         target_df = float(df)
-        if f_min == 0.0:
+        laplace = -abs(float(laplace or 0.0))
+        # Undamped sweeps skip 0 Hz: the solve is singular and a zero-mean
+        # source has no DC content. A damped sweep keeps the regular solve at
+        # f = -i*sigma, which carries the mean of the damped trace.
+        if f_min == 0.0 and laplace == 0.0:
             f_min = f_min + target_df
         dense_f_list = np.arange(f_min, f_max + target_df / 2, target_df)
         f_list = dense_f_list
@@ -687,7 +656,6 @@ class TimeDomainJob(BaseJob):
                 # checks even though the physical frequencies are equivalent.
                 f_list = np.append(f_list, dense_endpoint)
 
-        laplace = -abs(float(laplace or 0.0))
         if laplace != 0.0:
             f_list = f_list + 1j * laplace
 

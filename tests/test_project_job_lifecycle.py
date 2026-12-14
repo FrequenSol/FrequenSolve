@@ -820,10 +820,9 @@ def test_time_domain_job_supports_damping_factor_and_direct_laplace(tmp_path):
     )
     expected_laplace = -math.log(10.0) / (2.0 * math.pi * 2.0)
 
-    assert [freq.real for freq in job.f_list] == [0.5, 1.0]
-    assert [freq.imag for freq in job.f_list] == pytest.approx(
-        [expected_laplace, expected_laplace]
-    )
+    # Damped sweeps keep the regular zero-frequency sample f = -i*sigma.
+    assert [freq.real for freq in job.f_list] == [0.0, 0.5, 1.0]
+    assert [freq.imag for freq in job.f_list] == pytest.approx([expected_laplace] * 3)
 
     direct = TimeDomainJob(
         name="td_direct",
@@ -834,8 +833,8 @@ def test_time_domain_job_supports_damping_factor_and_direct_laplace(tmp_path):
         laplace=0.25,
     )
 
-    assert [freq.real for freq in direct.f_list] == [0.5, 1.0]
-    assert [freq.imag for freq in direct.f_list] == pytest.approx([-0.25, -0.25])
+    assert [freq.real for freq in direct.f_list] == [0.0, 0.5, 1.0]
+    assert [freq.imag for freq in direct.f_list] == pytest.approx([-0.25] * 3)
 
 
 def test_time_domain_job_exports_half_dimension_wavenumber_contract(tmp_path):

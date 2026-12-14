@@ -9,7 +9,14 @@ from typing import Any, Mapping, Optional, Sequence, cast
 import numpy as np
 import xarray as xr
 
-from frequensolve.geometry.frame import Axis, CoordinateSystem, CoordinateValue
+from frequensolve.geometry.frame import (
+    _AXIS_ALIASES,
+    Axis,
+    CoordinateSystem,
+    CoordinateValue,
+    complete_axis_alignment,
+    coordinate_value_to_fs,
+)
 from frequensolve.mesh.mesh_generators import BaseMeshGenerator, HexMeshGenerator
 from frequensolve.mesh.mesh_manager import MeshManager
 from frequensolve.model.layered import LayeredModel
@@ -156,6 +163,52 @@ def _validate_coordinate_system(
     origin = getattr(system, "origin", None)
     if origin is not None:
         _validate_coordinate_value_metadata(origin, f"{path}.origin", ctx)
+        _validate_origin_shape(origin, f"{path}.origin", ctx)
+    if ctx.dimension == 2 and system.leaves_solver_plane():
+        ctx.report.error(
+            "coordinate_system.plane.tilted",
+            f"The 2D coordinates of system {system.name!r} span a plane other "
+            "than the x-z solver plane, so the solver would project its points.",
+            path=path,
+            hint=(
+                "Omit ndim and fixed_axis to use the x-z plane, or align the "
+                "fixed axis with north/south, e.g. a polar cylinder with "
+                "axis_alignment={'x': 'east', 'y': 'down'}."
+            ),
+        )
+    if getattr(system, "axis_alignment", None) is not None:
+        try:
+            complete_axis_alignment(system.axis_alignment)
+        except ValueError as exc:
+            ctx.report.error(
+                "coordinate_system.axis_alignment.invalid",
+                str(exc),
+                path=f"{path}.axis_alignment",
+                hint=(
+                    "Name the global direction (east, west, north, south, down "
+                    "or up) of the axes you need; missing axes are completed "
+                    "right-handed."
+                ),
+            )
+
+
+def _validate_origin_shape(origin: Any, path: str, ctx: _ValidationContext) -> None:
+    """Require an origin with one value per model axis, or three in 2D."""
+
+    payload = coordinate_value_to_fs(origin)
+    values = payload.get("value") if isinstance(payload, Mapping) else payload
+    try:
+        count = np.asarray(values, dtype=float).size
+    except (TypeError, ValueError):
+        return
+    allowed = {2, 3} if ctx.dimension == 2 else {ctx.dimension}
+    if ctx.dimension and count not in allowed:
+        expected = "2 (x, z) or 3 (x, y, z)" if ctx.dimension == 2 else "3"
+        ctx.report.error(
+            "coordinate_system.origin.shape",
+            f"Coordinate-system origin has {count} values; expected {expected}.",
+            path=path,
+        )
 
 
 def _validate_axes(
@@ -523,16 +576,8 @@ def _validate_direction(
         if system is not None:
             _validate_system_reference(system, f"{path}.system", ctx)
         axis = getattr(direction, "axis", None)
-        if (
-            axis is not None
-            and _axis_index(_active_axes(ctx, system), str(axis)) is None
-        ):
-            ctx.report.error(
-                "direction.axis.unsupported",
-                f"Direction axis {axis!r} is not exposed by coordinate system "
-                f"{system or 'global'!r}.",
-                path=f"{path}.axis",
-            )
+        if axis is not None:
+            _validate_direction_axis(str(axis), system, path, ctx)
         if getattr(direction, "units", None) is not None:
             _validate_units(
                 direction.units,
@@ -852,11 +897,16 @@ def _coordinate_system_axes(
     dimension: int,
 ) -> list[str]:
     axes = getattr(system, "axes", None)
+    system_type = str(getattr(system, "type", "cartesian"))
+    if dimension == 2 and system_type in {"cartesian", "cylindrical", "spherical"}:
+        if not axes or all(isinstance(axis, Axis) for axis in axes):
+            return system.solver_plane_axes()
+    if dimension == 2 and system_type == "surface" and system.inherit_axes is not False:
+        return system.solver_plane_axes()
     if axes:
         names = [axis.name if isinstance(axis, Axis) else str(axis) for axis in axes]
         return names
 
-    system_type = str(getattr(system, "type", "cartesian"))
     if system_type == "cylindrical":
         names = ["r", "theta", "z"]
     elif system_type == "spherical":
@@ -876,6 +926,72 @@ def _coordinate_system_axes(
     elif dimension == 2 and system_type == "cylindrical":
         names = ["r", "z"]
     return names[:dimension]
+
+
+def _validate_direction_axis(
+    axis: str, system: Optional[str], path: str, ctx: _ValidationContext
+) -> None:
+    """Check a coordinate-axis direction the way Sauce resolves receiver axes.
+
+    Sauce accepts any of a frame's three coordinate names (and kind aliases
+    such as ``radius`` or ``down``), not only the active ones. In planar 2D
+    the frame coordinate fixed by :meth:`CoordinateSystem.solver_plane` points
+    out of the x-z plane, so its channel would be zero; the one exception is
+    ``theta`` of an (r, z) cylindrical frame, which axisymmetric tensor
+    channels read as the hoop direction.
+    """
+
+    frame = ctx.systems.get(str(system)) if system not in {None, "", "global"} else None
+    if not isinstance(frame, CoordinateSystem) or frame.type not in {
+        "cartesian",
+        "cylindrical",
+        "spherical",
+        "surface",
+    }:
+        if _axis_index(_active_axes(ctx, system), axis) is None:
+            ctx.report.error(
+                "direction.axis.unsupported",
+                f"Direction axis {axis!r} is not exposed by coordinate system "
+                f"{system or 'global'!r}.",
+                path=f"{path}.axis",
+            )
+        return
+
+    names = [name.lower() for name in frame.storage_axis_names()]
+    index: Optional[int] = names.index(axis.lower()) if axis.lower() in names else None
+    if index is None and frame.type != "cartesian":
+        index = _AXIS_ALIASES.get(frame.type, {}).get(axis.lower())
+    if index is None:
+        ctx.report.error(
+            "direction.axis.unsupported",
+            f"Direction axis {axis!r} is not a coordinate of system {system!r} "
+            f"(coordinates: {', '.join(frame.storage_axis_names())}).",
+            path=f"{path}.axis",
+        )
+        return
+    if ctx.dimension != 2:
+        return
+    plane = frame.solver_plane()
+    if plane is None or plane[0] != index:
+        return
+    hoop = frame.type == "cylindrical" and index == 1
+    if hoop and bool(getattr(ctx.simulation, "axisymmetric", False)):
+        return
+    hint = f"Use one of the in-plane axes: {', '.join(frame.solver_plane_axes())}."
+    if hoop:
+        hint = (
+            "For in-plane radial and azimuthal directions use a polar frame "
+            "whose cylinder axis is normal to the plane, e.g. "
+            "CoordinateSystem.cylindrical(name, origin=..., "
+            "axis_alignment={'x': 'east', 'y': 'down'})."
+        )
+    ctx.report.error(
+        "direction.axis.out_of_plane",
+        f"Direction axis {axis!r} of coordinate system {system!r} is normal to "
+        "the 2D x-z plane, so its channel would be zero.",
+        path=f"{path}.axis",
+        hint=hint,
+    )
 
 
 def _default_coordinate_axes(dimension: int, ctx: _ValidationContext) -> list[str]:

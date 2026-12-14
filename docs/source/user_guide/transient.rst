@@ -969,12 +969,18 @@ Poroelastic frequency jobs use DPG, while transient jobs use Galerkin; assess
 their spatial convergence separately when comparing wavefields.
 
 Emission is zero outside the motion's time interval. For direct reconstruction
-on ``f_k = k*df + i*laplace``, include the zero-real-frequency solve and use
+on ``f_k = k*df + i*laplace`` with ``k = 0..N``, use
 
 .. math::
 
    u(t) \approx df\,e^{-2\pi\,\mathrm{laplace}\,t}
    \operatorname{Re}\left[U_0 + 2\sum_{k=1}^{N}U_k e^{2\pi i k\,df\,t}\right].
+
+With damping (``laplace < 0``), ``f_0 = i*laplace`` is a regular solve and
+``U_0`` is the mean of the damped trace, which is not zero even for a
+zero-mean wavelet; include it, as ``TimeDomainJob`` does for damped sweeps.
+Without damping, 0 Hz is rejected: start the grid at ``k = 1`` and take
+``U_0`` as zero, which is exact for a zero-mean wavelet.
 
 Do not apply another source wavelet. Choose ``1/df`` longer than the record plus
 a guard interval. Check source quadrature, bandwidth, frequency spacing and
@@ -992,7 +998,8 @@ A moving receiver requires evaluation at its position at each recording time:
 
    d(t_n) = \operatorname{Re}\int U(X_r(t_n),f)\,e^{2\pi i f t_n}\,df.
 
-Supply ``receiver_times`` on ``FrequencyDomainJob`` and call
+Supply ``receiver_times`` on ``FrequencyDomainJob`` and read the group with
+``result.traces().time_domain(group, component, 1)`` or
 ``job.moving_receiver_trace(group, component, source=1)`` after solving. The return
 value is an xarray array with ``time`` and physical ``receiver`` axes, plus
 ``x``, ``z`` (and 3D ``y``) coordinates indexed by time and receiver in metres.
@@ -1003,10 +1010,16 @@ one frequency slice at a time into the trace; it does not form a path-by-time
 IFFT array. The underlying frequency trace files retain the full time-major path
 catalog for reuse. Their row count is recording times times physical receivers.
 
-Default synthesis uses a uniform nonnegative frequency grid starting at zero,
-with constant nonpositive Laplace offset: the DC weight is ``df`` and positive
-frequency weights are ``2*df``. The upper bin is treated as an ordinary positive
-frequency, not a special Nyquist bin; choose a sufficiently high cutoff. Supply
+Default synthesis uses a uniform frequency grid of spacing ``df`` with
+constant nonpositive Laplace offset, starting at zero or at ``df``. Positive
+frequencies have weight ``2*df`` and the zero-frequency sample, when present,
+weight ``df``. Preflight validation accepts a zero real frequency only with
+damping (``f = -i*sigma``), so start an undamped grid at ``df``; its
+zero-frequency term is then zero, which is exact for a zero-mean wavelet. A
+damped grid that starts at ``df`` shifts each trace by minus the mean of the
+damped trace, so include ``-i*sigma``. The upper bin is treated as an
+ordinary positive frequency, not a special Nyquist bin; choose a sufficiently
+high cutoff. Supply
 explicit real ``weights=`` in the order of the job's ``f_list`` for another
 integration rule. Include every requested
 frequency and resolve both the source-motion and receiver-motion bandwidths.

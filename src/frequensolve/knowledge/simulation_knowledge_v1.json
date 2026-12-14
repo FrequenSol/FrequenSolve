@@ -1465,8 +1465,8 @@
       "code": "job.frequency.nonpositive",
       "severity": "error",
       "path": "f_list[*]",
-      "explanation": "A modeled frequency has a real component that is zero or negative.",
-      "remediation": "Use a frequency with a positive real component."
+      "explanation": "A modeled frequency has a negative real component, or a zero real component without Laplace damping. The damped zero frequency f = -i*sigma (sigma > 0) is accepted.",
+      "remediation": "Use a frequency with a positive real component, or the damped zero frequency 0 - i*sigma of a damped grid."
     },
     {
       "code": "outputs.vtk.frequency_count",
@@ -1595,6 +1595,20 @@
       "remediation": "Use a supported source-encoding representation or remove the unsupported encoding."
     },
     {
+      "code": "acquisition.source_encoding.time_quadrature.workflow",
+      "severity": "error",
+      "path": "acquisition.source_encoding",
+      "explanation": "A TimeQuadrature source encoding is evaluated per frequency task, so transient workflows cannot use it.",
+      "remediation": "Use a frequency-domain job, or give transient jobs the acquisition's source motion directly."
+    },
+    {
+      "code": "acquisition.source_encoding.source_ids.out_of_range",
+      "severity": "error",
+      "path": "acquisition.source_encoding.source_ids",
+      "explanation": "A TimeQuadrature source encoding references a physical source id beyond the source geometry.",
+      "remediation": "Use one-based source ids no larger than the number of physical source points."
+    },
+    {
       "code": "acquisition.source_geometry.units.invalid",
       "severity": "error",
       "path": "acquisition.source_geometry.units",
@@ -1677,6 +1691,27 @@
       "path": "coordinate_systems[*].axes[*].origin.units",
       "explanation": "A coordinate-system axis origin contains an invalid unit expression.",
       "remediation": "Use a valid length unit for the axis origin."
+    },
+    {
+      "code": "coordinate_system.axis_alignment.invalid",
+      "severity": "error",
+      "path": "coordinate_systems.axis_alignment",
+      "explanation": "A coordinate system's axis_alignment names an unknown axis or direction, makes two axes parallel, or is left-handed.",
+      "remediation": "Name the global direction (east, west, north, south, down or up) of the axes you need; the SDK completes missing axes right-handed."
+    },
+    {
+      "code": "coordinate_system.plane.tilted",
+      "severity": "error",
+      "path": "coordinate_systems",
+      "explanation": "In a 2D simulation a coordinate system's fixed_axis reduction spans a plane other than the x-z solver plane.",
+      "remediation": "Omit ndim and fixed_axis so the frame reduces to the x-z plane, or set axis_alignment so the fixed axis points north or south."
+    },
+    {
+      "code": "coordinate_system.origin.shape",
+      "severity": "error",
+      "path": "coordinate_systems.origin",
+      "explanation": "A coordinate-system origin does not have one value per model axis (2D models also accept a global x, y, z origin).",
+      "remediation": "Give the origin as [x, z] in 2D or [x, y, z]."
     },
     {
       "code": "coordinate_system.fixed_axis.value_missing",
@@ -1775,6 +1810,13 @@
       "path": "*.direction.axis",
       "explanation": "A direction references an axis that the selected coordinate system does not expose.",
       "remediation": "Choose an axis exposed by the active coordinate system."
+    },
+    {
+      "code": "direction.axis.out_of_plane",
+      "severity": "error",
+      "path": "*.direction.axis",
+      "explanation": "A planar 2D direction uses the coordinate a frame fixes to reach the x-z solver plane, which points out of that plane, so the channel would be zero.",
+      "remediation": "Use one of the frame's in-plane axes. For in-plane radial and azimuthal directions use a polar cylindrical frame whose cylinder axis is normal to the plane; theta of an (r, z) frame is the hoop direction of axisymmetric simulations."
     },
     {
       "code": "direction.nonfinite",

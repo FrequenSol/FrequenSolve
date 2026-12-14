@@ -417,7 +417,14 @@ def synthesize_samples(
     """Stream time-major receiver samples into real traces using Fourier/Laplace synthesis.
 
     samples yields one array per frequency with leading dimension len(times).
-    Default weights implement the uniform nonnegative-frequency Fourier sum.
+    Default weights implement the uniform nonnegative-frequency Fourier sum
+    ``df*u(0) + 2*df*sum_k Re(u(k*df))`` on a grid of spacing ``df`` that
+    starts at ``df`` or at zero, with one shared Laplace damping. On a damped
+    grid the zero-frequency sample is ``f = -i*sigma``; it is used with weight
+    ``df`` when present and keeps the mean of the damped trace. A grid that
+    starts at ``df`` treats that term as zero: exact for an undamped zero-mean
+    source, while a damped reconstruction is then offset by minus the mean of
+    the damped trace.
     """
     f = np.asarray(frequencies, dtype=complex)
     t = np.asarray(times, dtype=float)
@@ -436,16 +443,18 @@ def synthesize_samples(
     if weights is None:
         df = np.diff(f.real)
         if (
-            f.real[0] != 0
-            or not np.allclose(df, df[0])
+            not np.allclose(df, df[0])
             or df[0] <= 0
+            or not (f.real[0] == 0 or np.isclose(f.real[0], df[0]))
             or not np.all(f.imag == f.imag[0])
         ):
             raise ValueError(
-                "Default synthesis requires a uniform grid starting at zero with constant Laplace damping"
+                "Default synthesis requires a uniform grid of spacing df starting "
+                "at df (DC treated as zero) or at zero, with constant Laplace damping"
             )
         weights = np.full(len(f), 2 * df[0])
-        weights[0] = df[0]
+        if f.real[0] == 0:
+            weights[0] = df[0]
     weights = np.asarray(weights, dtype=float)
     if weights.shape != f.shape or not np.isfinite(weights).all():
         raise ValueError("Synthesis weights must match the frequencies")

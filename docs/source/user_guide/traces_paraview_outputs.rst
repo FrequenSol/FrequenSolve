@@ -260,6 +260,9 @@ aggressive experimental setting.
 damped Laplace-domain time series directly. ``traces.td(...)`` applies the
 matching amplitude compensation automatically when Laplace metadata are present;
 pass ``laplace_compensation="off"`` to inspect the uncompensated result.
+A damped sweep starts with the zero-frequency sample ``f = -i*sigma``, a
+regular solve that carries the mean of the damped trace; an undamped sweep
+starts at ``df``.
 
 Phase-derivative and Helmholtz wavefields
 -----------------------------------------

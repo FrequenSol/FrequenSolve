@@ -300,7 +300,11 @@ def test_moving_receiver_doppler_synthesis():
 def test_moving_receiver_trace_reads_each_frequency_once(tmp_path, monkeypatch):
     pytest.importorskip("dask.array")
     from frequensolve.seismic.traces import TraceDataset
-    from frequensolve.simulation.jobs.artifacts import TraceManifest, TraceOutputHandle
+    from frequensolve.simulation.jobs.artifacts import (
+        TraceManifest,
+        TraceOutputHandle,
+        _moving_receiver_catalog,
+    )
 
     project = fs.Project(name="moving", path=tmp_path / "project")
     simulation = project.new_simulation(name="wave", physics="acoustic", dimension=2)
@@ -329,6 +333,7 @@ def test_moving_receiver_trace_reads_each_frequency_once(tmp_path, monkeypatch):
             result_path=tmp_path,
             output_path=tmp_path,
             project_path=project.path,
+            moving_receivers=_moving_receiver_catalog(job, job.f_list),
         )
     )
     traces.store._consolidated = path
@@ -446,3 +451,155 @@ def test_receiver_positional_extra_remains_compatible():
     )
     assert group.motion is None
     assert group.to_fs()["custom"] == 1
+
+
+def _water_simulation(tmp_path):
+    u = fs.ureg
+    project = fs.Project(name="moving", path=tmp_path / "project")
+    sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
+    model = fs.LayeredModel(name="model", dimension=2, x_limits=[0.0, 1.2] * u.km)
+    model.add_surface(name="top", depth=0.0 * u.km)
+    model.add_layer(
+        name="water", properties={"vp": 1500 * u.m / u.s, "rho": 1.0 * u.g / u.cm**3}
+    )
+    model.add_surface(name="bottom", depth=0.6 * u.km)
+    sim += model
+    sim += model.hex_mesh_generator([2, 1])
+    sim.mesh.set_adapt(order=3, elems_per_wave=1.5, f_low=1 * u.Hz, f_high=3 * u.Hz)
+    sim.acquisition = acquisition()
+    return sim
+
+
+def test_validation_accepts_the_compiled_moving_frequency_job(tmp_path):
+    sim = _water_simulation(tmp_path)
+    job = fs.FrequencyDomainJob(
+        "moving",
+        sim,
+        list(np.arange(1, 5) * 0.5 - 0.25j),
+        receiver_times=np.arange(0, 1, 0.1) * fs.ureg.s,
+    )
+    encoding = job.effective_simulation.acquisition.source_encoding
+    assert encoding.encoding_type == "TimeQuadrature"
+    report = fs.validate_job(job)
+    assert not report.errors, [issue.code for issue in report.errors]
+
+    # The damped zero frequency f = -i*sigma is a regular solve; 0 Hz is not.
+    damped_zero = fs.FrequencyDomainJob(
+        "damped_zero", sim, [0 - 0.25j, 0.5 - 0.25j], receiver_times=[0, 0.5]
+    )
+    assert not fs.validate_job(damped_zero).errors
+    zero = fs.FrequencyDomainJob("zero", sim, [0, 0.5], receiver_times=[0, 0.5])
+    codes = [issue.code for issue in fs.validate_job(zero).errors]
+    assert codes == ["job.frequency.nonpositive"]
+    negative = fs.FrequencyDomainJob(
+        "negative", sim, [-0.5 - 0.25j, 0.5 - 0.25j], receiver_times=[0, 0.5]
+    )
+    codes = [issue.code for issue in fs.validate_job(negative).errors]
+    assert codes == ["job.frequency.nonpositive"]
+
+
+def test_validation_rejects_time_quadrature_outside_its_contract(tmp_path):
+    sim = _water_simulation(tmp_path)
+    sim.acquisition = fs.Acquisition(
+        source_geometry=fs.SourceGeometry(
+            kind="pressure_monopole", sources=[fs.PointSource([0.6, 0.3])]
+        ),
+        source_encoding=fs.SourceEncoding(
+            encoding_type="TimeQuadrature",
+            times=[0.0, 0.1],
+            amplitudes=[1.0, 1.0],
+            source_ids=[1, 2],
+        ),
+    )
+    codes = [issue.code for issue in fs.validate_simulation(sim).errors]
+    assert codes == ["acquisition.source_encoding.source_ids.out_of_range"]
+    sim.acquisition.source_encoding = fs.SourceEncoding(
+        encoding_type="TimeQuadrature",
+        times=[0.0, 0.1],
+        amplitudes=[1.0, 1.0],
+        source_ids=[1, 1],
+    )
+    assert not fs.validate_simulation(sim).errors
+    transient = fs.TransientJob(
+        "pulse",
+        sim,
+        time=fs.TimeIntegration(0, 1, 0.01, f_max=3),
+        source=fs.TimeFunction.ricker(2, delay=1.0),
+    )
+    codes = [issue.code for issue in fs.validate_job(transient).errors]
+    assert "acquisition.source_encoding.time_quadrature.workflow" in codes
+
+
+def test_df_start_synthesis_matches_zero_start_without_dc_response():
+    # A zero-mean pulse has no DC response; dropping the 0 Hz solve changes nothing.
+    df, laplace = 0.5, -0.25
+    t = np.linspace(0, 1.9, 96)
+    k = np.arange(0, 41)
+    f = k * df + 1j * laplace
+    delays = np.array([0.3, 0.55])
+    spectra = np.exp(-2j * np.pi * f[:, None] * delays) * (2j * np.pi * f[:, None])
+    spectra *= np.exp(-((f[:, None].real / 6.0) ** 2))
+    spectra[0] = 0.0
+    samples = [np.repeat(row[None, :], len(t), axis=0) for row in spectra]
+    full = synthesize_samples(f, t, samples)
+    dropped = synthesize_samples(f[1:], t, samples[1:])
+    np.testing.assert_allclose(dropped, full, rtol=0, atol=1e-12 * np.abs(full).max())
+
+    # With a static part only the mean df*U0 is lost, as in TimeDomainJob.
+    samples[0] = np.full_like(samples[0], 3.0)
+    with_dc = synthesize_samples(f, t, samples)
+    lost = df * 3.0 * np.exp(-2 * np.pi * laplace * t)
+    np.testing.assert_allclose(with_dc - dropped, np.c_[lost, lost], atol=1e-12)
+
+    with pytest.raises(ValueError, match="starting at df"):
+        synthesize_samples(f[2:], t, samples[2:])
+
+
+def test_damped_zero_frequency_sample_restores_the_damped_trace_mean():
+    # A damped zero-mean pulse e^{-2 pi sigma t} u(t) has a nonzero mean, which
+    # only the f = -i*sigma sample carries. Synthesize the exact spectrum of a
+    # Gaussian derivative and compare with the pulse itself.
+    df, sigma = 0.25, 0.3
+    t0, width = 1.0, 0.08
+    t = np.linspace(0.0, 3.0, 301)
+    f = np.arange(0, 201) * df - 1j * sigma
+
+    def spectrum(freq):
+        # u(t) = -(t - t0) exp(-((t - t0)/width)^2): zero mean, odd about t0.
+        gauss = width * np.sqrt(np.pi) * np.exp(-((np.pi * width * freq) ** 2))
+        return 1j * np.pi * width**2 * freq * gauss * np.exp(-2j * np.pi * freq * t0)
+
+    exact = -(t - t0) * np.exp(-(((t - t0) / width) ** 2))
+    samples = [np.full((len(t), 1), spectrum(fk)) for fk in f]
+    with_zero = synthesize_samples(f, t, samples)[:, 0]
+    without_zero = synthesize_samples(f[1:], t, samples[1:])[:, 0]
+    scale = np.abs(exact).max()
+    np.testing.assert_allclose(with_zero, exact, atol=1e-6 * scale)
+    # Without the zero sample the trace is offset by -df*U(-i*sigma)e^{2 pi sigma t}.
+    damped_mean = (samples[0][0, 0] * df).real
+    assert np.abs(without_zero - exact).max() > 1e-3 * scale
+    np.testing.assert_allclose(
+        with_zero - without_zero,
+        damped_mean * np.exp(2 * np.pi * sigma * t),
+        atol=1e-12 * scale,
+    )
+
+
+def test_damped_time_domain_sweep_keeps_the_zero_frequency_sample(tmp_path):
+    sim = _water_simulation(tmp_path)
+    damped = fs.TimeDomainJob("damped", sim, f_max=2.0, df=0.5, laplace=-0.3)
+    np.testing.assert_allclose(
+        np.asarray(damped.f_list, dtype=complex), np.arange(5) * 0.5 - 0.3j
+    )
+    reloaded = fs.BaseJob.load(damped.save())
+    np.testing.assert_allclose(
+        np.asarray(reloaded.f_list, dtype=complex), np.arange(5) * 0.5 - 0.3j
+    )
+    undamped = fs.TimeDomainJob("undamped", sim, f_max=2.0, df=0.5)
+    np.testing.assert_allclose(np.asarray(undamped.f_list), np.arange(1, 5) * 0.5)
+    explicit = fs.TimeDomainJob(
+        "explicit", sim, f_max=2.0, f_min=0.5, df=0.5, laplace=-0.3
+    )
+    np.testing.assert_allclose(
+        np.asarray(explicit.f_list, dtype=complex), np.arange(1, 5) * 0.5 - 0.3j
+    )

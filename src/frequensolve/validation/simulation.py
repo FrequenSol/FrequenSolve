@@ -650,6 +650,7 @@ def _validate_source_encoding(
         "JsonDense",
         "FrequencyDense",
         "HDF5Dense",
+        "TimeQuadrature",
     }:
         ctx.report.error(
             "acquisition.source_encoding.type.unsupported",
@@ -662,6 +663,9 @@ def _validate_source_encoding(
         set(geometry.point_names()) if hasattr(geometry, "point_names") else set()
     )
     point_count = getattr(geometry, "point_count", None)
+    if encoding_type == "TimeQuadrature":
+        _validate_time_quadrature_source_encoding(encoding, point_count, path, ctx)
+        return
     fields = list(getattr(encoding, "fields", []) or [])
     if encoding_type == "HDF5Dense":
         _validate_hdf5_source_encoding(encoding, geometry, path, ctx)
@@ -716,6 +720,37 @@ def _validate_source_encoding(
                     "number of physical source points.",
                     path=f"{field_path}.coefficients",
                 )
+
+
+def _validate_time_quadrature_source_encoding(
+    encoding: Any,
+    point_count: Any,
+    path: str,
+    ctx: _ValidationContext,
+) -> None:
+    """Check a compiled moving-load quadrature against Sauce's input contract.
+
+    The constructor already enforces matching finite samples. Sauce evaluates
+    the quadrature at each frequency task, so it rejects transient workflows
+    and source ids outside the physical source catalog.
+    """
+    if ctx.workflow == "transient":
+        ctx.report.error(
+            "acquisition.source_encoding.time_quadrature.workflow",
+            "TimeQuadrature source encoding requires a frequency-domain workflow.",
+            path=path,
+            hint="Transient jobs read source motion from the acquisition directly.",
+        )
+    if point_count is None:
+        return
+    try:
+        encoding.validate_dense_shape(int(point_count))
+    except ValueError as exc:
+        ctx.report.error(
+            "acquisition.source_encoding.source_ids.out_of_range",
+            str(exc),
+            path=f"{path}.source_ids",
+        )
 
 
 def _validate_hdf5_source_geometry(

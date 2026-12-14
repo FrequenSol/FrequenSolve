@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 import numpy as np
 
@@ -25,6 +26,7 @@ __all__ = [
     "CoordinateValue",
     "Direction",
     "SurfaceCoordinateSystem",
+    "complete_axis_alignment",
     "coordinate_value_to_fs",
     "direction_to_fs",
 ]
@@ -486,6 +488,14 @@ class CoordinateSystem(UnitInputs):
             payload["origin"] = coordinate_value_to_fs(self.origin)
         if self.axis_alignment is not None:
             payload["axis_alignment"] = self.axis_alignment
+            if len(self.axis_alignment) < 3:
+                # Sauce needs all three axes; complete a partial alignment.
+                try:
+                    payload["axis_alignment"] = complete_axis_alignment(
+                        self.axis_alignment
+                    )
+                except ValueError:
+                    pass
         if self.axes is not None:
             payload["axes"] = [axis.to_fs(ctx) for axis in self.axes]
         if self.inherit_axes is not None:
@@ -527,6 +537,190 @@ class CoordinateSystem(UnitInputs):
 
         payload = self._payload(ctx)
         return merge_extra(payload, self.extra, "CoordinateSystem")
+
+    def basis(self) -> np.ndarray:
+        """Return the frame's axis directions as global ``(x, y, z)`` columns.
+
+        Raises:
+            ValueError: If ``axis_alignment`` is not a valid alignment; see
+                :func:`complete_axis_alignment`.
+        """
+
+        alignment = complete_axis_alignment(self.axis_alignment)
+        return np.column_stack(
+            [_ALIGNMENT_DIRECTIONS[alignment[axis]] for axis in ("x", "y", "z")]
+        ).astype(float)
+
+    def storage_axis_names(self) -> List[str]:
+        """Return the solver's names for this frame's three coordinates."""
+
+        names = list(_STORAGE_AXIS_NAMES.get(self.type, ("x", "y", "z")))
+        for index, axis in enumerate(self.axes or []):
+            axis = Axis.from_fs(axis) if isinstance(axis, Mapping) else axis
+            if isinstance(axis, Axis):
+                direction = str(axis.direction).lower()
+                slot = {"x": 0, "y": 1, "z": 2}.get(direction)
+                if slot is None and len(self.axes or []) == 3:
+                    slot = index
+                if slot is not None:
+                    names[slot] = str(axis.name)
+        return names
+
+    def solver_plane(self) -> Optional[Tuple[int, float]]:
+        """Return how a 2D solver reduces this frame to the x-z plane.
+
+        Mirrors Sauce: without ``ndim``, a planar build fixes the frame
+        coordinate normal to the x-z plane (Cartesian: the axis aligned with
+        north/south; cylindrical: ``theta``, or ``z`` when the cylinder axis
+        is normal to the plane; spherical: ``theta``, or ``phi`` at 90 degrees
+        when the polar axis is normal). Surface frames fix their ``y`` axis.
+        An explicit ``fixed_axis`` wins, and ``ndim=3`` keeps three
+        coordinates.
+
+        Returns:
+            ``(storage index, fixed value)`` with the index zero-based and
+            angles in radians, or ``None`` when the frame keeps three
+            coordinates (2D points then use its first and last coordinates).
+        """
+
+        if self.ndim is not None and int(self.ndim) == 3:
+            return None
+        if self.type == "surface":
+            return (1, 0.0) if self.fixed_axis is None else self._explicit_plane()
+        if self.fixed_axis is not None:
+            return self._explicit_plane()
+        if self.type not in _STORAGE_AXIS_NAMES or self.type == "geographic":
+            return None
+        try:
+            basis = self.basis()
+        except ValueError:
+            return None
+        normal = [
+            index for index in range(3) if abs(abs(basis[1, index]) - 1.0) <= 1e-12
+        ]
+        if not normal:
+            return None
+        normal_axis = normal[0]
+        if self.type == "cartesian":
+            return normal_axis, 0.0
+        if normal_axis == 2:
+            return (2, 0.0) if self.type == "cylindrical" else (2, 0.5 * math.pi)
+        return 1, (0.0 if normal_axis == 1 else 0.5 * math.pi)
+
+    def _explicit_plane(self) -> Optional[Tuple[int, float]]:
+        name = str(self.fixed_axis).lower()
+        names = [axis.lower() for axis in self.storage_axis_names()]
+        aliases = _AXIS_ALIASES.get(self.type, {})
+        index = names.index(name) if name in names else aliases.get(name)
+        if index is None:
+            return None
+        value = self.fixed_value
+        if isinstance(value, Mapping):
+            value = value.get("value")
+        if is_quantity(value):
+            value = getattr(value, "magnitude")
+        try:
+            fixed = float(value or 0.0)
+        except (TypeError, ValueError):
+            fixed = 0.0
+        return index, fixed
+
+    def solver_plane_axes(self) -> List[str]:
+        """Return the names of the two coordinates a 2D point gives."""
+
+        names = self.storage_axis_names()
+        plane = self.solver_plane()
+        if plane is None:
+            return [names[0], names[2]]
+        return [name for index, name in enumerate(names) if index != plane[0]]
+
+    def plane_points_to_global(
+        self, points: Any, origin: Optional[Any] = None
+    ) -> np.ndarray:
+        """Map 2D frame points to global ``(x, z)`` the way Sauce does.
+
+        Args:
+            points: ``(n, 2)`` frame coordinates, lengths in one unit and
+                angles in radians.
+            origin: Frame origin in the same length unit, as ``(x, z)`` or
+                global ``(x, y, z)``. Defaults to zero.
+
+        Returns:
+            ``(n, 2)`` global ``(x, z)`` coordinates.
+        """
+
+        values = np.atleast_2d(np.asarray(points, dtype=float))
+        storage = np.zeros((values.shape[0], 3))
+        plane = self.solver_plane()
+        if plane is None:
+            storage[:, [0, 2]] = values
+        else:
+            active = [index for index in range(3) if index != plane[0]]
+            storage[:, active] = values
+            storage[:, plane[0]] = plane[1]
+        basis = self.basis()
+        if self.type == "cylindrical":
+            radius, angle, axial = storage.T
+            local = np.column_stack(
+                [radius * np.cos(angle), radius * np.sin(angle), axial]
+            )
+        elif self.type == "spherical":
+            radius, azimuth, polar = storage.T
+            local = np.column_stack(
+                [
+                    radius * np.sin(polar) * np.cos(azimuth),
+                    radius * np.sin(polar) * np.sin(azimuth),
+                    radius * np.cos(polar),
+                ]
+            )
+        else:
+            local = storage
+        shift = np.zeros(3)
+        if origin is not None:
+            origin_values = np.asarray(origin, dtype=float).reshape(-1)
+            shift = (
+                np.array([origin_values[0], 0.0, origin_values[1]])
+                if origin_values.size == 2
+                else origin_values
+            )
+        global_points = shift + local @ basis.T
+        return global_points[:, [0, 2]]
+
+    def leaves_solver_plane(self) -> bool:
+        """Return whether this frame's 2D points leave the x-z plane.
+
+        A reduction set by hand, such as ``fixed_axis="z"`` on a cylinder
+        whose axis points down, spans a plane other than x-z; the solver
+        would project such points onto x-z.
+        """
+
+        plane = self.solver_plane()
+        if plane is None or self.type in {"surface", "geographic"}:
+            return False
+        try:
+            basis = self.basis()
+        except ValueError:
+            return False
+        samples = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 0.7], [2.0, 1.3]])
+        storage = np.zeros((samples.shape[0], 3))
+        active = [index for index in range(3) if index != plane[0]]
+        storage[:, active] = samples
+        storage[:, plane[0]] = plane[1]
+        if self.type == "cylindrical":
+            radius, angle, axial = storage.T
+            storage = np.column_stack(
+                [radius * np.cos(angle), radius * np.sin(angle), axial]
+            )
+        elif self.type == "spherical":
+            radius, azimuth, polar = storage.T
+            storage = np.column_stack(
+                [
+                    radius * np.sin(polar) * np.cos(azimuth),
+                    radius * np.sin(polar) * np.sin(azimuth),
+                    radius * np.cos(polar),
+                ]
+            )
+        return bool(np.any(np.abs((storage @ basis.T)[:, 1]) > 1e-9))
 
     def with_offset(
         self,
@@ -1042,6 +1236,117 @@ def _surface_coordinate_values(lateral: Any, offset: Optional[Any] = None) -> An
     if offset_values.shape != (n,):
         raise ValueError("surface offset must be scalar or one value per point")
     return np.column_stack([values, offset_values]).tolist()
+
+
+_ALIGNMENT_DIRECTIONS: Dict[str, Tuple[float, float, float]] = {
+    "east": (1.0, 0.0, 0.0),
+    "west": (-1.0, 0.0, 0.0),
+    "north": (0.0, 1.0, 0.0),
+    "south": (0.0, -1.0, 0.0),
+    "down": (0.0, 0.0, 1.0),
+    "up": (0.0, 0.0, -1.0),
+}
+_DEFAULT_ALIGNMENT = {"x": "east", "y": "north", "z": "down"}
+_STORAGE_AXIS_NAMES: Dict[str, Tuple[str, str, str]] = {
+    "cartesian": ("x", "y", "z"),
+    "cylindrical": ("r", "theta", "z"),
+    "spherical": ("r", "theta", "phi"),
+    "geographic": ("lon", "lat", "depth"),
+    "surface": ("x", "y", "z"),
+}
+# Sauce's kind-specific fixed-axis and receiver-axis aliases (zero-based).
+_AXIS_ALIASES: Dict[str, Dict[str, int]] = {
+    "cartesian": {"east": 0, "west": 0, "north": 1, "south": 1, "down": 2, "up": 2},
+    "cylindrical": {"radius": 0, "azimuth": 1, "axial": 2},
+    "spherical": {"radius": 0, "azimuth": 1, "polar": 2},
+    "geographic": {"east": 0, "longitude": 0, "north": 1, "latitude": 1},
+    "surface": {
+        "below": 2,
+        "down": 2,
+        "depth": 2,
+        "above": 2,
+        "up": 2,
+        "elevation": 2,
+        "height": 2,
+    },
+}
+
+
+def complete_axis_alignment(alignment: Optional[Mapping[str, str]]) -> Dict[str, str]:
+    """Return a right-handed ``x``/``y``/``z`` axis alignment.
+
+    ``axis_alignment`` names the global direction (east, west, north, south,
+    down or up) of a frame's ``x``, ``y`` and ``z`` axes, and Sauce needs a
+    right-handed set. Axes left out are completed from the given ones: two
+    given axes fix the third by the right-hand rule, and with one given axis
+    the first perpendicular default (``x`` east, then ``z`` down, then ``y``
+    north) is kept before the third follows. A 2D frame therefore needs only
+    its in-plane axes: ``{"x": "east", "z": "up"}`` completes with ``y``
+    south.
+
+    Args:
+        alignment: Partial or complete alignment, or ``None`` for the default
+            east/north/down frame.
+
+    Returns:
+        Complete alignment mapping ``x``, ``y`` and ``z`` to direction names.
+
+    Raises:
+        ValueError: For unknown axes or directions, parallel axes, or a
+            complete alignment that is left-handed.
+    """
+
+    given: Dict[str, np.ndarray] = {}
+    for key, value in (alignment or {}).items():
+        axis = str(key).strip().lower()
+        if axis not in {"x", "y", "z"}:
+            raise ValueError(f"axis_alignment keys must be x, y or z; got {key!r}")
+        direction = str(value).strip().lower()
+        if direction not in _ALIGNMENT_DIRECTIONS:
+            choices = ", ".join(_ALIGNMENT_DIRECTIONS)
+            raise ValueError(
+                f"axis_alignment[{axis!r}] = {value!r} is not one of {choices}"
+            )
+        given[axis] = np.asarray(_ALIGNMENT_DIRECTIONS[direction])
+    for first, second in (("x", "y"), ("x", "z"), ("y", "z")):
+        if first in given and second in given and abs(given[first] @ given[second]):
+            raise ValueError(
+                f"axis_alignment axes {first} and {second} must be perpendicular"
+            )
+    if not given:
+        given = {
+            axis: np.asarray(_ALIGNMENT_DIRECTIONS[name])
+            for axis, name in _DEFAULT_ALIGNMENT.items()
+        }
+    if len(given) == 1:
+        (only,) = given
+        for axis in ("x", "z", "y"):
+            default = np.asarray(_ALIGNMENT_DIRECTIONS[_DEFAULT_ALIGNMENT[axis]])
+            if axis != only and not abs(default @ given[only]):
+                given[axis] = default
+                break
+    if len(given) == 2:
+        if "z" not in given:
+            given["z"] = np.cross(given["x"], given["y"])
+        elif "x" not in given:
+            given["x"] = np.cross(given["y"], given["z"])
+        else:
+            given["y"] = np.cross(given["z"], given["x"])
+    if np.cross(given["x"], given["y"]) @ given["z"] < 0.5:
+        expected = _direction_name(np.cross(given["x"], given["y"]))
+        raise ValueError(
+            "axis_alignment must be right-handed (z = x cross y); with these x "
+            f"and y, z is {expected!r}. Give only the axes you need and the "
+            "rest are completed."
+        )
+    return {axis: _direction_name(given[axis]) for axis in ("x", "y", "z")}
+
+
+def _direction_name(vector: np.ndarray) -> str:
+    for name, direction in _ALIGNMENT_DIRECTIONS.items():
+        if np.allclose(vector, direction):
+            return name
+    raise ValueError(f"Not an axis-aligned direction: {vector}")
 
 
 def coordinate_value_to_fs(value: Any) -> Any:

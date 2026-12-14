@@ -1690,6 +1690,8 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
 
     def operation_result(self, *, result_path: Any = None, task: Any = 1) -> Any:
         """Read a committed result and require the current saved input digests."""
+        # Bind (and if needed write) the saved documents before reading them.
+        expected = self._artifact_contract_fingerprints()
         saved_inputs = (
             json.loads(self.job_file.read_text())
             .get("artifact_contract", {})
@@ -1715,10 +1717,17 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 raise ValueError(
                     "Transient result angular partition does not match this task"
                 )
-        expected = self._artifact_contract_fingerprints()
         candidates = [expected] if expected is not None else []
         candidates.extend(self.downloaded_task_fingerprints())
-        if not result.successful or not any(
+        if not result.successful:
+            raise ValueError("Transient result is failed; resubmit the job to rerun it")
+        if not candidates:
+            raise ValueError(
+                "Transient result cannot be matched to the saved job inputs: "
+                "the job changed since it was saved, or it cannot be saved; "
+                "save it (job.save()) and resubmit it to rerun"
+            )
+        if not any(
             all(
                 k in p and result.fingerprints.get(k) == p[k]
                 for k in ("job", "simulation", "outputs")
@@ -1726,7 +1735,8 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             for p in candidates
         ):
             raise ValueError(
-                "Transient result is failed or does not match the saved job inputs"
+                "Transient result does not match the saved job inputs; "
+                "resubmit the job to rerun it"
             )
         return result
 

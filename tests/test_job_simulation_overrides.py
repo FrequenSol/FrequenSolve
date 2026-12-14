@@ -382,3 +382,78 @@ def test_invalid_or_array_index_paths_do_not_partially_update_job(tmp_path, path
     with pytest.raises(ValueError):
         job.override_simulation({"Solver/tolerance": 1e-4, path: 5.6})
     assert job.simulation_overrides == original
+
+
+def test_saved_overrides_digest_does_not_depend_on_solver_subnormal_reading(
+    tmp_path,
+):
+    """Flush-to-zero Sauce builds read a subnormal as a signed zero and
+    fingerprint the expanded simulation they write back out; the digest the
+    SDK expects must not depend on how the solver reads the saved files."""
+
+    import hashlib
+    import math
+    import sys
+
+    from frequensolve.imaging._canonical_json import canonical_json_text
+    from frequensolve.simulation.overrides import effective_simulation_payload
+
+    subnormal = -4.30465325676659e-309
+    sim = simulation_at(tmp_path)
+    job = fs.FrequencyDomainJob(
+        "f",
+        sim,
+        [8],
+        simulation_overrides={"Solver": {"weights": [1.0, subnormal, 2.0]}},
+    )
+    job.save()
+
+    def solver_digest(flush_to_zero):
+        def parse_float(text):
+            value = float(text)
+            if flush_to_zero and abs(value) < sys.float_info.min:
+                return math.copysign(0.0, value)
+            return value
+
+        saved_job = json.loads(job.job_file.read_text(), parse_float=parse_float)
+        saved_simulation = json.loads(sim._file.read_text(), parse_float=parse_float)
+        text = canonical_json_text(
+            effective_simulation_payload(saved_job, saved_simulation), indent=2
+        )
+        return "sha256:" + hashlib.sha256((text + "\n").encode()).hexdigest()
+
+    weights = json.loads(job.job_file.read_text())["simulation"]["overrides"]["Solver"][
+        "weights"
+    ]
+    assert weights == [1.0, 0.0, 2.0] and math.copysign(1.0, weights[1]) == -1.0
+    expected = job._artifact_contract_fingerprints()["simulation"]
+    assert solver_digest(flush_to_zero=True) == expected
+    assert solver_digest(flush_to_zero=False) == expected
+
+
+def test_rebuilt_unsaved_transient_job_reopens_its_result(tmp_path):
+    from frequensolve.simulation.artifact_contract import operation_result_path
+
+    saved = transient(simulation_at(tmp_path))
+    saved.save()
+    path = operation_result_path(saved._result_path, "transient")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "fs-operation-result-1",
+                "operation": {"name": "transient", "generation": "generation-1"},
+                "fingerprints": saved._artifact_contract_fingerprints(),
+                "status": {"state": "success", "code": 0},
+                "artifacts": [],
+            }
+        )
+    )
+
+    rebuilt = transient(simulation_at(tmp_path))
+    assert rebuilt._file is None
+    assert rebuilt.operation_result().successful
+
+    changed = transient(simulation_at(tmp_path), f_max=6)
+    with pytest.raises(ValueError, match="does not match the saved job inputs"):
+        changed.operation_result()

@@ -264,6 +264,10 @@ class TraceManifest:
         artifacts: Solver-reported artifacts associated with the run.
         run: Parsed run metadata associated with the result directory.
         artifact_contract: Producer contract used to resolve trace payloads.
+        moving_receivers: Moving receiver groups of a frequency-domain job,
+            keyed by group: requested ``frequencies`` (complex hertz, in task
+            order), recording ``times`` in seconds, physical
+            ``receiver_count`` and per-time ``coordinates`` in metres.
     """
 
     files: List[Path]
@@ -283,6 +287,7 @@ class TraceManifest:
     artifact_contract: Optional[str] = None
     pack: Optional[TracePackManifest] = None
     wavefield_packs: tuple[TracePackManifest, ...] = ()
+    moving_receivers: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def from_job(
@@ -409,6 +414,11 @@ class TraceManifest:
             artifact_contract=artifact_contract,
             pack=pack,
             wavefield_packs=wavefield_packs,
+            moving_receivers=(
+                _moving_receiver_catalog(job, output.frequencies)
+                if receiver_output
+                else {}
+            ),
         )
 
     @classmethod
@@ -758,6 +768,14 @@ class TraceManifest:
             "time_reconstruction": copy.deepcopy(self.time_reconstruction),
             "artifacts": [artifact.to_fs() for artifact in self.artifacts],
         }
+        if self.moving_receivers:
+            payload["moving_receivers"] = {
+                group: {
+                    "times": np.asarray(catalog["times"], dtype=float).tolist(),
+                    "receiver_count": int(catalog["receiver_count"]),
+                }
+                for group, catalog in self.moving_receivers.items()
+            }
         if self.artifact_contract is not None:
             payload["artifact_contract"] = self.artifact_contract
         return payload
@@ -1564,6 +1582,38 @@ class JobArtifactMixin:
         if not path.is_absolute():
             path = self.project_path / path
         return path
+
+
+def _moving_receiver_catalog(
+    job: Any, frequencies: Iterable[Any]
+) -> Dict[str, Dict[str, Any]]:
+    """Return the frequency-domain motion catalog of a job's moving receiver groups.
+
+    Moving receivers of a frequency-domain job are stored as a time-major path
+    catalog; synthesis needs its recording times, the physical receiver count,
+    and every requested frequency in task order.
+    """
+
+    if getattr(job, "receiver_times", None) is None:
+        return {}
+    from frequensolve.simulation._acquisition_motion import (
+        receiver_trace_coordinates,
+    )
+
+    requested = np.asarray([complex(value) for value in frequencies], dtype=complex)
+    catalog: Dict[str, Dict[str, Any]] = {}
+    for group in job.effective_simulation.acquisition.receiver_groups:
+        sampling = group.extra.get("motion_sampling")
+        if sampling is None or sampling.get("transient"):
+            continue
+        times = np.asarray(sampling["times"], dtype=float)
+        catalog[group.name] = {
+            "frequencies": requested,
+            "times": times,
+            "receiver_count": int(sampling["receiver_count"]),
+            "coordinates": receiver_trace_coordinates(job, group.name, times),
+        }
+    return catalog
 
 
 def _real_frequency(value: Union[float, complex]) -> float:

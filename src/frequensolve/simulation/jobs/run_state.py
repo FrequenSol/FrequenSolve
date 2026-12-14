@@ -10,7 +10,17 @@ import shutil
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from frequensolve.simulation.artifact_contract import (
     ArtifactCatalog,
@@ -584,6 +594,33 @@ class JobRunStateMixin:
         except json.JSONDecodeError:
             return {}
 
+    def _saved_input_documents(self) -> Optional[Tuple[Path, Path]]:
+        """Return the saved job and simulation files, saving an unsaved job.
+
+        Fingerprints identify the job's inputs, not whether this object wrote
+        them: saving is deterministic, so a job rebuilt with the same inputs
+        writes the same documents and matches the results of an earlier run.
+        Returns ``None`` when the job cannot be saved, for example because its
+        simulation is not attached to a project.
+        """
+
+        simulation = getattr(self, "simulation", None)
+        job_file = getattr(self, "_file", None)
+        simulation_file = getattr(simulation, "_file", None)
+        if job_file is None or simulation_file is None:
+            save = getattr(self, "save", None)
+            if not callable(save):
+                return None
+            try:
+                save()
+            except (OSError, TypeError, ValueError):
+                return None
+            job_file = getattr(self, "_file", None)
+            simulation_file = getattr(simulation, "_file", None)
+            if job_file is None or simulation_file is None:
+                return None
+        return Path(job_file), Path(simulation_file)
+
     def _artifact_contract_fingerprints(self) -> Optional[Dict[str, str]]:
         """Return the three Sauce input digests used by task-result v2.
 
@@ -596,12 +633,10 @@ class JobRunStateMixin:
         frozen = getattr(self, "_frozen_artifact_fingerprints", None)
         if frozen is not None:
             return dict(frozen)
-        job_file = getattr(self, "_file", None)
-        simulation_file = getattr(self.simulation, "_file", None)
-        if job_file is None or simulation_file is None:
+        documents = self._saved_input_documents()
+        if documents is None:
             return None
-        job_file = Path(job_file)
-        simulation_file = Path(simulation_file)
+        job_file, simulation_file = documents
         if not job_file.is_file() or not simulation_file.is_file():
             return None
         output_fingerprint = self.effective_output_request_fingerprint()

@@ -551,10 +551,15 @@ def _validate_frequencies(
                 f"Frequency {value!r} is not finite.",
                 path=f"f_list[{index}]",
             )
-        if frequency.real <= 0.0:
+        # A damped zero-frequency sample f = -i*sigma is a regular solve with a
+        # real Laplace variable; it carries the trace mean of damped
+        # reconstructions. An undamped (or anti-damped) zero frequency is not.
+        damped_zero = frequency.real == 0.0 and frequency.imag < 0.0
+        if frequency.real < 0.0 or (frequency.real == 0.0 and not damped_zero):
             report.error(
                 "job.frequency.nonpositive",
-                f"Frequency real part must be positive, got {frequency.real:g}.",
+                "Frequency real part must be positive, or zero with negative "
+                f"imaginary (Laplace damping) part; got {frequency:g}.",
                 path=f"f_list[{index}]",
             )
 
