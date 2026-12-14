@@ -577,8 +577,6 @@ class TransientImagingProblem(ImagingProblem):
     def _solver_catalog(self) -> Any:
         """Return the site's solver catalog, or ``None`` when not (yet) known."""
 
-        if self._shared._site is None:
-            return None
         query = getattr(self.site, "solver_capabilities", None)
         if not callable(query):
             return None
@@ -1102,8 +1100,8 @@ def _store_from_job(job: TransientJob, time: TimeIntegration, workdir: Path) -> 
         dataset = job.traces.open()
     except Exception as exc:
         raise ValueError(
-            f"observed TransientJob {job.name!r} has no committed traces; run it "
-            "first (site.submit(job).wait())"
+            f"observed TransientJob {job.name!r} has no committed traces ({exc}); "
+            "run it to completion first (site.submit(job).wait(check=True))"
         ) from exc
     group_names = [
         str(group.name)
