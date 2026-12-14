@@ -2590,6 +2590,35 @@ class ImagingProblem:
             self, reflectivity=reflectivity, execution=execution, **solver
         )
 
+    def wri(
+        self,
+        penalty: Any = 1.0,
+        *,
+        scale: Any = None,
+        curvature: Optional[str] = None,
+        formulation: str = "centered",
+        data_scale: Any = "auto",
+    ) -> Any:
+        """Return a wavefield reconstruction inversion (WRI) view of this problem.
+
+        ``penalty`` weights wave-equation violations against the data misfit
+        in the reconstructed wavefields; ``1`` makes the two terms equal at
+        the starting model (``scale`` is that calibration). The view's
+        objective, gradient and ``lin.normal`` replace FWI's, and it runs in
+        ``im.FWI``/``im.Stage`` (``Stage(penalty=...)`` changes it per stage).
+        See :class:`~frequensolve.imaging.wri.WRIProblem`.
+        """
+        from .wri import WRIProblem
+
+        return WRIProblem(
+            self,
+            penalty,
+            curvature=curvature,
+            formulation=formulation,
+            data_scale=data_scale,
+            scale=scale,
+        )
+
     def extend(self, extension: Any) -> Any:
         """Return an :class:`~frequensolve.imaging.extension.ExtendedProblem`.
 

@@ -231,6 +231,17 @@ def _require_file(path: Path, what: str) -> Path:
 # ---------------------------------------------------------------------------
 
 
+def _read_covector(path: Path) -> ControlVectorFile:
+    """Read one task covector in either layout Sauce writes.
+
+    ``fs-control-vector-1`` files (``covector``) and native
+    ``/controls/<block>`` vectors (WRI's ``model_covector``) are both
+    accepted; the file's ``/schema`` decides.
+    """
+
+    return ControlVectorFile.read(path)
+
+
 def task_covectors(
     job: FWIOperatorJob,
     factors: Optional[Sequence[Mapping[str, float]]] = None,
@@ -242,10 +253,10 @@ def task_covectors(
     first = None
     for task in _tasks(job):
         path = _require_file(job.covector_file(task), f"task {task} covector")
-        part = ControlVectorFile.read(path, native=False)
+        part = _read_covector(path)
         if first is None:
-            first = (part.names, part.sizes)
-        elif (part.names, part.sizes) != first:
+            first = (part.native, part.names, part.sizes)
+        elif (part.native, part.names, part.sizes) != first:
             raise ValueError(f"{path} has a different block layout than task 1")
         if factors is not None:
             for name in part.blocks:
@@ -274,6 +285,8 @@ def reduce_covectors(
     differ), so the block layout and material-basis identities must agree;
     the reduced file preserves those identities and carries task 1's fingerprints.
     ``output`` selects the covector of one entry of a multi-direction normal.
+    Task parts may use either covector layout (see :func:`_read_covector`);
+    the reduction keeps it.
     """
 
     weight = frequency_weights(job, weights)
@@ -296,7 +309,7 @@ def reduce_covectors(
         path = _require_file(
             job.covector_file(task, output=output), f"task {task} covector"
         )
-        part = ControlVectorFile.read(path, native=False)
+        part = _read_covector(path)
         if first is None:
             first = part
             blocks = {
@@ -304,6 +317,8 @@ def reduce_covectors(
             }
             support = {name: part.support_mask(name) for name in part.blocks}
             continue
+        if part.native != first.native:
+            raise ValueError(f"{path} has a different vector layout than task 1")
         if part.names != first.names or part.sizes != first.sizes:
             raise ValueError(f"{path} has a different block layout than task 1")
         if part.control_spaces != first.control_spaces:
@@ -321,6 +336,7 @@ def reduce_covectors(
         support={name: mask for name, mask in support.items() if not mask.all()},
         support_min_support=first.support_min_support,
         control_spaces=dict(first.control_spaces),
+        native=first.native,
     )
 
 
