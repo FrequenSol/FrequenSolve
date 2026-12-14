@@ -833,6 +833,14 @@ def test_regularization_jobs_take_a_transient_source(tmp_path, fake_results):
     assert json.loads(json.dumps(after, default=str)) == json.loads(
         json.dumps(before, default=str)
     )
+    # A postprocess-only run has no frequency tasks to record.
+    state = json.loads(
+        job.write_run_state(
+            status="completed", tasks=[], smooth={"status": "success"}
+        ).read_text()
+    )
+    assert job.n_tasks == 0
+    assert state["status"] == "completed" and state["tasks"] == []
 
 
 def _bounded_problem(tmp_path, fake_results, boundary, time):

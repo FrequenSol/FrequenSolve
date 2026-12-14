@@ -4237,6 +4237,12 @@ class SmoothJob(_ImagingJobBase):
             return source.gradient_file(task, raw=raw)
         raise ValueError("image smoothing has no control-gradient file")
 
+    @property
+    def n_tasks(self) -> int:
+        """Return the source's frequency tasks (none for a transient source)."""
+
+        return 0 if self.frequency_independent else len(self.f_list)
+
     # -- postprocess ----------------------------------------------------------
 
     def requires_postprocess(self) -> bool:
