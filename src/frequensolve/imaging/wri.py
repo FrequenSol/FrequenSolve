@@ -32,7 +32,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from ._artifacts import ControlVectorFile, unqualified_block_name
-from ._backend import fingerprint
+from ._backend import fingerprint, reduce_covectors
 from .controls import ControlState, ControlVector
 from .jobs import FWIOperatorJob
 from .misfit import Comparison, Loss, Normalization
@@ -1168,30 +1168,10 @@ class WRIProblem:
             tasks=tuple(tasks),
         )
 
-    def _covector_parts(
-        self, job: FWIOperatorJob
-    ) -> List[Tuple[float, ControlVectorFile]]:
-        """Return ``(weight, file)`` per task.
+    def _covector(self, job: FWIOperatorJob) -> ControlVectorFile:
+        """Return the frequency-reduced covector of a WRI job."""
 
-        Sauce writes WRI covectors in the native control layout
-        (``/controls/<block>``); tasks are combined with
-        :meth:`FWIOperatorJob.wri_reduction_weights`.
-        """
-
-        weights = job.wri_reduction_weights(self._weights())
-        return [
-            (float(weight), ControlVectorFile.read(job.covector_file(task)))
-            for task, weight in enumerate(weights.tolist(), start=1)
-        ]
-
-    @staticmethod
-    def _reduce(
-        parts: Sequence[Tuple[float, ControlVectorFile]], space: Any
-    ) -> ControlVector:
-        total = space.zeros()
-        for weight, part in parts:
-            total = total + weight * _vector_from_file(part, space)
-        return total
+        return reduce_covectors(job, self._weights().tolist())
 
     # -- actions --------------------------------------------------------------
 
@@ -1222,22 +1202,20 @@ class WRIProblem:
             covector="gradient.h5",
         )
         self._run([job])
-        parts = self._covector_parts(job)
-        masks: Dict[str, np.ndarray] = {}
-        for _, part in parts:
-            if not part.support:
-                continue
-            for name in self.space.blocks:
-                mask = np.asarray(part.support_mask(name), dtype=bool)
-                masks[name] = mask & masks.get(name, mask)
-        if not masks:
+        file = self._covector(job)
+        if file.support:
+            masks = {
+                name: np.asarray(file.support_mask(name), dtype=bool)
+                for name in self.space.blocks
+            }
+        else:
             masks = problem._fallback_masks(self.space)
         problem._adopt_masks(masks)
         space = self.space
         report = self._reports(job, self.penalty, divisor)
         result = WRILinearization(
             value=report.value,
-            gradient=self._reduce(parts, space),
+            gradient=_vector_from_file(file, space),
             point=state.vector(space),
             state=state,
             job=job,
@@ -1283,7 +1261,7 @@ class WRIProblem:
             )
         self._run(jobs)
         return [
-            self._reduce(self._covector_parts(job), linearization.space).values
+            _vector_from_file(self._covector(job), linearization.space).values
             for job in jobs
         ]
 
