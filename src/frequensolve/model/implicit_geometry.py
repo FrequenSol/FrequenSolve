@@ -15,7 +15,17 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple, Union
+from typing import (
+    Any,
+    Dict,
+    FrozenSet,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import numpy as np
 import xarray as xr
@@ -23,8 +33,11 @@ from numpy.typing import ArrayLike
 
 from frequensolve.units import (
     UnitInputs,
+    _as_unit_defaults,
     _assumed_inputs,
+    _is_unitless,
     _magnitude_in,
+    _units_or_default,
     is_quantity,
     unit_expression,
     ureg,
@@ -120,12 +133,19 @@ def split_surface_payloads(
     return implicit, graph
 
 
-def _positive_or_none(value: Any, name: str) -> Optional[float]:
+def _positive_or_none(value: Any, name: str) -> Any:
+    """Validate a positive length; Pint quantities stay quantities."""
+
     if value is None:
         return None
-    number = float(value)
+    if isinstance(value, Mapping):
+        value = ureg.Quantity(value["value"], value["units"])
+    number = float(value.magnitude if is_quantity(value) else value)
     if not np.isfinite(number) or number <= 0.0:
         raise ValueError(f"implicit surface control {name} must be positive")
+    if is_quantity(value):
+        value.to("m")
+        return value
     return number
 
 
@@ -141,11 +161,13 @@ class ImplicitSurfaceControl:
             surface ``support_radius``.
         feasibility_band: Distance band around the current zero set used by
             the geometric step limiter. Sauce defaults to ``support_radius``.
+
+    Both are Pint lengths or bare numbers in the surface's length units.
     """
 
     id: str
-    maximum_displacement: Optional[float] = None
-    feasibility_band: Optional[float] = None
+    maximum_displacement: Optional[Any] = None
+    feasibility_band: Optional[Any] = None
 
     def __post_init__(self) -> None:
         block_id = str(self.id).strip()
@@ -161,14 +183,27 @@ class ImplicitSurfaceControl:
             self.feasibility_band, "feasibility_band"
         )
 
-    def to_fs(self) -> Dict[str, Any]:
-        """Serialize the control block using the implicit-geometry contract."""
+    def to_fs(self, units: Optional[str] = None) -> Dict[str, Any]:
+        """Serialize the control block using the implicit-geometry contract.
+
+        Args:
+            units: Length units of the owning surface. Sauce reads the limits
+                in them; Pint limits are converted to them.
+        """
 
         payload: Dict[str, Any] = {"id": self.id}
-        if self.maximum_displacement is not None:
-            payload["maximum_displacement"] = self.maximum_displacement
-        if self.feasibility_band is not None:
-            payload["feasibility_band"] = self.feasibility_band
+        for name in ("maximum_displacement", "feasibility_band"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if is_quantity(value):
+                if units is None:
+                    raise ValueError(
+                        f"implicit surface control {name} with units needs the "
+                        "surface's length units"
+                    )
+                value = float(value.to(units).magnitude)
+            payload[name] = value
         return payload
 
     @classmethod
@@ -208,10 +243,10 @@ class RBFSurface(UnitInputs):
         level_set: Whether to emit ``rbf_level_set`` rather than ``rbf``.
         extra: Additional serialized fields preserved on round trip.
         units: Length units of ``support_radius``, ``centers``,
-            ``coefficients`` and ``bias``. Pint quantities are converted to it
-            (metres when it is None); with no units anywhere the solver reads
-            the model's length units (km by default) and ``check_units``
-            reports the bare lengths.
+            ``coefficients``, ``bias`` and the control limits. Pint quantities
+            are converted to it (metres when it is None). Bare lengths without
+            ``units`` are read in the simulation's default length, written
+            with those units, and reported by ``check_units``.
     """
 
     name: str
@@ -261,7 +296,7 @@ class RBFSurface(UnitInputs):
             bare = [
                 name
                 for name, value in lengths.items()
-                if not _has_quantity(value) and _assumed_inputs((name, "km", value))
+                if not _has_quantity(value) and _assumed_inputs((name, "length", value))
             ]
             if bare:
                 raise ValueError(
@@ -271,7 +306,7 @@ class RBFSurface(UnitInputs):
             self.units = "m"
         if self.units is None:
             self._assumed_units = _assumed_inputs(
-                *((name, "km", value) for name, value in lengths.items())
+                *((name, "length", value) for name, value in lengths.items())
             )
             return
         self.units = unit_expression(self.units)
@@ -279,6 +314,16 @@ class RBFSurface(UnitInputs):
             raise ValueError(f"RBFSurface units must be a length; got {self.units!r}")
         for name, value in lengths.items():
             setattr(self, name, _magnitude_in(value, self.units, f"RBFSurface {name}"))
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        yield from super()._unitless_inputs(defaults)
+        if self.units is None and self.control is not None:
+            for name in ("maximum_displacement", "feasibility_band"):
+                value = getattr(self.control, name)
+                if _is_unitless(value):
+                    yield f"control.{name}", _as_unit_defaults(defaults).unit_for(
+                        "length"
+                    ), value
 
     def _coefficient_vector(self, values: ArrayLike) -> np.ndarray:
         array = np.asarray(values)
@@ -338,10 +383,10 @@ class RBFSurface(UnitInputs):
             "centers": np.asarray(self.centers).tolist(),
             "coefficients": np.asarray(self.coefficients).tolist(),
         }
+        units = _units_or_default(self.units, "length")
         if self.control is not None:
-            payload["control"] = self.control.to_fs()
-        if self.units is not None:
-            payload["units"] = self.units
+            payload["control"] = self.control.to_fs(units)
+        payload["units"] = units
         return merge_extra(payload, self.extra, "RBFSurface")
 
     @classmethod

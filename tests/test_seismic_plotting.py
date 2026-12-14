@@ -130,7 +130,14 @@ def test_layered_plot_draws_acquisition_in_axes_units_on_its_surface(
 
     fig, ax = plt.subplots()
     try:
-        model.plot("vp", resolution=[3, 3], ax=ax, acquisition=acquisition)
+        # Plots default to the model's units; ask for km axes.
+        model.plot(
+            "vp",
+            resolution=[3, 3],
+            ax=ax,
+            acquisition=acquisition,
+            axes_units={"x": "km", "z": "km"},
+        )
         receivers, sources = (
             np.asarray(collection.get_offsets()) for collection in ax.collections[-2:]
         )

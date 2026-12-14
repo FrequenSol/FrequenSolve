@@ -38,7 +38,7 @@ from frequensolve.model.model import ModelBase, ModelSubdomain
 from frequensolve.model.regions import ModelRegion
 from frequensolve.util.named_list import NamedList
 
-from ._utils import _convert_units, _property_units
+from ._utils import _convert_units, _surface_units
 from .borehole import (
     Borehole,
     BoreholeAnnularPadding,
@@ -200,7 +200,8 @@ class LayeredAuthoringMixin:
                 positions, as a Pint array or bare numbers in ``units``.
             x: Optional strictly increasing horizontal positions of a tabulated
                 ``depth``, as a Pint length array or bare numbers in
-                ``units`` (km by default). See :func:`depth_curve`.
+                ``units`` (the default length by default). See
+                :func:`depth_curve`.
             y: Optional second horizontal axis of a 3D tabulated ``depth``,
                 which then has shape ``(len(x), len(y))``.
             surface: A named implicit surface supplied by keyword.
@@ -990,17 +991,16 @@ class LayeredAuthoringMixin:
                 "materialized"
             )
 
-        target_units = _property_units(cutting_surface.depth) or _property_units(
-            surface.depth
-        )
+        # Bare depths are in the default length.
+        target_units = _surface_units(cutting_surface)
         surface_values = _convert_units(
             np.asarray(surface_data.values),
-            _property_units(surface.depth),
+            _surface_units(surface),
             target_units,
         )
         cutting_values = _convert_units(
             np.asarray(cutting_data.values),
-            _property_units(cutting_surface.depth),
+            _surface_units(cutting_surface),
             target_units,
         )
 
@@ -1025,12 +1025,12 @@ class LayeredAuthoringMixin:
         _, cutting_max = cutting_surface.extrema
         surface_min = _convert_units(
             float(surface_min),
-            _property_units(surface.depth),
+            _surface_units(surface),
             target_units,
         )
         cutting_max = _convert_units(
             float(cutting_max),
-            _property_units(cutting_surface.depth),
+            _surface_units(cutting_surface),
             target_units,
         )
         return bool(

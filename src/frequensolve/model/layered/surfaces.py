@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import math
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple, Union, cast
@@ -19,12 +20,18 @@ from numpy.typing import ArrayLike
 
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.model.model import ModelSubdomain
-from frequensolve.model.property import Property
+from frequensolve.model.property import Property, _with_axis_units
 from frequensolve.units import (
+    Q_,
+    MissingUnitsWarning,
     UnitInputs,
+    _as_unit_defaults,
     _assumed_inputs,
+    _caller_stacklevel,
     _is_unitless,
     _scalar_in_units,
+    _with_units,
+    default_units,
     is_quantity,
     unit_expression,
 )
@@ -48,10 +55,20 @@ __all__ = [
 ]
 
 
-def _angle_degrees(value: Any) -> float:
+def _angle_radians(value: Any, name: str) -> float:
+    """Return an angle in radians; a bare number is radians (and warned about)."""
+
     if is_quantity(value):
-        return float(value.to("degree").magnitude)
-    return float(value)
+        return float(value.to("radian").magnitude)
+    angle = float(value)
+    if angle != 0.0:
+        warnings.warn(
+            f"{name}={angle:g} has no units and is read in rad; give angles as "
+            "quantities, e.g. 10 * u.deg",
+            MissingUnitsWarning,
+            stacklevel=_caller_stacklevel(),
+        )
+    return angle
 
 
 def _sequence_length_units(value: Any) -> Optional[str]:
@@ -235,8 +252,8 @@ def depth_curve(
     """Return a 2D depth curve ``z = f(x)`` for surfaces, fractures and gaps.
 
     ``x`` and ``depth`` are Pint length arrays (each keeps its own units) or
-    bare arrays in ``units`` (kilometres when ``units`` is omitted, as for
-    every bare model length). The result is the ``xarray.DataArray`` that
+    bare arrays in ``units`` (the simulation's default length when ``units``
+    is omitted, as for every bare model length). The result is the ``xarray.DataArray`` that
     :meth:`LayeredModel.add_surface`, ``add_fracture(depth=..., gap=...)``
     and other depth inputs accept, with the units recorded on the values and
     on the ``x`` coordinate.
@@ -280,9 +297,12 @@ def dipping_plane_2d(
 
     Args:
         point: Point on the plane as ``(x, z)`` or ``{"x": ..., "z": ...}``.
-        dip: Dip angle in degrees, positive for increasing depth in ``+x``.
+        dip: Dip angle, positive for increasing depth in ``+x``, as a Pint
+            angle (``10 * u.deg``) or bare radians.
         x: One-dimensional x coordinates used to sample the plane.
         units: Optional length units for coordinates and returned depth.
+            Bare lengths stay bare and are read in the simulation's default
+            length when the surface is exported.
         name: Optional ``xarray.DataArray`` name.
 
     Returns:
@@ -295,7 +315,7 @@ def dipping_plane_2d(
     )
     point_values = _coerce_point(point, ("x", "z"), target_units)
     x_coord = _axis_dataarray(x, dim="x", units=target_units)
-    z = point_values[1] + math.tan(math.radians(_angle_degrees(dip))) * (
+    z = point_values[1] + math.tan(_angle_radians(dip, "dip")) * (
         x_coord.values - point_values[0]
     )
     out = xr.DataArray(
@@ -327,8 +347,9 @@ def dipping_plane_3d(
 
     Args:
         point: Point on the plane as ``(x, y, z)`` or a mapping.
-        dip: Dip angle in degrees.
-        strike: Strike azimuth in degrees clockwise from positive y.
+        dip: Dip angle, as a Pint angle or bare radians.
+        strike: Strike azimuth clockwise from positive y, as a Pint angle or
+            bare radians.
         x: One-dimensional x coordinates used to sample the plane.
         y: One-dimensional y coordinates used to sample the plane.
         units: Optional length units for coordinates and returned depth.
@@ -350,12 +371,12 @@ def dipping_plane_3d(
     y_coord = _axis_dataarray(y, dim="y", units=target_units)
     X, Y = np.meshgrid(x_coord.values, y_coord.values, indexing="ij")
 
-    dip_direction = math.radians(_angle_degrees(strike) + 90.0)
+    dip_direction = _angle_radians(strike, "strike") + 0.5 * math.pi
     dip_vector = np.array([math.sin(dip_direction), math.cos(dip_direction)])
     offset = (X - point_values[0]) * dip_vector[0] + (Y - point_values[1]) * dip_vector[
         1
     ]
-    z = point_values[2] + math.tan(math.radians(_angle_degrees(dip))) * offset
+    z = point_values[2] + math.tan(_angle_radians(dip, "dip")) * offset
 
     out = xr.DataArray(
         z,
@@ -368,7 +389,8 @@ def dipping_plane_3d(
     return out
 
 
-# SI units Sauce reads reduced-fracture constitutive values in.
+# The SI units Sauce reads reduced-fracture constitutive values in. Its reader
+# takes plain numbers only, so the SDK converts every value to these units.
 _CONSTITUTIVE_UNITS = {
     "fluid_density": "kg/m^3",
     "fluid_bulk_modulus": "Pa",
@@ -377,6 +399,14 @@ _CONSTITUTIVE_UNITS = {
     "normal_stiffness": "Pa/m",
     "tangential_stiffness": "Pa/m",
 }
+
+
+def _constitutive_si(key: str, value: Any) -> float:
+    """Return a constitutive value in Sauce's SI unit; bare means the default."""
+
+    payload = _with_units(value, _CONSTITUTIVE_UNITS[key])
+    quantity = Q_(payload["value"], payload["units"])
+    return float(quantity.to(_CONSTITUTIVE_UNITS[key]).magnitude)
 
 
 def _bare_coordinates(name: str, prop: Property) -> Iterator[Tuple[str, str, Any]]:
@@ -389,17 +419,17 @@ def _bare_coordinates(name: str, prop: Property) -> Iterator[Tuple[str, str, Any
         if dim in darr.coords:
             coord = darr.coords[dim]
             if not coord.attrs.get("units") and _is_unitless(coord.values):
-                yield f"{name}.coords[{dim!r}]", "km", coord.values
+                yield f"{name}.coords[{dim!r}]", default_units("length"), coord.values
 
 
 def _grid_length_units(grid: Any) -> str:
-    """Return the coordinate units of a grid, km when its coordinates have none."""
+    """Return the coordinate units of a grid, the default length without any."""
 
     if isinstance(grid, xr.DataArray):
         for dim in grid.dims:
             if dim in grid.coords and grid.coords[dim].attrs.get("units"):
                 return unit_expression(grid.coords[dim].attrs["units"])
-    return "km"
+    return default_units("length")
 
 
 def _correlation_wavenumbers(L0: Any, grid: Any) -> List[float]:
@@ -443,16 +473,18 @@ class SimpleSurface(UnitInputs):
     cutting: bool = False
     depth: Property = field(default_factory=Property)
 
-    def _unitless_inputs(
-        self, defaults: Mapping[str, Any]
-    ) -> Iterator[Tuple[str, str, Any]]:
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        defaults = _as_unit_defaults(defaults)
+        length = defaults.unit_for("length")
         for name in ("depth", "gap"):
             prop = getattr(self, name, None)
             if isinstance(prop, Property):
                 if prop.units is None and _is_unitless(prop.darr):
-                    yield name, "km", prop.darr
-                yield from _bare_coordinates(name, prop)
-        yield from self._assumed_units
+                    yield name, length, prop.darr
+                for path, _, values in _bare_coordinates(name, prop):
+                    yield path, length, values
+        for name, dimension, value in self._assumed_units:
+            yield name, defaults.unit_for(dimension), value
 
     def __init__(
         self,
@@ -541,7 +573,7 @@ class SimpleSurface(UnitInputs):
         if self.depth.darr is not None and "time" in self.depth.darr.dims:
             # Native temporal surfaces use inline frames in first-dimension-fastest order.
             depth = self.depth.to_fs(preserve_inline_coordinates=True)
-            data["depth"] = depth
+            data["depth"] = _with_default_length(depth)
             return data
         ctx = ctx or ExportContext()
         use_store = getattr(ctx, "store", None) is not None
@@ -551,10 +583,12 @@ class SimpleSurface(UnitInputs):
             else ctx.path / (self.name + ".bin")
         )
         dataset = f"inputs/model/surfaces/{self.name}/depth"
-        data["depth"] = self.depth.to_fs(
-            ctx=ctx,
-            file=file,
-            dataset=dataset,
+        data["depth"] = _with_default_length(
+            self.depth.to_fs(
+                ctx=ctx,
+                file=file,
+                dataset=dataset,
+            )
         )
         return data
 
@@ -598,12 +632,12 @@ class SimpleSurface(UnitInputs):
 
         Args:
             std: Standard deviation of the perturbation, in the depth units
-                (a Pint quantity, or a bare number in the depth's units, km by
-                default).
+                (a Pint quantity, or a bare number in the depth's units; bare
+                depths and a bare ``std`` share the default length).
             grid: Optional grid used to generate the stochastic field.
             L0: Characteristic length scale or one value per dimension, as Pint
-                quantities or bare numbers in the grid's coordinate units (km
-                when its coordinates carry none).
+                quantities or bare numbers in the grid's coordinate units (the
+                default length when its coordinates carry none).
             nu: Smoothness parameter passed to the stochastic-field generator.
             seed: Optional random seed for reproducible perturbations.
             **kwargs: Legacy aliases. ``xarr`` is accepted as a grid alias.
@@ -618,7 +652,7 @@ class SimpleSurface(UnitInputs):
             grid = kwargs.pop("xarr")
 
         k0 = _correlation_wavenumbers(L0, grid if grid is not None else self.depth.darr)
-        std = _scalar_in_units(std, self.depth.units or "km", "std")
+        std = _scalar_in_units(std, self.depth.units or default_units("length"), "std")
         self.depth.stochastic_perturbation(
             std=std,
             method="von_karman",
@@ -743,8 +777,8 @@ class Layer(ModelSubdomain):
             property: Property name or list of property names to perturb.
             std: Standard deviation of the stochastic field.
             L0: Characteristic length scale or one value per dimension, as Pint
-                quantities or bare numbers in the grid's coordinate units (km
-                when its coordinates carry none).
+                quantities or bare numbers in the grid's coordinate units (the
+                default length when its coordinates carry none).
             nu: Smoothness parameter passed to the stochastic-field generator.
             anisotropy: Optional anisotropic stretching factor per dimension.
             grid: Optional grid used to generate the perturbation. Defaults to
@@ -877,11 +911,12 @@ class Fracture(SimpleSurface):
             support Cartesian 2D/3D and axisymmetric 2D meshes.
         subdomain_name: Optional name for the generated material subdomain.
         constitutive: Reduced-fracture fluid and stiffness parameters:
-            ``fluid_density`` (kg/m^3), ``fluid_bulk_modulus`` (Pa),
-            ``dynamic_viscosity`` (Pa s), ``leakoff`` (m/(Pa s)),
+            ``fluid_density`` (density), ``fluid_bulk_modulus`` (pressure),
+            ``dynamic_viscosity`` (viscosity), ``leakoff`` (m/(Pa s)),
             ``normal_stiffness`` and ``tangential_stiffness`` (Pa/m), and the
             integer ``aperture_modes``. Values accept Pint quantities; bare
-            numbers are SI.
+            numbers are read in the simulation's default units for their
+            dimension (SI unless the project or simulation sets others).
         **kwargs: Extra serialized fracture fields.
 
     Raises:
@@ -965,12 +1000,22 @@ class Fracture(SimpleSurface):
                 continue
             if key not in positive | nonnegative:
                 raise ValueError(f"Unknown fracture constitutive parameter: {key}")
-            units = _CONSTITUTIVE_UNITS[key]
-            assumed += _assumed_inputs((f"constitutive[{key!r}]", units, value))
-            value = _scalar_in_units(value, units, f"Fracture {key}")
-            if float(value) < 0 or (key in positive and float(value) == 0):
+            si_units = _CONSTITUTIVE_UNITS[key]
+            assumed += _assumed_inputs((f"constitutive[{key!r}]", si_units, value))
+            if isinstance(value, Mapping):
+                value = Q_(value["value"], value["units"])
+            magnitude = (
+                _scalar_in_units(value, si_units, f"Fracture {key}")
+                if is_quantity(value)
+                else _scalar_in_units(value, "dimensionless", f"Fracture {key}")
+            )
+            if float(magnitude) < 0 or (key in positive and float(magnitude) == 0):
                 raise ValueError(f"Invalid fracture {key}: {value}")
-            self.constitutive[key] = float(value)
+            # Pint values are kept in SI; bare values stay bare and are read in
+            # the default units on export.
+            self.constitutive[key] = (
+                Q_(float(magnitude), si_units) if is_quantity(value) else float(value)
+            )
         self._assumed_units = assumed
         if self.is_reduced and any(
             value is not None for value in (mesh_block_id, properties, physics)
@@ -1025,6 +1070,17 @@ class Fracture(SimpleSurface):
         payload = copy.deepcopy(dict(data))
         payload.pop("_type", None)
         payload.pop("type", None)
+        constitutive = payload.get("constitutive")
+        if isinstance(constitutive, Mapping):
+            # The payload holds SI numbers (Sauce's constitutive contract).
+            payload["constitutive"] = {
+                key: (
+                    Q_(value, _CONSTITUTIVE_UNITS[key])
+                    if key in _CONSTITUTIVE_UNITS and not isinstance(value, Mapping)
+                    else value
+                )
+                for key, value in constitutive.items()
+            }
         return cls(
             name=payload.pop("name"),
             mesh_block_id=payload.pop("mesh_block_id", None),
@@ -1055,7 +1111,12 @@ class Fracture(SimpleSurface):
         if self.fracture_model != "volumetric":
             payload["fracture_model"] = self.fracture_model
         if self.constitutive:
-            payload["constitutive"] = dict(self.constitutive)
+            payload["constitutive"] = {
+                key: (
+                    value if key == "aperture_modes" else _constitutive_si(key, value)
+                )
+                for key, value in self.constitutive.items()
+            }
         if self.mesh_block_id is not None:
             payload["mesh_block_id"] = self.mesh_block_id
         return merge_extra(payload, self.extra, "Fracture")
@@ -1094,11 +1155,20 @@ class Fracture(SimpleSurface):
             and prop.file_path is None
             and not use_store
         ):
-            return _inline_dataarray_to_fs(_dataarray_with_property_metadata(prop))
+            data = _with_axis_units(_dataarray_with_property_metadata(prop))
+            return _with_default_length(_inline_dataarray_to_fs(data))
         file = None
         if not prop.is_constant and not use_store and ctx.path is not None:
             file = ctx.path / f"{self.name}_{field}.bin"
-        return prop.to_fs(ctx=ctx, file=file, dataset=dataset)
+        return _with_default_length(prop.to_fs(ctx=ctx, file=file, dataset=dataset))
+
+
+def _with_default_length(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Give a depth or gap payload without units the default length."""
+
+    if "expr" not in payload and not payload.get("units"):
+        payload["units"] = default_units("length")
+    return payload
 
 
 def _is_fracture_surface_payload(data: Mapping[str, Any]) -> bool:

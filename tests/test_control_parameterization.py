@@ -31,6 +31,8 @@ def test_hat_control_is_an_ordered_uniform_grid_without_point_ids():
         "origin": 0.1,
         "spacing": 0.25,
         "coefficients": [0.0, 0.2, -0.1],
+        # Bare positions are written in the default length.
+        "units": "m",
     }
 
 
@@ -467,9 +469,10 @@ def test_tensor_bspline_control_serializes_the_sauce_contract():
     restored = control_from_fs(payload)
     assert isinstance(restored, TensorBSplineControl)
     assert restored.to_fs() == payload
-    # Defaults are omitted, like the other control maps.
+    # Defaults are omitted, like the other control maps; bare knots are
+    # written in the default length.
     plain = _tensor_bspline(coordinate_system="global").to_fs()
-    assert "units" not in plain and "extrapolate" not in plain
+    assert plain["units"] == "m" and "extrapolate" not in plain
     _material_validator("#/$defs/tensorBSplineControlMap").validate(plain)
     with pytest.raises(ValidationError):
         _material_validator("#/$defs/tensorBSplineControlMap").validate(
@@ -882,7 +885,8 @@ def test_parameterized_sampling_composes_reference_and_control(
 def test_layered_sampling_parameterized_reference_and_length_units():
     from frequensolve.model import LayeredModel
 
-    model = LayeredModel(dimension=2, x_limits=[0.0, 0.01])
+    # Bare geometry is in the default length (m); the control is in metres.
+    model = LayeredModel(dimension=2, x_limits=[0.0, 10.0])
     model.add_surface(0.0, name="top")
     prop = ParameterizedProperty(
         {"value": 1900.0, "units": "m/s"},
@@ -891,8 +895,8 @@ def test_layered_sampling_parameterized_reference_and_length_units():
         control=HatControl("z", 10.0, [0.0, np.log(2.0)], units="m"),
     )
     model.add_layer(name="sediment", properties={"vp": prop, "rho": 2000.0})
-    model.add_surface(0.01, name="bottom")
-    # Geometry axes are explicitly supplied in km; the control is in metres.
+    model.add_surface(10.0, name="bottom")
+    # The sample axes are requested in km.
     sampled = model.sample_uniform(
         [3, 3], axes_units={"x": "km", "z": "km"}, properties=["vp"]
     )

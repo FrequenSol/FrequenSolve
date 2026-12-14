@@ -12,7 +12,7 @@ from numpy.typing import NDArray
 from frequensolve.model.implicit_geometry import ImplicitSurface
 from frequensolve.model.model import ModelBase, ModelSubdomain
 from frequensolve.model.property import Property, PropertyExpression, coord, var
-from frequensolve.units import Q_, is_quantity
+from frequensolve.units import Q_, default_units, is_quantity
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import ExportContext
 
@@ -43,7 +43,9 @@ class RadialModel(ModelBase):
     Layers are added from the centre out, using cumulative ``radius`` or a
     pair of ellipse semiaxes. ``thickness`` expands both preceding semiaxes.
     Coordinates are (x,z) in 2D and (x,y,z) in 3D; a 2D section is **not** an
-    axisymmetric model. Bare lengths use ``units`` (default metres).
+    axisymmetric model. Bare lengths use ``units``, by default the default
+    length in effect when the model is built (metres unless the project sets
+    another); the model's payload always states them.
 
     Material properties and per-layer ``physics`` follow ``LayeredModel``.
     ``add_inclusion`` places disjoint disks (2D) or spheres (3D) within a named
@@ -60,11 +62,13 @@ class RadialModel(ModelBase):
         dimension: int = 2,
         center: Any = (0, 0),
         z_limits: Any = None,
-        units: Any = "m",
+        units: Any = None,
         attenuation_model: str | None = None,
     ) -> None:
         if dimension not in (2, 3):
             raise ValueError("RadialModel dimension must be 2 or 3")
+        if units is None:
+            units = default_units("length")
         Q_(1, units).to("m")
         self.units = str(units)
         self.center = _length(center, units)

@@ -1795,6 +1795,8 @@ def test_grid_degree_turns_uniform_layouts_into_tensor_bsplines(simulation):
         "origin": [0.0, 200.0],
         "spacing": [2000.0, 1300.0 / 3],
         "coefficients": [0.0] * 12,
+        # Bare positions are written in the default length.
+        "units": "m",
     }
     assert same.block("vp").control.to_fs() == control.to_fs()
     assert hat.equivalent(same)

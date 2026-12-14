@@ -13,6 +13,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Dict,
+    Iterator,
     List,
     Mapping,
     Optional,
@@ -25,8 +26,16 @@ import numpy as np
 import xarray as xr
 
 from frequensolve.model.model import ModelSubdomain
-from frequensolve.model.property import Property
-from frequensolve.units import Q_, is_quantity, unit_expression, value_and_units_to_fs
+from frequensolve.model.property import Property, _bare_axes, _with_axis_units
+from frequensolve.units import (
+    Q_,
+    UnitInputs,
+    _as_unit_defaults,
+    _is_unitless,
+    _with_units,
+    is_quantity,
+    unit_expression,
+)
 from frequensolve.util.mixins import ExportContext, ExtraFieldsMixin, merge_extra
 from frequensolve.util.named_list import NamedList
 
@@ -35,7 +44,7 @@ from ._utils import (
     _dataarray_with_property_metadata,
     _inline_dataarray_to_fs,
 )
-from .surfaces import SimpleSurface
+from .surfaces import SimpleSurface, _angle_radians, _with_default_length
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -59,7 +68,8 @@ __all__ = [
 class BoreholeGrading:
     """Wall-normal spacing that grows smoothly into the wavelength-sized mesh.
 
-    ``wall_size`` accepts a physical length, e.g. ``0.1 * fs.ureg.m``.
+    ``wall_size`` accepts a physical length, e.g. ``0.1 * fs.ureg.m``, or a
+    bare number in the simulation's default length.
     At distance ``d`` from the wall the size envelope is
     ``wall_size + (growth - 1) * d``. Omit the size to use Sauce's 0.075 m
     default; zero disables this geometric envelope. Ordinary wave-resolution
@@ -89,9 +99,9 @@ class BoreholeGrading:
         if self.wall_size is not None:
             value = self.wall_size
             if is_quantity(value):
-                value = value.to("m").magnitude
-            elif isinstance(value, Mapping):
-                value = Q_(value["value"], value.get("units", "m")).to("m").magnitude
+                value.to("m")
+            elif isinstance(value, Mapping) and value.get("units"):
+                Q_(value["value"], value["units"]).to("m")
             value = _scalar_number(value, "borehole grading wall_size")
             if not np.isfinite(value) or value < 0:
                 raise ValueError(
@@ -236,7 +246,7 @@ def _borehole_radius_to_fs(
         dataset = (
             f"inputs/model/boreholes/{borehole_name}/" f"{radius_group}/{radius_name}/r"
         )
-        return radius.to_fs(ctx=ctx, dataset=dataset)
+        return _with_default_length(radius.to_fs(ctx=ctx, dataset=dataset))
 
     if (
         radius.darr is not None
@@ -254,12 +264,13 @@ def _borehole_radius_to_fs(
             / radius_group
             / f"{radius_name}_r.bin"
         )
-        return radius.to_fs(ctx=ctx, file=file)
+        return _with_default_length(radius.to_fs(ctx=ctx, file=file))
 
     if radius.darr is None or radius.is_constant or radius.file_path is not None:
-        return radius.to_fs(ctx=ctx)
+        return _with_default_length(radius.to_fs(ctx=ctx))
 
-    return _inline_dataarray_to_fs(_dataarray_with_property_metadata(radius))
+    data = _with_axis_units(_dataarray_with_property_metadata(radius))
+    return _with_default_length(_inline_dataarray_to_fs(data))
 
 
 def _scalar_number(value: Any, field_name: str) -> float:
@@ -292,12 +303,66 @@ def _padding_count(value: Any) -> int:
 
 
 def _length_to_fs(value: Any) -> Any:
-    payload = value_and_units_to_fs(value)
-    if isinstance(payload, Mapping):
-        payload = copy.deepcopy(dict(payload))
-        if "units" in payload:
-            payload["units"] = unit_expression(payload["units"])
+    """Return a length as ``{value, units}``; bare means the default length."""
+
+    payload = _with_units(copy.deepcopy(value), "length")
+    if isinstance(payload, Mapping) and payload.get("units"):
+        payload["units"] = unit_expression(payload["units"])
     return payload
+
+
+# The SI units Sauce reads borehole interface constants in. Its readers take
+# plain numbers only, so the SDK converts every value to these units.
+_INTERFACE_UNITS = {
+    "normal_stiffness": "Pa/m",
+    "tangential_stiffness": "Pa/m",
+    "aperture": "m",
+    "density": "kg/m^3",
+    "bulk_modulus": "Pa",
+    "viscosity": "Pa*s",
+}
+
+
+def _interface_si(name: str, value: Any) -> float:
+    """Return an interface constant in Sauce's SI unit; bare means the default."""
+
+    payload = _with_units(value, _INTERFACE_UNITS[name])
+    return float(
+        Q_(payload["value"], payload["units"]).to(_INTERFACE_UNITS[name]).magnitude
+    )
+
+
+def _interface_value(name: str, value: Any) -> Any:
+    """Validate an interface constant: Pint values become SI, bare stay bare."""
+
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a scalar physical quantity")
+    if isinstance(value, Mapping):
+        value = Q_(value["value"], value["units"])
+    if is_quantity(value):
+        units = _INTERFACE_UNITS[name]
+        return Q_(_scalar_number(value.to(units).magnitude, name), units)
+    return _scalar_number(value, name)
+
+
+def _interface_magnitude(value: Any) -> float:
+    return float(value.magnitude if is_quantity(value) else value)
+
+
+def _si_interface(
+    payload: Mapping[str, Any], names: Mapping[str, str]
+) -> Dict[str, Any]:
+    """Read SI numbers from a saved interface payload as SI quantities."""
+
+    out = dict(payload)
+    for key, name in names.items():
+        if (
+            key in out
+            and not isinstance(out[key], Mapping)
+            and not is_quantity(out[key])
+        ):
+            out[key] = Q_(float(out[key]), _INTERFACE_UNITS[name])
+    return out
 
 
 @dataclass(kw_only=True)
@@ -379,12 +444,13 @@ class BoreholeAnnularPadding(ExtraFieldsMixin):
 
 @dataclass(kw_only=True)
 class BoreholeLinearSlip:
-    """Massless imperfect solid–solid bond, with stiffnesses in Pa/m.
+    """Massless imperfect solid–solid bond, with stiffnesses in pressure/length.
 
     Continuous traction equals stiffness times displacement jump. Both normal
     and tangential stiffnesses are required; zero releases that component.
-    Omit the interface to retain exact displacement continuity. Accepts SI
-    scalars or Pint quantities, e.g. ``1 * fs.ureg.GPa / fs.ureg.m``.
+    Omit the interface to retain exact displacement continuity. Accepts Pint
+    quantities, e.g. ``1 * fs.ureg.GPa / fs.ureg.m``, or bare numbers in the
+    simulation's default units (Pa/m unless the project sets others).
     """
 
     normal_stiffness: Any
@@ -392,19 +458,21 @@ class BoreholeLinearSlip:
 
     def __post_init__(self) -> None:
         for name in ("normal_stiffness", "tangential_stiffness"):
-            value = getattr(self, name)
-            if is_quantity(value):
-                value = value.to("Pa/m").magnitude
-            value = _scalar_number(value, name)
-            if not np.isfinite(value) or value < 0:
+            value = _interface_value(name, getattr(self, name))
+            magnitude = _interface_magnitude(value)
+            if not np.isfinite(magnitude) or magnitude < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
             setattr(self, name, value)
 
     def to_fs(self) -> Dict[str, Any]:
         return {
             "model": "linear_slip",
-            "normal_stiffness": self.normal_stiffness,
-            "tangential_stiffness": self.tangential_stiffness,
+            "normal_stiffness": _interface_si(
+                "normal_stiffness", self.normal_stiffness
+            ),
+            "tangential_stiffness": _interface_si(
+                "tangential_stiffness", self.tangential_stiffness
+            ),
         }
 
     @classmethod
@@ -412,7 +480,9 @@ class BoreholeLinearSlip:
         payload = dict(data)
         if payload.pop("model", "linear_slip") != "linear_slip":
             raise ValueError("Borehole interfaces support model='linear_slip'")
-        return cls(**payload)
+        names = {"normal_stiffness": "normal_stiffness"}
+        names["tangential_stiffness"] = "tangential_stiffness"
+        return cls(**_si_interface(payload, names))
 
 
 @dataclass(kw_only=True)
@@ -423,34 +493,27 @@ class BoreholeFluidInterface:
     cracks use ``add_radial_crack``. ``aperture`` is the physical layer thickness. Water properties are the
     defaults. Set ``viscosity=0`` for inviscid acoustics; positive viscosity
     resolves slit-flow inertia and shear using ``aperture_modes`` sine modes.
-    Scalars use SI; Pint quantities such as ``0.1 * u.mm`` are accepted.
+    Pint quantities such as ``0.1 * u.mm`` are accepted; bare numbers are
+    read in the simulation's default units (SI unless the project sets others).
     The geometric wall is not opened into a volumetric annulus. Both adjacent
     layers must be elastic. Axisymmetric axial PML uses retained rational histories.
     """
 
     aperture: Any
-    density: Any = 1000.0
-    bulk_modulus: Any = 2.25e9
-    viscosity: Any = 1e-3
+    # Water defaults carry units so project default units do not rescale them.
+    density: Any = field(default_factory=lambda: Q_(1000.0, "kg/m^3"))
+    bulk_modulus: Any = field(default_factory=lambda: Q_(2.25e9, "Pa"))
+    viscosity: Any = field(default_factory=lambda: Q_(1e-3, "Pa*s"))
     aperture_modes: int = 32
 
     def __post_init__(self) -> None:
-        for name, units in (
-            ("aperture", "m"),
-            ("density", "kg/m^3"),
-            ("bulk_modulus", "Pa"),
-            ("viscosity", "Pa*s"),
-        ):
-            value = getattr(self, name)
-            if isinstance(value, (bool, np.bool_)):
-                raise ValueError(f"{name} must be a scalar physical quantity")
-            if is_quantity(value):
-                value = value.to(units).magnitude
-            value = _scalar_number(value, name)
+        for name in ("aperture", "density", "bulk_modulus", "viscosity"):
+            value = _interface_value(name, getattr(self, name))
+            magnitude = _interface_magnitude(value)
             if (
-                not np.isfinite(value)
-                or value < 0
-                or (name != "viscosity" and value == 0)
+                not np.isfinite(magnitude)
+                or magnitude < 0
+                or (name != "viscosity" and magnitude == 0)
             ):
                 raise ValueError(
                     f"{name} must be finite and {'nonnegative' if name == 'viscosity' else 'positive'}"
@@ -464,14 +527,15 @@ class BoreholeFluidInterface:
         self.aperture_modes = int(modes)
 
     def to_fs(self) -> Dict[str, Any]:
-        viscous = self.viscosity > 0
+        viscous = _interface_magnitude(self.viscosity) > 0
         constitutive = {
-            "fluid_density": self.density,
-            "fluid_bulk_modulus": self.bulk_modulus,
+            "fluid_density": _interface_si("density", self.density),
+            "fluid_bulk_modulus": _interface_si("bulk_modulus", self.bulk_modulus),
         }
         if viscous:
             constitutive.update(
-                dynamic_viscosity=self.viscosity, aperture_modes=self.aperture_modes
+                dynamic_viscosity=_interface_si("viscosity", self.viscosity),
+                aperture_modes=self.aperture_modes,
             )
         return {
             "model": (
@@ -479,17 +543,24 @@ class BoreholeFluidInterface:
                 if viscous
                 else "lower_dimensional_fluid"
             ),
-            "aperture": self.aperture,
+            "aperture": _interface_si("aperture", self.aperture),
             "constitutive": constitutive,
         }
 
     @classmethod
     def from_fs(cls, data: Mapping[str, Any]) -> "BoreholeFluidInterface":
-        payload = dict(data)
+        payload = _si_interface(dict(data), {"aperture": "aperture"})
         model = payload.pop("model")
         if model not in ("lower_dimensional_fluid", "lower_dimensional_viscous_fluid"):
             raise ValueError(f"Unsupported borehole fluid interface: {model}")
-        parameters = dict(payload.pop("constitutive", {}))
+        parameters = _si_interface(
+            dict(payload.pop("constitutive", {})),
+            {
+                "fluid_density": "density",
+                "fluid_bulk_modulus": "bulk_modulus",
+                "dynamic_viscosity": "viscosity",
+            },
+        )
         viscosity = parameters.pop("dynamic_viscosity", 1e-3)
         return cls(
             aperture=payload.pop("aperture"),
@@ -978,9 +1049,7 @@ class BoreholePlug:
 
     @staticmethod
     def _depth_to_fs(value: Any) -> Any:
-        if isinstance(value, Mapping):
-            return copy.deepcopy(dict(value))
-        return value_and_units_to_fs(value)
+        return _length_to_fs(value)
 
     def to_fs(
         self,
@@ -1017,7 +1086,7 @@ class BoreholePlug:
 
 
 @dataclass(kw_only=True)
-class Borehole:
+class Borehole(UnitInputs):
     """Vertical borehole geometry for a layered model.
 
     Args:
@@ -1250,14 +1319,7 @@ class Borehole:
         self._validate_fluid_interfaces()
         payload = {
             "name": self.name,
-            "axis": {
-                key: (
-                    copy.deepcopy(dict(value))
-                    if isinstance(value, Mapping)
-                    else value_and_units_to_fs(value)
-                )
-                for key, value in self.axis.items()
-            },
+            "axis": {key: _length_to_fs(value) for key, value in self.axis.items()},
             "extent": {
                 "top": _borehole_surface_ref(self.extent["top"]),
                 "bottom": _borehole_surface_ref(self.extent["bottom"]),
@@ -1290,6 +1352,52 @@ class Borehole:
         if self.grading is not None:
             _store_borehole_grading(extra, self.grading)
         return merge_extra(payload, extra, "Borehole")
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        """Yield the borehole's lengths and interface constants without units."""
+
+        defaults = _as_unit_defaults(defaults)
+        length = defaults.unit_for("length")
+
+        def bare(value: Any) -> bool:
+            if isinstance(value, Mapping):
+                return "units" not in value and _is_unitless(value.get("value"))
+            return _is_unitless(value)
+
+        def radius(path: str, prop: Any) -> Iterator[Tuple[str, str, Any]]:
+            if isinstance(prop, Property):
+                if prop.units is None and _is_unitless(prop.darr):
+                    yield path, length, prop.darr
+                for dim, values in _bare_axes(prop.darr):
+                    yield f"{path}.coords[{dim!r}]", length, values
+
+        for key, value in self.axis.items():
+            if bare(value):
+                yield f"axis[{key!r}]", length, value
+        for index, surface in enumerate(self.surfaces):
+            yield from radius(f"surfaces[{index}].r", surface.r)
+            interface = surface.interface
+            for name in _INTERFACE_UNITS:
+                value = getattr(interface, name, None)
+                if bare(value):
+                    yield (
+                        f"surfaces[{index}].interface.{name}",
+                        defaults.unit_for(_INTERFACE_UNITS[name]),
+                        value,
+                    )
+        for index, part in enumerate(self.parts):
+            yield from radius(f"parts[{index}].r", getattr(part, "r", None))
+        for index, plug in enumerate(self.plugs):
+            yield from radius(f"plugs[{index}].r", plug.r)
+            for name in ("top", "bottom"):
+                value = getattr(plug, name)
+                if bare(value):
+                    yield f"plugs[{index}].{name}", length, value
+        if self.grading is not None and bare(self.grading.wall_size):
+            yield "grading.wall_size", length, self.grading.wall_size
+        padding = self.annular_padding
+        if padding is not None and bare(padding.outer_radius):
+            yield "annular_padding.outer_radius", length, padding.outer_radius
 
     def _validate_fluid_interfaces(self) -> None:
         """Check known radial neighbours before exporting a reduced fluid wall."""
@@ -1803,7 +1911,7 @@ class Borehole:
 
         The reduced acoustic sheet spans the layer thickness and borehole
         length. Its aperture is physical; the geometric faces remain coincident.
-        Angles are counterclockwise from +x, in degrees or Pint angular units.
+        Angles are counterclockwise from +x, as Pint angles or bare radians.
         Current conforming seeds require 45 + 90*n degrees and inviscid fluid.
         Cracks do not hydraulically penetrate adjacent casing or formation.
         """
@@ -1815,7 +1923,10 @@ class Borehole:
         domains = {d.mesh_block_id: d for d in self._model.subdomains}
         if "elastic" not in (domains[parts[0].mesh_block_id].physics or ""):
             raise ValueError("Radial cracks require an elastic layer")
-        if not isinstance(fluid, BoreholeFluidInterface) or fluid.viscosity != 0:
+        if (
+            not isinstance(fluid, BoreholeFluidInterface)
+            or _interface_magnitude(fluid.viscosity) != 0
+        ):
             raise ValueError(
                 "3D radial cracks currently require inviscid BoreholeFluidInterface"
             )
@@ -1825,9 +1936,7 @@ class Borehole:
             raise ValueError(
                 "Radial cracks cannot be combined with material sectors or wall interface laws"
             )
-        theta = (
-            float(angle.to("degree").magnitude) if is_quantity(angle) else float(angle)
-        )
+        theta = float(np.degrees(_angle_radians(angle, "angle")))
         if not np.isfinite(theta) or not np.isclose(
             (theta - 45) / 90, round((theta - 45) / 90), rtol=0, atol=1e-9
         ):
@@ -1863,8 +1972,7 @@ class Borehole:
     ) -> ModelSubdomain:
         """Replace an annular sector with a separate material in a 3D borehole.
 
-        Angles run counterclockwise from +x. Bare angles are degrees; Pint
-        angles are accepted. Current conforming seeds support boundaries at
+        Angles run counterclockwise from +x, as Pint angles or bare radians. Current conforming seeds support boundaries at
         45 + 90*n degrees, i.e. one or more whole quadrants. The central disk
         and borehole interface laws cannot be combined with sector overrides.
         The sector spans the selected layer's full thickness and axial extent.
@@ -1886,8 +1994,8 @@ class Borehole:
                 "Borehole sectors cannot be combined with interface laws or radial cracks"
             )
         start, end = [
-            float(value.to("degree").magnitude) if is_quantity(value) else float(value)
-            for value in (start_angle, end_angle)
+            float(np.degrees(_angle_radians(value, name)))
+            for name, value in (("start_angle", start_angle), ("end_angle", end_angle))
         ]
         if not np.isfinite([start, end]).all() or not 0 < end - start <= 360:
             raise ValueError(

@@ -39,7 +39,7 @@ def test_off_mesh_angles_rejected_without_mutation(angle):
         well.add_radial_crack(
             "bad",
             layer="cement",
-            angle=angle,
+            angle=angle * u.degree,
             fluid=fs.BoreholeFluidInterface(aperture=0.003, viscosity=0),
         )
     assert not well.extra.get("radial_cracks")
@@ -48,15 +48,17 @@ def test_off_mesh_angles_rejected_without_mutation(angle):
 def test_duplicate_and_unsupported_combinations_rejected():
     _, well = make_well()
     water = fs.BoreholeFluidInterface(aperture=0.003, viscosity=0)
-    well.add_radial_crack("left", layer="cement", angle=225, fluid=water)
+    well.add_radial_crack("left", layer="cement", angle=225 * u.degree, fluid=water)
     with pytest.raises(ValueError, match="overlap"):
-        well.add_radial_crack("again", layer="cement", angle=-135, fluid=water)
+        well.add_radial_crack(
+            "again", layer="cement", angle=-135 * u.degree, fluid=water
+        )
     with pytest.raises(ValueError, match="radial cracks"):
         well.add_sector(
             "sector",
             layer="cement",
-            start_angle=135,
-            end_angle=225,
+            start_angle=135 * u.degree,
+            end_angle=225 * u.degree,
             physics="acoustic",
             properties={"Vp": 1500},
         )
@@ -76,7 +78,7 @@ def test_site_rejects_backend_that_would_ignore_cracks():
     well.add_radial_crack(
         "left",
         layer="cement",
-        angle=225,
+        angle=225 * u.degree,
         fluid=fs.BoreholeFluidInterface(aperture=0.003, viscosity=0),
     )
     job = SimpleNamespace(

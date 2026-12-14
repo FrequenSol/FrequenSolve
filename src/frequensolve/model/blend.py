@@ -8,7 +8,13 @@ from typing import Any, Mapping
 import numpy as np
 
 from frequensolve.model.property import Property
-from frequensolve.units import is_quantity, quantity_to_fs, unit_expression, ureg
+from frequensolve.units import (
+    _with_units,
+    is_quantity,
+    quantity_to_fs,
+    unit_expression,
+    ureg,
+)
 from frequensolve.util.mixins import merge_extra
 
 __all__ = ["BlendProperty"]
@@ -18,7 +24,8 @@ class BlendProperty(Property):
     """Two property providers separated by a Sauce implicit surface.
 
     Negative level-set values select ``inside``. ``width`` is the positive
-    transition length, in model units for a number or explicit Pint units.
+    transition length, a Pint length or a bare number in the simulation's
+    default length (written with its units).
     Both providers use the wrapper's property units. Geometry evaluation and
     its control derivatives are performed by Sauce; request VTK property
     output to plot the evaluated material.
@@ -99,7 +106,7 @@ class BlendProperty(Property):
         payload = {
             "blend": {
                 "surface": self.surface,
-                "width": copy.deepcopy(self.width),
+                "width": _with_units(copy.deepcopy(self.width), "length"),
                 **providers,
             }
         }

@@ -25,6 +25,7 @@ from typing import (
 
 import xarray as xr
 
+from frequensolve._property_names import property_default_units
 from frequensolve.mesh.mesh_generators import HexMeshGenerator, TetMeshGenerator
 from frequensolve.model.attenuation import AttenuationConfig
 from frequensolve.model.implicit_geometry import (
@@ -35,7 +36,13 @@ from frequensolve.model.model import ModelBase, ModelSubdomain
 from frequensolve.model.property import (
     canonical_property_name,
 )
-from frequensolve.units import _is_unitless, unit_expression, value_and_units_to_fs
+from frequensolve.units import (
+    _as_unit_defaults,
+    _is_unitless,
+    default_units,
+    unit_expression,
+    value_and_units_to_fs,
+)
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import (
     ExportContext,
@@ -149,14 +156,13 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
         if self.dimension != 3:
             raise ValueError('borehole_reduction="tube" requires a 3D model')
 
-    def _unitless_inputs(
-        self, defaults: Mapping[str, Any]
-    ) -> Iterator[Tuple[str, str, Any]]:
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
         yield from super()._unitless_inputs(defaults)
+        length = _as_unit_defaults(defaults).unit_for("length")
         for name, units in (("x_limits", self._x_units), ("y_limits", self._y_units)):
             value = getattr(self, name)
             if units is None and _is_unitless(value):
-                yield name, "km", value
+                yield name, length, value
 
     def _normalize_domain_limits(self) -> None:
         x_units = self._x_units
@@ -190,9 +196,10 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
 
         self._normalize_domain_limits()
         target_units = unit_expression(units) if units is not None else None
+        source = self._x_units or default_units("length")
         return (
-            float(_convert_units(self.x_limits[0], self._x_units, target_units)),
-            float(_convert_units(self.x_limits[1], self._x_units, target_units)),
+            float(_convert_units(self.x_limits[0], source, target_units)),
+            float(_convert_units(self.x_limits[1], source, target_units)),
         )
 
     def y_limits_in(self, units: Optional[Any] = None) -> Tuple[float, float]:
@@ -213,9 +220,10 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
         if self.y_limits is None:
             raise ValueError("LayeredModel has no y_limits")
         target_units = unit_expression(units) if units is not None else None
+        source = self._y_units or default_units("length")
         return (
-            float(_convert_units(self.y_limits[0], self._y_units, target_units)),
-            float(_convert_units(self.y_limits[1], self._y_units, target_units)),
+            float(_convert_units(self.y_limits[0], source, target_units)),
+            float(_convert_units(self.y_limits[1], source, target_units)),
         )
 
     @property
@@ -317,18 +325,24 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
             property: Property name or alias.
 
         Returns:
-            Unit expression string, or ``None`` if no subdomain declares units
-            for the property.
+            Unit expression string. Without declared units, the default units
+            of the property's dimension when bare values are present (they are
+            read in them), or ``None`` for expressions and dimensionless and
+            unregistered properties.
         """
 
         property = canonical_property_name(property)
+        bare = False
         for subdomain in self.subdomains:
             if property not in subdomain.properties:
                 continue
-            units = _property_units(subdomain.properties[property])
+            prop = subdomain.properties[property]
+            units = _property_units(prop)
             if units:
                 return units
-        return None
+            # Expressions carry the units of their operands when evaluated.
+            bare = bare or getattr(prop, "expression", None) is None
+        return property_default_units(property) if bare else None
 
     def convert_property_units(
         self,
@@ -386,7 +400,7 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
                 continue
             prop = subdomain.properties[property]
             prop_min, prop_max = prop.extrema
-            source_units = _property_units(prop)
+            source_units = _property_units(prop, property)
             prop_min = float(prop_min)
             prop_max = float(prop_max)
             prop_min = float(_convert_units(prop_min, source_units, target_units))
@@ -440,7 +454,8 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
 
     def _mesh_bounds(self) -> Tuple[List[float], List[float], Optional[str]]:
         self._normalize_domain_limits()
-        units = self._x_units or self._y_units
+        # Bare limits and depths stay bare; the generator writes the default.
+        units = self._x_units or self._y_units or self._default_z_units()
         x_limits = self.x_limits_in(units)
         z_limits = self.z_limits_in(units)
         if self.dimension == 2:
@@ -627,6 +642,7 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
         base_dict.update(
             {
                 "_type": self.__class__.__name__,
+                # Bare limits are read in Model/units, the default length.
                 "x_limits": value_and_units_to_fs(self.x_limits, self._x_units),
                 **(
                     {"y_limits": value_and_units_to_fs(self.y_limits, self._y_units)}
@@ -647,7 +663,8 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
                 ),
             }
         )
-        return merge_extra(base_dict, self.extra, "LayeredModel")
+        extra = {key: value for key, value in self.extra.items() if key != "units"}
+        return merge_extra(base_dict, extra, "LayeredModel")
 
     def upper_surface(
         self, layer: Optional[Union[str, int, ModelSubdomain]] = None

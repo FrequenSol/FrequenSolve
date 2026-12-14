@@ -18,11 +18,16 @@ from frequensolve._property_names import (
 from frequensolve._property_names import (
     canonical_property_name as _canonical_property_name,
 )
+from frequensolve._property_names import (
+    property_default_units,
+)
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.model.dispersion import DispersionScaling
 from frequensolve.units import (
     UnitInputs,
+    _as_unit_defaults,
     _is_unitless,
+    default_units,
     is_quantity,
     quantity_to_fs,
     unit_expression,
@@ -124,6 +129,74 @@ def _normalize_fill_invalid(value: Optional[Any]) -> Optional[str]:
     if normalized not in {"nearest", "none"}:
         raise ValueError("Property fill_invalid must be one of: nearest, none")
     return normalized
+
+
+def _bare_range(valid_range: Any) -> bool:
+    """Return whether a normalized ``valid_range`` has a bound without units."""
+
+    if not isinstance(valid_range, Mapping):
+        return False
+    return any(
+        bound is not None and not isinstance(bound, Mapping) and _is_unitless(bound)
+        for bound in (valid_range.get("lower"), valid_range.get("upper"))
+    )
+
+
+def _write_default_units(payload: Dict[str, Any], units: str) -> None:
+    """Give a property payload without units the default ``units``.
+
+    Values, files and stored datasets of a property without units are read in
+    ``units``, and so are bare ``valid_range`` bounds. Expressions keep their
+    own units.
+    """
+
+    if "expr" in payload:
+        return
+    if "units" not in payload:
+        payload["units"] = units
+    valid_range = payload.get("valid_range")
+    if isinstance(valid_range, dict):
+        for key in ("lower", "upper"):
+            bound = valid_range.get(key)
+            if bound is not None and not isinstance(bound, Mapping):
+                valid_range[key] = {"value": bound, "units": payload["units"]}
+
+
+CONTROLLED_PROPERTIES_USE_SOLVER_UNITS = True
+"""Bare values of controlled properties are read in the solver's units.
+
+Sauce keeps material-control coefficients, states and covectors in its
+registered property units (km/s, g/cm^3, GPa) and scales coefficients
+authored in other units at read, which makes gradients of, e.g., m/s-authored
+velocity controls 1000 times too large. Until the solver works in authored
+units, a property with a material control whose values are bare numbers keeps
+the registered units (written explicitly), so its reference, coefficients and
+limits stay in the units Sauce optimizes in. Give such properties units to
+avoid relying on this.
+"""
+
+
+def _property_units_for(key: str, prop: Any, defaults: Any = None) -> Optional[str]:
+    """Units a bare value of property ``key`` is read and written in."""
+
+    if CONTROLLED_PROPERTIES_USE_SOLVER_UNITS and _is_controlled(prop):
+        registered = PROPERTY_UNITS.get(_canonical_property_name(key))
+        if registered is not None:
+            return registered
+    return property_default_units(key, defaults)
+
+
+def _is_controlled(prop: Any) -> bool:
+    """Return whether a property, or a blend branch of it, has a material control."""
+
+    return any(
+        getattr(branch, "control", None) is not None
+        for branch in (
+            prop,
+            getattr(prop, "inside", None),
+            getattr(prop, "outside", None),
+        )
+    )
 
 
 def _range_bound_units(value: Any) -> Optional[str]:
@@ -803,6 +876,42 @@ def _expression_operand(value: Any) -> Any:
     if units is None:
         return values
     return ureg.Quantity(values, unit_expression(units))
+
+
+_LENGTH_AXES = ("x", "y", "z")
+
+
+def _bare_axes(data: Optional[xr.DataArray]) -> Iterator[Tuple[str, Any]]:
+    """Yield ``(dim, values)`` for x/y/z coordinates given as bare numbers."""
+
+    if data is None:
+        return
+    for dim in data.dims:
+        if dim in _LENGTH_AXES and dim in data.coords:
+            coord = data.coords[dim]
+            if not coord.attrs.get("units") and _is_unitless(coord.values):
+                yield dim, coord.values
+
+
+def _with_axis_units(data: xr.DataArray) -> xr.DataArray:
+    """Return ``data`` with the default length on x/y/z coordinates lacking units."""
+
+    bare = [
+        dim
+        for dim in data.dims
+        if dim in _LENGTH_AXES
+        and dim in data.coords
+        and not data.coords[dim].attrs.get("units")
+    ]
+    if not bare:
+        return data
+    out = data.copy()
+    units = default_units("length")
+    for dim in bare:
+        coord = out.coords[dim].copy()
+        coord.attrs = {**coord.attrs, "units": units}
+        out = out.assign_coords({dim: coord})
+    return out
 
 
 def _inline_dataarray_coordinates_to_fs(data: xr.DataArray) -> Dict[str, Any]:
@@ -1617,15 +1726,49 @@ class PropertyMap(UnitInputs, MutableMapping):
         if values:
             self.update(values)
 
-    def _unitless_inputs(
-        self, defaults: Mapping[str, Any]
-    ) -> Iterator[Tuple[str, str, Any]]:
-        if not self.canonicalize_keys:
-            return
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        defaults = _as_unit_defaults(defaults)
+        length = defaults.unit_for("length")
         for name, prop in self.items():
-            units = PROPERTY_UNITS.get(name)
-            if units and prop.units is None and _is_unitless(prop.darr):
-                yield f"[{name!r}]", units, prop.darr
+            for dim, values in _bare_axes(prop.darr):
+                yield f"[{name!r}].coords[{dim!r}]", length, values
+            width = getattr(prop, "width", None)
+            if _is_unitless(width) and not isinstance(width, Mapping):
+                yield f"[{name!r}].width", length, width
+            for path, branch in (
+                ("", prop),
+                (".inside", getattr(prop, "inside", None)),
+                (".outside", getattr(prop, "outside", None)),
+            ):
+                control = getattr(branch, "control", None)
+                if control is None or control.units is not None:
+                    continue
+                if control.to_fs().get("units") is None:
+                    continue  # angular axes stay in radians
+                field = "spacing" if hasattr(control, "spacing") else "knots"
+                yield (
+                    f"[{name!r}]{path}.control.{field}",
+                    length,
+                    getattr(control, field),
+                )
+            if not self.canonicalize_keys:
+                continue
+            units = _property_units_for(name, prop, defaults)
+            if not units or prop.units is not None:
+                continue
+            for path, branch in (
+                ("", prop),
+                (".inside", getattr(prop, "inside", None)),
+                (".outside", getattr(prop, "outside", None)),
+            ):
+                # A parameterized property's values are its reference's.
+                values = getattr(branch, "reference", branch)
+                if isinstance(values, Property) and _is_unitless(values.darr):
+                    if branch is prop and hasattr(prop, "inside"):
+                        continue
+                    yield f"[{name!r}]{path}", units, values.darr
+            if _bare_range(prop.valid_range):
+                yield f"[{name!r}].valid_range", units, prop.valid_range
 
     def __getitem__(self, key: str) -> "Property":
         """Return a property by its configured key normalization.
@@ -1720,6 +1863,9 @@ class PropertyMap(UnitInputs, MutableMapping):
                 dataset=dataset,
                 preserve_inline_coordinates=preserve_inline_coordinates,
             )
+            units = _property_units_for(key, prop) if self.canonicalize_keys else None
+            if units is not None:
+                _write_default_units(payload[key], units)
         return payload
 
     def __repr__(self) -> str:
@@ -2347,7 +2493,7 @@ class Property:
                 raise ValueError(
                     "Property time coordinates must be finite and strictly increasing"
                 )
-            payload = _inline_dataarray_coordinates_to_fs(self.darr)
+            payload = _inline_dataarray_coordinates_to_fs(_with_axis_units(self.darr))
             payload["data"] = np.asarray(self.darr.values).ravel(order="F").tolist()
         elif self.is_constant:
             value = self.get()
@@ -2363,12 +2509,16 @@ class Property:
                     attrs["units"] = self.units
                 if self.system is not None:
                     attrs["system"] = self.system
-                ref = ctx.store.put_dataarray(dataset, self.darr, attrs=attrs)
+                ref = ctx.store.put_dataarray(
+                    dataset, _with_axis_units(self.darr), attrs=attrs
+                )
                 payload = ref.to_fs()
             elif file is None:
                 payload = {"value": self.darr.values.tolist()}
                 if preserve_inline_coordinates:
-                    payload.update(_inline_dataarray_coordinates_to_fs(self.darr))
+                    payload.update(
+                        _inline_dataarray_coordinates_to_fs(_with_axis_units(self.darr))
+                    )
             else:
                 path = Path(file)
                 path.parent.mkdir(parents=True, exist_ok=True)

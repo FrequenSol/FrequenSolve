@@ -24,7 +24,7 @@ from frequensolve.model.property import (
     _interp_holding_edges,
     canonical_property_name,
 )
-from frequensolve.units import is_quantity, unit_expression, ureg
+from frequensolve.units import default_units, is_quantity, unit_expression, ureg
 
 from ._utils import (
     _axis_units,
@@ -32,6 +32,7 @@ from ._utils import (
     _convert_surface_depth,
     _convert_units,
     _property_units,
+    _surface_units,
 )
 from .borehole import Borehole, BoreholePart
 from .surfaces import SimpleSurface
@@ -144,7 +145,7 @@ class LayeredSamplingMixin:
                     field_cache=field_cache,
                 )
                 target_units = gridded[name].attrs.get("units")
-                source_units = data.attrs.get("units") or _property_units(prop)
+                source_units = data.attrs.get("units") or _property_units(prop, name)
                 if target_units is None and source_units is not None:
                     target_units = source_units
                     gridded[name].attrs["units"] = target_units
@@ -183,7 +184,8 @@ class LayeredSamplingMixin:
                 for every axis, or one per axis in ``x``, (``y``,) ``z``
                 order. Bare numbers are in ``units``.
             units: Coordinate units of the grid. Defaults to the model's
-                ``x`` units (km when the model has none).
+                ``x`` units; a model with bare limits gives bare coordinates
+                and bare spacings in the same (default) length.
 
         Returns:
             A ``DataArray`` of zeros with dimensions ``("x", "z")`` in 2D and
@@ -196,7 +198,10 @@ class LayeredSamplingMixin:
 
         axes = self._sample_axes(None)
         target = unit_expression(units) if units is not None else None
-        target = target or getattr(self, "_x_units", None) or "km"
+        # A model with bare limits gives a grid with bare coordinates, read in
+        # the same default length as the model.
+        target = target or getattr(self, "_x_units", None)
+        spacing_units = target or default_units("length")
         values = list(spacing) if isinstance(spacing, (list, tuple)) else None
         if values is None and is_quantity(spacing) and np.ndim(spacing.magnitude):
             values = [spacing[i] for i in range(len(spacing))]
@@ -211,7 +216,7 @@ class LayeredSamplingMixin:
         counts = []
         for axis, value in zip(axes, values):
             step = (
-                float(value.to(target).magnitude)
+                float(value.to(spacing_units).magnitude)
                 if is_quantity(value)
                 else float(value)
             )
@@ -396,7 +401,9 @@ class LayeredSamplingMixin:
                 property,
                 samples,
             )
-            source_units = data.attrs.get("units") or _property_units(layer_prop)
+            source_units = data.attrs.get("units") or _property_units(
+                layer_prop, property
+            )
             if target_units is None and source_units is not None:
                 target_units = source_units
             data = _convert_dataarray_units(
@@ -769,7 +776,13 @@ class LayeredSamplingMixin:
             *samples.dims
         )
         return _convert_dataarray_units(
-            surface_depth, _property_units(surface.depth), units
+            surface_depth,
+            (
+                _property_units(surface.depth)
+                if units is None
+                else _surface_units(surface)
+            ),
+            units,
         )
 
     @staticmethod
@@ -904,8 +917,8 @@ class LayeredSamplingMixin:
         """Return the model units of data coordinates that carry no units.
 
         Gridded data whose coordinate has no units attribute are in the model's
-        units for that axis, so samples in other units, such as plot axes in
-        kilometres, are converted before interpolation.
+        units for that axis (the default length when it has none), so samples in other units, such as plot axes in
+        other units, are converted before interpolation.
         """
 
         data = prop.data
@@ -923,8 +936,7 @@ class LayeredSamplingMixin:
             else:
                 continue
             axis_units = self._axis_units_for_sample({}, spec)
-            if axis_units is not None:
-                units[str(dim)] = axis_units
+            units[str(dim)] = axis_units or default_units("length")
         return units
 
     def _property_on_samples(self, prop: Property, samples: xr.DataArray):
@@ -1052,7 +1064,7 @@ class LayeredSamplingMixin:
             )
 
         prop = subdomain.properties[name]
-        native_units = _property_units(prop)
+        native_units = _property_units(prop, name)
         if prop.expression is None:
             if prop.is_constant:
                 data = xr.full_like(samples, prop.get(), dtype=float)
@@ -1285,7 +1297,7 @@ class LayeredSamplingMixin:
         coords = xr.DataArray(dims=["x"], coords={"x": [x]})
         depth = self._property_on_samples(surface.depth, coords)
         value = float(np.asarray(depth.values).reshape(-1)[0])
-        return float(_convert_units(value, _property_units(surface.depth), units))
+        return float(_convert_units(value, _surface_units(surface), units))
 
     @staticmethod
     def _sample_coordinate_mesh(
@@ -1371,7 +1383,9 @@ class LayeredSamplingMixin:
                         field_cache=field_cache,
                     )
                     target_units = gridded[name].attrs.get("units")
-                    source_units = data.attrs.get("units") or _property_units(prop)
+                    source_units = data.attrs.get("units") or _property_units(
+                        prop, name
+                    )
                     if target_units is None and source_units is not None:
                         target_units = source_units
                         gridded[name].attrs["units"] = target_units

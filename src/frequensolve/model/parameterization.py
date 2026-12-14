@@ -10,7 +10,12 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from frequensolve.model.property import Property
-from frequensolve.units import is_quantity, unit_expression
+from frequensolve.units import (
+    _magnitude_in,
+    default_units,
+    is_quantity,
+    unit_expression,
+)
 from frequensolve.util.mixins import ExportContext
 
 __all__ = [
@@ -64,6 +69,27 @@ def _coefficient_vector(values: ArrayLike, *, minimum: int) -> np.ndarray:
     return np.array(array, copy=True)
 
 
+# Axis names Sauce reads as angles; blank units keep them in radians.
+_ANGLE_AXES = frozenset(
+    ("theta", "phi", "azimuth", "polar", "colatitude", "lon", "longitude", "lat")
+    + ("latitude",)
+)
+
+
+def _control_units(units: Optional[str], axes: Sequence[str]) -> Optional[str]:
+    """Return the units to write for control positions.
+
+    Bare positions are in the default length. Sauce reads blank units as km,
+    so they are always written, except on angular axes, which stay blank.
+    """
+
+    if units is not None:
+        return units
+    if any(str(axis).strip().lower() in _ANGLE_AXES for axis in axes):
+        return None
+    return default_units("length")
+
+
 @dataclass
 class HatControl:
     """Uniform one-dimensional nodal grid with piecewise-linear hat functions.
@@ -71,7 +97,8 @@ class HatControl:
     ``extrapolate`` says what happens outside the first and last node:
     ``"zero"`` (default) leaves the reference property there, ``"hold"``
     continues the first or last coefficient outward (see
-    :data:`CONTROL_EXTRAPOLATIONS`).
+    :data:`CONTROL_EXTRAPOLATIONS`). ``origin`` and ``spacing`` are in
+    ``units``, the simulation's default length when omitted.
     """
 
     axis: str
@@ -88,6 +115,13 @@ class HatControl:
         self.coordinate_system = str(self.coordinate_system).strip()
         self.units = None if self.units is None else str(self.units).strip()
         self.extrapolate = _validate_extrapolate(self.extrapolate)
+        quantities = [v for v in (self.origin, self.spacing) if is_quantity(v)]
+        if quantities:
+            self.units = unit_expression(self.units or quantities[0].units)
+            self.origin, self.spacing = (
+                _magnitude_in(v, self.units, "hat control position")
+                for v in (self.origin, self.spacing)
+            )
         self.origin = float(self.origin)
         self.spacing = float(self.spacing)
         self.coefficients = _coefficient_vector(self.coefficients, minimum=2)
@@ -130,8 +164,9 @@ class HatControl:
             "spacing": self.spacing,
             "coefficients": np.asarray(self.coefficients).tolist(),
         }
-        if self.units is not None:
-            payload["units"] = self.units
+        units = _control_units(self.units, [self.axis])
+        if units is not None:
+            payload["units"] = units
         if self.extrapolate != "zero":
             payload["extrapolate"] = self.extrapolate
         return payload
@@ -158,6 +193,7 @@ class BSplineControl:
     ``extrapolate`` says what happens outside the active knot interval:
     ``"zero"`` (default) leaves the reference property there, ``"hold"``
     continues the end values outward (see :data:`CONTROL_EXTRAPOLATIONS`).
+    ``knots`` are in ``units``, the simulation's default length when omitted.
     """
 
     axis: str
@@ -242,8 +278,9 @@ class BSplineControl:
             "knots": np.asarray(self.knots).tolist(),
             "coefficients": np.asarray(self.coefficients).tolist(),
         }
-        if self.units is not None:
-            payload["units"] = self.units
+        units = _control_units(self.units, [self.axis])
+        if units is not None:
+            payload["units"] = units
         if self.extrapolate != "zero":
             payload["extrapolate"] = self.extrapolate
         return payload
@@ -303,7 +340,7 @@ class TensorHatControl:
             array with shape ``shape``.
         coordinate_system: Coordinate system the axes belong to.
         units: Optional length units shared by all axes; defaults to the
-            model coordinate units.
+            simulation's default length (written on export).
         extrapolate: ``"zero"`` (default) or ``"hold"`` outside the lattice
             span, applied along every axis (see :data:`CONTROL_EXTRAPOLATIONS`).
     """
@@ -428,8 +465,9 @@ class TensorHatControl:
             "spacing": np.asarray(self.spacing).tolist(),
             "coefficients": np.asarray(self.coefficients).tolist(),
         }
-        if self.units is not None:
-            payload["units"] = self.units
+        units = _control_units(self.units, self.axes)
+        if units is not None:
+            payload["units"] = units
         if self.extrapolate != "zero":
             payload["extrapolate"] = self.extrapolate
         return payload
@@ -507,7 +545,7 @@ class TensorBSplineControl:
             array with shape ``shape``.
         coordinate_system: Coordinate system the axes belong to.
         units: Optional length units shared by all knot vectors; defaults to
-            the model coordinate units.
+            the simulation's default length (written on export).
         extrapolate: ``"zero"`` (default) or ``"hold"`` outside the knot
             spans, applied along every axis (see :data:`CONTROL_EXTRAPOLATIONS`).
     """
@@ -739,8 +777,9 @@ class TensorBSplineControl:
             "kind": self.kind,
             "coordinate_system": self.coordinate_system,
         }
-        if self.units is not None:
-            payload["units"] = self.units
+        units = _control_units(self.units, self.axes)
+        if units is not None:
+            payload["units"] = units
         if self.extrapolate != "zero":
             payload["extrapolate"] = self.extrapolate
         payload["axes"] = [

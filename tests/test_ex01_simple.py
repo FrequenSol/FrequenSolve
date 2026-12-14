@@ -1014,8 +1014,9 @@ def test_model_plot(simulation):
             )
         assert ax.get_aspect() == 1.0
         assert ax.yaxis_inverted()
-        assert ax.get_xlabel() == "X [km]"
-        assert ax.get_ylabel() == "Depth [km]"
+        # Plots default to the model's own (default) length units.
+        assert ax.get_xlabel() == "X [m]"
+        assert ax.get_ylabel() == "Depth [m]"
         assert len(fig.axes) == 2  # Model and its colorbar.
     finally:
         plt.close(fig)

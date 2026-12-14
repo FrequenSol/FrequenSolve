@@ -374,6 +374,7 @@ def _normalize_reference_frequency(
 
 def _frequency_to_fs(value: Any, name: str = "reference_frequency") -> Any:
     normalized = _normalize_reference_frequency(value, name)
+    # Frequency is fixed at Hz, which Sauce reads bare numbers in.
     return (
         quantity_to_fs(normalized)
         if is_quantity(normalized)

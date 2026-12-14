@@ -9,9 +9,24 @@ import xarray as xr
 
 from frequensolve._optional import optional_dependency_error
 from frequensolve.model.property import canonical_property_name
-from frequensolve.units import unit_expression
+from frequensolve.units import default_units, unit_expression
 
 __all__ = ["plot_layered_model"]
+
+
+def _model_axes_units(model: Any, axes: str) -> Dict[str, str]:
+    """Return plot axes in the model's own length units.
+
+    Bare model lengths are in the default length, so a model plots in the
+    numbers it was authored in unless ``axes_units`` says otherwise.
+    """
+
+    units = (
+        getattr(model, "_x_units", None)
+        or model._default_z_units()
+        or default_units("length")
+    )
+    return {axis: units for axis in axes}
 
 
 def _plot_value_limits(
@@ -74,7 +89,7 @@ def _plot_layered_model_3d(model: Any, property: str, resolution: List[int], **k
         resolution = [*resolution, resolution[1]]
 
     property_key = canonical_property_name(property)
-    axes_units = kwargs.pop("axes_units", {"x": "km", "y": "km", "z": "km"})
+    axes_units = kwargs.pop("axes_units", None) or _model_axes_units(model, "xyz")
     interactive = bool(kwargs.pop("interactive", False))
     flip_z = bool(kwargs.pop("flip_z", not interactive))
     jupyter_backend = kwargs.pop(
@@ -229,7 +244,7 @@ def _plot_layered_model_2d(model: Any, property: str, resolution: List[int], **k
     property_key = canonical_property_name(property)
     kwargs.pop("interactive", None)
     kwargs.pop("flip_z", None)
-    axes_units = kwargs.pop("axes_units", {"x": "km", "z": "km"})
+    axes_units = kwargs.pop("axes_units", None) or _model_axes_units(model, "xz")
     samples = model.sample_uniform(
         resolution,
         axes_units=axes_units,

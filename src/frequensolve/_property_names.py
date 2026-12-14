@@ -26,9 +26,11 @@ def canonical_property_name(name: Any) -> str:
     return PROPERTY_ALIASES.get(normalized, normalized)
 
 
-# Units the solver reads a bare material-property value in, by canonical name.
-# Mirrors the solver's property registrations; dimensionless properties
-# (Q, Thomsen parameters, porosity, ...) are absent.
+# The solver's registered unit for each dimensional material property, by
+# canonical name. The SDK reads a bare value in the default unit of the
+# property's dimension (see ``property_default_units``) and always writes the
+# units, so these registrations only name the dimension. Dimensionless
+# properties (Q, Thomsen parameters, porosity, ...) are absent.
 PROPERTY_UNITS = {
     "beta": "1/GPa",
     "biot_frequency": "Hz",
@@ -102,3 +104,30 @@ PROPERTY_UNITS = {
     "vs": "km/s",
     "yield_stress": "GPa",
 }
+
+
+def property_default_units(name: Any, defaults: Any = None) -> Any:
+    """Return the units a bare value of a registered property is read in.
+
+    The default unit of the property's dimension (velocity, density,
+    pressure, ...) from ``defaults`` (a ``UnitDefaults``) or the defaults in
+    effect, e.g. ``m/s`` for ``vp`` with the built-in SI table. Properties
+    whose dimension has no named default keep their registered (SI) unit.
+
+    Args:
+        name: Property name or alias.
+        defaults: Optional ``frequensolve.units.UnitDefaults``.
+
+    Returns:
+        Unit expression, or ``None`` for unregistered or dimensionless
+        properties.
+    """
+
+    registered = PROPERTY_UNITS.get(canonical_property_name(name))
+    if registered is None:
+        return None
+    from frequensolve.units import _dimension_key, active_unit_defaults
+
+    if _dimension_key(registered) is None:
+        return registered
+    return (defaults or active_unit_defaults()).unit_for(registered)

@@ -18,7 +18,7 @@ from frequensolve.model.implicit_geometry import (
 from frequensolve.model.parameterization import MeshPropertySpace
 from frequensolve.model.property import Property, PropertyMap
 from frequensolve.model.regions import ModelRegion
-from frequensolve.units import UnitInputs
+from frequensolve.units import UnitInputs, default_units
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.mixins import (
     ExportContext,
@@ -294,7 +294,7 @@ class ModelBase(UnitInputs, ExtraFieldsMixin):
         dispatched by ``from_fs`` when the payload ``_type`` names a subclass.
     """
 
-    _unit_inputs = {"reference_frequency": "Hz"}
+    _unit_inputs = {"reference_frequency": "frequency"}
 
     name: str = "model"
     dimension: Union[Literal[0], int, float, str] = 0  # 0 is used as an invalid value.
@@ -435,6 +435,9 @@ class ModelBase(UnitInputs, ExtraFieldsMixin):
             **({"surfaces": surfaces} if surfaces else {}),
             **({"regions": [r.to_fs() for r in self.regions]} if self.regions else {}),
         }
+        # Sauce reads implicit-surface and blend lengths without their own
+        # units in Model/units; a loaded payload keeps the units it was saved in.
+        payload["units"] = extra.pop("units", None) or default_units("length")
         return merge_extra(payload, extra, "Model")
 
     @classmethod
