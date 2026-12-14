@@ -9,6 +9,7 @@ from typing import Any, Callable, Optional, Sequence, Tuple, TypeVar
 import numpy as np
 
 __all__ = [
+    "InfeasibleTrial",
     "InexactNewtonIteration",
     "InexactNewtonOptions",
     "InexactNewtonResult",
@@ -92,6 +93,11 @@ def _validate_stopping_options(options: Any) -> None:
         if not np.isfinite(value):
             raise ValueError("initial_objective must be finite")
         object.__setattr__(options, "initial_objective", value)
+    limit = getattr(options, "max_infeasible_trials", None)
+    if limit is not None:
+        if int(limit) != limit or int(limit) < 0:
+            raise ValueError("max_infeasible_trials must be a nonnegative integer")
+        object.__setattr__(options, "max_infeasible_trials", int(limit))
 
 
 class _StoppingCriteria:
@@ -175,6 +181,10 @@ class InexactNewtonOptions:
     ``minimum_step_length`` is relative to each line search's first trial
     step, ``min(1, step_limit)``: backtracking stops after the same number of
     reductions whatever the objective's scale.
+
+    A trial whose objective raises :class:`InfeasibleTrial` is backtracked
+    like a rejected one; ``max_infeasible_trials`` consecutive infeasible
+    trials (``None``: no limit) re-raise the last one.
     """
 
     max_iterations: int = 50
@@ -200,6 +210,7 @@ class InexactNewtonOptions:
     minimum_step_length: float = 1.0e-8
     curvature_tolerance: float = 1.0e-14
     bound_tolerance: float = 1.0e-12
+    max_infeasible_trials: Optional[int] = 8
 
     def __post_init__(self) -> None:
         if int(self.max_iterations) < 1:
@@ -280,7 +291,8 @@ class LBFGSOptions:
     evaluation limits, and failed line searches still stop the optimizer.
     ``minimum_step_length`` is relative to each line search's first trial
     step, ``min(1, step_limit)``, so a step limit that shrinks with a large
-    objective never falls below the backtracking floor.
+    objective never falls below the backtracking floor. Infeasible trials
+    backtrack as in :class:`InexactNewtonOptions`.
     """
 
     max_iterations: Optional[int] = 50
@@ -303,6 +315,7 @@ class LBFGSOptions:
     minimum_step_length: float = 1.0e-8
     curvature_tolerance: float = 1.0e-14
     bound_tolerance: float = 1.0e-12
+    max_infeasible_trials: Optional[int] = 8
 
     def __post_init__(self) -> None:
         if self.max_iterations is not None:
@@ -605,6 +618,29 @@ class _EvaluationLimit(RuntimeError):
     """Internal signal for a configured objective-evaluation limit."""
 
 
+class InfeasibleTrial(RuntimeError):
+    """Raised by an objective for a trial model it cannot evaluate.
+
+    A line search treats it as an infinitely bad trial and backtracks, for
+    example when a step makes a material physically invalid or the solver
+    rejects it. Raised at the starting model, or more than
+    ``max_infeasible_trials`` times in a row, it propagates.
+    """
+
+
+class _InfeasibleCount:
+    """Consecutive infeasible line-search trials, re-raised past the limit."""
+
+    def __init__(self, limit: Optional[int]) -> None:
+        self.limit = limit
+        self.count = 0
+
+    def reject(self) -> None:
+        self.count += 1
+        if self.limit is not None and self.count > self.limit:
+            raise
+
+
 def _bound_flag(
     value: Optional[Sequence[bool]], size: int, name: str
 ) -> Optional[np.ndarray]:
@@ -891,12 +927,18 @@ def minimize_inexact_newton(
     shares_hessian, shares_limit = _shares(hessian_product), _shares(step_limit)
     shares_transform = _shares(step_transform)
 
+    infeasible = _InfeasibleCount(options.max_infeasible_trials)
+
     def evaluate(candidate: np.ndarray) -> float:
         nonlocal objective_evaluations
         limit = options.max_objective_evaluations
         if limit is not None and objective_evaluations >= limit:
             raise _EvaluationLimit
-        value = float(objective(_argument(candidate, shares_objective)))
+        try:
+            value = float(objective(_argument(candidate, shares_objective)))
+        except InfeasibleTrial:
+            objective_evaluations += 1
+            raise
         objective_evaluations += 1
         if not np.isfinite(value):
             raise ValueError("objective must return a finite scalar")
@@ -1135,7 +1177,14 @@ def minimize_inexact_newton(
                 if trial_directional_derivative >= 0.0 or not np.any(step):
                     step_length *= options.backtrack_factor
                     continue
-                trial_value = evaluate(trial)
+                try:
+                    trial_value = evaluate(trial)
+                except InfeasibleTrial:
+                    line_search_evaluations += 1
+                    infeasible.reject()
+                    step_length *= options.backtrack_factor
+                    continue
+                infeasible.count = 0
                 line_search_evaluations += 1
                 if trial_value <= (
                     value + options.armijo_constant * trial_directional_derivative
@@ -1359,12 +1408,18 @@ def minimize_lbfgs(
     shares_preconditioner, shares_limit = _shares(preconditioner), _shares(step_limit)
     shares_transform = _shares(step_transform)
 
+    infeasible = _InfeasibleCount(options.max_infeasible_trials)
+
     def evaluate(candidate: np.ndarray) -> float:
         nonlocal objective_evaluations
         limit = options.max_objective_evaluations
         if limit is not None and objective_evaluations >= limit:
             raise _EvaluationLimit
-        value = float(objective(_argument(candidate, shares_objective)))
+        try:
+            value = float(objective(_argument(candidate, shares_objective)))
+        except InfeasibleTrial:
+            objective_evaluations += 1
+            raise
         objective_evaluations += 1
         if not np.isfinite(value):
             raise ValueError("objective must return a finite scalar")
@@ -1657,7 +1712,14 @@ def minimize_lbfgs(
                     if directional_derivative >= 0.0 or not np.any(step):
                         step_length *= options.backtrack_factor
                         continue
-                    trial_value = evaluate(trial)
+                    try:
+                        trial_value = evaluate(trial)
+                    except InfeasibleTrial:
+                        line_search_evaluations += 1
+                        infeasible.reject()
+                        step_length *= options.backtrack_factor
+                        continue
+                    infeasible.count = 0
                     line_search_evaluations += 1
                     if trial_value <= (
                         value + options.armijo_constant * directional_derivative
