@@ -19,9 +19,8 @@ from xarray import DataArray
 
 from frequensolve.seismic.spectra import (
     GainDelay,
-    SampledWavelet,
     TransferFunction,
-    _ProductResponse,
+    synthesis_clock_scale,
 )
 from frequensolve.seismic.wavelet import Wavelet
 from frequensolve.simulation.sampling import UniformSweepSampling
@@ -190,22 +189,19 @@ def _synthesis_clock_scale(wavelet: Wavelet | TransferFunction, dt: float) -> fl
     """Return the factor that moves recorded spectra onto the synthesis clock.
 
     Time synthesis treats a wavelet spectrum as the DFT of the wavelet sampled
-    on the synthesis clock ``dt``; analytical wavelets are sampled there. A
-    ``SampledWavelet`` keeps its own clock: its continuous Fourier transform is
-    ``wavelet.dt`` times its ``"dft"`` spectrum, or its ``"integral"`` spectrum
-    itself, and dividing that by ``dt`` gives the synthesis-clock DFT. The
-    reconstructed trace then does not depend on how the wavelet was sampled.
-    Dimensionless transfer functions such as ``GainDelay`` are unchanged.
+    on the synthesis clock ``dt``; a bare analytical wavelet is sampled there.
+    Every transfer function reports through ``continuous_scale`` how its values
+    relate to the continuous Fourier transform: a sampled recording, an
+    airgun volume rate built from one, an analytical wavelet composed with a
+    transfer function, or any product of these. The continuous transform
+    divided by ``dt`` is the synthesis-clock DFT, so the reconstructed trace
+    does not depend on how a signal was sampled. Dimensionless transfer
+    functions such as ``GainDelay`` are unchanged.
     """
 
-    if isinstance(wavelet, SampledWavelet):
-        transform_scale = wavelet.dt if wavelet.normalization == "dft" else 1.0
-        return transform_scale / dt
-    if isinstance(wavelet, _ProductResponse):
-        return _synthesis_clock_scale(wavelet.left, dt) * _synthesis_clock_scale(
-            wavelet.right, dt
-        )
-    return 1.0
+    if isinstance(wavelet, Wavelet):
+        return 1.0
+    return synthesis_clock_scale(wavelet, dt)
 
 
 def _wavelet_attrs(wavelet: Wavelet | TransferFunction) -> Dict[str, Any]:
@@ -2467,16 +2463,18 @@ class TraceStore:
             raise ValueError(
                 "Trace filtering requires a dimensionless spectral response"
             )
-        if isinstance(response, SampledWavelet):
-            frequencies = np.asarray(frequencies)
-            in_band = frequencies <= 0.5 / response.dt
-            values = np.zeros(frequencies.shape, dtype=np.complex128)
-            if np.any(in_band):
-                values[in_band] = response.at_frequencies(
-                    frequencies[in_band], laplace=laplace
-                )
-            return values
-        return response.at_frequencies(frequencies, laplace=laplace)
+        # A sampled signal, alone or inside a product, is zero above its
+        # Nyquist frequency on the oversampled continuation grid.
+        frequencies = np.asarray(frequencies)
+        in_band = frequencies <= response.nyquist
+        if np.all(in_band):
+            return response.at_frequencies(frequencies, laplace=laplace)
+        values = np.zeros(frequencies.shape, dtype=np.complex128)
+        if np.any(in_band):
+            values[in_band] = response.at_frequencies(
+                frequencies[in_band], laplace=laplace
+            )
+        return values
 
     def _read_raw_selected_fd(
         self,
@@ -2854,9 +2852,16 @@ class TraceStore:
             group: Receiver group name.
             component: Component name.
             source: One-based source id.
-            wavelet: Wavelet used for inverse transformation. A
-                ``SampledWavelet`` is treated as a continuous signal, so trace
-                amplitudes do not depend on its ``dt`` or ``normalization``.
+            wavelet: Wavelet used for inverse transformation. Signals are
+                treated as continuous: trace amplitudes do not depend on a
+                ``SampledWavelet``'s ``dt`` or ``normalization``, and the same
+                holds for responses built from one (an airgun
+                ``volume_rate()``) and for products such as
+                ``RickerWavelet(10) * GainDelay(delay=0.1)``. A bare
+                analytical wavelet's gather times are shifted by its
+                ``center``, so a zero-phase wavelet peaks at the event time;
+                a ``SampledWavelet`` keeps its own clock, so an event arrives
+                at its recorded peak time.
             upscale: Time-sampling refinement factor; preserves trace amplitudes.
             T_max: Optional maximum time to return.
             laplace_compensation: ``"auto"``, ``"on"``, ``"off"``, or boolean
