@@ -2689,80 +2689,100 @@ Wavefield reconstruction inversion
 ----------------------------------
 
 Wavefield reconstruction inversion (WRI) replaces the FWI objective by
-:math:`F(m) = \min_u E(m, u) + \tfrac{\lambda}{2}\,\|S^{-1}(P u - d)\|^2`
-per source and frequency, where :math:`E` is the DPG PDE-residual energy and
-:math:`\lambda` the penalty. ``problem.wri(penalty)`` returns a
-:class:`~frequensolve.imaging.WRIProblem`: the problem's controls, observed
-data, frequencies, weights and state with the WRI objective. It follows the
-problem protocol, so :class:`~frequensolve.imaging.FWI`,
-:class:`~frequensolve.imaging.Stage`, regularization and checkpoints work
-unchanged. Each action (objective and gradient, one curvature product, a
-diagonal) is one ``fwi_operator`` job over all frequencies of the view:
+:math:`J(m) = \min_u \tfrac{p}{\lambda^*} E(m, u) + \tfrac{1}{2}\|S^{-1}(P u - d)\|^2`
+per source and frequency, where :math:`E` is the DPG PDE-residual energy,
+:math:`p` the penalty and :math:`\lambda^*` the scale.
+``problem.wri(penalty)`` returns a :class:`~frequensolve.imaging.WRIProblem`:
+the problem's controls, observed data, frequencies, weights and state with the
+WRI objective. It follows the problem protocol, so
+:class:`~frequensolve.imaging.FWI`, :class:`~frequensolve.imaging.Stage`,
+regularization and checkpoints work unchanged. Each action (objective and
+gradient, one curvature product, a diagonal) is one ``fwi_operator`` job over
+all frequencies of the view:
 
 .. code-block:: python
 
-   wri = problem.wri(penalty=1e-5)
-   print(wri.balance([1e-7, 1e-6, 1e-5, 1e-4, 1e-3]))   # PDE/data split per penalty
+   wri = problem.wri(penalty=1)
+   print(wri.balance([0.1, 1, 10]))   # PDE/data split per penalty
    lin = wri.linearize()
    lin.value, lin.gradient, lin.report   # report: pde, data, relative_data_residual
    lin.normal                            # scipy LinearOperator (one job per product)
+   wri.calibration                       # scale, evaluations, seconds
 
-   # data-fitting wavefields first, then a lower penalty and a wider band
-   stages = im.Stage.bands([[3, 4], [3, 4], [4, 5, 6]], iterations=6,
-                           penalty=[1e-4, 1e-5, None])
+   # data-fitting wavefields first, then closer to the wave equation
+   stages = im.Stage.bands([[3, 4] * u.Hz, [3, 4] * u.Hz, [4, 5, 6] * u.Hz],
+                           iterations=6, penalty=[0.1, 1, 10])
    result = im.FWI(wri, stages, optimizer=im.LBFGS(memory=5)).run()
 
 ``wri.state`` is ``problem.state``: after the run ``im.FWI(problem, ...)``
 continues with ordinary FWI from the WRI model.
 
-**Penalty.** A small penalty keeps the reconstructed wavefields at the forward
-solution: the objective tends to the FWI misfit and its gradient to the FWI
-gradient. A large penalty lets the wavefields fit the data at the cost of PDE
-residual, which makes the objective less prone to cycle skipping. Where the
-transition lies depends on the data scale and the model, so choose the penalty
-from ``wri.balance``; with ``data_scale="auto"`` it can lie far from one (between
-``1e-6`` and ``1e-3`` for a small 2D acoustic marine model with hydrophones).
-``wri.balance(penalties)`` evaluates the objective for several penalties at the
-current model, one job per penalty submitted together and no gradients, and
-returns a :class:`~frequensolve.imaging.WRIBalance` (``penalties``, ``values``,
-``pde``, ``data``, ``pde_fraction``, ``relative_data_residual``; its ``repr`` is
-a table). ``relative_data_residual`` is :math:`\|P u - d\|/\|d\|` of the
-reconstructed wavefields (weighted over frequencies): at small penalties it is
-the FWI residual, near zero the data are fitted. ``Stage(penalty=...)`` changes the penalty
-from that stage on (``None`` keeps the previous stage's) and ``Stage.bands``
-accepts one penalty or one per band. ``penalty`` on a stage of an ordinary
-problem is rejected: model penalties belong in ``regularization=``.
+**Penalty.** ``penalty`` is the dimensionless weight of wave-equation
+violations relative to the data misfit. ``penalty=1`` makes the two terms
+equal at the starting model; larger penalties hold the reconstructed wavefields
+closer to the wave equation, towards FWI, and smaller ones let them fit the
+data, which makes the objective less prone to cycle skipping, so continuation
+increases the penalty. ``Stage(penalty=...)`` changes it from that stage on
+(``None`` keeps the previous stage's) and ``Stage.bands`` accepts one penalty or
+one per band. ``penalty`` on a stage of an ordinary problem is rejected: model
+penalties belong in ``regularization=``. ``wri.balance(penalties)`` evaluates
+the objective for several penalties at the current model, one job per penalty
+submitted together and no gradients, and returns a
+:class:`~frequensolve.imaging.WRIBalance` (``penalties``, ``values``, ``pde``,
+``data``, ``pde_fraction``, ``relative_data_residual``; its ``repr`` is a
+table). ``relative_data_residual`` is :math:`\|P u - d\|/\|d\|` of the
+reconstructed wavefields (weighted over frequencies): near zero the data are
+fitted, at large penalties it is the FWI residual.
+
+**Scale.** Sauce minimizes :math:`E + \lambda \tfrac12\|S^{-1}(Pu - d)\|^2`
+with the data weight :math:`\lambda = \lambda^* / p`: the same wavefields, and
+:math:`\lambda J`. The first evaluation calibrates :math:`\lambda^*` once per
+problem: objective-only jobs over the frequencies of the problem
+``problem.wri()`` was called on, at the current (starting) model, until the PDE
+share of the objective is within 0.05 of one half. Each step is a secant on
+the log odds of the PDE share against :math:`\log\lambda`, starting at
+:math:`\lambda = 1` and approaching the crossing from large data weights,
+where inexact inner solves do not dominate the PDE residual; a PDE share that
+rises again towards small data weights raises an error that asks for a
+tighter ``SolverConfig(tolerance=...)`` or an explicit scale. A small 2D
+marine model needs five evaluations, each costing about one WRI gradient.
+Every stage view shares the scale; it is
+kept under ``<workdir>/wri/calibration.json`` (keyed by observations, misfit,
+data scale, frequencies and starting model) and recorded in FWI checkpoints.
+``wri.calibration`` reports its source (``"calibrated"``, ``"stored"``,
+``"checkpoint"`` or ``"explicit"``), the number of evaluations, the seconds
+they took and the sampled data weights with their PDE shares;
+``problem.wri(penalty, scale=...)`` skips the calibration.
 
 **Objective scale.** Every WRI job divides by the fixed divisor
 :math:`\lambda \sum_f w_f E_f`, with :math:`E_f` the observed-data energy at
 frequency :math:`f` in data-scale units and :math:`w_f` the frequency weights,
-so the objective does not change scale during line searches; at small
-penalties ``value = pde + data`` tends to the relative FWI misfit
-:math:`\sum_f w_f \|P u_0 - d\|^2 / (2 \sum_f w_f E_f)`, and once the data
-are fitted it falls as ``1 / penalty``. The first action runs one calibration job
-(observed data only, no solves) for the frequencies it has not seen; the
-energies are kept under ``<workdir>/wri/calibration.json`` and reused by every
-later stage and run with the same observations, misfit and data scale.
-``wri.normalization`` returns the divisor of a view. FWI checkpoints record each
-stage's penalty, frequencies, weights and energies; ``run(resume=True)`` reuses
-them and raises when the configured stage differs.
+so ``value = pde + data`` is :math:`J` divided by :math:`\sum_f w_f E_f` and
+does not change scale during line searches; at large penalties it tends to the
+relative FWI misfit :math:`\sum_f w_f \|P u_0 - d\|^2 / (2 \sum_f w_f E_f)`.
+The first action runs one job without solves for the observed energies of the
+frequencies it has not seen; they are kept in the same calibration file.
+``wri.normalization`` returns the divisor of a view. FWI checkpoints record
+each stage's penalty, scale, frequencies, weights and energies;
+``run(resume=True)`` reuses them and raises when the configured stage differs.
 
 **Formulation and data scale.** ``formulation="centered"`` (default) subtracts
 the PDE energy of the ordinary forward solution, so exact data give a zero
 objective and gradient; ``"original"`` keeps the uncentered broken-test
 residual energy, which retains the discretization floor. Both reconstruct the
 same wavefield. ``data_scale="auto"`` weights each receiver component by one
-solver unit; a positive number sets :math:`S` in the receivers' units and
-therefore the effective data weight. ``lin.report`` (a
+solver unit; a positive number sets :math:`S` in the receivers' units, which a
+calibrated scale absorbs. ``lin.report`` (a
 :class:`~frequensolve.imaging.WRIReport`) carries the per-frequency values,
 ``reference_pde`` (centered) and the data scales Sauce applied.
 
 **Curvature.** ``lin.normal`` is the reduced Gauss--Newton operator selected by
-``problem.wri(..., curvature=...)``: ``"metric_frozen"`` (default, two extra
+``problem.wri(..., curvature=...)``: ``"metric_frozen"`` (centered default, two extra
 solves per source RHS; positive, includes the reference-wavefield response and
 agrees with centered Gauss--Newton at exact data) or ``"exact_gn"`` (the full
 centered residual normal, four extra solves). ``"fixed_wavefield"`` and
-``"joint_schur"`` are the uncentered surrogates of ``formulation="original"``.
+``"joint_schur"`` (original default) are the uncentered surrogates of
+``formulation="original"``.
 All modes freeze Gram and receiver weights. Products of one
 ``apply_normal_batch`` call run as concurrent jobs and are memoized per
 linearization, so :class:`~frequensolve.imaging.GaussNewton`,
@@ -2813,7 +2833,8 @@ Low-level WRI jobs
 ~~~~~~~~~~~~~~~~~~
 
 :class:`~frequensolve.imaging.WRIProblem` submits
-``FWIOperatorJob(action="wri", wri={...})``. Use the job directly for options
+``FWIOperatorJob(action="wri", wri={...})`` with ``wri["penalty"]`` set to
+Sauce's data weight :math:`\lambda`. Use the job directly for options
 the view does not expose (``misfit`` carries the observed data, e.g.
 ``problem.misfit.to_fs(problem.observed_groups)``):
 
