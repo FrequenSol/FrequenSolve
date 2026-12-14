@@ -949,6 +949,14 @@ def test_bspline_sampling_and_mesh_materialization_fail_explicitly():
         mesh.get(grid)
 
 
+def test_mesh_controls_have_no_bare_length_inputs():
+    from frequensolve.model.property import PropertyMap
+
+    mesh = ParameterizedProperty(1900.0, id="vp", control=MeshControl("vp_space"))
+    paths = [path for path, *_ in PropertyMap({"vp": mesh})._unitless_inputs({})]
+    assert not any(".control" in path for path in paths)
+
+
 def test_layered_sampling_applies_control_in_named_surface_frame(tmp_path):
     from frequensolve.geometry.frame import Axis, SurfaceCoordinateSystem
     from frequensolve.simulation.simulation import SeismicSimulation

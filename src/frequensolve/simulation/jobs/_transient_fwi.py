@@ -4,8 +4,8 @@ Sauce builds list ``imaging.transient.fwi.<route>.<physics>`` (route
 ``implicit`` or ``explicit``; physics ``acoustic``, ``elastic`` or ``coupled``)
 for fixed and free boundaries, and the same ID with suffix ``.pml`` for PML
 layers. The entries do not list time schemes; with a PML the solver supports
-centered differences (orders two and four) and RK4 on explicit clocks (coupled:
-centered differences only), Newmark or generalized-alpha with
+``central_difference`` and RK4 on explicit clocks (coupled:
+``central_difference`` only), Newmark or generalized-alpha with
 ``rho_infinity=1`` on implicit clocks, and acoustic Gauss and Radau. Builds that
 list none of these entries keep the earlier limits: acoustic or elastic physics,
 and a PML only on implicit acoustic Newmark, Gauss or Radau clocks. Every PML
@@ -190,6 +190,12 @@ def _pml_obstacle(
                 "update Sauce",
             )
         return None
+    if scheme == "central_difference4":
+        return (
+            "transient FWI with a PML runs scheme='central_difference' on centered "
+            "clocks, not 'central_difference4'",
+            "use scheme='central_difference'",
+        )
     if scheme == "imex4":
         return (
             "transient FWI has no PML adjoint for scheme='imex4'",

@@ -1463,16 +1463,16 @@ list them take a PML on these clocks:
      - Elastic
      - Coupled
    * - Explicit
-     - ``central_difference``, ``central_difference4``, ``rk4``
-     - ``central_difference``, ``central_difference4``, ``rk4``
-     - ``central_difference``, ``central_difference4``
+     - ``central_difference``, ``rk4``
+     - ``central_difference``, ``rk4``
+     - ``central_difference``
    * - Implicit
      - ``newmark``, ``gauss``, ``radau``
      - ``newmark``
      - ``newmark``
 
-Implicit ``generalized_alpha`` takes a PML with ``rho_infinity=1``; ``imex4``
-takes none. Solvers without these entries take acoustic or elastic media and a
+Implicit ``generalized_alpha`` takes a PML with ``rho_infinity=1``;
+``central_difference4`` and ``imex4`` take none. Solvers without these entries take acoustic or elastic media and a
 PML only on implicit acoustic Newmark, Gauss or Radau clocks; elsewhere use
 fixed walls far enough away that their reflections arrive after the record.
 A missing entry raises before any job runs and names what works instead;

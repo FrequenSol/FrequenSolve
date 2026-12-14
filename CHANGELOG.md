@@ -196,8 +196,8 @@ prepared.
 - Transient FWI takes coupled acoustic-elastic physics and `pml:fixed` layers
   on solvers that advertise `imaging.transient.fwi.<route>.<physics>` and its
   `.pml` entry (route `implicit` or `explicit`; physics `acoustic`, `elastic`
-  or `coupled`): explicit `central_difference`, `central_difference4` and
-  `rk4` (coupled: centered differences only), implicit `newmark` and
+  or `coupled`): explicit `central_difference` and `rk4`
+  (coupled: `central_difference` only), implicit `newmark` and
   `generalized_alpha` with `rho_infinity=1`, and acoustic `gauss`/`radau`.
   `imex4`, sponges and impedance terminations stay rejected. Solvers without
   these entries keep the earlier limits (acoustic or elastic; a PML only on

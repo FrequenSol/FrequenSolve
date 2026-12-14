@@ -1749,7 +1749,8 @@ class PropertyMap(UnitInputs, MutableMapping):
                 (".outside", getattr(prop, "outside", None)),
             ):
                 control = getattr(branch, "control", None)
-                if control is None or control.units is not None:
+                # Mesh controls have no coordinates and no ``units`` attribute.
+                if control is None or getattr(control, "units", None) is not None:
                     continue
                 if control.to_fs().get("units") is None:
                     continue  # angular axes stay in radians

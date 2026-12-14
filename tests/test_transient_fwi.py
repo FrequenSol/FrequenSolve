@@ -960,7 +960,8 @@ def test_supported_boundaries_pass(
     "physics, scheme, rho, fix",
     [
         ("acoustic", "rk4", None, None),
-        ("elastic", "central_difference4", None, None),
+        ("elastic", "central_difference", None, None),
+        ("acoustic", "central_difference4", None, "scheme='central_difference'"),
         ("coupled", "central_difference", None, None),
         ("coupled", "rk4", None, "scheme='central_difference'"),
         ("acoustic", "imex4", None, "scheme='rk4'"),
