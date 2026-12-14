@@ -406,7 +406,9 @@ def test_aperture_encodings_store_only_nonzero_entries(
     assert sum(len(field.terms) for field in encoding.fields) == sources * nodes
 
 
-@pytest.mark.parametrize("default_units,expected", [({}, "km"), ({"length": "m"}, "m")])
+@pytest.mark.parametrize(
+    "default_units,expected", [({}, "m"), ({"length": "km"}, "km")]
+)
 def test_aperture_preserves_implicit_source_length_units(
     tmp_path, default_units, expected
 ):

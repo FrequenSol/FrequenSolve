@@ -6,7 +6,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
 
 import h5py
 import numpy as np
@@ -242,11 +242,18 @@ class PropertyMesh:
         return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
 
     def to_mesh(
-        self, coefficients: Any, *, name: str = "control", units: str = "m"
+        self, coefficients: Any, *, name: str = "control", units: Optional[str] = None
     ) -> Any:
-        """Return a PyVista mesh with constrained coefficient values at vertices."""
+        """Return a PyVista mesh with constrained coefficient values at vertices.
+
+        ``units`` are the mesh's length units, by default the active default
+        length (``m`` unless ``Project(units=...)`` says otherwise).
+        """
         from frequensolve.imaging.controls import _pyvista
-        from frequensolve.units import ureg
+        from frequensolve.units import default_units, ureg
+
+        if units is None:
+            units = default_units("length")
 
         values = np.asarray(coefficients, dtype=float).reshape(-1)
         if len(values) != self.basis.shape[1]:

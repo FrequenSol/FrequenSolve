@@ -100,7 +100,13 @@ from frequensolve.imaging.operators import (
 )
 from frequensolve.inversion.validation import gradient_taylor_test, real_adjoint_test
 from frequensolve.solver import EXTENSION_HALF_LAGS
-from frequensolve.units import is_quantity, unit_expression, ureg
+from frequensolve.units import (
+    default_units,
+    is_quantity,
+    simulation_default_units,
+    unit_expression,
+    ureg,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from frequensolve.imaging.problem import ImagingProblem
@@ -159,8 +165,14 @@ def _convert(values: np.ndarray, units: str, target: str) -> np.ndarray:
         raise ValueError(f"units {units!r} are not convertible to {target!r}") from exc
 
 
-def _scale_payload(value: Any, units: str, label: str) -> Optional[Dict[str, Any]]:
-    """Return ``{value, units}`` for a scale given as a quantity or a number."""
+def _scale_payload(
+    value: Any, units: Optional[str], label: str
+) -> Optional[Dict[str, Any]]:
+    """Return ``{value, units}`` for a scale given as a quantity or a number.
+
+    A bare number takes ``units``; ``None`` units mean the default of the
+    simulation the scale is bound to (see :meth:`Extension.with_default_length`).
+    """
 
     if value is None:
         return None
@@ -171,6 +183,8 @@ def _scale_payload(value: Any, units: str, label: str) -> Optional[Dict[str, Any
         if set(value) != {"value", "units"}:
             raise ValueError(f"{label} mapping needs exactly value and units")
         number = float(value["value"])
+        if value["units"] is None:
+            return {"value": number, "units": units}
         text = str(value["units"]).strip()
         if not text:
             raise ValueError(f"{label} units must be non-empty")
@@ -325,14 +339,17 @@ class HalfOffsets:
         control: User block key or unqualified material control id.
         half_offsets: ``(n, dim)`` half-offset vectors (``dim`` 2 or 3), as
             numbers in ``units`` or one length quantity array.
-        units: Length unit (``"m"`` by default).
+        units: Length unit of bare ``half_offsets``; ``None`` (default) means
+            the simulation's default length (``m`` unless
+            ``Project(units=...)`` says otherwise), fixed when the extension
+            is bound to a problem.
         packet_mb: Optional native donor-exchange packet bound (``> 0``).
         artifact: Optional mesh-control halo artifact path override.
     """
 
     control: str
     half_offsets: Any
-    units: str = "m"
+    units: Optional[str] = None
     packet_mb: Optional[float] = None
     artifact: Optional[Union[str, Path]] = None
 
@@ -342,10 +359,14 @@ class HalfOffsets:
         control = str(self.control).strip()
         if not control:
             raise ValueError("HalfOffsets requires a control")
-        units = str(self.units).strip()
-        if not units:
-            raise ValueError("HalfOffsets requires non-empty length units")
         raw = self.half_offsets
+        units = None if self.units is None else unit_expression(self.units).strip()
+        if units is None and is_quantity(raw):
+            units = unit_expression(raw.units)
+        if units is not None:
+            if not units:
+                raise ValueError("HalfOffsets requires non-empty length units")
+            _convert(np.ones(1), units, "m")
         if is_quantity(raw):
             try:
                 raw = raw.to(units).magnitude
@@ -389,17 +410,30 @@ class HalfOffsets:
     def n_axis(self) -> int:
         return int(self.half_offsets.shape[0])
 
+    @property
+    def length_units(self) -> str:
+        """Return the units of :attr:`half_offsets`, the default length if unset."""
+
+        return self.units or default_units("length")
+
+    def with_default_length(self, units: str) -> "HalfOffsets":
+        """Return this axis with bare half-offsets read in ``units``."""
+
+        if self.units is not None:
+            return self
+        return dataclasses.replace(self, units=unit_expression(units))
+
     def coordinates(self) -> np.ndarray:
         """Return the half-offset vectors in meters, shape ``(n, dim)``."""
 
-        return _convert(self.half_offsets, self.units, "m")
+        return _convert(self.half_offsets, self.length_units, "m")
 
     def to_fs(self, control_id: Optional[str] = None) -> Dict[str, Any]:
         """Return the ``fwi_operator.extension.fields[]`` entry."""
 
         offsets: Dict[str, Any] = {
             "half_offsets": self.half_offsets.tolist(),
-            "units": self.units,
+            "units": self.length_units,
         }
         if self.packet_mb is not None:
             offsets["packet_mb"] = self.packet_mb
@@ -438,7 +472,8 @@ class Extension:
             lag_scale`` with half lag ``tau``; a nonzero penalty needs a positive time scale
             (quantity, ``(value, units)`` or seconds).
         offset_penalty, offset_scale: The same for spatial half-offsets
-            (``offset_penalty * |h| / offset_scale``; length scale).
+            (``offset_penalty * |h| / offset_scale``; a length scale: quantity,
+            ``(value, units)`` or a number in the simulation's default length).
         field_scales: Optional physical amplitude per field (Krylov
             coordinates ``z`` with ``taps = scale * z``).
         tolerance, absolute_tolerance, max_iterations: Inner CG controls.
@@ -528,7 +563,7 @@ class Extension:
                 raise ValueError(f"{key} must be finite and nonnegative")
             object.__setattr__(self, key, penalty)
         lag_scale = _scale_payload(self.lag_scale, "s", "lag_scale")
-        offset_scale = _scale_payload(self.offset_scale, "m", "offset_scale")
+        offset_scale = _scale_payload(self.offset_scale, None, "offset_scale")
         for label, scale in (("lag_scale", lag_scale), ("offset_scale", offset_scale)):
             if scale is not None and (
                 not math.isfinite(scale["value"]) or scale["value"] <= 0.0
@@ -540,7 +575,7 @@ class Extension:
             raise ValueError("offset_penalty > 0 requires offset_scale")
         if lag_scale is not None:
             _convert(np.ones(1), lag_scale["units"], "s")
-        if offset_scale is not None:
+        if offset_scale is not None and offset_scale["units"] is not None:
             _convert(np.ones(1), offset_scale["units"], "m")
         object.__setattr__(self, "lag_scale", lag_scale)
         object.__setattr__(self, "offset_scale", offset_scale)
@@ -641,7 +676,10 @@ class Extension:
         if self.offset_penalty > 0.0 or self.offset_scale is not None:
             solver["offset_penalty"] = self.offset_penalty
         if self.offset_scale is not None:
-            solver["offset_scale"] = dict(self.offset_scale)
+            solver["offset_scale"] = {
+                "value": self.offset_scale["value"],
+                "units": self.offset_scale["units"] or default_units("length"),
+            }
         if self.field_scales is not None:
             solver["field_scales"] = list(self.field_scales)
         if self.gradient_checkpoints is not None:
@@ -694,11 +732,27 @@ class Extension:
     def offset_scale_meters(self) -> Optional[float]:
         if self.offset_scale is None:
             return None
-        return float(
-            _convert(
-                np.array([self.offset_scale["value"]]), self.offset_scale["units"], "m"
-            )[0]
+        units = self.offset_scale["units"] or default_units("length")
+        return float(_convert(np.array([self.offset_scale["value"]]), units, "m")[0])
+
+    def with_default_length(self, units: str) -> "Extension":
+        """Return this extension with bare lengths read in ``units``.
+
+        :class:`ExtendedProblem` binds an extension with its simulation's
+        default length (``m`` unless ``Project(units=...)`` says otherwise).
+        """
+
+        units = unit_expression(units)
+        fields = tuple(
+            f.with_default_length(units) if isinstance(f, HalfOffsets) else f
+            for f in self.fields
         )
+        scale = self.offset_scale
+        if scale is not None and scale["units"] is None:
+            scale = {"value": scale["value"], "units": units}
+        if fields == tuple(self.fields) and scale is self.offset_scale:
+            return self
+        return dataclasses.replace(self, fields=fields, offset_scale=scale)
 
     def axis_penalties(self, space: "ExtensionSpace") -> np.ndarray:
         """Return the squared axis penalty per packed tap of ``space``.
@@ -1779,7 +1833,10 @@ class ExtendedProblem:
         if not isinstance(extension, Extension):
             raise TypeError("extension must be an Extension")
         self._problem = problem
-        self.extension = extension
+        # Bare extension lengths are in the simulation's default length.
+        self.extension = extension.with_default_length(
+            simulation_default_units(problem.simulation, "length")
+        )
         self._extension_space: Optional[ExtensionSpace] = None
         self._cache: Dict[str, ExtensionLinearization] = (
             {} if _cache is None else _cache

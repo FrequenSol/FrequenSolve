@@ -61,7 +61,13 @@ from frequensolve.simulation.jobs.artifacts import TraceOutputSpec
 from frequensolve.simulation.jobs.base import BaseJob
 from frequensolve.simulation.outputs import JobOutputs, Output
 from frequensolve.simulation.simulation import BaseSimulation
-from frequensolve.units import _solver_frequencies_in_hz
+from frequensolve.units import (
+    Q_,
+    _solver_frequencies_in_hz,
+    default_units,
+    is_quantity,
+    unit_expression,
+)
 from frequensolve.util.atomic import atomic_output_path
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import ExportContext
@@ -259,28 +265,68 @@ def _qualified_active(values: Sequence[str]) -> List[str]:
     return active
 
 
+def _window_lengths(
+    value: Mapping[str, Any], keys: Sequence[str], label: str
+) -> Tuple[List[float], Optional[str]]:
+    """Return lengths ``value[key]`` in one unit and that unit.
+
+    Quantities share the first quantity's units, else ``value["units"]``;
+    ``None`` units mean the simulation's default length, written with the
+    job (see :func:`_with_window_units`).
+    """
+
+    units = value.get("units")
+    units = None if units is None else unit_expression(units).strip()
+    if units == "":
+        raise ValueError(f"{label} units must be non-empty")
+    lengths = [value.get(key) for key in keys]
+    if units is None:
+        units = next(
+            (unit_expression(v.units) for v in lengths if is_quantity(v)), None
+        )
+    out: List[float] = []
+    for key, length in zip(keys, lengths):
+        if is_quantity(length):
+            try:
+                length = length.to(units).magnitude
+            except Exception as exc:
+                raise ValueError(f"{label} {key} must be a length") from exc
+        out.append(float(length))
+    return out, units
+
+
+def _with_window_units(value: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return a taper or window request with its units, the default if unset."""
+
+    return {**value, "units": value.get("units") or default_units("length")}
+
+
 def _source_taper(value: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Validate one physical source-proximity sensitivity taper."""
+    """Validate one physical source-proximity sensitivity taper.
+
+    ``d0`` and ``d1`` are length quantities or numbers in ``units`` (the
+    simulation's default length when omitted).
+    """
 
     if value is None:
         return None
     missing = {"d0", "d1"}.difference(value)
     if missing:
         raise ValueError("source taper requires d0 and d1")
-    d0 = float(value["d0"])
-    d1 = float(value["d1"])
-    units = str(value.get("units", "m")).strip()
+    (d0, d1), units = _window_lengths(value, ("d0", "d1"), "source taper")
     if not np.isfinite(d0) or d0 < 0.0:
         raise ValueError("source taper d0 must be finite and nonnegative")
     if not np.isfinite(d1) or d1 <= d0:
         raise ValueError("source taper d1 must be finite and greater than d0")
-    if not units:
-        raise ValueError("source taper units must be non-empty")
     return {"d0": d0, "d1": d1, "units": units}
 
 
 def _spatial_window(value: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Validate one axis-aligned physical sensitivity window."""
+    """Validate one axis-aligned physical sensitivity window.
+
+    ``minimum``, ``maximum`` and ``taper`` are length quantities or numbers in
+    ``units`` (the simulation's default length when omitted).
+    """
 
     if value is None:
         return None
@@ -288,10 +334,9 @@ def _spatial_window(value: Optional[Mapping[str, Any]]) -> Optional[Dict[str, An
     if missing:
         raise ValueError("spatial window requires axis, minimum, and maximum")
     axis = str(value["axis"]).strip().lower()
-    minimum = float(value["minimum"])
-    maximum = float(value["maximum"])
-    taper = float(value.get("taper", 0.0))
-    units = str(value.get("units", "m")).strip()
+    (minimum, maximum, taper), units = _window_lengths(
+        {"taper": 0.0, **value}, ("minimum", "maximum", "taper"), "spatial window"
+    )
     if axis not in {"x", "y", "z"}:
         raise ValueError("spatial window axis must be x, y, or z")
     if not np.isfinite(minimum) or not np.isfinite(maximum) or maximum <= minimum:
@@ -303,8 +348,6 @@ def _spatial_window(value: Optional[Mapping[str, Any]]) -> Optional[Dict[str, An
             "spatial window taper must be finite, nonnegative, and no greater "
             "than half the window width"
         )
-    if not units:
-        raise ValueError("spatial window units must be non-empty")
     return {
         "axis": axis,
         "minimum": minimum,
@@ -2906,8 +2949,13 @@ class ControlGradientJob(_ImagingJobBase):
         gram_derivative: ``"frozen"`` or ``"total"`` DPG Gram dependence.
         current: Optional control-coefficient override file.
         active: Optional ordered unqualified control subspace.
-        source_taper: Optional radial source-proximity taper.
-        spatial_window: Optional axis-aligned sensitivity window.
+        source_taper: Optional radial source-proximity taper
+            ``{"d0", "d1", "units"}``.
+        spatial_window: Optional axis-aligned sensitivity window
+            ``{"axis", "minimum", "maximum", "taper", "units"}``. Lengths of
+            both are quantities or numbers in ``units``, else in the
+            simulation's default length (``m`` unless ``Project(units=...)``
+            says otherwise).
         misfit: ``Imaging.misfit`` mapping or object with ``to_fs``; receiver
             groups are completed from ``observed``.
         weights: Optional per-frequency postprocess weights.
@@ -3400,9 +3448,9 @@ class ControlGradientJob(_ImagingJobBase):
         if self.active is not None:
             sensitivities["active"] = list(self.active)
         if self.source_taper is not None:
-            sensitivities["source_taper"] = dict(self.source_taper)
+            sensitivities["source_taper"] = _with_window_units(self.source_taper)
         if self.spatial_window is not None:
-            sensitivities["spatial_window"] = dict(self.spatial_window)
+            sensitivities["spatial_window"] = _with_window_units(self.spatial_window)
         if self.current is not None:
             sensitivities["current"] = _job_path(self.current, ctx, False)
         if self.weights is not None:
@@ -4423,11 +4471,14 @@ class MeshAdaptationJob(SmoothJob):
             )
         from .transfer import Transfer
 
+        # A bare smoothing length is in metres, the request's contract unit.
+        if not is_quantity(smoothing_length):
+            smoothing_length = Q_(float(smoothing_length), "m")
         policy = Transfer(
             transfer, smoothing_length, smoothing_wavelengths, smoothing_frequency
         )
         self.transfer = policy.method
-        self.smoothing_length = policy.smoothing_length
+        self.smoothing_length = policy.smoothing_length_m()
         self.smoothing_wavelengths = policy.smoothing_wavelengths
         self.smoothing_frequency = policy.frequency
         self.result = self._result_path / "mesh_adaptation.json"

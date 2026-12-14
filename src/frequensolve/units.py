@@ -62,6 +62,8 @@ __all__ = [
     "contract_value",
     "is_quantity",
     "quantity_to_fs",
+    "simulation_default_units",
+    "simulation_unit_defaults",
     "unit_expression",
     "ureg",
     "value_and_units_to_fs",
@@ -563,6 +565,42 @@ def default_units(dimension: Any) -> str:
     """
 
     return active_unit_defaults().unit_for(dimension)
+
+
+def simulation_unit_defaults(simulation: Any) -> UnitDefaults:
+    """Return the default units bare numbers of ``simulation`` are read in.
+
+    Args:
+        simulation: A simulation (anything with ``unit_defaults()``), or
+            ``None``.
+
+    Returns:
+        ``simulation.unit_defaults()`` (its ``units.defaults``, then its
+        project's ``Project(units=...)``, then the built-in table), else the
+        defaults in effect (:func:`active_unit_defaults`).
+    """
+
+    unit_defaults = getattr(simulation, "unit_defaults", None)
+    if callable(unit_defaults):
+        defaults = unit_defaults()
+        if isinstance(defaults, UnitDefaults):
+            return defaults
+    return active_unit_defaults()
+
+
+def simulation_default_units(simulation: Any, dimension: Any) -> str:
+    """Return the units a bare number of ``dimension`` means in ``simulation``.
+
+    Args:
+        simulation: A simulation, or ``None`` for the defaults in effect.
+        dimension: Dimension name such as ``"length"``, or a unit of it.
+
+    Returns:
+        Unit expression, e.g. ``"m"``, or ``"km"`` under
+        ``Project(units={"length": "km"})``.
+    """
+
+    return simulation_unit_defaults(simulation).unit_for(dimension)
 
 
 def _units_or_default(units: Any, dimension: str) -> str:

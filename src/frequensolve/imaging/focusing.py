@@ -46,6 +46,8 @@ from uuid import uuid4
 import h5py
 import numpy as np
 
+from frequensolve.units import simulation_default_units
+
 from .controls import (
     _MATERIAL_KINDS,
     ControlSpace,
@@ -60,11 +62,17 @@ __all__ = ["Focusing", "FocusingLinearization", "FocusingProblem", "SourceApertu
 _STRATEGIES = ("linear", "pointwise")
 
 
-def _magnitude(value: Any, units: str, name: str) -> float:
-    """Return ``value`` in ``units`` (plain numbers are taken as ``units``)."""
+def _magnitude(
+    value: Any, units: str, name: str, default: Optional[str] = None
+) -> float:
+    """Return ``value`` in ``units``; plain numbers are in ``default`` (or ``units``)."""
 
     if hasattr(value, "to") and hasattr(value, "magnitude"):
         number = float(value.to(units).magnitude)
+    elif default is not None and default != units:
+        from frequensolve.units import Q_
+
+        number = float(Q_(float(value), default).to(units).magnitude)
     else:
         number = float(value)
     if not np.isfinite(number):
@@ -180,16 +188,18 @@ class SourceAperture:
 
     Args:
         half_width: Taper half-width ``h`` (length; plain numbers are in the
-            source geometry's units).  Node weights are
+            simulation's default length, ``m`` unless ``Project(units=...)``
+            says otherwise).  Node weights are
             ``prod_i (1 + cos(pi x_i / h)) / 2``.
-        spacing: Node spacing (``h / spacing`` nodes per half axis).
+        spacing: Node spacing (``h / spacing`` nodes per half axis), a length
+            like ``half_width``.
         coarse: Nodes per axis of the coarse subset on which the pointwise
             strategy evaluates normalized focus (``>= 2``; ratios are
             interpolated multilinearly elsewhere).
         bounds: Optional per-axis ``(minimum, maximum)`` absolute coordinates
-            (geometry units, ``None`` for open); nodes outside are dropped,
-            e.g. ``[(None, None), (0.001, None)]`` keeps nodes below a free
-            surface at depth zero.
+            (lengths like ``half_width``, ``None`` for open); nodes outside
+            are dropped, e.g. ``[(None, None), (1.0, None)]`` keeps nodes
+            below a free surface at depth zero.
     """
 
     def __init__(
@@ -215,11 +225,17 @@ class SourceAperture:
             "bounds": self.bounds,
         }
 
-    def offsets(self, dim: int, units: str) -> Tuple[np.ndarray, np.ndarray]:
-        """Return node offsets ``(K, dim)`` and taper weights ``(K,)`` in ``units``."""
+    def offsets(
+        self, dim: int, units: str, default_units: Optional[str] = None
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Return node offsets ``(K, dim)`` and taper weights ``(K,)`` in ``units``.
 
-        h = _magnitude(self.half_width, units, "half_width")
-        step = _magnitude(self.spacing, units, "spacing")
+        Plain numbers are in ``default_units`` (the simulation's default
+        length), else in ``units``.
+        """
+
+        h = _magnitude(self.half_width, units, "half_width", default_units)
+        step = _magnitude(self.spacing, units, "spacing", default_units)
         if h <= 0 or step <= 0 or step > h:
             raise ValueError("aperture needs 0 < spacing <= half_width")
         n = int(round(h / step))
@@ -230,11 +246,15 @@ class SourceAperture:
         return offsets, weights
 
     def nodes(
-        self, centers: np.ndarray, units: str
+        self, centers: np.ndarray, units: str, default_units: Optional[str] = None
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Return kept offsets, weights and the coarse subset for ``centers`` (all sources)."""
+        """Return kept offsets, weights and the coarse subset for ``centers`` (all sources).
 
-        offsets, weights = self.offsets(centers.shape[1], units)
+        ``centers`` are in ``units``; plain aperture lengths and bounds are in
+        ``default_units`` (else ``units``).
+        """
+
+        offsets, weights = self.offsets(centers.shape[1], units, default_units)
         keep = weights > 0
         if self.bounds is not None:
             if len(self.bounds) != centers.shape[1]:
@@ -242,9 +262,11 @@ class SourceAperture:
             for axis, (low, high) in enumerate(self.bounds):
                 position = centers[:, axis][:, None] + offsets[:, axis][None, :]
                 if low is not None:
-                    keep &= np.all(position >= float(low), axis=0)
+                    low = _magnitude(low, units, "bounds", default_units)
+                    keep &= np.all(position >= low, axis=0)
                 if high is not None:
-                    keep &= np.all(position <= float(high), axis=0)
+                    high = _magnitude(high, units, "bounds", default_units)
+                    keep &= np.all(position <= high, axis=0)
         if not np.any(keep):
             raise ValueError("the aperture keeps no nodes inside its bounds")
         offsets, weights = offsets[keep], weights[keep]
@@ -314,7 +336,8 @@ def _source_points(simulation: Any) -> Tuple[np.ndarray, str, Optional[str], str
     kind = str(getattr(geometry, "kind", "scalar"))
     if kind not in {"scalar", "monopole"}:
         raise NotImplementedError("spatial focusing supports scalar point sources only")
-    default_units = simulation.units.defaults.get("length", "km")
+    # Bare coordinates are in the simulation's default length.
+    default_units = simulation_default_units(simulation, "length")
     units = unit_expression(geometry.units or default_units)
     system = geometry.system
     coordinates: list[np.ndarray] | np.ndarray
@@ -772,7 +795,11 @@ class FocusingProblem:
                 raise ValueError(
                     "auxiliary focusing geometry requires a source aperture"
                 )
-            offsets, w, coarse = aperture.nodes(points[source], units)
+            offsets, w, coarse = aperture.nodes(
+                points[source],
+                units,
+                simulation_default_units(simulation, "length"),
+            )
             interp = _interpolation(offsets, coarse)
             aux["geometry"] = dict(
                 points=points,

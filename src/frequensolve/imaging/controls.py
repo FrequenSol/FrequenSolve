@@ -53,6 +53,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.linalg import lsqr
 
 from frequensolve._optional import optional_dependency_error
+from frequensolve._property_names import PROPERTY_UNITS, property_default_units
 from frequensolve.imaging._artifacts import (
     WORKSPACE_DEPRECATION,
     ControlRegistryManifest,
@@ -80,7 +81,13 @@ from frequensolve.model.representation import (
     EvaluationContext,
     TensorControlRepresentation,
 )
-from frequensolve.units import is_quantity, unit_expression
+from frequensolve.units import (
+    Q_,
+    UnitDefaults,
+    is_quantity,
+    simulation_unit_defaults,
+    unit_expression,
+)
 
 __all__ = [
     "BoundControlSpace",
@@ -113,7 +120,6 @@ _REFLECTIVITY_AXES = {
     "vp_vs_ip": ("vp", "vs", "ip"),
     "ip_is_rho": ("ip", "is", "rho"),
 }
-_DEFAULT_LENGTH_UNITS = "km"  # Sauce's default model coordinate unit
 # Lateral samples per axis (2D, 3D) and depth samples used to evaluate a
 # varying reference property along the iso-lines of profile nodes.
 _LATERAL_SAMPLES = {2: 33, 3: 9}
@@ -128,20 +134,23 @@ def source_metres_per_unit(simulation: Any) -> Optional[np.ndarray]:
     """Return metres per authored coordinate unit of every inline source point.
 
     Sauce's ``source.<i>.position`` coordinates are metres; the inline source
-    geometry is authored in its declared units (a point's coordinate units,
-    else the simulation's default length units, else Sauce's default ``km``).
+    geometry is authored in its declared units: a point's coordinate units,
+    else the geometry's, else the simulation's default length
+    (:func:`~frequensolve.units.simulation_default_units`: ``m`` unless
+    ``Project(units=...)`` or ``units.defaults`` say otherwise).
     Returns ``None`` when the physical sources are not known locally.
     """
 
-    from frequensolve.units import ureg
+    from frequensolve.units import simulation_default_units, ureg
 
     acquisition = getattr(simulation, "acquisition", None)
     geometry = getattr(acquisition, "source_geometry", None)
     if geometry is None or getattr(geometry, "geometry_type", None) != "Inline":
         return None
     count = int(getattr(geometry, "point_count", 0) or 0)
-    defaults = getattr(getattr(simulation, "units", None), "defaults", {}) or {}
-    fallback = defaults.get("length") if isinstance(defaults, Mapping) else None
+    fallback = getattr(geometry, "units", None) or simulation_default_units(
+        simulation, "length"
+    )
     factors = np.ones(count, dtype=np.float64)
     cache: Dict[str, float] = {}
     for index in range(count):
@@ -149,7 +158,7 @@ def source_metres_per_unit(simulation: Any) -> Optional[np.ndarray]:
         units = getattr(coordinates, "units", None)
         if units is None and is_quantity(getattr(coordinates, "value", None)):
             units = coordinates.value.units
-        expression = unit_expression(units or fallback or _DEFAULT_LENGTH_UNITS)
+        expression = unit_expression(units or fallback)
         if expression not in cache:
             try:
                 cache[expression] = float(
@@ -225,8 +234,15 @@ def _validate_limits(limits: Any) -> Optional[Tuple[Any, Any]]:
     if len(limits) != 2:
         raise ValueError("limits must be a (lower, upper) pair")
     lower, upper = limits
-    low = _limit_value(lower, None)
-    high = _limit_value(upper, None)
+    if is_quantity(lower) and is_quantity(upper):
+        low = _limit_value(lower, None)
+        high = _limit_value(upper, unit_expression(lower.units))
+    elif is_quantity(lower) or is_quantity(upper):
+        # A bare limit is in the property's default units, known at bind.
+        return (lower, upper)
+    else:
+        low = _limit_value(lower, None)
+        high = _limit_value(upper, None)
     if low is not None and high is not None and not low < high:
         raise ValueError("limits must satisfy lower < upper")
     return (lower, upper)
@@ -464,15 +480,26 @@ def _material_bounds(
 
     A constant reference gives scalar bounds; a varying one gives one bound
     per coefficient from the reference at the coefficient's node
-    (:meth:`_BindContext.reference_extrema`, :func:`_node_bounds`).
+    (:meth:`_BindContext.reference_extrema`, :func:`_node_bounds`).  The
+    reference and the limits are converted to the block's property units
+    (:func:`_block_property_units`) first; bare limits are in the
+    simulation's default units of the property.
     """
 
     if limits is None:
         return -math.inf, math.inf
-    units = reference.units
+    reference_units, units = (None, None)
+    if transform != "logit":  # logit properties are fractions
+        reference_units, units = _block_property_units(ctx, prop, reference)
+    defaults = ctx.unit_defaults
+    limits = (
+        _limit_in(limits[0], units, prop, defaults),
+        _limit_in(limits[1], units, prop, defaults),
+    )
+    factor = _unit_factor(reference_units, units)
     constant = _constant_value(reference)
     if constant is not None:
-        return _optimizer_bounds(transform, limits, constant, units)
+        return _optimizer_bounds(transform, limits, constant * factor, units)
     try:
         extrema = ctx.reference_extrema(subdomain, prop, reference, control)
     except Exception as exc:
@@ -481,7 +508,53 @@ def _material_bounds(
             f"{subdomain!r} at the control nodes, but it cannot be evaluated "
             f"there: {exc}"
         ) from exc
+    extrema = tuple(np.asarray(v, dtype=np.float64) * factor for v in extrema)
     return _node_bounds(block, transform, limits, extrema, units)
+
+
+def _block_property_units(
+    ctx: "_BindContext", prop: str, reference: Any
+) -> Tuple[Optional[str], Optional[str]]:
+    """Return ``(reference units, block units)`` of a material block.
+
+    The reference's values are in its own units, else (bare) the simulation's
+    default units of ``prop``. The block, its coefficients and its limits are
+    in the units the property is written in: the reference's own units, else
+    the solver's registered units (km/s, g/cm^3, GPa), in which a bare
+    controlled property is written. Both are ``None`` for dimensionless and
+    unregistered properties.
+    """
+
+    own = getattr(reference, "units", None)
+    data = getattr(reference, "darr", None)
+    if not own and data is not None and hasattr(data, "attrs"):
+        own = data.attrs.get("units")
+    if own:
+        text = unit_expression(own)
+        return text, text
+    registered = PROPERTY_UNITS.get(canonical_property_name(prop))
+    if registered is None:
+        return None, None
+    return property_default_units(prop, ctx.unit_defaults), registered
+
+
+def _unit_factor(source: Optional[str], target: Optional[str]) -> float:
+    """Return the factor converting values in ``source`` to ``target``."""
+
+    if not source or not target or source == target:
+        return 1.0
+    return float(Q_(1.0, source).to(target).magnitude)
+
+
+def _limit_in(
+    value: Any, units: Optional[str], prop: str, defaults: UnitDefaults
+) -> Optional[float]:
+    """Return one limit in the block's ``units``; bare ones use the default."""
+
+    if value is None or units is None or is_quantity(value):
+        return _limit_value(value, units)
+    source = property_default_units(prop, defaults)
+    return _limit_value(value, None) * _unit_factor(source, units)
 
 
 def _pin_bounds(
@@ -649,8 +722,18 @@ class _BindContext:
         return isinstance(self.model, LayeredModel)
 
     @property
-    def length_units(self) -> Optional[str]:
-        """Return the declared model length units when any."""
+    def unit_defaults(self) -> UnitDefaults:
+        """Return the default units of the simulation being bound."""
+
+        return simulation_unit_defaults(self.simulation)
+
+    @property
+    def length_units(self) -> str:
+        """Return the model length units: declared ones, else the default length.
+
+        The default is the simulation's (``units.defaults``, then
+        ``Project(units=...)``, then ``m``).
+        """
 
         units = getattr(self.model, "_x_units", None)
         if units:
@@ -659,21 +742,41 @@ class _BindContext:
             depth_units = getattr(getattr(surface, "depth", None), "units", None)
             if depth_units:
                 return unit_expression(depth_units)
-        defaults = getattr(getattr(self.simulation, "units", None), "defaults", {})
-        if isinstance(defaults, Mapping) and defaults.get("length"):
-            return unit_expression(defaults["length"])
-        return None
+        return self.unit_defaults.unit_for("length")
 
-    def length(self, value: Any) -> Tuple[float, Optional[str]]:
-        """Return ``(magnitude, units)`` of a length in model coordinate units."""
+    def length(self, value: Any) -> Tuple[float, str]:
+        """Return ``(magnitude, units)`` of a length in the model length units.
 
-        if is_quantity(value):
-            units = self.length_units or _DEFAULT_LENGTH_UNITS
-            try:
-                return float(value.to(units).magnitude), units
-            except Exception as exc:
-                raise ValueError(f"{value!r} is not a length") from exc
-        return float(value), None
+        Quantities are converted; bare numbers are read in the simulation's
+        default length (:attr:`unit_defaults`) and converted when the model
+        declares other units, so extents, spacings and nodes share one unit.
+        """
+
+        units = self.length_units
+        if not is_quantity(value):
+            default = self.unit_defaults.unit_for("length")
+            if default == units:
+                return float(value), units
+            value = Q_(float(value), default)
+        try:
+            return float(value.to(units).magnitude), units
+        except Exception as exc:
+            raise ValueError(f"{value!r} is not a length") from exc
+
+    def default_length(self, value: Any, units: Optional[str] = None) -> float:
+        """Return a length in ``units`` (default: the default length).
+
+        For coordinates of objects authored without units (bare control nodes,
+        RBF surfaces), which are in the simulation's default length.
+        """
+
+        default = self.unit_defaults.unit_for("length")
+        target = units or default
+        quantity = value if is_quantity(value) else Q_(float(value), default)
+        try:
+            return float(quantity.to(target).magnitude)
+        except Exception as exc:
+            raise ValueError(f"{value!r} is not a length") from exc
 
     def subdomain(self, name: str) -> Any:
         for subdomain in self.model.subdomains:
@@ -1505,7 +1608,7 @@ class DepthProfile(_BlockSpec):
             magnitudes = [ctx.length(v)[0] for v in nodes]
             return (
                 np.asarray(magnitudes, dtype=np.float64),
-                ctx.length_units or _DEFAULT_LENGTH_UNITS,
+                ctx.length_units,
             )
         return np.asarray(nodes, dtype=np.float64), None
 
@@ -1564,13 +1667,14 @@ class DepthProfile(_BlockSpec):
             )
         datum = self._datum(ctx)
         extent = ctx.profile_extent(self.subdomain, datum)
+        units = ctx.length_units  # of the extent, and so of the control
         length = extent[1] - extent[0]
         if length <= 0.0:
             raise ValueError(
                 f"subdomain {self.subdomain!r} has no extent along {datum.label!r}"
             )
         if self.spacing is not None:
-            spacing, units = ctx.length(self.spacing)
+            spacing = ctx.length(self.spacing)[0]
             if self.degree is None:
                 count, spacing = _fit_uniform(extent, spacing)
             else:
@@ -1954,7 +2058,7 @@ class GridParameters(_BlockSpec):
                 if ctx is None:
                     raise UnresolvedControlError("unit-bearing nodes need a simulation")
                 values = [ctx.length(value)[0] for value in values]
-                units = ctx.length_units or _DEFAULT_LENGTH_UNITS
+                units = ctx.length_units
             breakpoints.append(np.asarray(values, dtype=np.float64))
         if ctx is not None:
             if system == "global":
@@ -2009,7 +2113,8 @@ class GridParameters(_BlockSpec):
                         "unit-bearing pin_zero coordinates need a simulation"
                     )
                 else:
-                    values = [ctx.length(value)[0] for value in values]
+                    # Bare lattice nodes are in the default length.
+                    values = [ctx.default_length(value) for value in values]
             coordinates = np.asarray(nodes[k], dtype=np.float64)
             tolerance = 1e-9 * float(coordinates[-1] - coordinates[0])
             for value in np.atleast_1d(np.asarray(values, dtype=np.float64)):
@@ -2045,7 +2150,7 @@ class GridParameters(_BlockSpec):
             )
         box = ctx.bounding_box(self.subdomain)
         axes = _axis_names(ctx.dimension)
-        units: Optional[str] = None
+        units = ctx.length_units  # of the bounding box, and so of the lattice
         shape: List[int] = []
         spacing: List[float] = []
         origin: List[float] = []
@@ -2064,8 +2169,7 @@ class GridParameters(_BlockSpec):
             if len(values) != len(axes):
                 raise ValueError(f"GridParameters spacing needs {len(axes)} values")
             for axis, value in zip(axes, values):
-                magnitude, unit = ctx.length(value)
-                units = units or unit
+                magnitude = ctx.length(value)[0]
                 lo, hi = box[axis]
                 count, fitted = _fit_uniform((lo, hi), magnitude)
                 shape.append(count)
@@ -2306,7 +2410,8 @@ class InterfaceParameters(_BlockSpec):
             return spec.resolve(key, ctx)
         if ctx is None:
             raise UnresolvedControlError("InterfaceParameters needs a simulation")
-        # A surface authored with its own units reads its control lengths in them.
+        # Control lengths are in the surface's units: its own, else (bare
+        # centers and coefficients) the simulation's default length.
         surface_units = next(
             (
                 getattr(candidate, "units", None)
@@ -2319,9 +2424,7 @@ class InterfaceParameters(_BlockSpec):
         def surface_length(value: Any) -> Optional[float]:
             if value is None:
                 return None
-            if surface_units is not None and is_quantity(value):
-                return float(value.to(surface_units).magnitude)
-            return ctx.length(value)[0]
+            return ctx.default_length(value, surface_units)
 
         displacement = surface_length(self.maximum_displacement)
         band = surface_length(self.feasibility_band)
@@ -2341,7 +2444,7 @@ class InterfaceParameters(_BlockSpec):
                 control=surface,
                 dims=("center",),
                 coords=coords,
-                units=surface.units or ctx.length_units,
+                units=surface.units or ctx.unit_defaults.unit_for("length"),
                 coordinate_system="global",
                 baseline=np.asarray(surface.coefficients, dtype=np.float64),
             )
@@ -3974,7 +4077,7 @@ def _plot_mesh_block(
         kwargs.pop("mesh", None),
         block.address,
         material=kwargs.pop("material", None),
-        units=kwargs.pop("units", "m"),
+        units=kwargs.pop("units", None),
     )
     plotter = kwargs.pop("plotter", None) or pv.Plotter(
         window_size=kwargs.pop("window_size", None),
@@ -4429,18 +4532,19 @@ class ControlVector:
         )
         simulation = getattr(self.space, "simulation", None)
         binding = None if simulation is None else _BindContext(simulation)
-        units = block.units or (binding.length_units if binding else None)
+        # Bare grid and control coordinates are in the default length.
+        default = simulation_unit_defaults(simulation).unit_for("length")
+        units = block.units or default
+        grid_units = unit_expression(grid.units) if grid.units else default
         factor = 1.0
-        if grid.units and units:
-            factor = float((1.0 * ureg(grid.units)).to(units).magnitude)
+        if grid_units != units:
+            factor = float((1.0 * ureg(grid_units)).to(units).magnitude)
         samples = result.assign_coords(
             {dim: values * factor for dim, values in coords.items()}
         )
         for dim in dims:
-            if grid.units or units:
-                result.coords[dim].attrs["units"] = grid.units or units
-            if units:
-                samples.coords[dim].attrs["units"] = units
+            result.coords[dim].attrs["units"] = grid_units
+            samples.coords[dim].attrs["units"] = units
         axes = (
             control.axes if isinstance(control, _TENSOR_CONTROLS) else (control.axis,)
         )
@@ -4562,7 +4666,7 @@ class ControlVector:
         key: Optional[str] = None,
         *,
         material: Optional[int] = None,
-        units: str = "m",
+        units: Optional[str] = None,
     ) -> Any:
         """Render mesh blocks as point data on a PyVista dataset.
 
@@ -4574,7 +4678,9 @@ class ControlVector:
         artifact to reconstruct adapted leaf cells and apply hanging-node
         constraints. ``material`` is a one-based material group; when omitted
         it is inferred from the bound block's subdomain. ``units`` selects the
-        displayed geometry units for this artifact path.
+        displayed geometry units for this artifact path (default: the bound
+        simulation's default length, ``m`` unless ``Project(units=...)`` says
+        otherwise).
 
         For an explicitly supplied PyVista dataset, node geometry comes from outside
         the vector: ``mesh`` is a PyVista dataset (or a path PyVista can read)
@@ -4595,6 +4701,10 @@ class ControlVector:
             A deep copy of ``mesh`` with one point array per block; frozen
             DOFs are ``NaN``.
         """
+        if units is None:
+            units = simulation_unit_defaults(
+                getattr(self.space, "simulation", None)
+            ).unit_for("length")
 
         if self._field_factory is not None:
             return self._field_factory(self).to_mesh(

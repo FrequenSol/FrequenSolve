@@ -36,7 +36,12 @@ import numpy as np
 import xarray as xr
 
 from frequensolve.imaging.data import ObservedGroup
-from frequensolve.units import is_quantity, unit_expression, value_and_units_to_fs
+from frequensolve.units import (
+    _with_units,
+    is_quantity,
+    unit_expression,
+    value_and_units_to_fs,
+)
 from frequensolve.util.mixins import ExportContext
 
 __all__ = [
@@ -1060,6 +1065,50 @@ class ReceiverProjection:
 # ---------------------------------------------------------------------------
 
 
+# Dimensional hook parameters: a bare number is written with the default units
+# of its dimension in effect when the hook is serialized (the simulation's).
+_DIMENSIONAL_HOOK_PARAMS: Dict[str, Dict[str, str]] = {
+    "offset_taper": {"d0": "length", "d1": "length"},
+    "scholte_notch": {"phase_velocity": "velocity", "wavenumber": "wavenumber"},
+    "slow_velocity_mute": {"stop_velocity": "velocity", "pass_velocity": "velocity"},
+    "slow_velocity_pass": {"stop_velocity": "velocity", "pass_velocity": "velocity"},
+}
+
+
+def _with_default_units(kind: str, params: Dict[str, Any]) -> None:
+    """Write bare dimensional parameters of a hook with their default units."""
+
+    if kind == "offset_taper" and params.get("scale") == "domain_fraction":
+        return
+    for key, dimension in _DIMENSIONAL_HOOK_PARAMS.get(kind, {}).items():
+        value = params.get(key)
+        if value is not None and not isinstance(value, Mapping):
+            params[key] = _with_units(value, dimension)
+
+
+def _ordered_magnitudes(
+    first: Any, second: Any, dimension: str
+) -> Optional[Tuple[float, float]]:
+    """Return two scalars in one unit, or ``None`` when that needs the defaults.
+
+    Bare numbers are read in the simulation's default units only when the hook
+    is serialized, so a bare and a unit-bearing value cannot be compared yet.
+    """
+
+    value_a, units_a = _physical_magnitude(first)
+    value_b, units_b = _physical_magnitude(second)
+    if units_a == units_b:
+        return value_a, value_b
+    if units_a is None or units_b is None:
+        return None
+    from frequensolve.units import Q_
+
+    try:
+        return value_a, float(Q_(value_b, units_b).to(units_a).magnitude)
+    except Exception as exc:
+        raise ValueError(f"values must both be {dimension}s") from exc
+
+
 def _taper_distance(value: Any, name: str, scale: str, units: Any) -> Any:
     if scale == "domain_fraction":
         if is_quantity(value) or isinstance(value, Mapping):
@@ -1218,9 +1267,11 @@ class Preprocess:
     ) -> "Preprocess":
         """Raised-cosine offset taper between ``d0`` and ``d1``.
 
-        With ``scale="absolute"`` the distances may carry units (Pint
-        quantities or ``units=``); with ``scale="domain_fraction"`` they are
-        fractions of the largest domain extent.
+        With ``scale="absolute"`` the distances are lengths: Pint
+        quantities, numbers in ``units=``, or bare numbers in the
+        simulation's default length (``m`` unless ``Project(units=...)`` says
+        otherwise); with ``scale="domain_fraction"`` they are fractions of the
+        largest domain extent.
         """
 
         mode_text = str(mode).strip().lower()
@@ -1237,9 +1288,8 @@ class Preprocess:
             "d0": _taper_distance(d0, "d0", scale_text, units),
             "d1": _taper_distance(d1, "d1", scale_text, units),
         }
-        d0_value, d0_units = _physical_magnitude(params["d0"])
-        d1_value, d1_units = _physical_magnitude(params["d1"])
-        if d0_units == d1_units and d1_value < d0_value:
+        ordered = _ordered_magnitudes(params["d0"], params["d1"], "length")
+        if ordered is not None and ordered[1] < ordered[0]:
             raise ValueError("offset_taper d1 must not be smaller than d0")
         if max_domain_fraction is not None:
             params["max_domain_fraction"] = _nonnegative_float(
@@ -1546,7 +1596,8 @@ class Preprocess:
         """Smooth receiver-wavenumber notch around a Scholte ridge.
 
         Supply exactly one of ``phase_velocity`` (ridge at ``2*pi*f/v``) or
-        an angular ``wavenumber``; both may carry units.
+        an angular ``wavenumber``; both may carry units, and bare numbers are
+        in the simulation's default velocity or wavenumber units.
         """
 
         if (phase_velocity is None) == (wavenumber is None):
@@ -1586,15 +1637,18 @@ class Preprocess:
         spectral_derivative: Literal["total", "frozen"] = "total",
         name: Optional[str] = None,
     ) -> "Preprocess":
-        """Smooth apparent-velocity fan mute along a dense cable."""
+        """Smooth apparent-velocity fan mute along a dense cable.
+
+        Velocities may carry units; bare numbers are in the simulation's
+        default velocity (``m/s`` unless ``Project(units=...)`` says otherwise).
+        """
 
         if mode not in {"reject_slow", "keep_slow"}:
             raise ValueError(f"unsupported slow-velocity mute mode {mode!r}")
         stop = _positive_physical_scalar(stop_velocity, "stop_velocity")
         passed = _positive_physical_scalar(pass_velocity, "pass_velocity")
-        stop_value, stop_units = _physical_magnitude(stop)
-        pass_value, pass_units = _physical_magnitude(passed)
-        if stop_units == pass_units and pass_value <= stop_value:
+        ordered = _ordered_magnitudes(stop, passed, "velocity")
+        if ordered is not None and ordered[1] <= ordered[0]:
             raise ValueError("pass_velocity must exceed stop_velocity")
         tolerance = _finite_fraction(spacing_tolerance, "spacing_tolerance")
         if tolerance >= 1.0:
@@ -1632,9 +1686,8 @@ class Preprocess:
 
         stop = _positive_physical_scalar(stop_velocity, "stop_velocity")
         passed = _positive_physical_scalar(pass_velocity, "pass_velocity")
-        stop_value, stop_units = _physical_magnitude(stop)
-        pass_value, pass_units = _physical_magnitude(passed)
-        if stop_units == pass_units and pass_value <= stop_value:
+        ordered = _ordered_magnitudes(stop, passed, "velocity")
+        if ordered is not None and ordered[1] <= ordered[0]:
             raise ValueError("pass_velocity must exceed stop_velocity")
         tolerance = _finite_fraction(spacing_tolerance, "spacing_tolerance")
         if tolerance >= 1.0:
@@ -1664,6 +1717,7 @@ class Preprocess:
         """
 
         params = dict(self.params)
+        _with_default_units(self.kind, params)
         if self.kind == "trace_weight" and self._weight_values is not None:
             store = getattr(ctx, "store", None) if ctx is not None else None
             if store is None:

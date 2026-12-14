@@ -2329,8 +2329,6 @@ def validate_mesh_transfer(method: str, length: float) -> None:
     if method not in {"nodal", "l2"}:
         raise ValueError("mesh_transfer must be 'nodal' or 'l2'")
     if not np.isfinite(length) or length < 0:
-        raise ValueError(
-            "mesh_smoothing_length must be finite and nonnegative (meters)"
-        )
+        raise ValueError("mesh_smoothing_length must be finite and nonnegative")
     if method != "l2" and length != 0:
         raise ValueError("mesh_smoothing_length requires mesh_transfer='l2'")

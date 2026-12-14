@@ -12,14 +12,16 @@ signal and deformation equations before eliminating auxiliary increments.
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NoReturn, Sequence
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Mapping, NoReturn, Sequence
 
 if TYPE_CHECKING:
     from .problem import ImagingProblem
     from .data import ObservedGroup
 
 import numpy as np
+
+from frequensolve.units import Q_, is_quantity, simulation_default_units
 
 from ._artifacts import ControlVectorFile
 from ._backend import fingerprint
@@ -35,7 +37,9 @@ __all__ = ["HV", "HVProblem", "HVLinearization"]
 class HV:
     """HV auxiliary problem settings.
 
-    ``scale`` is a fixed positive pressure amplitude (prefer a quantity in Pa).
+    ``scale`` is a fixed positive pressure amplitude: a quantity, or a bare
+    number in the simulation's default pressure (``Pa`` unless
+    ``Project(units=...)`` says otherwise).
     Coordinates along each straight receiver line are normalized to [0, 1].
     ``lambda_`` is the velocity first-derivative penalty; ``epsilon`` penalizes
     its second derivative. Boundary-error refinement starts from the coarse
@@ -245,6 +249,10 @@ class HVProblem:
                 )
         if any(group.survey is not None for group in sim.acquisition.receiver_groups):
             raise ValueError("HV requires dense receiver sampling")
+        if not is_quantity(hv.scale) and not isinstance(hv.scale, Mapping):
+            # A bare scale is in the simulation's default pressure.
+            units = simulation_default_units(sim, "pressure")
+            hv = replace(hv, scale=Q_(float(hv.scale), units))
         self.hv = hv
         self._problem = problem.restrict(misfit=hv.misfit(), smoothing=None)
         self._cache: OrderedDict[str, HVLinearization] = OrderedDict()
