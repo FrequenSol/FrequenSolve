@@ -14,6 +14,13 @@ prepared.
   kept. A bare depth no longer takes the units of tagged depths, `z_limits`
   no longer mixes units, and `sampling_grid` counts samples correctly when an
   axis and the spacing use different units.
+- **Receiver `strain_rate` validates wherever `strain` does.** Transient and
+  frequency-domain jobs accept `strain_rate` and its component suffixes for
+  every physics with strain receivers, as the solver samples them on the
+  strain plan, so transient elastic DAS strain-rate jobs validate. Transient
+  poroelastic jobs accept `strain`, and transient `anisotropic_acoustic` jobs
+  accept `normal_stress`, `pressure_horizontal`, `pressure_axial` and
+  `pressure` receivers.
 - Removed the `examples/` directory (`mixed_parameterizations_2d.py`,
   `meshed_controls_2d.py`); the tutorials are the runnable examples.
 - **Default units are SI, set per project, and always written out.** A bare

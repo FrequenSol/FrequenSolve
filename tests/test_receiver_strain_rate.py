@@ -83,3 +83,43 @@ def test_fiber_strain_and_rate_share_geometry_and_validate_with_sauce():
     )
     for component in payload["components"]:
         validator.validate(component)
+
+
+@pytest.mark.parametrize("transient", [True, False])
+@pytest.mark.parametrize(
+    "physics, field, supported",
+    [
+        ("elastic", "strain_rate", True),
+        ("elastic", "strain-rate_xz", True),
+        ("coupled", "strain_rate", True),
+        ("poroelastic", "strain_rate", True),
+        ("coupled_aep", "strain_rate", True),
+        ("anisotropic_acoustic", "normal_stress", True),
+        ("acoustic", "strain_rate", False),
+    ],
+)
+def test_receiver_fields_validate_where_sauce_samples_them(
+    tmp_path, transient, physics, field, supported
+):
+    project = fs.Project(name="p", path=tmp_path)
+    sim = project.new_simulation(name="s", physics=physics, dimension=2)
+    acquisition = fs.Acquisition()
+    acquisition.add_sources(kind="scalar", coords=[[0.5, 0.5]])
+    node = fs.ReceiverNode()
+    node.add_component(name="c", field=field, direction=[1.0, 0.0])
+    acquisition.add_receiver_group(name="r", device=node, coords=[[0.4, 0.4]])
+    sim += acquisition
+    if transient:
+        sim.discretization = fs.Discretization(method="Galerkin")
+        sim.mesh.set_adapt(elems_per_wave=1, f_adapt=20)
+        job = fs.TransientJob(
+            "t",
+            sim,
+            time=fs.TimeIntegration(0, 1, 0.1),
+            source=fs.TimeFunction.ricker(10),
+        )
+    else:
+        job = fs.FrequencyDomainJob("f", sim, [10.0])
+
+    codes = {issue.code for issue in job.validate().errors}
+    assert ("field.unsupported" not in codes) == supported

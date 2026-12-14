@@ -395,6 +395,9 @@ def _validate_field(field: Any, path: str, ctx: _ValidationContext) -> None:
         return
     if _is_advanced_field(value):
         return
+    # Sauce samples strain_rate on the strain plan, in either domain.
+    if value == "strain_rate" or value.startswith("strain_rate_"):
+        value = "strain" + value.removeprefix("strain_rate")
     try:
         registry = components_for_physics(str(ctx.simulation.physics))
     except Exception:
@@ -414,20 +417,27 @@ def _validate_field(field: Any, path: str, ctx: _ValidationContext) -> None:
         # Velocity samples the Newmark rate (solids) or the accumulated
         # pressure integral (fluids); harmonic recovery is not used.
         physics = str(ctx.simulation.physics).removesuffix("_axisym")
-        poroelastic = {
+        biot = {
             "displacement",
             "velocity",
             "stress",
+            "strain",
             "pressure",
             "fluid_displacement",
             "fluid_flux",
         }
         allowed = {
             "acoustic": {"pressure", "velocity"},
+            "anisotropic_acoustic": {
+                "normal_stress",
+                "pressure_horizontal",
+                "pressure_axial",
+                "pressure",
+            },
             "elastic": {"displacement", "velocity", "stress", "strain"},
             "coupled": {"pressure", "displacement", "velocity", "stress", "strain"},
-            "poroelastic": poroelastic,
-            "coupled_aep": poroelastic | {"strain"},
+            "poroelastic": biot,
+            "coupled_aep": biot,
         }.get(physics, set())
         if physics in {"acoustic", "elastic", "coupled"}:
             # Sauce enables velocity decomposition from the requested names.

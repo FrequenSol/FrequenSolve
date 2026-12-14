@@ -258,7 +258,7 @@ class AxisAlignedPlane(UnitInputs):
     ``AxisAlignedPlane("offset", 0.5*u.km)``. A bare value or tolerance is in
     ``units`` / ``tolerance_units``, else in the simulation's default length
     (metres unless the project or simulation sets another); on angular axes
-    such as ``theta`` it is in radians.
+    such as ``theta`` it is in the default angle (degrees unless set there).
     """
 
     axis: str

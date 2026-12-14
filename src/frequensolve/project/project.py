@@ -82,10 +82,10 @@ class Project:
         units: Default units for bare numbers in every simulation of the
             project, by dimension, e.g. ``{"length": "km", "velocity":
             "km/s", "density": "g/cm^3", "pressure": "GPa"}``. Values may be
-            strings or Pint units. Dimensions left out use SI
-            (:data:`frequensolve.units.BUILTIN_DEFAULT_UNITS`); a simulation's
-            ``units.defaults`` overrides the project's. Time, frequency and
-            angle defaults stay s, Hz and rad.
+            strings or Pint units. Dimensions left out use
+            :data:`frequensolve.units.BUILTIN_DEFAULT_UNITS`, SI with angles in
+            degrees; a simulation's ``units.defaults`` overrides the project's.
+            Time and frequency stay s and Hz.
         log_level: FrequenSolve logger level.
         log_file: Optional file path for FrequenSolve logs.
         log_to_console: Whether to emit FrequenSolve logs to the console.
