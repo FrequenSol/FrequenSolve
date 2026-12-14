@@ -83,7 +83,11 @@ def update_progress(run: Any, status: Any) -> Any:
     job = run.job
     if getattr(job, "workflow", None) != "transient":
         return
-    time = getattr(job, "resolved_time", job.time)
+    time = getattr(job, "resolved_time", getattr(job, "time", None))
+    if time is None:
+        # Postprocess jobs on a transient source (regularization callbacks)
+        # integrate nothing.
+        return
     total_per_task = time.steps if getattr(time, "dt", 1) is not None else None
     reader = getattr(run.site, "_read_transient_progress", None)
     payloads = None

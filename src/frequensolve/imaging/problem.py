@@ -217,6 +217,23 @@ class _FingerprintContext:
         self.rel_path = None
 
 
+def _is_time_domain_request(options: Mapping[str, Any]) -> bool:
+    """Whether ``ImagingProblem(**options)`` describes a time-domain problem.
+
+    Time traces of a :class:`~frequensolve.TransientJob` (directly or through
+    :class:`ObservedData`) or an explicit ``time=`` select transient FWI.
+    """
+
+    if options.get("time") is not None:
+        return True
+    observed = options.get("observed")
+    if isinstance(observed, ObservedData):
+        return observed.transient_job is not None
+    from frequensolve.simulation.jobs.transient import TransientJob
+
+    return isinstance(observed, TransientJob)
+
+
 def _mechanism_blocks(space: ControlSpace) -> List[str]:
     """Return the qualified ``source.<i>.mechanism`` blocks of ``space``."""
 
@@ -305,6 +322,7 @@ def _misfit_with_loss(misfit: Misfit, loss: Any) -> Misfit:
             projection=misfit.projection,
             group_preprocess=misfit.group_preprocess,
             include_default_preprocess=misfit.include_default_preprocess,
+            windows=misfit.windows,
         )
     return Misfit(
         loss=loss,
@@ -315,6 +333,7 @@ def _misfit_with_loss(misfit: Misfit, loss: Any) -> Misfit:
         projection=misfit.projection,
         group_preprocess=misfit.group_preprocess,
         include_default_preprocess=misfit.include_default_preprocess,
+        windows=misfit.windows,
     )
 
 
@@ -372,6 +391,7 @@ class _Shared:
         kernel_derivative: Optional[Mapping[str, Any]] = None,
         parent: Optional["_Shared"] = None,
         working_name: Optional[str] = None,
+        time_domain: bool = False,
     ) -> None:
         self.name = str(name).strip()
         if not self.name or "/" in self.name:
@@ -407,14 +427,20 @@ class _Shared:
         self.misfit_payload = _MisfitPayload(
             misfit, self.groups, simulation_unit_defaults(self.simulation)
         )
-        if frequencies is None:
+        if time_domain:
+            # A transient problem compares time traces and solves no frequencies.
+            frequencies = ()
+        elif frequencies is None:
             frequencies = self.observed_data.frequencies
             if frequencies is None:
                 raise ValueError(
                     "frequencies are required when the observed data does not "
-                    "declare them"
+                    "declare them; for time traces pass time= and source= "
+                    "(transient FWI)"
                 )
-        self.frequencies: List[Any] = _normalize_frequencies(frequencies)
+        self.frequencies: List[Any] = (
+            [] if time_domain else _normalize_frequencies(frequencies)
+        )
         self.smoothing: Optional[SmoothingConfig] = control_smoothing(smoothing)
         if min_support is not None:
             threshold = float(min_support)
@@ -729,7 +755,63 @@ class ImagingProblem:
             with ``order=0..4``, or ``residual="window"`` with polynomial coefficients
             in physical seconds. Applies to all waveform terms and all derivative
             actions. Combine with complex frequencies for Laplace time windowing.
+
+    Time-domain (transient) FWI: observed time traces of a
+    :class:`~frequensolve.TransientJob` (``im.ObservedData(job)`` or the job
+    itself) make the problem a
+    :class:`~frequensolve.imaging.TransientImagingProblem` that reuses the
+    job's clock, source wavelet and point-source treatment. For recorded time
+    traces (``fs.convert_traces``) pass ``time=fs.TimeIntegration(...)`` and
+    ``source=fs.TimeFunction(...)``. :meth:`from_forward` is the explicit form.
     """
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> "ImagingProblem":
+        if cls is ImagingProblem and _is_time_domain_request(kwargs):
+            from frequensolve.imaging._transient_problem import (
+                TransientImagingProblem,
+            )
+
+            return super().__new__(TransientImagingProblem)
+        return super().__new__(cls)
+
+    @classmethod
+    def from_forward(
+        cls, forward: Any, *, simulation: Any = None, **options: Any
+    ) -> "ImagingProblem":
+        """Define an inverse problem with the propagation settings of a forward job.
+
+        A :class:`~frequensolve.TransientJob` template gives a time-domain
+        problem with its clock, source wavelet, point-source treatment and
+        solver overrides; a :class:`~frequensolve.FrequencyDomainJob` gives a
+        frequency-domain problem at its frequencies. ``simulation`` replaces
+        the template's simulation (e.g. the starting model); every other
+        keyword is passed to the problem (``controls``, ``observed``, ...).
+        """
+
+        from frequensolve.simulation.jobs.forward import FrequencyDomainJob
+        from frequensolve.simulation.jobs.transient import TransientJob
+
+        if isinstance(forward, TransientJob):
+            from frequensolve.imaging._transient_problem import (
+                TransientImagingProblem,
+            )
+
+            return TransientImagingProblem(
+                forward.effective_simulation if simulation is None else simulation,
+                forward=forward,
+                **options,
+            )
+        if not isinstance(forward, FrequencyDomainJob):
+            raise TypeError(
+                "from_forward needs a FrequencyDomainJob or TransientJob template"
+            )
+        if "frequencies" in options:
+            raise TypeError("the forward template supplies the solved frequencies")
+        return cls(
+            forward.effective_simulation if simulation is None else simulation,
+            frequencies=tuple(forward.f_list),
+            **options,
+        )
 
     def __init__(
         self,
@@ -1090,7 +1172,7 @@ class ImagingProblem:
             raise ValueError("support must be 'inherit' or 'refresh'")
         if misfit is not None and loss is not None:
             raise ValueError("pass either misfit or loss, not both")
-        view = object.__new__(ImagingProblem)
+        view = object.__new__(type(self))
         view._shared = self._shared
         from frequensolve.mesh.patches import PatchSet
 
@@ -2462,6 +2544,16 @@ class ImagingProblem:
             term.comparison.kind
             for term in misfit.objective_terms([group.name for group in shared.groups])
         }
+        if "wasserstein" in comparisons:
+            errors.append(
+                "Misfit.wasserstein() compares time traces; use time-domain observed "
+                "data (a TransientJob, or time= and source= for recorded traces)"
+            )
+        if getattr(misfit, "windows", None):
+            errors.append(
+                "Misfit windows= select time intervals of a transient problem; a "
+                "frequency-domain problem uses kernel_derivative windows"
+            )
         if self.kernel_derivative is not None:
             kernel = self.kernel_derivative
             phase = {"phase_derivative", "spectral_derivative", "wavenumber"}

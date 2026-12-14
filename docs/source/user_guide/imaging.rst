@@ -1347,35 +1347,179 @@ geometry is cached with bounded per-worker storage; uncut elements keep the
 ordinary rule. Coarse material meshes generally incur only the tree lookup,
 while cut-element work grows with the number of intersected leaves.
 
-Transient FWI with meshed controls
-----------------------------------
+Transient FWI
+-------------
 
-Use a :class:`~frequensolve.TransientJob` with the same parameterized material
-properties used by harmonic imaging, including tensor grids and named property
-meshes. The result is a covector in the control coordinates and a scalar pressure
-L2 objective.
-The observed trace store should contain pressure in Pa on the integration clock.
+Time-domain FWI uses the same objects as frequency-domain FWI. When the
+observed data are time traces, :class:`~frequensolve.imaging.ImagingProblem`
+builds a time-domain problem
+(:class:`~frequensolve.imaging.TransientImagingProblem`); each objective
+evaluation is one :class:`~frequensolve.TransientJob` that steps the wave
+equation, compares the traces and replays the adjoint from checkpoints.
+Stages select a trace passband with ``band=`` instead of frequencies:
 
 .. code-block:: python
 
-   job = fs.TransientJob(
-       "transient_gradient", simulation, time=time, source=source,
-       point_source="dirac",
-       control_sensitivities={"observed": "pressure.h5", "active": ["vp", "rho"]},
+   observed_job = fs.TransientJob(
+       "observed", true_sim, time=time, source=wavelet, point_source="dirac"
    )
-   site.run(job, check=True)
-   objective = job.control_objective_value
-   gradient_file = job.control_gradient_file
+   site.submit(observed_job).wait()
 
-Transient material sensitivities support lossless Cartesian acoustics on one
-CPU rank. Newmark and the complex Gauss and Radau schemes accept fixed and free
-boundaries and PML with fixed outer termination. Implicit generalized-alpha,
-centered differences of orders two and four, RK4, and lossless IMEX4 accept fixed
-and free boundaries. The explicit routes use the global GLL timestep and a fixed
-mesh. Checkpoint replay uses ``slots`` and
-``ram_slots`` from ``control_sensitivities``. A subsequent job can load the next
-coefficient vector through ``control_sensitivities.current`` while reusing the
-same property-space artifact.
+   problem = im.ImagingProblem(
+       start_sim,
+       controls=im.DepthProfile("vp", "sediment", count=8),
+       observed=im.ObservedData(observed_job),
+       misfit=im.Misfit.wasserstein(
+           windows=[im.TimeWindow(0.2 * u.s, 1.8 * u.s, taper=50 * u.ms)]
+       ),
+       site=site,
+       name="tfwi",
+   )
+   gradient = problem.restrict(band=(2, 8) * u.Hz).gradient()
+
+   stages = im.Stage.passbands([(2, 5), (2, 8)] * u.Hz, iterations=8) + [
+       im.Stage(band=(2, 12) * u.Hz, iterations=6, misfit=im.Misfit.l2())
+   ]
+   result = im.FWI(problem, stages, optimizer=im.LBFGS(memory=5)).run()
+
+The observed job supplies the clock, the wavelet and the point-source
+treatment, and its traces are written once to a trace store in the problem's
+work directory. Every evaluation keeps that clock. With an explicit scheme
+(``fs.TimeIntegration.explicit(start, end, cfl=...)``) the solver picks the
+step from the true model; evaluations check the recorded step against the
+stability bound at the solver's default CFL number 0.9, so recording with a
+smaller ``cfl`` (e.g. 0.6) leaves room for faster trial models. Keep the
+controls' ``limits`` inside that room: a trial model beyond it fails with
+"exceeds the explicit CFL cap". Recorded data instead come from a store written by
+:func:`~frequensolve.convert_traces` on the simulation clock; pass the clock
+and wavelet yourself:
+
+.. code-block:: python
+
+   fs.convert_traces(traces, "observed.h5", dt=0.002, t0=0.0, component="p")
+   problem = im.ImagingProblem(
+       start_sim, controls=controls, observed="observed.h5",
+       time=time, source=wavelet,
+   )
+
+:meth:`ImagingProblem.from_forward(job, controls=..., observed=...)
+<frequensolve.imaging.ImagingProblem.from_forward>` is the explicit form: it
+takes the clock, wavelet and job settings from a ``TransientJob`` template
+(and frequencies from a ``FrequencyDomainJob``).
+
+Misfits are the usual :class:`~frequensolve.imaging.Misfit` objects:
+``im.Misfit.l2()`` (the default), robust losses such as
+``im.Misfit.huber(delta=...)``, or ``im.Misfit.wasserstein()``, a 1D
+optimal-transport distance between each predicted trace and its observed
+trace (see :class:`~frequensolve.imaging.TraceWasserstein` for a NumPy
+reference). All of them take ``windows=`` with
+:class:`~frequensolve.imaging.TimeWindow` intervals. Stages may switch the
+misfit, and ``problem.restrict(band=..., misfit=...)`` gives the same views
+outside ``FWI``. Checkpoints record each stage's band; resuming with a
+different band raises.
+
+Transient FWI computes objective values and gradients only, so it runs with
+:class:`~frequensolve.imaging.LBFGS`. ``problem.capabilities()`` and
+``problem.dry_run()`` report every unsupported setting before any job runs,
+naming the object and the fix. The current scope is:
+
+- Lossless Cartesian acoustic or elastic media (``attenuation_model="gsls"`` is
+  rejected), fixed mesh and fixed ``dt``, stationary unfiltered receivers,
+  Dirac point sources.
+- Newmark, implicit generalized-alpha, Gauss, Radau, centered differences of
+  orders two and four, RK4 and IMEX4.
+- Boundaries: ``"fixed"`` and ``"free"`` everywhere, one condition per
+  boundary entry. A PML needs an implicit acoustic clock other than
+  generalized-alpha (Newmark, Gauss or Radau) and a fixed outer termination,
+  ``fs.BoundaryCondition(boundaries=[...], conditions=["pml:fixed"])``
+  (``fs.PML`` terminates with an impedance condition). Explicit schemes and
+  elastic media take no PML: use fixed walls far enough away that their
+  reflections arrive after the record.
+- Material controls (``DepthProfile``, ``GridParameters``; ``MeshParameters``
+  needs a solver that advertises ``imaging.transient.waveform``).
+- Tikhonov model regularization (``regularization=im.Tikhonov(...)`` on
+  ``FWI`` or ``Stage``, or ``smoothing=`` of kind ``"tikhonov"`` on the
+  problem or a stage) needs a solver that advertises
+  ``imaging.transient.regularization``. TV and TGV (``im.TV``, ``im.TGV`` or
+  ``smoothing=`` of kind ``"tv"``/``"tgv"``) need a solver that advertises
+  ``imaging.transient.proximal_regularization``. One native term per stage;
+  sums and scaled terms are not supported.
+- One CPU rank: the problem sets ``procs_per_job=1`` and logs it; an explicit
+  ``procs_per_job`` above one raises.
+- Every receiver group uses the same misfit, without weights, normalization,
+  projection or preprocessing hooks; ``band=`` must stay below the Nyquist
+  frequency of the clock.
+
+The problem queries the solver catalog. Solvers that list
+``imaging.transient.waveform`` evaluate line-search trials without the
+adjoint sweep (``value_only``). Older solvers compute the gradient on every
+evaluation, and the optimizer reuses a trial's gradient when it accepts the
+step. ``capabilities()["route"]`` reports ``"native"`` or ``"full"``.
+
+Model regularization is evaluated by Sauce inside every transient job, with
+the material callback and the stage context of the frequency route's
+regularization jobs: the objective becomes misfit plus regularization
+(line-search trials included) and the gradient includes the Tikhonov term.
+Each stage's first job prepares the weights and amplitude scales at the
+stage's first model; the later jobs of the stage reuse them, and
+wavelength-relative weights use that model's sizing wavespeed and the top of
+the stage passband (the mesh adaptation frequency without ``band=``). The
+history records the data and regularization terms separately.
+``problem.regularized(im.Tikhonov(...))`` returns the regularized view for
+gradient checks or custom loops:
+
+.. code-block:: python
+
+   stages = [
+       im.Stage(band=(2, 5) * u.Hz, iterations=8, regularization=im.Tikhonov(1e-2)),
+       im.Stage(band=(2, 8) * u.Hz, iterations=8, regularization=im.Tikhonov(1e-3)),
+   ]
+   result = im.FWI(problem, stages, optimizer=im.LBFGS(memory=5)).run()
+   problem.restrict(band=(2, 5) * u.Hz).regularized(im.Tikhonov(1e-2)).check()
+
+TV and TGV are not differentiable, so transient jobs evaluate the data misfit
+only and FWI takes proximal gradient steps, as in the frequency domain: Sauce
+evaluates the energy and solves each constrained proximal step in
+``--smooth`` regularization jobs on the stage's transient job, with one
+stage context prepared at the stage's first model. Their wavelength-relative
+weights use the top of the stage passband, else the simulation's fixed
+``Mesh/adapt/f_adapt``; without either, use explicit weights (``alpha``).
+``problem.regularized(im.TV(...)).proximal_regularization`` returns the term.
+
+The adjoint sweep reads the forward states back from a checkpoint history.
+By default the problem keeps every state in memory when the history fits in
+``replay_memory`` (25 % of the site's memory, or 2 GiB when the site does not
+report it), so no forward step is recomputed; larger histories keep as many
+states as fit and recompute the rest. The state size is learned from the
+observed job or the previous evaluation. ``slots=`` and ``ram_slots=`` set
+the budget explicitly.
+
+.. note::
+
+   The low-level form is a single job with ``control_sensitivities``. It
+   returns the scalar objective and a covector in the control coordinates:
+
+   .. code-block:: python
+
+      job = fs.TransientJob(
+          "transient_gradient", simulation, time=time, source=source,
+          point_source="dirac",
+          control_sensitivities={
+              "observed": "pressure.h5", "active": ["vp", "rho"],
+              "misfit": {"comparison": "waveform", "band_hz": [2.0, 8.0]},
+          },
+      )
+      site.run(job, check=True)
+      objective = job.control_objective_value
+      gradient_file = job.control_gradient_file
+
+   ``slots`` and ``ram_slots`` set the checkpoint budget of the replay, and
+   ``current`` loads a coefficient vector on the same control layout. On
+   solvers that advertise ``imaging.transient.regularization`` a native
+   ``Regularization`` mapping adds the model regularization to the objective
+   (``job.control_objective_terms`` returns the misfit and regularization
+   parts) and ``Smoothing`` maps the written covector, keeping the unsmoothed
+   one.
 
 Regularization, smoothing and preconditioning
 ---------------------------------------------

@@ -4173,7 +4173,8 @@ class SmoothJob(_ImagingJobBase):
 
     Args:
         source_job: :class:`FWIOperatorJob`, :class:`ControlGradientJob` or
-            :class:`ImageKernelJob` whose parts are smoothed.
+            :class:`ImageKernelJob` whose parts are smoothed
+            (:class:`RegularizationJob` also takes a transient job).
         smoothing: :class:`SmoothingConfig` or Sauce smoothing mapping.
         weights: Optional per-frequency weights (parts aggregation only).
         input_vector: Optional ``fs-control-vector-1`` (or native) file or
@@ -4185,6 +4186,8 @@ class SmoothJob(_ImagingJobBase):
 
     postprocess_only: ClassVar[bool] = True
     supports_trace_packing: ClassVar[bool] = False
+    #: Whether a :class:`~frequensolve.TransientJob` may be the source.
+    _transient_sources: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -4196,13 +4199,26 @@ class SmoothJob(_ImagingJobBase):
         gradient: Optional[Union[str, Path]] = None,
         name: Optional[str] = None,
     ) -> None:
+        from frequensolve.simulation.jobs.transient import TransientJob
+
+        transient = isinstance(source_job, TransientJob)
+        if transient and not self._transient_sources:
+            raise TypeError(
+                "a TransientJob source takes native regularization callbacks only "
+                "(RegularizationJob)"
+            )
         if isinstance(source_job, ImageKernelJob):
             mode = "image"
-        elif isinstance(source_job, (FWIOperatorJob, ControlGradientJob)):
+        elif transient or isinstance(source_job, (FWIOperatorJob, ControlGradientJob)):
             mode = "control"
         else:
             raise TypeError(
-                "SmoothJob requires an FWIOperatorJob, ControlGradientJob or ImageKernelJob"
+                "SmoothJob requires an FWIOperatorJob, ControlGradientJob, "
+                "ImageKernelJob or TransientJob"
+            )
+        if transient and input_vector is None:
+            raise ValueError(
+                "a transient source job writes one covector; smooth it with input_vector"
             )
         if smoothing is None:
             raise ValueError("SmoothJob requires a smoothing configuration")
@@ -4221,11 +4237,15 @@ class SmoothJob(_ImagingJobBase):
             raise ValueError(
                 "weights are ignored when input_vector is given; omit them"
             )
+        if transient:
+            # No frequency tasks: Sauce weights wavelengths at the source job's
+            # trace passband top (else Mesh/adapt/f_adapt) instead of f_list.
+            self.frequency_independent = True
         super().__init__(
             name or f"{source_job.name}_smooth",
             source_job.simulation,
             source_job.workflow,
-            _normalized_frequencies(list(source_job.f_list)),
+            [] if transient else _normalized_frequencies(list(source_job.f_list)),
             source_job.outputs,
             k_list=source_job.k_list,
             k_weights=source_job.k_weights,
@@ -4312,6 +4332,12 @@ class SmoothJob(_ImagingJobBase):
         if isinstance(source, ControlGradientJob):
             return source.gradient_file(task, raw=raw)
         raise ValueError("image smoothing has no control-gradient file")
+
+    @property
+    def n_tasks(self) -> int:
+        """Return the source's frequency tasks (none for a transient source)."""
+
+        return 0 if self.frequency_independent else len(self.f_list)
 
     # -- postprocess ----------------------------------------------------------
 
@@ -4626,8 +4652,12 @@ class RegularizationJob(SmoothJob):
     A prepared context freezes native weights and amplitude scales for a stage.
     Stage-invariant ``metric``/``lower``/``upper`` files written once with
     :meth:`stage_input` are referenced in place by every job of the stage and
-    hashed only when staged.
+    hashed only when staged. A :class:`~frequensolve.TransientJob` source has
+    no frequencies: Sauce weights wavelengths at the top of its trace passband,
+    else at the simulation's fixed ``Mesh/adapt/f_adapt``.
     """
+
+    _transient_sources: ClassVar[bool] = True
 
     def __init__(
         self,

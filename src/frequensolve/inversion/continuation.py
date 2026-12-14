@@ -38,19 +38,49 @@ def _frequencies(values: Sequence[complex]) -> tuple[complex, ...]:
 
 @dataclass(frozen=True)
 class ContinuationStage:
-    """One fixed objective in a frequency/Laplace continuation sequence."""
+    """One fixed objective in a frequency/Laplace or time-domain continuation sequence.
+
+    A time-domain stage (``domain="time"``) solves no frequencies; its
+    optional ``band_hz`` is the trace passband of the stage objective.
+    """
 
     name: str
     frequencies: tuple[complex, ...]
     max_iterations: Optional[int] = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    domain: str = "frequency"
+    band_hz: Optional[tuple[float, float]] = None
 
     def __post_init__(self) -> None:
         name = str(self.name).strip()
         if not name:
             raise ValueError("continuation stage name cannot be empty")
         object.__setattr__(self, "name", name)
-        object.__setattr__(self, "frequencies", _frequencies(self.frequencies))
+        if self.domain == "frequency":
+            if self.band_hz is not None:
+                raise ValueError(
+                    "a frequency-domain continuation stage has no trace passband"
+                )
+            object.__setattr__(self, "frequencies", _frequencies(self.frequencies))
+        elif self.domain == "time":
+            if tuple(self.frequencies):
+                raise ValueError(
+                    "a time-domain continuation stage solves no frequencies"
+                )
+            object.__setattr__(self, "frequencies", ())
+            if self.band_hz is not None:
+                band = tuple(float(value) for value in self.band_hz)
+                if (
+                    len(band) != 2
+                    or not np.all(np.isfinite(band))
+                    or not 0.0 <= band[0] < band[1]
+                ):
+                    raise ValueError(
+                        "band_hz must be an ordered, finite, nonnegative pair"
+                    )
+                object.__setattr__(self, "band_hz", band)
+        else:
+            raise ValueError("continuation stage domain must be 'frequency' or 'time'")
         if self.max_iterations is not None and int(self.max_iterations) < 1:
             raise ValueError("stage max_iterations must be positive")
         object.__setattr__(
@@ -64,13 +94,15 @@ class ContinuationStage:
     def maximum_real_frequency(self) -> float:
         """Return the highest ordinary frequency in the stage."""
 
+        if self.domain == "time":
+            return 0.0 if self.band_hz is None else self.band_hz[1]
         return max(value.real for value in self.frequencies)
 
     @property
     def maximum_laplace_damping(self) -> float:
         """Return the largest absolute imaginary frequency in the stage."""
 
-        return max(abs(value.imag) for value in self.frequencies)
+        return max((abs(value.imag) for value in self.frequencies), default=0.0)
 
     def to_fs(self) -> dict[str, Any]:
         """Serialize the stage without relying on complex JSON values."""
@@ -79,6 +111,10 @@ class ContinuationStage:
             "name": self.name,
             "frequencies_hz": [[value.real, value.imag] for value in self.frequencies],
         }
+        if self.domain == "time":
+            payload["domain"] = "time"
+            if self.band_hz is not None:
+                payload["band_hz"] = list(self.band_hz)
         if self.max_iterations is not None:
             payload["max_iterations"] = self.max_iterations
         if self.metadata:
@@ -90,6 +126,9 @@ class ContinuationStage:
         """Deserialize one explicit continuation stage."""
 
         values = data.get("frequencies_hz", data.get("frequencies"))
+        domain = data.get("domain", "frequency")
+        if values is None and domain == "time":
+            values = ()
         if values is None:
             raise ValueError("continuation stage requires frequencies_hz")
         frequencies = []
@@ -108,6 +147,8 @@ class ContinuationStage:
             frequencies=tuple(frequencies),
             max_iterations=data.get("max_iterations"),
             metadata=data.get("metadata", {}),
+            domain=domain,
+            band_hz=data.get("band_hz"),
         )
 
 

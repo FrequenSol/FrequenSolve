@@ -56,10 +56,17 @@ from frequensolve.imaging.spectral_objective import (
     SpectralObjective as SpectralObjective,
 )
 from frequensolve.imaging.synthetic_array import SyntheticArray as SyntheticArray
+from frequensolve.imaging.time_window import TimeWindow as TimeWindow
 from frequensolve.imaging.transfer import Transfer as Transfer
+from frequensolve.imaging.wasserstein import TraceWasserstein as TraceWasserstein
 from frequensolve.imaging.windows import write_receiver_window as write_receiver_window
 from frequensolve.imaging.workflows import *  # noqa: F403
 from frequensolve.imaging.workflows import __all__ as _workflows_all
+
+from frequensolve.imaging._transient_problem import (  # isort: skip
+    TransientImagingProblem as TransientImagingProblem,
+    TransientLinearization as TransientLinearization,
+)
 
 __all__ = unique_exports(
     [
@@ -75,6 +82,10 @@ __all__ = unique_exports(
         "SpectralJetLinearization",
         "SpectralObjective",
         "write_receiver_window",
+        "TimeWindow",
+        "TraceWasserstein",
+        "TransientImagingProblem",
+        "TransientLinearization",
     ],
     _controls_all,
     _curvature_all,

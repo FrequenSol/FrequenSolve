@@ -167,6 +167,33 @@ prepared.
   amplitude that entered squared; pass the old value squared (`damping=0.1`
   becomes `damping=0.01`). `ExtensionSolveReport.damping` reports `lambda` as
   well.
+- Time-domain FWI uses the frequency-domain vocabulary. `im.ImagingProblem`
+  with time-domain observed data (a `TransientJob`, or a trace store with
+  `time=` and `source=`) builds a `TransientImagingProblem`;
+  `ImagingProblem.from_forward(job, ...)` is the explicit form. Stages select
+  a trace passband with `Stage(band=(2, 8) * u.Hz)`, `Stage.passbands(...)`
+  or `problem.restrict(band=...)`. `im.Misfit.wasserstein()` and
+  `windows=[im.TimeWindow(...)]` (on every misfit) select the trace
+  comparison and time intervals. Unsupported settings raise before any job
+  runs. Line-search trials skip the adjoint only on solvers that advertise
+  `imaging.transient.waveform`. `TransientJob(control_sensitivities=...)`
+  accepts elastic physics. On solvers that advertise
+  `imaging.transient.regularization`, transient FWI accepts Tikhonov
+  `regularization=` (FWI and stages) and `smoothing=` (problem and stages):
+  Sauce adds the native regularization inside each job, with the stage
+  context of the frequency route, and the history records data and
+  regularization separately. `problem.regularized(...)` returns the
+  regularized view; `TransientJob.control_objective_terms` reads the parts.
+  Older solvers raise naming the needed build. On solvers that also advertise
+  `imaging.transient.proximal_regularization`, TV/TGV take proximal gradient
+  steps whose energy and constrained proximal maps Sauce solves in `--smooth`
+  regularization jobs on the transient job, as in the frequency domain;
+  `RegularizationJob` accepts a `TransientJob` source with an explicit input
+  vector. `capabilities()` reports boundaries the transient adjoints reject
+  (any PML on explicit clocks, elastic media or generalized-alpha; a PML
+  without `pml:fixed` termination) before any job runs. Observed traces on a
+  CFL-chosen clock whose end is not a step multiple are checked against the
+  solver's whole-step count instead of a rounded one.
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks
