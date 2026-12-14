@@ -2016,7 +2016,10 @@ class ImagingProblem:
                 linearization of the same point is reused either way.
             receiver_diagonal: Request shared receiver probes in the same run.
                 ``{}`` uses min(16, source RHS); ``{"probes": 32, "seed": 0}``
-                overrides it. Matching cached probe products are reused.
+                overrides it. Matching cached probe products are reused. A
+                preconditioner such as ``Diagonal(probes="receiver",
+                probe_count=12)`` supplies its own request, so a later
+                workflow using it finds this linearization in the cache.
             receiver_blocks: Retain collocated cross-parameter products from
                 those same probes, e.g. ``{"controls": ["ss", "sp", "rho"],
                 "probes": 4, "source_samples": 16}``. Also provides the
@@ -2047,6 +2050,14 @@ class ImagingProblem:
 
         from ._synthetic_comparison import selected as synthetic_selected
 
+        if callable(getattr(receiver_diagonal, "receiver_probe_request", None)):
+            request = receiver_diagonal.receiver_probe_request()  # type: ignore[union-attr]
+            if request is None:
+                raise ValueError(
+                    f"{type(receiver_diagonal).__name__} does not use receiver "
+                    "probes; use probes='receiver'"
+                )
+            receiver_diagonal = request
         if receiver_blocks is not None:
             if receiver_diagonal is not None:
                 raise ValueError(
