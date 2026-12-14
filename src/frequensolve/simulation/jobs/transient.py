@@ -53,6 +53,44 @@ def _spectra_only(output: Output) -> bool:
     return "frequencies_hz" in output.extra and output.extra.get("spectra_only", True)
 
 
+def _control_window(request: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate one fixed interval on the shared or receiver-specific clock."""
+    window = _fields(request, {"start", "end", "taper", "receiver_ids"}, "time window")
+    taper = _number(window.get("taper", 0), "time window taper")
+    if "receiver_ids" in window:
+        ids = window["receiver_ids"]
+        if not isinstance(ids, (tuple, list, np.ndarray)) or np.ndim(ids) != 1:
+            raise ValueError("Time window receiver_ids must be a nonempty vector")
+        receiver_ids = [_count(value, "receiver ID", 1) for value in ids]
+        if not receiver_ids or len(receiver_ids) != len(set(receiver_ids)):
+            raise ValueError("Time window receiver_ids must be nonempty and unique")
+        endpoints = []
+        for key in ("start", "end"):
+            values = np.asarray(window.get(key), dtype=object)
+            if (
+                values.ndim not in (1, 2)
+                or not values.size
+                or values.shape[-1] != len(receiver_ids)
+            ):
+                raise ValueError(
+                    f"Time window {key} must match receiver_ids on its last axis"
+                )
+            numbers = [_number(item, f"time window {key}") for item in values.flat]
+            endpoints.append(np.array(numbers).reshape(values.shape))
+        start, end = endpoints
+        if start.shape != end.shape:
+            raise ValueError("Time window start and end must have the same shape")
+        window.update(receiver_ids=receiver_ids, start=start.tolist(), end=end.tolist())
+    else:
+        start = _number(window.get("start"), "time window start")
+        end = _number(window.get("end"), "time window end")
+        window.update(start=start, end=end)
+    if taper < 0 or np.any(end <= start) or np.any(2 * taper > end - start):
+        raise ValueError("Time window must increase and contain both tapers")
+    window["taper"] = taper
+    return window
+
+
 @register_class
 class TransientJob(_LegacyTransientJobAPI, BaseJob):
     """Fixed-step acoustic, elastic, poroelastic or coupled wave simulation.
@@ -76,15 +114,18 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     if the new run will write to that same directory.
 
     Set ``control_sensitivities={"observed": trace_store, "active": ["vp"]}``
-    to compute a lossless acoustic objective and a native model-control
-    covector. This route uses fixed pressure acquisition, Dirac sources, and
-    CPU checkpoint replay. Optional keys are ``current`` for a
+    to compute a lossless Cartesian acoustic or elastic objective and a
+    native model-control covector. This route uses fixed linear receivers,
+    Dirac sources, and CPU checkpoint replay. Optional keys are ``current`` for a
     baseline control vector, ``slots`` and ``ram_slots`` for replay, and
     result-relative ``gradient`` and ``objective`` filenames. The optional
-    ``misfit`` mapping selects ``comparison="wasserstein"`` or the default
-    ``"waveform"``. It accepts ``band_hz`` and time ``windows`` containing
-    ``start``, ``end``, and optional ``taper`` in seconds. Waveform misfit
-    accepts an imaging ``Loss`` as its ``objective``.
+    ``misfit`` mapping selects ``comparison="focusing"``, ``"wasserstein"``, or
+    the default ``"waveform"``. All accept ``band_hz``. Focusing uses a
+    ``focus_half_width`` in seconds around zero lag. The trace comparisons
+    accept time ``windows`` with ``start``, ``end``, and optional ``taper`` in
+    seconds. Supply one-based global ``receiver_ids`` to use vectors of bounds
+    shared by all shots or source-by-receiver matrices for shot-specific bounds.
+    Waveform misfit accepts an imaging ``Loss`` as its ``objective``.
     """
 
     frequency_independent = True
@@ -225,24 +266,34 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         """Serialize receiver-objective settings for the native time-domain solver."""
         config = _fields(
             request,
-            {"comparison", "objective", "band_hz", "windows"},
+            {"comparison", "objective", "band_hz", "windows", "focus_half_width"},
             "transient misfit",
         )
         comparison = config.get("comparison", "waveform")
         if not isinstance(comparison, str) or comparison.lower() not in {
             "waveform",
             "wasserstein",
+            "focusing",
         }:
             raise ValueError(
-                "transient misfit comparison must be waveform or wasserstein"
+                "transient misfit comparison must be waveform, wasserstein, or focusing"
             )
         config["comparison"] = comparison.lower()
         if "objective" in config:
             from frequensolve.imaging.misfit import Loss
 
-            if config["comparison"] == "wasserstein":
-                raise ValueError("Wasserstein does not take a waveform loss")
+            if config["comparison"] != "waveform":
+                raise ValueError("Only waveform comparison accepts an objective loss")
             config["objective"] = Loss.from_value(config["objective"]).to_fs()
+        if config["comparison"] == "focusing":
+            if "windows" in config:
+                raise ValueError("Focusing uses a lag window defined by focus_half_width")
+            half_width = _number(config.get("focus_half_width"), "focus_half_width")
+            if half_width < 0:
+                raise ValueError("focus_half_width must be nonnegative")
+            config["focus_half_width"] = half_width
+        elif "focus_half_width" in config:
+            raise ValueError("focus_half_width requires focusing comparison")
         if "band_hz" in config:
             band = config["band_hz"]
             if not isinstance(band, (tuple, list)) or len(band) != 2:
@@ -255,19 +306,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             windows = config["windows"]
             if not isinstance(windows, (tuple, list)) or not windows:
                 raise ValueError("windows must contain at least one time interval")
-            config["windows"] = []
-            for request_window in windows:
-                window = _fields(
-                    request_window, {"start", "end", "taper"}, "time window"
-                )
-                start = _number(window.get("start"), "time window start")
-                end = _number(window.get("end"), "time window end")
-                taper = _number(window.get("taper", 0), "time window taper")
-                if start >= end or not 0 <= taper <= (end - start) / 2:
-                    raise ValueError(
-                        "time window must increase and contain both tapers"
-                    )
-                config["windows"].append({"start": start, "end": end, "taper": taper})
+            config["windows"] = [_control_window(window) for window in windows]
         return config
 
     def _validate_source_motion(self, sim: Any) -> None:
@@ -1032,12 +1071,12 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         sim: Any = self.effective_simulation
         if self.control_sensitivities is not None:
             if (
-                sim.physics != "acoustic"
+                sim.physics not in {"acoustic", "elastic"}
                 or sim.axisymmetric
                 or self.n_modes is not None
             ):
                 raise ValueError(
-                    "Transient material sensitivities require Cartesian acoustic physics"
+                    "Transient material sensitivities require Cartesian acoustic or elastic physics"
                 )
             if self.point_source != "dirac" or self.source_motion is not None:
                 raise ValueError(
@@ -1605,7 +1644,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
 
     @property
     def control_objective_value(self) -> float:
-        """Read the committed half sum of squared pressure residuals."""
+        """Read the committed scalar receiver objective."""
         with h5py.File(self._control_artifact("control_objective"), "r") as file:
             return float(file["value"][()])
 
