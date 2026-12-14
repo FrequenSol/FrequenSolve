@@ -8,6 +8,56 @@ space, observed data, a misfit, the frequencies and a site; gradients,
 Jacobians, normal operators, the :term:`FWI`, :term:`LSRTM` and :term:`RTM`
 workflows and the coherent focusing objectives all derive from it.
 
+Target-focused pressure RTM
+---------------------------
+
+A reciprocal probe fires pressure shots at the targets in the migration
+model and records the pressure at the production aperture. The probe for a
+source array samples the production source locations. The probe for a receiver
+array samples the production receiver locations. When these locations coincide
+in the same order, both sides can use the same probe.
+
+For a Newmark run, use the same clock and base signature for the production
+shots and their observed data. Keep every simulation step in the probe.
+Choose a common time window that covers the arrivals you want to focus. Each
+trace is reversed about the last sample in that window and used as a causal
+finite impulse response (FIR) filter. Allow time for the focused wave to
+scatter back to the receivers and for the receiver FIR delays before the
+record ends. For a shared source and receiver array, the matched return from
+the target is approximately twice the reversal time when the clock starts
+at zero::
+
+   probe = fs.focus_probe(
+       "target_probe", model, targets, aperture, time=clock, source=pulse
+   )
+   site.run(probe, check=True)
+   array = fs.FocusedArray(
+       probe.traces.open().read("focus_aperture"), window=(0.28, 0.65)
+   )
+   job = fs.focused_rtm_job(
+       "focused_time", model, image_grid, point_shot_data,
+       observed_path="focused_time.h5", source_array=array, receiver_array=array,
+       time=clock, source=pulse,
+   )
+   site.run(job, check=True)
+
+Pass either array on its own to focus only that side. FrequenSolve filters and
+sums the physical shot records into the same source fields used by Sauce.
+Sauce applies the receiver array and its transpose to the physical residual.
+The reversed receiver forcing then focuses at the target. This requires one
+fixed pressure group and single-rank acoustic propagation when a receiver FIR
+is used. Source filters support full storage and labeled boundary
+reconstruction when their support lies outside the reconstructed region.
+
+For harmonic RTM, pass ``frequencies=frequencies`` instead of ``time`` and
+``source``, and read the probe with
+``probe.traces.open().open_frequency_domain("focus_aperture")``. The array uses
+the conjugated pressure response at each frequency. Use the same frequency
+coordinates for the probe, the observed physical records, and the imaging job.
+A harmonic receiver group carries one beam. Use ``receiver_target`` to select
+it when the probe has multiple targets. The source array can retain a field per
+target.
+
 FWI in one persistent allocation
 --------------------------------
 

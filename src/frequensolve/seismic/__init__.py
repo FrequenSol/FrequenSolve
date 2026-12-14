@@ -13,6 +13,8 @@ from frequensolve.seismic.boundary_loadings import __all__ as _boundary_loadings
 from frequensolve.seismic.convolution import ConvolutionFilters as ConvolutionFilters
 from frequensolve.seismic.eikonal import *  # noqa: F403
 from frequensolve.seismic.eikonal import __all__ as _eikonal_all
+from frequensolve.seismic.focused_array import *  # noqa: F403
+from frequensolve.seismic.focused_array import __all__ as _focused_array_all
 from frequensolve.seismic.receivers import *  # noqa: F403
 from frequensolve.seismic.receivers import __all__ as _receivers_all
 from frequensolve.seismic.source_signature import *  # noqa: F403
@@ -44,6 +46,7 @@ __all__ = unique_exports(
     _acquisition_all,
     _boundary_loadings_all,
     _eikonal_all,
+    _focused_array_all,
     _receivers_all,
     _sources_all,
     _signature_all,
