@@ -183,8 +183,15 @@ class RWILinearization:
         return results
 
 
+# RWI is disabled until its inner fit is reworked. The tests switch it on to
+# keep the implementation exercised.
+_ENABLED = False
+
+
 class RWIProblem:
     """Minimize data misfit after fitting one shared acoustic or elastic reflectivity.
+
+    Disabled in this version: constructing it raises ``NotImplementedError``.
 
     Every background trial fits one reflectivity over all frequency tasks.
     The default ``execution="sdk"`` coordinates ordinary native joint actions;
@@ -204,6 +211,11 @@ class RWIProblem:
         execution: Any = "sdk",
         **solver: Any,
     ) -> None:
+        if not _ENABLED:
+            raise NotImplementedError(
+                "RWI (joint background and reflectivity inversion) is disabled in "
+                "this version of FrequenSolve"
+            )
         names = [
             b.name
             for b in problem.full_space.resolved_blocks

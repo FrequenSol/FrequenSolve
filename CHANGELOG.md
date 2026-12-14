@@ -536,6 +536,10 @@ prepared.
 - `EikonalJob` and `EikonalConfig` accept an optional `mesh` section with
   `aspect_limit` and `speed_variation`, the frequency-independent sizing Sauce
   applies before an Eikonal solve.
+- RWI (`ImagingProblem.rwi`) is disabled for now: calling it raises
+  `NotImplementedError`, and `RWIProblem`/`RWILinearization` are no longer
+  exported from `frequensolve.imaging`. It will return after its inner fit
+  is reworked.
 
 ## 0.0.1
 

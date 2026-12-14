@@ -2571,6 +2571,9 @@ class ImagingProblem:
     ) -> Any:
         """Return a shared-frequency acoustic or elastic RWI view with reduced GN curvature.
 
+        RWI is disabled in this version; calling this raises
+        ``NotImplementedError``.
+
         Select inner blocks with ``reflectivity``; other contrasts stay frozen.
         Solver options include ``damping``, ``relative_tolerance`` (1e-4),
         ``max_iterations`` and ``absolute_tolerance``. SDK coordination is the
