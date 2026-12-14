@@ -30,10 +30,14 @@ from frequensolve.model.property import Property, _bare_axes, _with_axis_units
 from frequensolve.units import (
     Q_,
     UnitInputs,
+    _angle_in,
     _as_unit_defaults,
     _is_unitless,
     _with_units,
+    contract_quantity,
+    contract_value,
     is_quantity,
+    tagged_quantities_enabled,
     unit_expression,
 )
 from frequensolve.util.mixins import ExportContext, ExtraFieldsMixin, merge_extra
@@ -44,7 +48,7 @@ from ._utils import (
     _dataarray_with_property_metadata,
     _inline_dataarray_to_fs,
 )
-from .surfaces import SimpleSurface, _angle_radians, _with_default_length
+from .surfaces import SimpleSurface, _with_default_length
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -311,8 +315,8 @@ def _length_to_fs(value: Any) -> Any:
     return payload
 
 
-# The SI units Sauce reads borehole interface constants in. Its readers take
-# plain numbers only, so the SDK converts every value to these units.
+# The SI units of Sauce's borehole interface contract. The SDK converts every
+# value to these units and tags it when the solver reads tags.
 _INTERFACE_UNITS = {
     "normal_stiffness": "Pa/m",
     "tangential_stiffness": "Pa/m",
@@ -323,13 +327,43 @@ _INTERFACE_UNITS = {
 }
 
 
-def _interface_si(name: str, value: Any) -> float:
+def _interface_si(name: str, value: Any) -> Any:
     """Return an interface constant in Sauce's SI unit; bare means the default."""
 
     payload = _with_units(value, _INTERFACE_UNITS[name])
-    return float(
-        Q_(payload["value"], payload["units"]).to(_INTERFACE_UNITS[name]).magnitude
+    return contract_quantity(
+        float(
+            Q_(payload["value"], payload["units"]).to(_INTERFACE_UNITS[name]).magnitude
+        ),
+        _INTERFACE_UNITS[name],
     )
+
+
+_SECTOR_ANGLES = ("start_angle", "end_angle")
+
+
+def _angles_in_degrees(entries: Any, keys: Tuple[str, ...], *, tagged: bool) -> Any:
+    """Copy crack or sector entries with their angles in degrees, tagged or bare.
+
+    The entries store plain degrees; the payload holds ``{value, units}`` when
+    the solver reads tagged quantities.
+    """
+
+    if not isinstance(entries, list):
+        return entries
+    out = []
+    for entry in entries:
+        entry = dict(entry)
+        for key in keys:
+            if key in entry:
+                degrees = contract_value(entry[key], "deg", key)
+                entry[key] = contract_quantity(degrees, "deg") if tagged else degrees
+        if tagged and isinstance(entry.get("interface"), Mapping):
+            entry["interface"] = BoreholeFluidInterface.from_fs(
+                entry["interface"]
+            ).to_fs()
+        out.append(entry)
+    return out
 
 
 def _interface_value(name: str, value: Any) -> Any:
@@ -893,6 +927,10 @@ class BoreholePart:
             raise TypeError(f"BoreholePart uses r; unsupported field(s): {names}")
         if "r" not in payload:
             raise ValueError("BoreholePart requires r")
+        if "sectors" in payload:
+            payload["sectors"] = _angles_in_degrees(
+                payload["sectors"], _SECTOR_ANGLES, tagged=False
+            )
         return cls(
             mesh_block_id=payload.pop("mesh_block_id"),
             name=payload.pop("name", None),
@@ -928,7 +966,12 @@ class BoreholePart:
                 radius_name=self.name,
             ),
         }
-        return merge_extra(payload, self.extra, "BoreholePart")
+        extra = dict(self.extra)
+        if "sectors" in extra:
+            extra["sectors"] = _angles_in_degrees(
+                extra["sectors"], _SECTOR_ANGLES, tagged=tagged_quantities_enabled()
+            )
+        return merge_extra(payload, extra, "BoreholePart")
 
 
 @dataclass(kw_only=True)
@@ -1287,6 +1330,10 @@ class Borehole(UnitInputs):
             annular_padding=annular_padding,
             extra=payload,
         )
+        if "radial_cracks" in borehole.extra:
+            borehole.extra["radial_cracks"] = _angles_in_degrees(
+                borehole.extra["radial_cracks"], ("angle",), tagged=False
+            )
         return borehole
 
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict[str, Any]:
@@ -1349,6 +1396,10 @@ class Borehole(UnitInputs):
             ),
         }
         extra = copy.deepcopy(self.extra)
+        if "radial_cracks" in extra:
+            extra["radial_cracks"] = _angles_in_degrees(
+                extra["radial_cracks"], ("angle",), tagged=tagged_quantities_enabled()
+            )
         if self.grading is not None:
             _store_borehole_grading(extra, self.grading)
         return merge_extra(payload, extra, "Borehole")
@@ -1911,7 +1962,9 @@ class Borehole(UnitInputs):
 
         The reduced acoustic sheet spans the layer thickness and borehole
         length. Its aperture is physical; the geometric faces remain coincident.
-        Angles are counterclockwise from +x, as Pint angles or bare radians.
+        Angles are counterclockwise from +x, as Pint angles or bare numbers in
+        the default angle unit in scope when called (degrees unless a
+        simulation export sets another).
         Current conforming seeds require 45 + 90*n degrees and inviscid fluid.
         Cracks do not hydraulically penetrate adjacent casing or formation.
         """
@@ -1936,7 +1989,7 @@ class Borehole(UnitInputs):
             raise ValueError(
                 "Radial cracks cannot be combined with material sectors or wall interface laws"
             )
-        theta = float(np.degrees(_angle_radians(angle, "angle")))
+        theta = _angle_in(angle, "deg", "angle")
         if not np.isfinite(theta) or not np.isclose(
             (theta - 45) / 90, round((theta - 45) / 90), rtol=0, atol=1e-9
         ):
@@ -1972,7 +2025,9 @@ class Borehole(UnitInputs):
     ) -> ModelSubdomain:
         """Replace an annular sector with a separate material in a 3D borehole.
 
-        Angles run counterclockwise from +x, as Pint angles or bare radians. Current conforming seeds support boundaries at
+        Angles run counterclockwise from +x, as Pint angles or bare numbers
+        in the default angle unit in scope when called (degrees unless a
+        simulation export sets another). Current conforming seeds support boundaries at
         45 + 90*n degrees, i.e. one or more whole quadrants. The central disk
         and borehole interface laws cannot be combined with sector overrides.
         The sector spans the selected layer's full thickness and axial extent.
@@ -1994,7 +2049,7 @@ class Borehole(UnitInputs):
                 "Borehole sectors cannot be combined with interface laws or radial cracks"
             )
         start, end = [
-            float(np.degrees(_angle_radians(value, name)))
+            _angle_in(value, "deg", name)
             for name, value in (("start_angle", start_angle), ("end_angle", end_angle))
         ]
         if not np.isfinite([start, end]).all() or not 0 < end - start <= 360:

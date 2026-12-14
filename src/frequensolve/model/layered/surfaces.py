@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import copy
 import math
-import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple, Union, cast
@@ -23,14 +22,14 @@ from frequensolve.model.model import ModelSubdomain
 from frequensolve.model.property import Property, _with_axis_units
 from frequensolve.units import (
     Q_,
-    MissingUnitsWarning,
     UnitInputs,
+    _angle_in,
     _as_unit_defaults,
     _assumed_inputs,
-    _caller_stacklevel,
     _is_unitless,
     _scalar_in_units,
     _with_units,
+    contract_quantity,
     default_units,
     is_quantity,
     unit_expression,
@@ -56,19 +55,13 @@ __all__ = [
 
 
 def _angle_radians(value: Any, name: str) -> float:
-    """Return an angle in radians; a bare number is radians (and warned about)."""
+    """Return an angle in radians; a bare number is in the default angle unit.
 
-    if is_quantity(value):
-        return float(value.to("radian").magnitude)
-    angle = float(value)
-    if angle != 0.0:
-        warnings.warn(
-            f"{name}={angle:g} has no units and is read in rad; give angles as "
-            "quantities, e.g. 10 * u.deg",
-            MissingUnitsWarning,
-            stacklevel=_caller_stacklevel(),
-        )
-    return angle
+    The surface is sampled when called, so the default in scope then applies:
+    degrees unless a simulation export sets another.
+    """
+
+    return _angle_in(value, "rad", name)
 
 
 def _sequence_length_units(value: Any) -> Optional[str]:
@@ -298,7 +291,7 @@ def dipping_plane_2d(
     Args:
         point: Point on the plane as ``(x, z)`` or ``{"x": ..., "z": ...}``.
         dip: Dip angle, positive for increasing depth in ``+x``, as a Pint
-            angle (``10 * u.deg``) or bare radians.
+            angle or a bare number in degrees (the default angle unit).
         x: One-dimensional x coordinates used to sample the plane.
         units: Optional length units for coordinates and returned depth.
             Bare lengths stay bare and are read in the simulation's default
@@ -347,9 +340,10 @@ def dipping_plane_3d(
 
     Args:
         point: Point on the plane as ``(x, y, z)`` or a mapping.
-        dip: Dip angle, as a Pint angle or bare radians.
+        dip: Dip angle, as a Pint angle or a bare number in degrees (the
+            default angle unit).
         strike: Strike azimuth clockwise from positive y, as a Pint angle or
-            bare radians.
+            a bare number in degrees.
         x: One-dimensional x coordinates used to sample the plane.
         y: One-dimensional y coordinates used to sample the plane.
         units: Optional length units for coordinates and returned depth.
@@ -389,8 +383,8 @@ def dipping_plane_3d(
     return out
 
 
-# The SI units Sauce reads reduced-fracture constitutive values in. Its reader
-# takes plain numbers only, so the SDK converts every value to these units.
+# The SI units of Sauce's reduced-fracture constitutive contract. The SDK
+# converts every value to these units and tags it when the solver reads tags.
 _CONSTITUTIVE_UNITS = {
     "fluid_density": "kg/m^3",
     "fluid_bulk_modulus": "Pa",
@@ -401,12 +395,15 @@ _CONSTITUTIVE_UNITS = {
 }
 
 
-def _constitutive_si(key: str, value: Any) -> float:
+def _constitutive_si(key: str, value: Any) -> Any:
     """Return a constitutive value in Sauce's SI unit; bare means the default."""
 
     payload = _with_units(value, _CONSTITUTIVE_UNITS[key])
     quantity = Q_(payload["value"], payload["units"])
-    return float(quantity.to(_CONSTITUTIVE_UNITS[key]).magnitude)
+    return contract_quantity(
+        float(quantity.to(_CONSTITUTIVE_UNITS[key]).magnitude),
+        _CONSTITUTIVE_UNITS[key],
+    )
 
 
 def _bare_coordinates(name: str, prop: Property) -> Iterator[Tuple[str, str, Any]]:

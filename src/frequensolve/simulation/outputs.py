@@ -1519,9 +1519,13 @@ class WavefieldOutput(UnitInputs, Output):
 
         if self.grid is None:
             return
-        units = _as_unit_defaults(defaults).unit_for("length")
+        defaults = _as_unit_defaults(defaults)
         for dim in _bare_grid_axes(self.grid):
-            yield f"grid.coords[{dim!r}]", units, self.grid["coords"][dim].get("data")
+            yield (
+                f"grid.coords[{dim!r}]",
+                defaults.unit_for(_plane_dimension(dim)),
+                self.grid["coords"][dim].get("data"),
+            )
 
     @property
     def component_names(self) -> List[str]:
@@ -1630,28 +1634,30 @@ class WavefieldOutput(UnitInputs, Output):
 
 
 def _bare_grid_axes(grid: Mapping[str, Any]) -> List[str]:
-    """Return the length axes of a grid payload that carry no units."""
+    """Return the axes of a grid payload that carry no units.
 
-    if grid.get("units") or _has_angular_axes(grid.get("system")):
+    Angle axes count only in a system with angles; elsewhere the solver reads
+    such names as lengths.
+    """
+
+    if grid.get("units"):
         return []
+    angular = _has_angular_axes(grid.get("system"))
     return [
         dim
         for dim, coord in (grid.get("coords") or {}).items()
         if isinstance(coord, Mapping)
         and not coord.get("units")
-        and not _is_angle_axis(dim)
+        and (angular or not _is_angle_axis(dim))
     ]
 
 
 def _grid_with_default_units(grid: Mapping[str, Any]) -> Dict[str, Any]:
-    """Copy a grid payload, giving bare length axes the default length."""
+    """Copy a grid payload, giving bare axes the default length or angle."""
 
     payload = copy.deepcopy(dict(grid))
-    bare = _bare_grid_axes(payload)
-    if bare:
-        length = default_units("length")
-        for dim in bare:
-            payload["coords"][dim]["units"] = length
+    for dim in _bare_grid_axes(payload):
+        payload["coords"][dim]["units"] = default_units(_plane_dimension(dim))
     return payload
 
 

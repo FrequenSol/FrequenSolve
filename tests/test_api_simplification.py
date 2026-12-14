@@ -1733,8 +1733,8 @@ def test_receiver_fiber_exports_helical_angle_quantities_and_roundtrips():
     ).to_fs()
     assert mapped["angle"] == {"value": 1.0, "units": "radians"}
 
-    numeric = ReceiverFiber(gauge_length=10, radius=0.5, angle=np.pi / 4).to_fs()
-    assert numeric["angle"] == {"value": pytest.approx(np.pi / 4), "units": "rad"}
+    numeric = ReceiverFiber(gauge_length=10, radius=0.5, angle=45).to_fs()
+    assert numeric["angle"] == {"value": pytest.approx(45.0), "units": "deg"}
 
 
 def test_receiver_fiber_rejects_invalid_helical_angle_configuration():
@@ -1745,7 +1745,7 @@ def test_receiver_fiber_rejects_invalid_helical_angle_configuration():
     with pytest.raises(ValueError, match="angular quantity"):
         ReceiverFiber(gauge_length=10, radius=0.5, angle=2 * u.m)
 
-    for angle in (0, 90, np.inf, 90 * u.deg, np.pi / 2 * u.rad):
+    for angle in (0, 90, np.inf, 90 * u.deg, np.pi / 2 * u.rad, 100):
         with pytest.raises(ValueError, match="strictly between 0 and 90 degrees"):
             ReceiverFiber(gauge_length=10, radius=0.5, angle=angle)
 

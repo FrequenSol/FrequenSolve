@@ -90,12 +90,10 @@ class CoordinateValue(UnitInputs):
         payload = _coordinate_value_and_units_to_fs(self.value, self.units)
         if not isinstance(payload, dict):
             payload = {"value": payload}
-        if (
-            _is_unitless(payload.get("value"))
-            and not payload.get("units")
-            and not _has_angular_axes(self.system)
-        ):
-            payload["units"] = default_units("length")
+        if _is_unitless(payload.get("value")) and not payload.get("units"):
+            units = _default_component_units(self.system, payload["value"])
+            if units is not None:
+                payload["units"] = units
         if self.system is not None:
             payload["system"] = self.system
         return merge_extra(payload, self.extra, "CoordinateValue")
@@ -469,8 +467,16 @@ class CoordinateSystem(UnitInputs):
         )
 
     def __post_init__(self) -> None:
-        if self.name is not None and str(self.type).lower() in _ANGULAR_SYSTEM_TYPES:
+        kind = str(self.type).lower()
+        if self.name is not None and kind in _ANGULAR_SYSTEM_TYPES:
             _ANGULAR_SYSTEM_NAMES.add(str(self.name))
+            axes = _ANGULAR_SYSTEM_TYPES[kind]
+            fixed = str(self.fixed_axis or "").strip().lower()
+            if fixed in axes:
+                axes = tuple(axis for axis in axes if axis != fixed)
+            elif fixed:
+                axes = ()
+            _ANGULAR_SYSTEM_AXES[str(self.name)] = axes
 
     def _payload(self, ctx: Any = None) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"type": self.type}
@@ -840,15 +846,40 @@ _ANGLE_AXES = {
 }
 
 
-# Names of coordinate systems whose axes include angles. The solver applies a
-# coordinate value's units to every axis, so bare values in these systems are
-# left for the solver to read rather than tagged with the default length.
+# Names of coordinate systems whose axes include angles, and the axes their
+# coordinate values list. A bare value in such a system is written with one unit
+# per component: the default angle on angle axes, the default length otherwise.
 _ANGULAR_SYSTEM_NAMES: set = set()
-_ANGULAR_SYSTEM_TYPES = {"cylindrical", "spherical", "geographic"}
+_ANGULAR_SYSTEM_AXES: Dict[str, tuple] = {}
+_ANGULAR_SYSTEM_TYPES = {
+    "cylindrical": ("r", "theta", "z"),
+    "spherical": ("r", "theta", "phi"),
+    "geographic": ("lon", "lat", "depth"),
+}
 
 
 def _has_angular_axes(system: Optional[str]) -> bool:
     return system is not None and str(system) in _ANGULAR_SYSTEM_NAMES
+
+
+def _default_component_units(system: Optional[str], value: Any) -> Any:
+    """Return the units a bare coordinate value in ``system`` is written with.
+
+    Cartesian and surface values take the default length. Values in a system
+    with angles take a per-component list, the default angle on its angle
+    axes; ``None`` when the components cannot be matched to the axes.
+    """
+
+    if not _has_angular_axes(system):
+        return default_units("length")
+    axes = _ANGULAR_SYSTEM_AXES.get(str(system), ())
+    shape = np.shape(value)
+    if not axes or not shape or shape[-1] != len(axes):
+        return None
+    return [
+        default_units("angle") if _is_angle_axis(axis) else default_units("length")
+        for axis in axes
+    ]
 
 
 def _is_angle_axis(name: Optional[str]) -> bool:
@@ -1034,9 +1065,10 @@ def coordinate_value_to_fs(value: Any) -> Any:
             "value" in payload
             and not payload.get("units")
             and _is_unitless(payload["value"])
-            and not _has_angular_axes(payload.get("system"))
         ):
-            payload["units"] = default_units("length")
+            units = _default_component_units(payload.get("system"), payload["value"])
+            if units is not None:
+                payload["units"] = units
         return payload
     plain = _coordinate_plain_value(value)
     if _is_unitless(plain):

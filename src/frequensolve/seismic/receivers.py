@@ -45,6 +45,7 @@ from frequensolve.units import (
     default_units,
     is_quantity,
     unit_expression,
+    ureg,
     value_and_units_to_fs,
 )
 from frequensolve.util.class_registry import class_registry, register_class
@@ -488,9 +489,12 @@ def _receiver_fiber_angle_degrees(angle: Any) -> float:
         elif units not in _RECEIVER_FIBER_DEGREE_UNITS:
             raise ValueError("ReceiverFiber angle units must be degrees or radians.")
     else:
-        # A bare angle is in radians, like every bare angle.
+        # A bare angle is in the default angle unit (degrees unless set).
         value = angle
-        multiplier = 180.0 / np.pi
+        try:
+            multiplier = ureg.Quantity(1.0, default_units("angle")).m_as("deg")
+        except Exception as exc:
+            raise ValueError("ReceiverFiber angle must be an angle.") from exc
 
     if isinstance(value, (str, bytes, bool)):
         raise ValueError("ReceiverFiber angle must be a numeric scalar.")
@@ -516,7 +520,7 @@ def _receiver_fiber_angle_to_fs(angle: Any) -> Any:
     if isinstance(angle, Mapping):
         return value_and_units_to_fs(angle)
     if not is_quantity(angle):
-        return {"value": float(np.asarray(angle, dtype=float)), "units": "rad"}
+        return {"value": degrees, "units": "deg"}
 
     payload = value_and_units_to_fs(angle)
     units = str(payload["units"]).strip().lower()
@@ -1274,7 +1278,7 @@ class ReceiverFiber(ReceiverDevice):
     sample spacing or a requested number of points per gauge. Lengths accept
     Pint quantities; bare lengths are read in the simulation's default length
     (metres unless the project or simulation sets another) and a bare
-    ``angle`` in radians.
+    ``angle`` in the default angle unit (degrees unless set).
 
     Args:
         name: Optional device name.
@@ -1294,7 +1298,8 @@ class ReceiverFiber(ReceiverDevice):
             ``pitch``.
         pitch: Optional helical-fiber pitch, mutually exclusive with ``angle``.
         angle: Optional helical-fiber winding angle from the cable axis,
-            mutually exclusive with ``pitch``. Plain numbers are radians;
+            mutually exclusive with ``pitch``. Plain numbers are in the
+            default angle unit (degrees unless set);
             unit-aware angular quantities are also accepted.
         transfer: Optional dimensionless ReceiverTransferFunction (export via a group).
         response: Reserved for reciprocal surveys; not used for calibration.

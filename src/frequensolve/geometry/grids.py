@@ -7,7 +7,7 @@ from typing import Any, Dict, Generator, List, Mapping, Optional, Tuple, cast
 import numpy as np
 import xarray as xr
 
-from frequensolve.geometry.frame import _has_angular_axes
+from frequensolve.geometry.frame import _has_angular_axes, _is_angle_axis
 from frequensolve.units import UnitInputs, default_units, is_quantity, unit_expression
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.mixins import TypeTaggedMixin
@@ -344,11 +344,21 @@ class CartesianGrid(UnitInputs, Grid):
             **({"system": self.system} if self.system is not None else {}),
         }
 
-    def _export_units(self) -> Optional[str]:
+    def _export_units(self) -> Any:
+        if isinstance(self.units, (list, tuple)):
+            return [unit_expression(units) for units in self.units]
         if self.units is not None:
             return unit_expression(self.units)
         if _has_angular_axes(self.system):
-            return None
+            # One unit per axis: the default angle on angle axes.
+            return [
+                (
+                    default_units("angle")
+                    if _is_angle_axis(dim)
+                    else default_units("length")
+                )
+                for dim in self.dims
+            ]
         return default_units("length")
 
     @classmethod

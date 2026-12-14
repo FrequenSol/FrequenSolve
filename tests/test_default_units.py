@@ -29,12 +29,15 @@ def _plain(payload):
 KM = {"length": "km", "velocity": "km/s", "density": "g/cm^3", "pressure": "GPa"}
 
 
-def test_builtin_table_is_si():
+def test_builtin_table_is_si_with_angles_in_degrees():
     assert BUILTIN_DEFAULT_UNITS["length"] == "m"
     assert BUILTIN_DEFAULT_UNITS["velocity"] == "m/s"
     assert BUILTIN_DEFAULT_UNITS["density"] == "kg/m^3"
     assert BUILTIN_DEFAULT_UNITS["pressure"] == "Pa"
+    assert BUILTIN_DEFAULT_UNITS["angle"] == "deg"
     for dimension, units in BUILTIN_DEFAULT_UNITS.items():
+        if dimension == "angle":
+            continue
         quantity = u.Quantity(1, units)
         assert quantity.to_base_units().magnitude == pytest.approx(1.0), dimension
     assert default_units("length") == "m"
@@ -58,7 +61,7 @@ def test_simulation_overrides_project_overrides_builtin():
         ({"lenght": "km"}, "unknown dimension"),
         ({"length": "km/s"}, "not a length unit"),
         ({"time": "ms"}, "fixed"),
-        ({"angle": "deg"}, "fixed"),
+        ({"angle": "m"}, "not a angle unit"),
         ({"length": 2 * u.km}, "must be a unit"),
         ("km", "must map"),
     ],
@@ -201,7 +204,15 @@ def test_every_declared_unit_input_names_a_dimension():
 
 
 def test_fixed_dimensions_are_si():
-    assert {BUILTIN_DEFAULT_UNITS[d] for d in FIXED_DIMENSIONS} == {"s", "Hz", "rad"}
+    assert {BUILTIN_DEFAULT_UNITS[d] for d in FIXED_DIMENSIONS} == {"s", "Hz"}
+
+
+def test_angle_default_is_configurable(tmp_path):
+    project = fs.Project(name="a", path=tmp_path / "a", units={"angle": "rad"})
+    sim = project.new_simulation(name="s", physics="acoustic", dimension=2)
+    assert sim.unit_defaults().table()["angle"] == ("rad", "project")
+    sim.units.defaults["angle"] = "grad"
+    assert sim.unit_defaults().table()["angle"] == ("grad", "simulation")
 
 
 def test_bare_lengths_follow_project_default_exactly_like_quantities(tmp_path):

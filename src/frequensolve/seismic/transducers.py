@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from frequensolve.units import Q_
+from frequensolve.units import Q_, _angle_in
 from frequensolve.util.mixins import ExportContext
 
 if TYPE_CHECKING:
@@ -42,7 +42,8 @@ class CircularTransducerArray:
     Pressure is a reference incident amplitude, not a piezoelectric calibration.
     A 2D aperture represents an infinitely extended axial strip.
     ``start_angle`` is the first element's center angle; a bare number is in
-    radians, like every bare angle, and angular quantities are accepted.
+    the default angle unit (degrees unless the project or simulation sets
+    another), and angular quantities are accepted.
     """
 
     radius: Any
@@ -50,7 +51,7 @@ class CircularTransducerArray:
     count: int
     sound_speed: Any
     center: Any = None
-    start_angle: Any = -np.pi / 2
+    start_angle: Any = Q_(-90.0, "deg")
     pressure: Any = None
     taper_fraction: float = 0.2
 
@@ -85,10 +86,7 @@ class CircularTransducerArray:
 
     @property
     def _start_angle_deg(self) -> float:
-        angle = self.start_angle
-        if hasattr(angle, "to"):
-            return float(angle.to("deg").magnitude)
-        return float(np.degrees(float(angle)))
+        return _angle_in(self.start_angle, "deg", "start_angle")
 
     @property
     def angles_deg(self) -> np.ndarray:

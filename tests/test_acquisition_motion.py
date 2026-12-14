@@ -42,7 +42,7 @@ def acquisition():
                 ),
                 np.array([[700, 500], [800, 500]]),
                 motion=fs.Motion(
-                    [0, 1], [[700, 500], [800, 500]], rotation_angles=[0, np.pi / 2]
+                    [0, 1], [[700, 500], [800, 500]], rotation_angles=[0, 90]
                 ),
             )
         ],

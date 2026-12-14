@@ -332,9 +332,9 @@ def test_geometry_lengths_report_bare_numbers_and_accept_quantities():
 
 def test_receiver_motion_and_fracture_inputs_report_bare_numbers():
     fiber = fs.ReceiverFiber(
-        gauge_length=10.0, sample_spacing=2 * u.m, angle=np.pi / 3, radius=0.02
+        gauge_length=10.0, sample_spacing=2 * u.m, angle=60, radius=0.02
     )
-    assert _report(fiber) == {"gauge_length": "m", "radius": "m", "angle": "rad"}
+    assert _report(fiber) == {"gauge_length": "m", "radius": "m", "angle": "deg"}
 
     source = fs.PointSource(
         [0.4, 0.5] * u.km, motion=fs.Motion([0, 1], [[400, 500], [700, 500]])
@@ -363,7 +363,6 @@ def test_receiver_motion_and_fracture_inputs_report_bare_numbers():
 
 
 def test_perturbation_lengths_accept_quantities():
-    import numpy as np
 
     depth = xr.DataArray(
         np.linspace(1.0, 1.2, 9), dims=("x",), coords={"x": np.linspace(0.0, 4.0, 9)}

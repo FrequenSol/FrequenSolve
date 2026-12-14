@@ -15,6 +15,8 @@ from frequensolve.units import (
     UnitInputs,
     _assumed_inputs,
     _scalar_in_units,
+    contract_quantity,
+    contract_values,
     default_units,
     is_quantity,
     unit_expression,
@@ -22,6 +24,13 @@ from frequensolve.units import (
 )
 
 __all__ = ["Motion", "SourceMotion"]
+
+_MOTION_CONTRACT_UNITS = {
+    "times": "s",
+    "positions": "m",
+    "rotation_angles": "rad",
+    "quadrature_dt": "s",
+}
 
 
 def _motion_array(value: Any, units: str) -> NDArray[np.float64]:
@@ -35,12 +44,13 @@ class Motion(UnitInputs):
 
     ``directions`` gives normalized, linearly interpolated absolute directions
     for forces/dipoles. Alternatively, ``rotation_angles`` gives unwrapped 2D
-    angles in radians, or ``rotations`` gives 3D quaternions in (w,x,y,z) order
+    angles, or ``rotations`` gives 3D quaternions in (w,x,y,z) order
     with shortest-arc spherical interpolation. Rotations act on the authored
     vector or moment tensor; tensors transform as R M R.T. Positions interpolate
     linearly. Transient paths cover the integration interval.
     Times, positions and planar angles accept Pint arrays. Bare times are
-    seconds, bare angles radians, and bare positions are read in the
+    seconds, bare angles are in the default angle unit when the path is made
+    (degrees unless set), and bare positions are read in the
     simulation's default length (metres unless the project or simulation sets
     another) when the path is used; ``positions`` always returns metres.
     ``check_units`` reports bare times, positions and ``quadrature_dt``.
@@ -94,15 +104,23 @@ class Motion(UnitInputs):
                 raise ValueError("quadrature_dt must be finite positive seconds")
         angles = None
         if rotation_angles is not None:
+            if isinstance(rotation_angles, Mapping):
+                rotation_angles = ureg.Quantity(
+                    np.asarray(rotation_angles["value"], dtype=float),
+                    rotation_angles.get("units") or default_units("angle"),
+                )
+            elif not is_quantity(rotation_angles):
+                # Bare angles are in the default angle unit in scope now.
+                rotation_angles = ureg.Quantity(
+                    np.asarray(rotation_angles, dtype=float), default_units("angle")
+                )
             angles = _motion_array(rotation_angles, "rad")
             if (
                 x.shape[1] != 2
                 or angles.shape != t.shape
                 or not np.isfinite(angles).all()
             ):
-                raise ValueError(
-                    "rotation_angles require one finite angle in radians per 2D knot"
-                )
+                raise ValueError("rotation_angles require one finite angle per 2D knot")
             angles.flags.writeable = False
         q = None
         if rotations is not None:
@@ -213,20 +231,20 @@ class Motion(UnitInputs):
         )
 
     def to_fs(self) -> dict:
-        # fs-time-domain-1 reads source_motion times in seconds and positions
-        # in metres, with no unit-tagged form; write those units.
+        # fs-time-domain-1 holds source_motion times in seconds, positions in
+        # metres and rotation angles in radians.
         payload: dict[str, Any] = {
-            "times": self.times.tolist(),
-            "positions": self.positions.tolist(),
+            "times": contract_quantity(self.times, "s"),
+            "positions": contract_quantity(self.positions, "m"),
         }
         if self.directions is not None:
             payload["directions"] = self.directions.tolist()
         if self.rotation_angles is not None:
-            payload["rotation_angles"] = self.rotation_angles.tolist()
+            payload["rotation_angles"] = contract_quantity(self.rotation_angles, "rad")
         if self.rotations is not None:
             payload["rotations"] = self.rotations.tolist()
         if self.quadrature_dt is not None:
-            payload["quadrature_dt"] = self.quadrature_dt
+            payload["quadrature_dt"] = contract_quantity(self.quadrature_dt, "s")
         return payload
 
     @classmethod
@@ -241,14 +259,18 @@ class Motion(UnitInputs):
         }
         if unknown:
             raise ValueError(f"Unknown SourceMotion fields: {sorted(unknown)}")
-        payload = dict(data)
-        # Saved paths are seconds and metres.
+        payload = contract_values(data, _MOTION_CONTRACT_UNITS)
+        # Saved paths are seconds, metres and radians.
         payload["times"] = ureg.Quantity(np.asarray(payload["times"], float), "s")
         payload["positions"] = ureg.Quantity(
             np.asarray(payload["positions"], float), "m"
         )
         if payload.get("quadrature_dt") is not None:
             payload["quadrature_dt"] = ureg.Quantity(payload["quadrature_dt"], "s")
+        if payload.get("rotation_angles") is not None:
+            payload["rotation_angles"] = ureg.Quantity(
+                np.asarray(payload["rotation_angles"], float), "rad"
+            )
         return cls(**payload)
 
 
