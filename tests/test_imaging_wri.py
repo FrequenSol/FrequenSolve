@@ -27,17 +27,27 @@ BLOCKS = ("model.vp", "model.rho")
 class FakeWRISite(FakeImagingSite):
     """Execute ``wri`` jobs on the fake linear surrogate.
 
-    With ``r_f = J_f m - d_f`` and ``mu = penalty / (1 + penalty)`` each task
-    writes ``value = 0.5 mu |r_f|^2 / D`` (``pde = value / (1 + penalty)``),
+    With Sauce's data weight ``lam``, ``r_f = J_f m - d_f`` and
+    ``mu = lam / (1 + lam)`` each task writes ``value = 0.5 mu |r_f|^2 / D``,
     the gradient ``mu Re(J^H r) / D``, the curvature ``mu Re(J^H J v) / D``
     and the diagonal ``mu sum |J|^2 / D``; ``D`` is the requested divisor and
-    the observed energy is ``|d_f|^2``.
+    the observed energy is ``|d_f|^2``. The PDE share of the value is
+    ``share(lam)``, by default ``rho / (1 + rho)`` with
+    ``rho = sqrt(lam / SHARE_SCALE)``: one half at ``lam = SHARE_SCALE``.
     """
+
+    SHARE_SCALE = 0.01
 
     def __init__(self, *args, catalog=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.catalog = catalog
         self.wri_jobs = []
+        self.share = self.default_share
+
+    @classmethod
+    def default_share(cls, lam):
+        rho = np.sqrt(lam / cls.SHARE_SCALE)
+        return rho / (1.0 + rho)
 
     def solver_capabilities(self, **_):
         if self.catalog is None:
@@ -93,7 +103,7 @@ class FakeWRISite(FakeImagingSite):
                 residual = J[rows] @ m - d[rows]
                 value = 0.5 * mu * float(np.vdot(residual, residual).real) / divisor
                 h5["value"] = value
-                h5["pde_objective"] = value / (1.0 + penalty)
+                h5["pde_objective"] = value * self.share(penalty)
                 h5["reference_pde_objective"] = 0.0
                 h5["data_scales"] = [1.0]
                 h5["data_scales"].attrs["components"] = [np.bytes_("p")]
@@ -165,7 +175,8 @@ def fake():
 
 
 def test_linearize_matches_surrogate_and_runs_one_job_per_action(tmp_path, fake):
-    wri = _problem(tmp_path, fake).wri(10.0)
+    # Sauce data weight scale / penalty = 10
+    wri = _problem(tmp_path, fake).wri(2.0, scale=20.0)
     lin = wri.linearize()
     value, gradient, normal, divisor = fake.exact(wri, 10.0)
 
@@ -175,13 +186,16 @@ def test_linearize_matches_surrogate_and_runs_one_job_per_action(tmp_path, fake)
     calibration, evaluation = fake.wri_jobs
     assert calibration.wri["normalization_only"] is True
     assert list(evaluation.f_list) == FREQUENCIES
+    assert evaluation.wri["penalty"] == pytest.approx(10.0)
     assert evaluation.wri["objective_normalization"] == pytest.approx(divisor)
     assert evaluation.wri["receiver_groups"] == ["surface"]
 
     report = lin.report
     assert report.value == pytest.approx(report.pde + report.data)
-    assert report.pde == pytest.approx(value / 11.0)
+    assert report.pde == pytest.approx(value * fake.share(10.0))
     assert report.normalization == pytest.approx(divisor)
+    assert (report.penalty, report.scale) == (2.0, 20.0)
+    assert report.solver_penalty == pytest.approx(10.0)
     assert report.relative_data_residual == pytest.approx(np.sqrt(2 * report.data))
     assert len(report.tasks) == 2 and report.tasks[0]["data_scales"][0]["scale"] == 1
 
@@ -196,7 +210,7 @@ def test_linearize_matches_surrogate_and_runs_one_job_per_action(tmp_path, fake)
 
 
 def test_gradient_passes_taylor_and_normal_solves_with_scipy_cg(tmp_path, fake):
-    wri = _problem(tmp_path, fake).wri(3.0)
+    wri = _problem(tmp_path, fake).wri(1.0, scale=3.0)
     lin = wri.linearize()
     rng = np.random.default_rng(1)
     direction = 0.1 * rng.standard_normal(lin.space.size)
@@ -217,7 +231,7 @@ def test_gradient_passes_taylor_and_normal_solves_with_scipy_cg(tmp_path, fake):
 
 
 def test_products_are_submitted_together_and_memoized(tmp_path, fake):
-    wri = _problem(tmp_path, fake).wri(10.0)
+    wri = _problem(tmp_path, fake).wri(1.0, scale=10.0)
     lin = wri.linearize()
     calls = []
     run_many = wri.backend.run_many
@@ -229,7 +243,7 @@ def test_products_are_submitted_together_and_memoized(tmp_path, fake):
 
 
 def test_diagonal_is_one_job_and_matches_surrogate(tmp_path, fake):
-    wri = _problem(tmp_path, fake).wri(10.0)
+    wri = _problem(tmp_path, fake).wri(1.0, scale=10.0)
     lin = wri.linearize()
     J, _, space, _, _ = fake.wri_surrogate(wri.simulation, FREQUENCIES)
     _, _, _, divisor = fake.exact(wri, 10.0)
@@ -242,27 +256,75 @@ def test_diagonal_is_one_job_and_matches_surrogate(tmp_path, fake):
     assert "diagonal" in fake.wri_jobs[-1].wri
 
 
-def test_calibration_runs_once_across_penalties_and_restrictions(tmp_path, fake):
-    wri = _problem(tmp_path, fake).wri(1.0)
+def test_energy_calibration_runs_once_across_penalties_and_restrictions(tmp_path, fake):
+    wri = _problem(tmp_path, fake).wri(1.0, scale=1.0)
     first = wri.normalization
-    assert wri.restrict(penalty=4.0).normalization == pytest.approx(4.0 * first)
+    assert wri.restrict(penalty=4.0).normalization == pytest.approx(first / 4.0)
     assert wri.restrict(frequencies=[4.0]).normalization < first
     assert sum(j.wri.get("normalization_only", False) for j in fake.wri_jobs) == 1
 
     # a new problem on the same workdir reuses the stored calibration
-    again = _problem(tmp_path, fake).wri(2.0)
-    assert again.normalization == pytest.approx(2.0 * first)
+    again = _problem(tmp_path, fake).wri(2.0, scale=1.0)
+    assert again.normalization == pytest.approx(first / 2.0)
     assert sum(j.wri.get("normalization_only", False) for j in fake.wri_jobs) == 1
 
 
-def test_balance_reports_each_penalty_from_one_batch(tmp_path, fake):
+def _scale_jobs(fake):
+    return [j for j in fake.wri_jobs if "wri_scale" in j.name]
+
+
+def test_scale_calibration_balances_the_terms_once_per_problem(tmp_path, fake):
+    wri = _problem(tmp_path, fake).wri()
+    lin = wri.linearize()
+    calibration = wri.calibration
+    assert calibration["source"] == "calibrated"
+    assert calibration["evaluations"] == len(_scale_jobs(fake)) <= 8
+    assert calibration["seconds"] >= 0.0
+    # objective-only jobs at the starting model, over all problem frequencies
+    assert all(j.covector is None for j in _scale_jobs(fake))
+    assert all(list(j.f_list) == FREQUENCIES for j in _scale_jobs(fake))
+    # penalty 1: PDE and data terms within the calibration tolerance of equal
+    assert lin.report.pde_fraction == pytest.approx(0.5, abs=0.05)
+    assert wri.scale == pytest.approx(fake.SHARE_SCALE, rel=0.5)
+
+    # stage views (other penalties, frequencies) share it: no further scale job
+    jobs = len(_scale_jobs(fake))
+    view = wri.restrict(frequencies=[4.0], penalty=10.0)
+    assert view.scale == wri.scale
+    view.linearize()
+    assert fake.wri_jobs[-1].wri["penalty"] == pytest.approx(wri.scale / 10.0)
+    assert len(_scale_jobs(fake)) == jobs
+
+    # a rerun on the same workdir and starting model reuses the stored scale
+    again = _problem(tmp_path, fake).wri(3.0)
+    assert again.scale == wri.scale
+    assert again.calibration["source"] == "stored"
+    assert len(_scale_jobs(fake)) == jobs
+
+    explicit = _problem(tmp_path, fake, subdir="other").wri(1.0, scale=0.5)
+    explicit.linearize()
+    assert explicit.calibration == {"scale": 0.5, "source": "explicit"}
+    assert len(_scale_jobs(fake)) == jobs
+
+
+def test_scale_calibration_rejects_a_solver_tolerance_floor(tmp_path, fake):
+    # the PDE share rises again towards small data weights: inexact solves
+    fake.share = lambda lam: 0.7 if lam >= 0.05 else 0.95
     wri = _problem(tmp_path, fake).wri(1.0)
+    with pytest.raises(RuntimeError, match="tolerance dominates"):
+        wri.linearize()
+
+
+def test_balance_reports_each_penalty_from_one_batch(tmp_path, fake):
+    wri = _problem(tmp_path, fake).wri(1.0, scale=0.1)
     balance = wri.balance([0.1, 1.0, 10.0])
     assert balance.penalties.tolist() == [0.1, 1.0, 10.0]
     for report, penalty in zip(balance, balance.penalties):
-        value, _, _, _ = fake.exact(wri, penalty)
+        value, _, _, _ = fake.exact(wri, 0.1 / penalty)
         assert report.value == pytest.approx(value)
-        assert report.pde_fraction == pytest.approx(1.0 / (1.0 + penalty))
+        assert report.pde_fraction == pytest.approx(fake.share(0.1 / penalty))
+    # larger penalties hold the wavefields to the wave equation: smaller PDE share
+    assert np.all(np.diff(balance.pde_fraction) < 0)
     assert "penalty" in repr(balance)
     balance_jobs = [j for j in fake.wri_jobs if "balance" in j.name]
     assert len(balance_jobs) == 3
@@ -270,7 +332,7 @@ def test_balance_reports_each_penalty_from_one_batch(tmp_path, fake):
 
 
 def test_frequency_weights_scale_value_and_divisor(tmp_path, fake):
-    wri = _problem(tmp_path, fake).restrict(weights=[1.0, 3.0]).wri(5.0)
+    wri = _problem(tmp_path, fake).restrict(weights=[1.0, 3.0]).wri(1.0, scale=5.0)
     lin = wri.linearize()
     value, gradient, _, divisor = fake.exact(wri, 5.0, weights=[1.0, 3.0])
     assert lin.value == pytest.approx(value)
@@ -286,19 +348,26 @@ def test_frequency_weights_scale_value_and_divisor(tmp_path, fake):
 def test_fwi_runs_stages_with_inherited_and_per_band_penalties(tmp_path, fake):
     wri = _problem(tmp_path, fake).wri(1.0)
     start = wri.restrict(frequencies=FREQUENCIES).linearize().value
+    calibration_jobs = len(_scale_jobs(fake))
     stages = im.Stage.bands(
         [[4.0], [4.0, 6.0], [4.0, 6.0]], 3, penalty=[5.0, None, 10.0]
     )
     assert [s.penalty for s in stages] == [5.0, None, 10.0]
     result = im.FWI(wri, stages, optimizer=im.LBFGS(memory=3)).run()
-    evaluations = [j for j in fake.wri_jobs if "normalization_only" not in j.wri]
+    assert len(_scale_jobs(fake)) == calibration_jobs  # the scale is not recalibrated
+    evaluations = [
+        j
+        for j in fake.wri_jobs
+        if "normalization_only" not in j.wri and "wri_scale" not in j.name
+    ]
     by_band = {}
     for job in evaluations:
-        by_band.setdefault(job.wri["penalty"], set()).add(tuple(job.f_list))
+        penalty = round(wri.scale / job.wri["penalty"], 9)  # SDK penalty
+        by_band.setdefault(penalty, set()).add(tuple(job.f_list))
     # stage 2 (penalty None) keeps stage 1's penalty, not the problem's
     assert by_band[5.0] == {(4.0,), tuple(FREQUENCIES)}
     assert by_band[10.0] == {tuple(FREQUENCIES)}
-    assert 1.0 not in by_band or by_band[1.0] == {tuple(FREQUENCIES)}
+    assert by_band[1.0] == {tuple(FREQUENCIES)}  # the starting value only
     assert [s.penalty for s in stages] == [5.0, None, 10.0]  # caller's list unchanged
     # every stage decreased its objective; the model changed the common problem state
     assert all(r.final_loss.total < r.initial_loss.total for r in result.stages)
@@ -322,18 +391,28 @@ def test_fwi_checkpoint_records_and_verifies_the_wri_stage(tmp_path, fake):
         OptimizationCheckpoint.load(checkpoint).metadata["objective_record"]
     )
     assert record["kind"] == "wri" and record["penalty"] == 8.0
-    assert record["normalization"] == pytest.approx(fake.exact(wri, 8.0)[3])
+    assert record["scale"] == wri.scale
+    assert record["normalization"] == pytest.approx(fake.exact(wri, wri.scale / 8)[3])
 
     changed = [im.Stage(FREQUENCIES, 3, penalty=9.0)]
     with pytest.raises(ValueError, match="penalty 8.0 -> 9.0"):
         im.FWI(wri, changed, checkpoint=checkpoint).run(resume=True)
 
+    # a fresh process without the calibration file restores it from the checkpoint
+    (wri.workdir / "wri" / "calibration.json").unlink()
+    fresh = _problem(tmp_path, fake).wri(2.0)
     jobs = len(fake.wri_jobs)
-    result = im.FWI(wri, stages, checkpoint=checkpoint).run(resume=True)
+    result = im.FWI(fresh, stages, checkpoint=checkpoint).run(resume=True)
     assert result.stages[0].resumed
+    assert fresh.calibration == {"scale": wri.scale, "source": "checkpoint"}
     assert not any(
-        j.wri.get("normalization_only") for j in fake.wri_jobs[jobs:]
+        j.wri.get("normalization_only") or "wri_scale" in j.name
+        for j in fake.wri_jobs[jobs:]
     ), "the restored calibration is reused"
+
+    explicit = _problem(tmp_path, fake).wri(2.0, scale=2.0 * wri.scale)
+    with pytest.raises(ValueError, match="scale"):
+        im.FWI(explicit, stages, checkpoint=checkpoint).run(resume=True)
 
 
 def test_stage_penalty_validation():
@@ -438,6 +517,12 @@ def test_workflows_without_wri_support_fail_early(tmp_path, fake):
     assert fake.submissions == []
 
 
+def test_curvature_default_follows_the_formulation(tmp_path, fake):
+    problem = _problem(tmp_path, fake)
+    assert problem.wri().curvature == "metric_frozen"
+    assert problem.wri(formulation="original").curvature == "joint_schur"
+
+
 def test_view_shares_state_and_reports_identity(tmp_path, fake):
     problem = _problem(tmp_path, fake)
     wri = problem.wri(10.0)
@@ -454,7 +539,7 @@ def test_low_level_wri_job_reduces_native_covectors(tmp_path, fake):
     from frequensolve.imaging._backend import reduce_covectors
     from frequensolve.imaging.problem import _vector_from_file
 
-    wri = _problem(tmp_path, fake).wri(10.0)
+    wri = _problem(tmp_path, fake).wri(1.0, scale=10.0)
     lin = wri.linearize()
     job = im.FWIOperatorJob(
         "low_level",

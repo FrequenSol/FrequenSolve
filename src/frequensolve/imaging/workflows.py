@@ -170,8 +170,8 @@ _LEGACY_CHECKPOINT_SCHEMAS = ("fs-imaging-fwi-checkpoint-1",)
 
 
 _PENALTY_ERROR = (
-    "Stage(penalty=...) is the WRI data weight and needs a problem.wri(...) "
-    "problem; use regularization= for model penalties"
+    "Stage(penalty=...) is the WRI wave-equation weight and needs a "
+    "problem.wri(...) problem; use regularization= for model penalties"
 )
 
 
@@ -387,9 +387,9 @@ class Stage:
             until another stage changes it.
         kernel_derivative: Spectral-data selection for this stage, using
             ``residual="derivative"`` or ``"window"``. Defaults to the problem's selection.
-        penalty: WRI data weight for this stage (``problem.wri(...)`` problems
-            only); ``None`` keeps the previous stage's. The objective scale
-            ``penalty * sum_f w_f E_f`` is fixed per stage.
+        penalty: WRI wave-equation weight for this stage (``problem.wri(...)``
+            problems only); ``None`` keeps the previous stage's. Continuation
+            increases it, e.g. ``penalty=[0.1, 1, 10]``.
     """
 
     frequencies: Tuple[Any, ...]

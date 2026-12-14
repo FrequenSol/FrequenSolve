@@ -8,15 +8,28 @@
 observed data, frequencies, regularization and workflows as ordinary FWI, with
 Sauce's ``fwi_operator`` action ``wri`` as the objective. For every source and
 frequency Sauce reconstructs the wavefield that balances the wave equation
-against the data, weighted by ``penalty``, and returns the objective and its
-reduced model gradient. Each action is one job over all frequencies of the view.
+against the data and returns the objective and its reduced model gradient.
+Each action is one job over all frequencies of the view.
 
-The objective is divided by a fixed divisor, ``penalty * sum_f w_f E_f`` with
+``penalty`` is the dimensionless weight of wave-equation violations relative to
+the data misfit (van Leeuwen and Herrmann's convention): the SDK objective is
+
+    J = (penalty / scale) * P(u) + D(u),   minimized over the wavefields u,
+
+with ``P`` Sauce's PDE energy (centered: relative to the forward solution) and
+``D`` the data misfit. ``scale`` is calibrated once per problem so that, at the
+starting model, ``penalty = 1`` makes the two terms equal. Sauce minimizes
+``P + lambda * D`` with ``lambda = scale / penalty``: the same wavefields, and
+``lambda * J``. Larger penalties hold the wavefields closer to the wave
+equation, towards FWI.
+
+The objective is divided by a fixed divisor ``lambda * sum_f w_f E_f`` with
 ``E_f`` the observed-data energy at frequency ``f`` (in data-scale units) and
-``w_f`` the frequency weights. The SDK calibrates ``E_f`` once per observation
-setup with a cheap job that solves nothing, and pins the divisor per stage
-(penalty, frequencies and weights), so the objective does not change scale
-during line searches. FWI checkpoints record it.
+``w_f`` the frequency weights, so the data term is ``D / sum_f w_f E_f`` at
+every penalty. The SDK calibrates ``E_f`` once per observation setup with a
+cheap job that solves nothing, and pins the divisor per stage, so the
+objective does not change scale during line searches. FWI checkpoints record
+``E_f`` and ``scale``.
 """
 
 from __future__ import annotations
@@ -24,6 +37,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,6 +73,12 @@ _LOCAL_HOOKS = frozenset(
 )
 _CAPABILITY = "imaging.wri"
 _CACHE_SIZE = 8
+# Scale calibration: objective-only evaluations at the starting model until the
+# PDE share is within this distance of one half; Sauce data weights move by at
+# most _SCALE_STEP per evaluation, starting from one solver unit.
+_SCALE_SHARE_TOLERANCE = 0.05
+_SCALE_EVALUATIONS = 8
+_SCALE_STEP = 100.0
 _NO_JACOBIAN = (
     "WRI has no data-space Jacobian: its curvature is the reduced normal "
     "lin.normal (scipy-compatible LinearOperator), used by im.GaussNewton and "
@@ -150,14 +170,15 @@ def _read_task_report(path: Path) -> Dict[str, Any]:
 class WRIReport:
     """Objective decomposition of one WRI evaluation (weighted over frequencies).
 
-    ``value = pde + data``. ``pde`` is the PDE-residual energy of the
-    reconstructed wavefields (centered: relative to the ordinary forward
-    solution), ``data`` the data-penalty term; both are divided by the
-    stage's normalization ``penalty * sum_f w_f E_f``, ``E_f`` the observed
-    energy. ``relative_data_residual`` is ``|P u - d| / |d|`` of the
-    reconstructed wavefields, independent of the penalty: near zero means the
-    wavefields fit the data, near one that they ignore it. ``tasks`` holds
-    the per-frequency values and Sauce's data scales.
+    ``value = pde + data``: ``pde`` is ``penalty / scale`` times the
+    PDE-residual energy of the reconstructed wavefields (centered: relative
+    to the ordinary forward solution), ``data`` their data misfit, both
+    divided by ``sum_f w_f E_f`` (``E_f`` the observed energy).
+    ``normalization`` is Sauce's divisor ``solver_penalty * sum_f w_f E_f``.
+    ``relative_data_residual`` is ``|P u - d| / |d|`` of the reconstructed
+    wavefields: near zero means they fit the data, the FWI residual that
+    they stay at the forward solution. ``tasks`` holds the per-frequency
+    values and Sauce's data scales.
     """
 
     value: float
@@ -169,7 +190,14 @@ class WRIReport:
     frequencies: Tuple[Any, ...]
     weights: Tuple[float, ...]
     reference_pde: Optional[float] = None
+    scale: Optional[float] = None
     tasks: Tuple[Mapping[str, Any], ...] = field(default=(), repr=False)
+
+    @property
+    def solver_penalty(self) -> Optional[float]:
+        """Return Sauce's data weight ``scale / penalty`` of this evaluation."""
+
+        return None if self.scale is None else self.scale / self.penalty
 
     @property
     def relative_data_residual(self) -> float:
@@ -192,6 +220,8 @@ class WRIReport:
             "data": self.data,
             "reference_pde": self.reference_pde,
             "penalty": self.penalty,
+            "scale": self.scale,
+            "solver_penalty": self.solver_penalty,
             "normalization": self.normalization,
             "formulation": self.formulation,
             "relative_data_residual": self.relative_data_residual,
@@ -206,12 +236,12 @@ class WRIBalance:
     """PDE/data split of the WRI objective for several penalties at one model.
 
     Index or iterate it for the :class:`WRIReport` of each penalty; the
-    array properties line up with :attr:`penalties`. A small penalty keeps
-    the wavefields at the forward solution: the relative data residual is
-    the FWI residual and the objective tends to the normalized FWI misfit. A
-    large penalty fits the data at the cost of PDE residual: the data residual
-    falls towards zero and the objective falls as ``1 / penalty``. The useful
-    range lies around the transition and depends on the data scale.
+    array properties line up with :attr:`penalties`. A small penalty lets
+    the wavefields fit the data at the cost of PDE residual: the relative
+    data residual falls towards zero. A large penalty holds them at the
+    forward solution: the data residual rises to the FWI residual and the
+    objective to the normalized FWI misfit. ``penalty = 1`` balances the two
+    terms at the starting model.
     """
 
     reports: Tuple[WRIReport, ...]
@@ -268,16 +298,20 @@ class WRIBalance:
 
 
 class _Store:
-    """Observed energies per calibration key and frequency, plus evaluated points.
+    """Calibration and evaluated points shared by a WRI problem and its views.
 
-    Energies are persisted under ``<workdir>/wri/calibration.json`` so a
-    restarted run reuses them without another calibration job.
+    Observed energies (per calibration key and frequency) and penalty scales
+    (per calibration key, frequencies and starting model) are persisted under
+    ``<workdir>/wri/calibration.json``, so a rerun reuses them without
+    calibration jobs. ``root`` is the view ``problem.wri()`` returned; the
+    scale is calibrated over its frequencies and shared by every stage view.
     """
 
     def __init__(self, directory: Path) -> None:
         self.directory = Path(directory)
         self.path = self.directory / "calibration.json"
         self.energies: Dict[str, Dict[str, float]] = {}
+        self.scales: Dict[str, Dict[str, Any]] = {}
         if self.path.is_file():
             try:
                 loaded = json.loads(self.path.read_text())
@@ -285,17 +319,28 @@ class _Store:
                     str(key): {str(f): float(e) for f, e in table.items()}
                     for key, table in dict(loaded.get("energies", {})).items()
                 }
-            except (OSError, ValueError, AttributeError):
-                self.energies = {}
+                self.scales = {
+                    str(key): dict(entry)
+                    for key, entry in dict(loaded.get("scales", {})).items()
+                    if math.isfinite(float(entry["scale"]))
+                }
+            except (OSError, ValueError, AttributeError, KeyError, TypeError):
+                self.energies, self.scales = {}, {}
         self.points: "OrderedDict[str, WRILinearization]" = OrderedDict()
         self.counter = 0
+        self.root: Optional["WRIProblem"] = None
+        self.calibration: Optional[Dict[str, Any]] = None
 
     def save(self) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(".json.tmp")
         temporary.write_text(
             json.dumps(
-                {"schema": "fs-sdk-wri-calibration-1", "energies": self.energies},
+                {
+                    "schema": "fs-sdk-wri-calibration-2",
+                    "energies": self.energies,
+                    "scales": self.scales,
+                },
                 indent=1,
                 sort_keys=True,
             )
@@ -470,22 +515,29 @@ class WRIProblem:
 
     Args:
         problem: The imaging problem (or a restricted view of it).
-        penalty: Weight of the data term relative to the PDE term. Small values
-            keep the wavefields at the forward solution (the objective tends to
-            the FWI misfit); large values let them fit the data at the cost of
-            PDE residual, which makes the objective less prone to cycle
-            skipping. :meth:`balance` reports the PDE/data split for
-            candidate values.
+        penalty: Dimensionless weight of wave-equation violations relative to
+            the data misfit. ``1`` makes the PDE and data terms equal at the
+            starting model; larger values hold the wavefields closer to the
+            wave equation (towards FWI), smaller ones let them fit the data,
+            which makes the objective less prone to cycle skipping. Continuation
+            increases it, e.g. ``Stage.bands(..., penalty=[0.1, 1, 10])``.
+            :meth:`balance` reports the PDE/data split for candidate values.
+        scale: Sauce data weight at ``penalty = 1`` (Sauce uses
+            ``scale / penalty``). ``None`` (default) calibrates it once, at the
+            first evaluation: objective-only jobs at the current (starting)
+            model until the PDE share is one half (:attr:`calibration`). Pass
+            a recorded value to skip the calibration.
         curvature: Gauss-Newton mode of :attr:`WRILinearization.normal`:
-            ``"metric_frozen"`` (default, two extra solves per source and
-            frequency) or ``"exact_gn"`` (four) for the centered formulation;
-            ``"fixed_wavefield"`` or ``"joint_schur"`` (uncentered surrogates).
+            ``"metric_frozen"`` (centered default, two extra solves per source
+            and frequency) or ``"exact_gn"`` (four) for the centered
+            formulation; ``"joint_schur"`` (original default) or
+            ``"fixed_wavefield"`` (uncentered surrogates).
         formulation: ``"centered"`` (default) subtracts the PDE energy of the
             ordinary forward solution, so exact data give a zero objective and
             gradient; ``"original"`` keeps the uncentered objective.
         data_scale: ``"auto"`` (one solver unit per receiver component) or an
-            explicit positive scale in the receivers' units; it changes the
-            effective data weight.
+            explicit positive scale in the receivers' units. A calibrated
+            ``scale`` absorbs it.
     """
 
     _accepts_stage_penalty = True
@@ -493,11 +545,12 @@ class WRIProblem:
     def __init__(
         self,
         problem: Any,
-        penalty: Any,
+        penalty: Any = 1.0,
         *,
-        curvature: str = "metric_frozen",
+        curvature: Optional[str] = None,
         formulation: str = "centered",
         data_scale: Any = "auto",
+        scale: Any = None,
         _store: Optional[_Store] = None,
     ) -> None:
         if isinstance(problem, WRIProblem):
@@ -511,13 +564,15 @@ class WRIProblem:
             )
         self._problem = problem
         self.penalty = _positive(penalty, "problem.wri(): penalty")
+        formulation = str(formulation).strip().lower()
+        if curvature is None:
+            curvature = "joint_schur" if formulation == "original" else "metric_frozen"
         curvature = str(curvature).strip().lower()
         if curvature not in _CURVATURES:
             raise ValueError(
                 f"problem.wri(): curvature must be one of {', '.join(_CURVATURES)} "
                 f"(got {curvature!r})"
             )
-        formulation = str(formulation).strip().lower()
         if formulation not in _FORMULATIONS:
             raise ValueError(
                 "problem.wri(): formulation must be 'centered' or 'original' "
@@ -526,7 +581,13 @@ class WRIProblem:
         self.curvature = curvature
         self.formulation = formulation
         self.data_scale = _data_scale(data_scale)
-        self._store = _Store(problem.workdir / "wri") if _store is None else _store
+        self._scale = (
+            None if scale is None else _positive(scale, "problem.wri(): scale")
+        )
+        if _store is None:
+            _store = _Store(problem.workdir / "wri")
+            _store.root = self
+        self._store = _store
         report = self.capabilities()
         if report["errors"]:
             raise ValueError(
@@ -601,6 +662,7 @@ class WRIProblem:
     # -- identity and validation ----------------------------------------------
 
     def _settings(self) -> Dict[str, Any]:
+        # The scale is verified and pinned by the FWI checkpoint record.
         return {
             "penalty": self.penalty,
             "formulation": self.formulation,
@@ -915,6 +977,7 @@ class WRIProblem:
             curvature=self.curvature,
             formulation=self.formulation,
             data_scale=self.data_scale,
+            scale=self._scale,
             _store=self._store,
         )
 
@@ -926,7 +989,7 @@ class WRIProblem:
         penalty: Any = None,
         **kwargs: Any,
     ) -> "WRIProblem":
-        """Return a stage view; ``penalty`` replaces the data weight (``None`` keeps it).
+        """Return a stage view; ``penalty`` replaces the PDE weight (``None`` keeps it).
 
         Other arguments are those of :meth:`ImagingProblem.restrict`.
         """
@@ -1012,23 +1075,143 @@ class WRIProblem:
         return np.array([table[_frequency_key(f)] for f in self.frequencies])
 
     def _normalization(self, penalty: float) -> float:
-        divisor = float(penalty * np.dot(self._weights(), self._energies()))
+        divisor = float(
+            self._solver_penalty(penalty) * np.dot(self._weights(), self._energies())
+        )
         if not math.isfinite(divisor) or divisor <= 0.0:
             raise ValueError(
-                "the WRI normalization penalty * sum(weights * observed energy) must "
-                "be finite and positive; check the frequency weights"
+                "the WRI normalization (scale / penalty) * sum(weights * observed "
+                "energy) must be finite and positive; check the frequency weights"
             )
         return divisor
 
     @property
     def normalization(self) -> float:
-        """Return the pinned objective divisor ``penalty * sum_f w_f E_f`` of this view.
+        """Return the pinned divisor ``(scale / penalty) * sum_f w_f E_f`` of this view.
 
         The first access runs one calibration job (observed data only, no
-        solves) unless the observed energies of these frequencies are known.
+        solves) unless the observed energies of these frequencies are known,
+        and calibrates :attr:`scale` unless it is known.
         """
 
         return self._normalization(self.penalty)
+
+    def _solver_penalty(self, penalty: float) -> float:
+        """Return Sauce's data weight for an SDK penalty."""
+
+        return self.scale / penalty
+
+    @property
+    def scale(self) -> float:
+        """Return Sauce's data weight at ``penalty = 1``, calibrating it if unknown.
+
+        A calibrated scale is the Sauce data weight at which the PDE share
+        of the objective is one half at the starting model, over the
+        frequencies and weights of the problem ``problem.wri()`` was called
+        on. It is computed once and shared by every stage view.
+        """
+
+        if self._scale is not None:
+            return self._scale
+        if self._store.calibration is None:
+            root = self._store.root if self._store.root is not None else self
+            root._calibrate_scale()
+        return float(self._store.calibration["scale"])
+
+    @property
+    def calibration(self) -> Dict[str, Any]:
+        """Return how :attr:`scale` was obtained: value, source, cost and samples.
+
+        ``source`` is ``"explicit"``, ``"calibrated"`` (``evaluations``
+        objective-only jobs in ``seconds``; ``samples`` lists the Sauce data
+        weights tried with their PDE shares), ``"stored"`` (reused from
+        ``calibration.json``) or ``"checkpoint"``.
+        """
+
+        if self._scale is not None:
+            return {"scale": self._scale, "source": "explicit"}
+        _ = self.scale  # calibrates on first access
+        return dict(self._store.calibration)
+
+    def _scale_key(self, state: ControlState) -> str:
+        return fingerprint(
+            calibration=self._calibration_key(),
+            formulation=self.formulation,
+            frequencies=[_frequency_key(f) for f in self.frequencies],
+            weights=self._weights().tolist(),
+            state=state.values,
+            rule="pde_share_one_half",
+        )
+
+    def _calibrate_scale(self) -> None:
+        """Find the Sauce data weight with PDE share one half at the current model.
+
+        Objective-only jobs over this view's frequencies. The odds
+        ``pde / data`` grow like the data weight at both ends of the range,
+        so each step is a secant on the log odds against the log weight,
+        bracketed once the share has crossed one half and limited to a factor
+        of ``_SCALE_STEP``. It starts at one solver unit and approaches the
+        crossing from above, where inexact inner solves cannot dominate the
+        PDE residual; a share that rises again towards small weights means
+        they do, and raises.
+        """
+
+        store = self._store
+        problem = self._problem
+        state = problem._state_at(None)
+        key = self._scale_key(state)
+        entry = store.scales.get(key)
+        if entry is not None:
+            store.calibration = {**entry, "source": "stored"}
+            return
+        started = time.perf_counter()
+        energy = float(np.dot(self._weights(), self._energies()))
+        problem._sync_simulation(state)
+        samples: List[Tuple[float, float]] = []
+        weight, best = 1.0, None
+        for _ in range(_SCALE_EVALUATIONS):
+            job = self._job(
+                "wri_scale",
+                self.frequencies,
+                penalty=weight,
+                normalization=weight * energy,
+                objective="objective.h5",
+            )
+            self._run([job])
+            value, pde = self._objective_split(self._task_records(job))
+            share = pde / value if value > 0.0 else float("nan")
+            if not math.isfinite(share):
+                raise RuntimeError(
+                    f"WRI scale calibration job {job.name!r} reports objective "
+                    f"{value!r} and PDE energy {pde!r}; pass problem.wri(scale=...)"
+                )
+            samples.append((weight, share))
+            _check_monotone_shares(samples)
+            if abs(share - 0.5) <= _SCALE_SHARE_TOLERANCE:
+                best = weight
+                break
+            weight = _next_scale_weight(samples)
+        else:
+            below = [s for s in samples if s[1] < 0.5]
+            above = [s for s in samples if s[1] > 0.5]
+            if not (below and above):
+                raise RuntimeError(
+                    "WRI scale calibration did not bracket a PDE share of one half "
+                    f"in {_SCALE_EVALUATIONS} evaluations (data weight, share: "
+                    + ", ".join(f"{w:.3g}, {s:.3f}" for w, s in samples)
+                    + "); pass problem.wri(scale=...)"
+                )
+            best = _next_scale_weight(samples)
+        entry = {
+            "scale": float(best),
+            "evaluations": len(samples),
+            "seconds": round(time.perf_counter() - started, 3),
+            "samples": [[w, s] for w, s in samples],
+            "frequencies": [_frequency_key(f) for f in self.frequencies],
+        }
+        store.scales[key] = entry
+        store.save()
+        store.calibration = {**entry, "source": "calibrated"}
 
     def _checkpoint_record(self) -> Dict[str, Any]:
         """Return the stage's calibration, recorded in FWI checkpoints."""
@@ -1036,6 +1219,7 @@ class WRIProblem:
         return {
             "kind": "wri",
             "penalty": self.penalty,
+            "scale": self.scale,
             "formulation": self.formulation,
             "calibration": self._calibration_key(),
             "frequencies": [_frequency_key(f) for f in self.frequencies],
@@ -1064,6 +1248,13 @@ class WRIProblem:
             changes.append("frequencies")
         if not np.allclose(record.get("weights", []), self._weights(), rtol=1e-12):
             changes.append("frequency weights")
+        recorded_scale = record.get("scale")
+        if recorded_scale is None:
+            changes.append("penalty convention (checkpoint has no WRI scale)")
+        elif self._scale is not None and not math.isclose(
+            float(recorded_scale), self._scale, rel_tol=1e-12
+        ):
+            changes.append(f"scale {recorded_scale!r} -> {self._scale!r}")
         if changes:
             raise ValueError(
                 "the checkpointed WRI stage differs from the configured one ("
@@ -1074,6 +1265,11 @@ class WRIProblem:
             self._calibration_key(),
             dict(zip(frequencies, (float(e) for e in record["energies"]))),
         )
+        if self._scale is None:
+            self._store.calibration = {
+                "scale": float(recorded_scale),
+                "source": "checkpoint",
+            }
 
     # -- jobs -----------------------------------------------------------------
 
@@ -1133,13 +1329,10 @@ class WRIProblem:
         for job in jobs:
             problem._check_tasks(job)
 
-    def _reports(
-        self, job: FWIOperatorJob, penalty: float, divisor: float
-    ) -> WRIReport:
-        weights = self._weights()
+    def _task_records(self, job: FWIOperatorJob) -> List[Dict[str, Any]]:
         tasks = []
         for task, (frequency, weight) in enumerate(
-            zip(job.f_list, weights.tolist()), start=1
+            zip(job.f_list, self._weights().tolist()), start=1
         ):
             values = _read_task_report(job.report_file(task))
             if "value" not in values or not math.isfinite(values["value"]):
@@ -1148,8 +1341,20 @@ class WRIProblem:
                 )
             values.setdefault("pde_objective", float("nan"))
             tasks.append({"frequency": frequency, "weight": weight, **values})
+        return tasks
+
+    @staticmethod
+    def _objective_split(tasks: Sequence[Mapping[str, Any]]) -> Tuple[float, float]:
         value = float(sum(t["weight"] * t["value"] for t in tasks))
         pde = float(sum(t["weight"] * t["pde_objective"] for t in tasks))
+        return value, pde
+
+    def _reports(
+        self, job: FWIOperatorJob, penalty: float, divisor: float
+    ) -> WRIReport:
+        weights = self._weights()
+        tasks = self._task_records(job)
+        value, pde = self._objective_split(tasks)
         reference = (
             float(sum(t["weight"] * t["reference_pde_objective"] for t in tasks))
             if all("reference_pde_objective" in t for t in tasks)
@@ -1165,6 +1370,7 @@ class WRIProblem:
             frequencies=tuple(job.f_list),
             weights=tuple(weights.tolist()),
             reference_pde=reference,
+            scale=self.scale,
             tasks=tuple(tasks),
         )
 
@@ -1196,7 +1402,7 @@ class WRIProblem:
         job = self._job(
             "wri",
             self.frequencies,
-            penalty=self.penalty,
+            penalty=self._solver_penalty(self.penalty),
             normalization=divisor,
             objective="objective.h5",
             covector="gradient.h5",
@@ -1252,7 +1458,7 @@ class WRIProblem:
                 self._job(
                     "wri_normal",
                     self.frequencies,
-                    penalty=self.penalty,
+                    penalty=self._solver_penalty(self.penalty),
                     normalization=divisor,
                     objective="objective.h5",
                     covector="normal.h5",
@@ -1275,7 +1481,7 @@ class WRIProblem:
         job = self._job(
             "wri_diagonal",
             self.frequencies,
-            penalty=self.penalty,
+            penalty=self._solver_penalty(self.penalty),
             normalization=linearization.report.normalization,
             objective="objective.h5",
             covector="gradient.h5",
@@ -1293,9 +1499,10 @@ class WRIProblem:
         """Report the PDE/data split for each penalty at ``v`` (default: current state).
 
         One objective-only job per penalty, submitted together; no gradient.
-        Use it to choose ``penalty`` before an inversion: the relative data
-        residual falls from the FWI residual (small penalties) towards zero
-        (data fitted) as the penalty grows.
+        Use it to choose penalties before an inversion: the relative data
+        residual rises from near zero (data fitted, small penalties) to the
+        FWI residual (large penalties); ``penalty = 1`` splits the objective
+        evenly at the starting model.
         """
 
         values = [_positive(p, "balance penalty") for p in penalties]
@@ -1309,7 +1516,7 @@ class WRIProblem:
             self._job(
                 "wri_balance",
                 self.frequencies,
-                penalty=penalty,
+                penalty=self._solver_penalty(penalty),
                 normalization=divisor,
                 objective="objective.h5",
             )
@@ -1327,6 +1534,48 @@ class WRIProblem:
         """Forget evaluated points (calibration is kept)."""
 
         self._store.points.clear()
+
+
+def _logit(share: float) -> float:
+    share = min(max(share, 1e-12), 1.0 - 1e-12)
+    return math.log(share / (1.0 - share))
+
+
+def _check_monotone_shares(samples: Sequence[Tuple[float, float]]) -> None:
+    """Raise if the PDE share rises towards small data weights (inexact solves)."""
+
+    ordered = sorted(samples)
+    for (small, low), (large, high) in zip(ordered, ordered[1:]):
+        if low > high + 0.02:
+            raise RuntimeError(
+                f"WRI scale calibration: the PDE share is {low:.3f} at Sauce data "
+                f"weight {small:.3g} but {high:.3f} at {large:.3g}; the inner "
+                "solves' tolerance dominates the PDE residual there. Tighten "
+                "SolverConfig(tolerance=...) or pass problem.wri(scale=...)"
+            )
+
+
+def _next_scale_weight(samples: Sequence[Tuple[float, float]]) -> float:
+    """Return the next Sauce data weight of the scale calibration (see there)."""
+
+    weight, share = samples[-1]
+    below = [s for s in samples if s[1] < 0.5]
+    above = [s for s in samples if s[1] > 0.5]
+    if below and above:
+        low = max(below)
+        high = min(above)
+        span = math.log(high[0] / low[0])
+        t = -_logit(low[1]) / (_logit(high[1]) - _logit(low[1]))
+        return low[0] * math.exp(min(max(t, 0.1), 0.9) * span)
+    slope = 1.0
+    if len(samples) > 1:
+        previous = samples[-2]
+        distance = math.log(weight / previous[0])
+        if distance != 0.0:
+            slope = (_logit(share) - _logit(previous[1])) / distance
+        slope = min(max(slope, 0.1), 2.0)
+    step = math.exp(-_logit(share) / slope)
+    return weight * min(max(step, 1.0 / _SCALE_STEP), _SCALE_STEP)
 
 
 def _source_dependent(hook: Any) -> bool:
