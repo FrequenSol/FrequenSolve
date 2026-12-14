@@ -18,12 +18,20 @@ catalog, never on version numbers):
   kept for the optimizer), and controls must be authored by FrequenSolve
   (``DepthProfile``, ``GridParameters``): their coefficients are installed in
   the job's simulation, so no registry discovery is needed.
+
+Model regularization (``smoothing=``, ``regularization=``) needs a solver that
+lists ``imaging.transient.regularization``: Sauce then evaluates the native
+Tikhonov energy inside each job, with the same material callback and stage
+context as the frequency route's regularization jobs, and returns the
+objective with its misfit and regularization parts and the covector with the
+regularization gradient.
 """
 
 from __future__ import annotations
 
 import copy
 import dataclasses
+import json
 import logging
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -37,8 +45,11 @@ from frequensolve.imaging._artifacts import (
     ControlRegistryManifest,
     ControlStateFile,
     ControlVectorFile,
+    SmoothingConfig,
     unqualified_block_name,
 )
+from frequensolve.imaging._backend import fingerprint
+from frequensolve.imaging._block_digest import block_digest
 from frequensolve.imaging.controls import ControlSpace, ControlState, ControlVector
 from frequensolve.imaging.data import ObservedData, TraceStoreRef
 from frequensolve.imaging.misfit import Loss, Misfit, Normalization
@@ -65,6 +76,18 @@ _MATERIAL_KINDS = frozenset({"profile", "grid", "mesh"})
 #: Catalog entry of builds that accept ``value_only`` and transient registry keys.
 NATIVE_CAPABILITY = "imaging.transient.waveform"
 WASSERSTEIN_CAPABILITY = "imaging.transient.wasserstein"
+#: Catalog entry of builds that evaluate model regularization inside the job.
+REGULARIZATION_CAPABILITY = "imaging.transient.regularization"
+_REGULARIZATION_SOLVER = (
+    f"transient model regularization needs a Sauce build that lists "
+    f"{REGULARIZATION_CAPABILITY} (Sauce 0.9.0 from branch transient-regularization "
+    "c752f4f28 or later); update Sauce or remove regularization=/smoothing="
+)
+_NONSMOOTH = (
+    "transient FWI supports Tikhonov model regularization (im.Tikhonov, or "
+    "smoothing with kind='tikhonov'); TV/TGV need a proximal step that "
+    "transient FWI does not run yet"
+)
 _FIRST_ORDER = (
     "transient FWI provides objective values and gradients (no Jacobian, normal "
     "or curvature); use im.FWI with im.LBFGS"
@@ -166,11 +189,15 @@ class TransientLinearization:
     Attributes:
         job: The :class:`~frequensolve.TransientJob` that evaluated it.
         point: Active control vector of the evaluated model.
-        value: Data objective (waveform: half the sum of squared residuals;
-            Wasserstein: summed transport cost in seconds squared).
-        gradient: Covector on :attr:`space`, or ``None`` for a value-only trial.
+        value: Objective: the data term (waveform: half the sum of squared
+            residuals; Wasserstein: summed transport cost in seconds squared)
+            plus the native model regularization of a
+            :meth:`TransientImagingProblem.regularized` view.
+        gradient: Covector on :attr:`space` (regularization included), or
+            ``None`` for a value-only trial.
         route: ``"native"`` (value-only trials) or ``"full"`` (every
             evaluation computes the gradient); see the module notes.
+        regularization_value: The model regularization part of ``value``.
     """
 
     job: TransientJob
@@ -178,6 +205,13 @@ class TransientLinearization:
     value: float
     gradient: Optional[ControlVector]
     route: str = "full"
+    regularization_value: float = 0.0
+
+    @property
+    def data_value(self) -> float:
+        """Return the data (trace misfit) part of :attr:`value`."""
+
+        return self.value - self.regularization_value
 
     @property
     def space(self) -> ControlSpace:
@@ -242,6 +276,9 @@ class TransientImagingProblem(ImagingProblem):
             quantity; defaults to 25 % of the site's memory (this machine's
             for local sites, 2 GiB when the site does not report it).
         forward: Explicit forward template (:meth:`ImagingProblem.from_forward`).
+        smoothing: Native model regularization inherited by FWI stages
+            (Tikhonov; needs a solver that lists
+            ``imaging.transient.regularization``), as for frequency problems.
     """
 
     propagation_domain = "time"
@@ -288,12 +325,6 @@ class TransientImagingProblem(ImagingProblem):
                 "transient FWI updates the full domain; omit patches=",
             ),
             "outputs": (outputs, "transient FWI jobs write no visualization outputs"),
-            "smoothing": (
-                smoothing,
-                "transient FWI does not regularize yet: Sauce's transient workflow "
-                "accepts no control_sensitivities Regularization/Smoothing; omit "
-                "smoothing=",
-            ),
         }
         for value, message in unsupported.values():
             if value is not None:
@@ -332,7 +363,7 @@ class TransientImagingProblem(ImagingProblem):
             misfit=Misfit.l2() if misfit is None else misfit,
             frequencies=None,
             site=site,
-            smoothing=None,
+            smoothing=smoothing,
             workdir=root,
             name=name,
             min_support=min_support,
@@ -445,6 +476,8 @@ class TransientImagingProblem(ImagingProblem):
         ``band=(low, high) * u.Hz`` (or numbers in Hz) filters the predicted
         and observed traces before windowing; ``band=None`` restores the full
         band. ``misfit``/``loss`` switch the objective for the stage.
+        ``smoothing=`` replaces the native model regularization that FWI
+        stages inherit (see :meth:`regularized`).
         """
 
         if frequencies is not None:
@@ -459,14 +492,11 @@ class TransientImagingProblem(ImagingProblem):
         ):
             if value is not _UNSET and value is not None:
                 raise ValueError(f"transient FWI stages take no {label}=")
-        if smoothing is not _UNSET and smoothing is not None:
-            raise ValueError(
-                "transient FWI does not regularize yet; omit smoothing= (Sauce's "
-                "transient workflow accepts no control smoothing)"
-            )
         extra: Dict[str, Any] = {}
         if min_support is not _UNSET:
             extra["min_support"] = min_support
+        if smoothing is not _UNSET:
+            extra["smoothing"] = smoothing
         view = cast(
             TransientImagingProblem,
             super().restrict(
@@ -486,6 +516,53 @@ class TransientImagingProblem(ImagingProblem):
                 )
         return view
 
+    @property
+    def regularization(self) -> Optional["TransientRegularization"]:
+        """Return the model regularization evaluated in this view's jobs."""
+
+        return self._overrides.get("transient_regularization")
+
+    def regularized(
+        self, regularization: Any = _UNSET, *, model: Any = None
+    ) -> "TransientImagingProblem":
+        """Return a view whose jobs add native model regularization.
+
+        Sauce evaluates the energy inside each transient job with the material
+        callback of the frequency route's regularization jobs: the objective
+        becomes misfit plus regularization (value-only trials included) and
+        the covector holds the regularization gradient. ``regularization`` is
+        an ``im.Tikhonov``, an ``im.NativeRegularization`` or a smoothing
+        configuration of kind ``"tikhonov"`` (default: this view's
+        ``smoothing``); ``None`` or ``False`` removes it. Weights and amplitude
+        scales are prepared at ``model`` (default: this view's state) by the
+        first job, whose context every later job reuses, and wavelength
+        weights use that model's sizing wavespeed and the top of the trace
+        passband (else the mesh adaptation frequency). FWI applies stage and
+        workflow regularization this way; call it directly for gradient checks
+        or custom loops.
+        """
+
+        if regularization is _UNSET:
+            regularization = self.smoothing
+        view = cast(TransientImagingProblem, super().restrict())
+        native = _native_specification(regularization)
+        if native is None:
+            view._overrides.pop("transient_regularization", None)
+            return view
+        report = self._solver_catalog()
+        if report is not None and not report.supports(REGULARIZATION_CAPABILITY):
+            raise ValueError(_REGULARIZATION_SOLVER)
+        state = self._linearization_point(model)
+        if state is None:
+            # Sauce owns the layout: discover it before writing the stage model.
+            self._discover_registry()
+            state = self._linearization_point(model)
+        assert state is not None
+        view._overrides["transient_regularization"] = TransientRegularization(
+            native, view, state
+        )
+        return view
+
     def with_controls(self, *_: Any, **__: Any) -> Any:
         raise ValueError(
             "transient FWI keeps one control layout across stages; build a new "
@@ -497,12 +574,15 @@ class TransientImagingProblem(ImagingProblem):
 
         context = self._transient
         template = context.template
-        return {
+        identity = {
             **super().identity(),
             "domain": "time",
             "time": template._time_payload(),
             "transient_misfit": _misfit_payload(self.misfit, self.band),
         }
+        if self.regularization is not None:
+            identity["transient_regularization"] = self.regularization.identity()
+        return identity
 
     # -- validation -----------------------------------------------------------
 
@@ -579,8 +659,20 @@ class TransientImagingProblem(ImagingProblem):
                     )
         report = self._solver_catalog()
         route = None
+        regularized = self.regularization is not None or self.smoothing is not None
+        if regularized:
+            try:
+                _native_specification(
+                    self.smoothing
+                    if self.regularization is None
+                    else self.regularization.regularization
+                )
+            except (TypeError, ValueError) as error:
+                errors.append(str(error))
         if report is not None:
             route = "native" if report.supports(NATIVE_CAPABILITY) else "full"
+            if regularized and not report.supports(REGULARIZATION_CAPABILITY):
+                errors.append(_REGULARIZATION_SOLVER)
             if (
                 route == "native"
                 and _loss_and_comparison(misfit)[1] == "wasserstein"
@@ -608,7 +700,12 @@ class TransientImagingProblem(ImagingProblem):
             "band": band,
             "route": route,
             "frequencies": [],
-            "smoothing": None,
+            "smoothing": (
+                None if self.smoothing is None else self.smoothing.to_control_fs()
+            ),
+            "regularization": (
+                None if self.regularization is None else self.regularization.payload()
+            ),
         }
 
     def _solver_catalog(self) -> Any:
@@ -694,7 +791,23 @@ class TransientImagingProblem(ImagingProblem):
             state = shared.authored
             key = self._fingerprint(state)
         assert state is not None
-        value = job.control_objective_value
+        regularization = self.regularization
+        if regularization is None:
+            value = job.control_objective_value
+            part = 0.0
+        else:
+            terms = job.control_objective_terms
+            value, part = terms["value"], terms["regularization"]
+            if (
+                not np.isfinite(part)
+                or part < 0
+                or not terms["regularization_in_gradient"]
+            ):
+                raise ValueError(
+                    f"transient FWI job {job.name!r} returned no Tikhonov "
+                    f"regularization (value {part!r})"
+                )
+            regularization.adopt(job)
         if not np.isfinite(value) or value < 0:
             raise ValueError(
                 f"transient FWI job {job.name!r} returned an invalid objective {value!r}"
@@ -704,7 +817,12 @@ class TransientImagingProblem(ImagingProblem):
             artifact = ControlVectorFile.read(job.control_gradient_file, native=True)
             covector = _vector_from_file(artifact, self.space)
         linearization = TransientLinearization(
-            job, state.vector(self.space), float(value), covector, route
+            job,
+            state.vector(self.space),
+            float(value),
+            covector,
+            route,
+            regularization_value=float(part),
         )
         context.cache[key] = linearization
         context.cache.move_to_end(key)
@@ -759,6 +877,8 @@ class TransientImagingProblem(ImagingProblem):
                 },
             ).write(path)
             request["current"] = str(path)
+        if self.regularization is not None:
+            request["Regularization"] = self.regularization.payload()
         return request
 
     def _replay(self) -> Dict[str, int]:
@@ -900,6 +1020,204 @@ class TransientImagingProblem(ImagingProblem):
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
+
+def _native_specification(regularization: Any) -> Any:
+    """Return the native Tikhonov specification of a transient stage, or ``None``.
+
+    Accepts ``im.Tikhonov``, ``im.NativeRegularization`` and smoothing
+    configurations (``SmoothingConfig`` or a mapping) of kind ``"tikhonov"``;
+    zero strength and ``kind="none"`` mean no regularization.
+    """
+
+    from ._native_regularization import NativeRegularization
+    from .regularization import TGV, TV, Tikhonov
+
+    if regularization is None or regularization is False:
+        return None
+    if isinstance(regularization, TransientRegularization):
+        return regularization.regularization
+    if isinstance(regularization, (TV, TGV)):
+        raise ValueError(_NONSMOOTH)
+    if isinstance(regularization, Tikhonov):
+        if regularization.alpha == 0:
+            return None
+        reference = regularization.reference
+        if reference is not None and not isinstance(reference, ControlState):
+            raise TypeError(
+                "transient Tikhonov needs a complete ControlState reference "
+                "(e.g. problem.state.with_update(vector))"
+            )
+        regularization = NativeRegularization(
+            SmoothingConfig(
+                kind="tikhonov",
+                alpha=regularization.alpha,
+                derivative_order=regularization.order,
+            ),
+            reference=reference,
+        )
+    elif isinstance(regularization, (SmoothingConfig, Mapping)):
+        regularization = NativeRegularization(regularization)
+    if not isinstance(regularization, NativeRegularization):
+        raise TypeError(
+            "transient FWI regularizes with native Tikhonov only (im.Tikhonov, "
+            "im.NativeRegularization or a smoothing configuration); got "
+            f"{type(regularization).__name__}"
+        )
+    kind = regularization.smoothing.kind
+    if kind == "none":
+        return None
+    if kind != "tikhonov":
+        raise ValueError(_NONSMOOTH)
+    return regularization
+
+
+class TransientRegularization:
+    """Native model regularization that Sauce evaluates inside transient jobs.
+
+    The binding of one stage: it writes the stage model (whose sizing
+    wavespeed sets wavelength weights) and the optional reference once, lets
+    the first job prepare the weights and amplitude scales at that model and
+    passes the prepared context to every later job, as the frequency route's
+    :class:`~frequensolve.imaging.NativeRegularization` does with separate
+    regularization jobs.
+    """
+
+    is_smooth = True
+
+    def __init__(
+        self,
+        regularization: Any,
+        problem: "TransientImagingProblem",
+        state: ControlState,
+    ) -> None:
+        self.regularization = regularization
+        space = problem.space
+        self.active = [
+            unqualified_block_name(name)
+            for name in space.blocks
+            if name.startswith("model.")
+        ]
+        if not self.active:
+            raise ValueError("transient regularization needs model.* control blocks")
+        known = set(self.active)
+        unknown = set(regularization.fractional_scales or {}) - known
+        if unknown:
+            raise ValueError(
+                f"fractional scales refer to inactive material blocks: {sorted(unknown)}"
+            )
+        full = problem._shared.space
+        self._model_digest = block_digest(np.ascontiguousarray(state.values))
+        self._reference_digest: Optional[str] = None
+        reference = regularization.reference
+        if reference is not None:
+            if not reference.space.without_support().equivalent(
+                state.space.without_support()
+            ):
+                raise ValueError("native reference has a different full control layout")
+            self._reference_digest = block_digest(
+                np.ascontiguousarray(reference.values)
+            )
+        # One directory per stage binding: model, reference and context.
+        key = fingerprint(**self.identity())
+        root = problem.workdir / "regularization" / key.split(":")[-1][:16]
+        root.mkdir(parents=True, exist_ok=True)
+        self.model = root / "model.h5"
+        _control_file(full, state.values).write(self.model)
+        self.reference: Optional[Path] = None
+        if reference is not None:
+            self.reference = root / "reference.h5"
+            _control_file(full, reference.values, self.active).write(self.reference)
+        self.context: Optional[Path] = None
+        self.context_identity: Optional[Dict[str, Any]] = None
+        self._context_path = root / "regularization_context.json"
+
+    def payload(self) -> Dict[str, Any]:
+        """Return the job's ``control_sensitivities.Regularization`` request."""
+
+        specification = self.regularization
+        request: Dict[str, Any] = dict(specification.smoothing.to_control_fs())
+        if specification.fractional_scales:
+            request["fractional_scales"] = dict(specification.fractional_scales)
+        request["active"] = list(self.active)
+        request["model"] = str(self.model)
+        if self.reference is not None:
+            request["reference"] = str(self.reference)
+        if self.context is None:
+            request["context_output"] = "regularization_context.json"
+        else:
+            request["context"] = str(self.context)
+        return request
+
+    def identity(self) -> Dict[str, Any]:
+        """Return the cache identity: configuration, stage model and reference."""
+
+        specification = self.regularization
+        return {
+            "config": specification.smoothing.to_control_fs(),
+            "fractional_scales": dict(specification.fractional_scales or {}),
+            "active": list(self.active),
+            "model": self._model_digest,
+            "reference": self._reference_digest,
+        }
+
+    def adopt(self, job: TransientJob) -> None:
+        """Keep the context the stage's first job prepared for every later job."""
+
+        if self.context is not None:
+            return
+        identity = json.loads(job.control_regularization_context.read_text())
+        self._context_path.write_text(json.dumps(identity))
+        self.context = self._context_path
+        self.context_identity = identity
+
+    def checkpoint(self) -> Dict[str, Any]:
+        """Return the record that lets a resumed stage reuse this context."""
+
+        specification = self.regularization
+        return {
+            "config": specification.smoothing.to_control_fs(),
+            "fractional_scales": dict(specification.fractional_scales or {}),
+            "factor": 1.0,
+            "reference": self._reference_digest,
+            "context": self.context_identity,
+        }
+
+    def restore(self, recorded: Mapping[str, Any]) -> None:
+        """Reuse the weights frozen at the start of an interrupted stage."""
+
+        current = self.checkpoint()
+        if recorded.get("fractional_scales", {}) != current["fractional_scales"]:
+            raise ValueError("checkpoint fractional reference scales changed")
+        if any(
+            recorded.get(k) != current[k] for k in ("config", "factor", "reference")
+        ):
+            raise ValueError(
+                "checkpoint regularization configuration or reference changed"
+            )
+        previous = recorded.get("context")
+        if previous is None:
+            return
+        self._context_path.write_text(json.dumps(previous))
+        self.context = self._context_path
+        self.context_identity = dict(previous)
+
+
+def _control_file(
+    space: ControlSpace, values: np.ndarray, names: Optional[List[str]] = None
+) -> ControlVectorFile:
+    """Return the native control file of a complete state's (selected) blocks."""
+
+    blocks = {}
+    spaces = {}
+    for block, sl in zip(space.resolved_blocks, space.full_slices.values()):
+        name = unqualified_block_name(block.name)
+        if names is not None and name not in names:
+            continue
+        blocks[name] = np.asarray(values[sl], dtype=float)
+        if block.basis_identity:
+            spaces[name] = block.basis_identity
+    return ControlVectorFile(blocks, native=True, control_spaces=spaces)
 
 
 def _template(
@@ -1261,6 +1579,13 @@ def check_transient_fwi(
     """Reject FWI options a transient problem cannot honor (before any job)."""
 
     errors: List[str] = []
+    regularized = False
+    for value in (regularization, smoothing, getattr(fwi.problem, "smoothing", None)):
+        try:
+            if _native_specification(value) is not None:
+                regularized = True
+        except (TypeError, ValueError) as error:
+            errors.append(str(error))
     for index, stage in enumerate(fwi.stages):
         optimizer = fwi.optimizer if stage.optimizer is None else stage.optimizer
         if getattr(optimizer, "kind", None) != "lbfgs":
@@ -1274,14 +1599,12 @@ def check_transient_fwi(
                 f"stage {stage.label(index)!r} selects frequencies; transient stages "
                 "select a passband with Stage(band=(low, high) * u.Hz)"
             )
-        if stage.regularization is not None or (
-            stage.smoothing is not None and stage.smoothing is not False
-        ):
-            errors.append(
-                f"stage {stage.label(index)!r}: transient FWI does not regularize yet "
-                "(Sauce's transient workflow accepts no control Regularization); "
-                "remove regularization=/smoothing="
-            )
+        for value in (stage.regularization, stage.smoothing):
+            try:
+                if _native_specification(value) is not None:
+                    regularized = True
+            except (TypeError, ValueError) as error:
+                errors.append(f"stage {stage.label(index)!r}: {error}")
         if stage.controls is not None:
             errors.append(
                 f"stage {stage.label(index)!r} changes controls; transient FWI keeps "
@@ -1289,11 +1612,11 @@ def check_transient_fwi(
             )
         if stage.weights is not None or stage.patches is not None:
             errors.append(f"stage {stage.label(index)!r} sets weights or patches")
-    if regularization is not None or (smoothing is not None and smoothing is not False):
-        errors.append(
-            "transient FWI does not regularize yet: Sauce's transient workflow accepts "
-            "no control_sensitivities Regularization; remove regularization=/smoothing="
-        )
+    if regularized:
+        catalog = getattr(fwi.problem, "_solver_catalog", None)
+        report = catalog() if callable(catalog) else None
+        if report is not None and not report.supports(REGULARIZATION_CAPABILITY):
+            errors.append(_REGULARIZATION_SOLVER)
     if isinstance(scaling, str) and scaling == "curvature":
         errors.append("scaling='curvature' needs Jacobian products; " + _FIRST_ORDER)
     if patch_updates is not None:

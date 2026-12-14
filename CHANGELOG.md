@@ -15,7 +15,15 @@ prepared.
   comparison and time intervals. Unsupported settings raise before any job
   runs. Line-search trials skip the adjoint only on solvers that advertise
   `imaging.transient.waveform`. `TransientJob(control_sensitivities=...)`
-  accepts elastic physics.
+  accepts elastic physics. On solvers that advertise
+  `imaging.transient.regularization`, transient FWI accepts Tikhonov
+  `regularization=` (FWI and stages) and `smoothing=` (problem and stages):
+  Sauce adds the native regularization inside each job, with the stage
+  context of the frequency route, and the history records data and
+  regularization separately. `problem.regularized(...)` returns the
+  regularized view; `TransientJob.control_objective_terms` reads the parts.
+  Older solvers raise naming the needed build. TV/TGV remain unsupported in
+  transient FWI.
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks

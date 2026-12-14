@@ -32,7 +32,11 @@ WAVELET = fs.TimeFunction.ricker(10.0, delay=0.15)
 
 
 class TransientFWISite(BaseSite):
-    """Runs transient FWI jobs as ``0.5 |m - target|^2`` at the installed point."""
+    """Runs transient FWI jobs as ``0.5 |m - target|^2`` at the installed point.
+
+    A ``Regularization`` request adds ``0.5 * alpha * |m|^2`` (its gradient
+    too) and prepares a context file when it names none.
+    """
 
     def __init__(self, operations=None):
         super().__init__()
@@ -56,16 +60,35 @@ class TransientFWISite(BaseSite):
         space = self.problem._shared.space
         residual = self.current - self.target
         value = 0.5 * float(residual @ residual)
+        covector = residual
+        terms = None
+        regularization = request.get("Regularization")
+        if regularization is not None:
+            alpha = float(regularization["alpha"])
+            part = 0.5 * alpha * float(self.current @ self.current)
+            terms = {
+                "value": value + part,
+                "misfit": value,
+                "regularization": part,
+                "regularization_in_gradient": True,
+            }
+            value += part
+            covector = residual + alpha * self.current
+            if "context" not in regularization:
+                context = Path(job._result_path) / regularization["context_output"]
+                context.parent.mkdir(parents=True, exist_ok=True)
+                context.write_text('{"vp": {"identity": "fake"}}')
+                terms["context"] = context
         gradient = None
         if not request.get("value_only", False):
             path = Path(job._result_path) / "fake_gradient.h5"
             path.parent.mkdir(parents=True, exist_ok=True)
             blocks = {}
             for name, sl in space.full_slices.items():
-                blocks[name] = residual[sl]
+                blocks[name] = covector[sl]
             ControlVectorFile(blocks, native=True).write(path)
             gradient = path
-        self.results[job.name] = (value, gradient)
+        self.results[job.name] = (value, gradient, terms)
         job._job_id = f"fake:{job.name}"
         now = datetime.now()
         status = JobStatus(
@@ -119,6 +142,16 @@ def fake_results(monkeypatch):
     )
     monkeypatch.setattr(
         fs.TransientJob, "control_gradient_file", property(gradient_file)
+    )
+    monkeypatch.setattr(
+        fs.TransientJob,
+        "control_objective_terms",
+        property(lambda job: lookup(job)[2]),
+    )
+    monkeypatch.setattr(
+        fs.TransientJob,
+        "control_regularization_context",
+        property(lambda job: lookup(job)[2]["context"]),
     )
     monkeypatch.setattr(im.TransientImagingProblem, "_sync_simulation", sync)
     return sites
@@ -252,7 +285,10 @@ def test_unsupported_stage_settings_fail_before_any_job(
     "options, match",
     [
         (dict(frequencies=[4.0]), "omit frequencies="),
-        (dict(smoothing=0.5), "does not regularize"),
+        (
+            dict(smoothing={"kind": "tv", "alpha": 0.5}),
+            "Tikhonov model regularization",
+        ),
         (dict(submit_options={"procs_per_job": 4}), "one CPU rank"),
         (dict(point_source="gaussian"), "point_source='dirac'"),
     ],
@@ -321,12 +357,18 @@ def test_fwi_runs_passband_stages_and_switches_misfit(tmp_path, fake_results):
     "fwi, match",
     [
         (dict(optimizer=im.GaussNewton()), "im.LBFGS"),
-        (dict(regularization=im.Tikhonov(1.0)), "does not regularize"),
+        (dict(regularization=im.TV(1.0)), "TV/TGV need a proximal step"),
+        (
+            dict(regularization=im.Tikhonov(1.0)),
+            "imaging.transient.regularization",
+        ),
         (dict(scaling="curvature"), "curvature"),
     ],
 )
 def test_fwi_rejects_curvature_and_regularization(tmp_path, fake_results, fwi, match):
-    problem, site = _problem(tmp_path, fake_results)
+    problem, site = _problem(
+        tmp_path, fake_results, operations={"imaging.transient.waveform"}
+    )
     fwi.setdefault("optimizer", im.LBFGS())
     with pytest.raises(ValueError, match=match):
         im.FWI(problem, [im.Stage(band=(2, 8), iterations=1)], **fwi)
@@ -575,3 +617,104 @@ def test_explicit_evaluations_check_the_recorded_step_at_the_default_cfl(
         name="explicit",
     )
     assert problem.time.dt == DT and problem.time.cfl == 0.9
+
+
+REGULARIZED = {"imaging.transient.waveform", "imaging.transient.regularization"}
+
+
+def test_regularized_jobs_carry_the_native_request(tmp_path, fake_results):
+    problem, site = _problem(tmp_path, fake_results, operations=REGULARIZED)
+    view = problem.restrict(band=(2, 8) * u.Hz).regularized(im.Tikhonov(0.5))
+    assert view.capabilities()["ok"]
+    first = view.linearize(gradient=True)
+    request = site.jobs[-1].control_sensitivities["Regularization"]
+    assert request["type"] == "tikhonov" and request["alpha"] == 0.5
+    assert request["active"] == ["vp"]
+    assert request["context_output"] == "regularization_context.json"
+    assert "context" not in request
+    stage_model = ControlVectorFile.read(Path(request["model"]), native=True)
+    np.testing.assert_allclose(stage_model["vp"], problem.state.values)
+    # Value and gradient hold the regularization; the parts stay separate.
+    m = problem.state.values
+    regularization = 0.25 * float(m @ m)
+    assert first.regularization_value == pytest.approx(regularization)
+    assert first.value == pytest.approx(first.data_value + regularization)
+    np.testing.assert_allclose(first.gradient.values, m - site.target + 0.5 * m)
+    # Later jobs (value-only trials included) reuse the prepared context.
+    trial = view.linearize(problem.state.values + 1.0, gradient=False)
+    request = site.jobs[-1].control_sensitivities
+    assert request["value_only"] is True
+    context = Path(request["Regularization"]["context"])
+    assert context.read_text() == '{"vp": {"identity": "fake"}}'
+    assert "context_output" not in request["Regularization"]
+    assert trial.regularization_value > 0.0
+    # The unregularized view keeps its own cache entries.
+    plain = problem.restrict(band=(2, 8) * u.Hz).linearize(gradient=True)
+    assert plain.regularization_value == 0.0
+    assert "Regularization" not in site.jobs[-1].control_sensitivities
+
+
+def test_regularization_needs_the_solver_capability(tmp_path, fake_results):
+    problem, site = _problem(
+        tmp_path, fake_results, operations={"imaging.transient.waveform"}
+    )
+    with pytest.raises(ValueError, match="imaging.transient.regularization"):
+        problem.regularized(im.Tikhonov(0.5))
+    with pytest.raises(ValueError, match="Sauce 0.9.0"):
+        _problem(
+            tmp_path / "smoothed",
+            fake_results,
+            operations={"imaging.transient.waveform"},
+            smoothing={"kind": "tikhonov", "alpha": 0.5},
+        )
+    with pytest.raises(ValueError, match="imaging.transient.regularization"):
+        im.FWI(
+            problem,
+            [im.Stage(band=(2, 8), iterations=1, regularization=im.Tikhonov(0.5))],
+            optimizer=im.LBFGS(),
+        )
+    assert site.jobs == []
+
+
+@pytest.mark.parametrize(
+    "fwi, stage",
+    [
+        (dict(regularization=im.Tikhonov(0.5)), {}),
+        ({}, dict(regularization=im.Tikhonov(0.5))),
+        ({}, dict(smoothing={"kind": "tikhonov", "alpha": 0.5})),
+    ],
+)
+def test_fwi_minimizes_misfit_plus_regularization(tmp_path, fake_results, fwi, stage):
+    problem, site = _problem(tmp_path, fake_results, operations=REGULARIZED)
+    stages = [
+        im.Stage(band=(2, 5), iterations=12, **stage),
+        im.Stage(band=(2, 8), iterations=12, **stage),
+    ]
+    result = im.FWI(problem, stages, optimizer=im.LBFGS(memory=5), **fwi).run()
+    # Minimizer of 0.5 |m - t|^2 + 0.25 |m|^2: m = t / 1.5.
+    np.testing.assert_allclose(
+        result.problem.state.values, site.target / 1.5, rtol=1e-3
+    )
+    records = result.history.iterations
+    assert records and records[-1].loss.regularization > 0
+    final = records[-1].loss
+    m = result.problem.state.values
+    assert final.regularization == pytest.approx(0.25 * float(m @ m), rel=1e-6)
+    assert final.data == pytest.approx(
+        0.5 * float((m - site.target) @ (m - site.target)), rel=1e-6
+    )
+    requests = [job.control_sensitivities["Regularization"] for job in site.jobs]
+    # One context per stage, prepared by the stage's first job.
+    assert sum("context_output" in request for request in requests) == 2
+    models = {request["model"] for request in requests}
+    assert len(models) == 2
+
+
+def test_tv_and_scaled_terms_are_rejected(tmp_path, fake_results):
+    problem, site = _problem(tmp_path, fake_results, operations=REGULARIZED)
+    with pytest.raises(ValueError, match="TV/TGV"):
+        problem.regularized(im.TV(0.5))
+    with pytest.raises(TypeError, match="native Tikhonov only"):
+        problem.regularized(2.0 * im.Tikhonov(0.5))
+    assert problem.regularized(im.Tikhonov(0.0)).regularization is None
+    assert site.jobs == []

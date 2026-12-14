@@ -1687,7 +1687,11 @@ class _StageObjective:
                 regularization = float(self.regularization.value(vector))
             if self.native_regularization is not None:
                 regularization += self.native_regularization.value(vector)
-            self._loss = LossTerms(data=lin.value, regularization=regularization)
+            # Transient jobs add their native regularization to the objective.
+            in_job = float(getattr(lin, "regularization_value", 0.0))
+            self._loss = LossTerms(
+                data=lin.value - in_job, regularization=regularization + in_job
+            )
             self._point = np.array(point, copy=True)
             self.evaluations += 1
             if self.history is not None:
@@ -3109,6 +3113,24 @@ class FWI:
                 preconditioner_refresh=None,
             )
 
+        # Transient jobs evaluate the native model regularization themselves:
+        # bind it to the stage view (at the stage's first model) before the
+        # first job, which then prepares the stage context.
+        in_job = None
+        if getattr(view, "propagation_domain", "frequency") == "time":
+            view = view.regularized(
+                view.smoothing if regularization is None else regularization
+            )
+            in_job = view.regularization
+            resumed = getattr(self, "_resume_regularization", None)
+            if resumed is not None and resumed[0] == index:
+                if (resumed[1] is None) != (in_job is None):
+                    raise ValueError(
+                        "checkpoint native regularization configuration changed"
+                    )
+                if in_job is not None:
+                    in_job.restore(resumed[1])
+
         # First linearization of the stage: adopts the support masks that
         # define the stage space (held fixed until the next transition).
         timing_backend = getattr(view, "backend", None)
@@ -3142,11 +3164,15 @@ class FWI:
         # Explicit stage/workflow regularization overrides the inherited native
         # smoothing configuration; it is never silently counted twice.
         regularization = view.smoothing if regularization is None else regularization
-        bound_regularization, native_regularization = bind_workflow_regularization(
-            regularization, space, view, first
-        )
+        if in_job is not None or getattr(view, "propagation_domain", "") == "time":
+            # Already in every job's objective and covector (see above).
+            bound_regularization, native_regularization = None, None
+        else:
+            bound_regularization, native_regularization = bind_workflow_regularization(
+                regularization, space, view, first
+            )
         resumed = getattr(self, "_resume_regularization", None)
-        if resumed is not None and resumed[0] == index:
+        if in_job is None and resumed is not None and resumed[0] == index:
             if (resumed[1] is None) != (native_regularization is None):
                 raise ValueError(
                     "checkpoint native regularization configuration changed"
@@ -3154,9 +3180,13 @@ class FWI:
             if native_regularization is not None:
                 native_regularization.restore(resumed[1])
         self._native_checkpoint = (
-            None
-            if native_regularization is None
-            else native_regularization.checkpoint()
+            in_job.checkpoint()
+            if in_job is not None
+            else (
+                None
+                if native_regularization is None
+                else native_regularization.checkpoint()
+            )
         )
         # Preserve native contexts in checkpoints, while smooth Tikhonov uses
         # the requested optimizer and its exact coefficient gradient/Hessian.

@@ -1439,9 +1439,12 @@ naming the object and the fix. The current scope is:
 - Newmark, implicit generalized-alpha, Gauss, Radau, centered differences of
   orders two and four, RK4 and IMEX4.
 - Material controls (``DepthProfile``, ``GridParameters``; ``MeshParameters``
-  needs a solver that advertises ``imaging.transient.waveform``). No
-  regularization or smoothing: Sauce's transient workflow does not accept
-  control regularization yet.
+  needs a solver that advertises ``imaging.transient.waveform``).
+- Tikhonov model regularization (``regularization=im.Tikhonov(...)`` on
+  ``FWI`` or ``Stage``, or ``smoothing=`` of kind ``"tikhonov"`` on the
+  problem or a stage) needs a solver that advertises
+  ``imaging.transient.regularization``. TV and TGV need a proximal step that
+  transient FWI does not run yet.
 - One CPU rank: the problem sets ``procs_per_job=1`` and logs it; an explicit
   ``procs_per_job`` above one raises.
 - Every receiver group uses the same misfit, without weights, normalization,
@@ -1453,6 +1456,27 @@ The problem queries the solver catalog. Solvers that list
 adjoint sweep (``value_only``). Older solvers compute the gradient on every
 evaluation, and the optimizer reuses a trial's gradient when it accepts the
 step. ``capabilities()["route"]`` reports ``"native"`` or ``"full"``.
+
+Model regularization is evaluated by Sauce inside every transient job, with
+the material callback and the stage context of the frequency route's
+regularization jobs: the objective becomes misfit plus regularization
+(line-search trials included) and the gradient includes the Tikhonov term.
+Each stage's first job prepares the weights and amplitude scales at the
+stage's first model; the later jobs of the stage reuse them, and
+wavelength-relative weights use that model's sizing wavespeed and the top of
+the stage passband (the mesh adaptation frequency without ``band=``). The
+history records the data and regularization terms separately.
+``problem.regularized(im.Tikhonov(...))`` returns the regularized view for
+gradient checks or custom loops:
+
+.. code-block:: python
+
+   stages = [
+       im.Stage(band=(2, 5) * u.Hz, iterations=8, regularization=im.Tikhonov(1e-2)),
+       im.Stage(band=(2, 8) * u.Hz, iterations=8, regularization=im.Tikhonov(1e-3)),
+   ]
+   result = im.FWI(problem, stages, optimizer=im.LBFGS(memory=5)).run()
+   problem.restrict(band=(2, 5) * u.Hz).regularized(im.Tikhonov(1e-2)).check()
 
 The adjoint sweep reads the forward states back from a checkpoint history.
 By default the problem keeps every state in memory when the history fits in
@@ -1482,7 +1506,12 @@ the budget explicitly.
       gradient_file = job.control_gradient_file
 
    ``slots`` and ``ram_slots`` set the checkpoint budget of the replay, and
-   ``current`` loads a coefficient vector on the same control layout.
+   ``current`` loads a coefficient vector on the same control layout. On
+   solvers that advertise ``imaging.transient.regularization`` a native
+   ``Regularization`` mapping adds the model regularization to the objective
+   (``job.control_objective_terms`` returns the misfit and regularization
+   parts) and ``Smoothing`` maps the written covector, keeping the unsmoothed
+   one.
 
 Regularization, smoothing and preconditioning
 ---------------------------------------------
