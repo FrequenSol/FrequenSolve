@@ -896,6 +896,28 @@ class LocalTaskSubmission:
     mesh_result: Optional[Dict[str, Any]] = None
 
 
+def _require_retry_target(job: Any, *, reuse: bool) -> None:
+    """Check a local ``retry=True`` submission has an earlier run to retry.
+
+    A retry reuses the earlier run's completed tasks and reruns the failed,
+    missing or invalid ones, as every local submission without ``force``
+    does; the flag adds the guarantee that there is such a run.
+    """
+
+    if not reuse:
+        raise ValueError(
+            "retry=True reuses completed tasks; drop reuse=False, or pass "
+            "force=True to rerun every task"
+        )
+    result_path = Path(job.result_path)
+    earlier = Path(job.run_state_file).is_file() or (result_path / "_fs_run").is_dir()
+    if not earlier:
+        raise ValueError(
+            f"retry=True found no earlier run of job {job.name!r} in "
+            f"{result_path}; submit it without retry"
+        )
+
+
 @dataclass(kw_only=True)
 class LocalSite(BaseSite):
     """Site for local execution using a Dask local cluster.
@@ -1154,6 +1176,8 @@ class LocalSite(BaseSite):
         fresh_run = bool(fresh_run or skip_policy.force)
         if retry and fresh_run:
             raise ValueError("Choose retry=True or force=True, not both")
+        if retry:
+            _require_retry_target(job, reuse=reuse)
         validate = kwargs.pop("validate", True)
         pack = bool(kwargs.pop("pack", True)) and bool(
             getattr(job, "supports_trace_packing", True)

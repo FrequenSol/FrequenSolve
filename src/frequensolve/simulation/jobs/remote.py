@@ -269,7 +269,10 @@ class JobRemoteMixin:
         def _write_json_file(path: Path, payload: Dict[str, Any]) -> None: ...
 
     def save(self) -> Path:
-        """Save the simulation and project-relative job JSON to disk.
+        """Save the simulation, project-relative job JSON and project JSON.
+
+        The project JSON lists the job's simulation, so ``Project.load`` can
+        reopen a saved job before it is submitted.
 
         Returns:
             Path to the saved local job JSON.
@@ -304,6 +307,9 @@ class JobRemoteMixin:
         ctx.store.prune_unreferenced(data)
         if ctx.store.path.exists():
             compact_hdf5_file(ctx.store.path)
+        project = getattr(self.simulation, "_project", None)
+        if project is not None and hasattr(project, "_save_for_submission"):
+            project._save_for_submission()
         return file
 
     def save_for_remote(

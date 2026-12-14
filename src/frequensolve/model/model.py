@@ -3,7 +3,7 @@
 import copy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Literal, Mapping, Optional, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Union
 
 import xarray as xr
 
@@ -123,6 +123,25 @@ class ModelSubdomain(ExtraFieldsMixin):
         """
 
         self.properties[key] = value
+
+    def remove_property(self, key: str) -> Property:
+        """Remove a material property and return it.
+
+        Args:
+            key: Property name or alias.
+
+        Raises:
+            KeyError: If the subdomain has no such property.
+        """
+
+        if key not in self.properties:
+            raise KeyError(
+                f"Subdomain {self.name!r} has no property {key!r}; it has "
+                f"{sorted(self.properties)}"
+            )
+        removed = self.properties[key]
+        del self.properties[key]
+        return removed
 
     def set_field(self, key: str, value: Union[float, xr.DataArray]) -> None:
         """Set or replace named data used by property expressions.
@@ -510,6 +529,28 @@ class ModelBase(UnitInputs, ExtraFieldsMixin):
         if subdomain.name is None:
             subdomain.name = f"unlabeled_{len(self.subdomains)}"
         self.subdomains.append(subdomain)
+
+    def remove_property(self, key: str) -> List[str]:
+        """Remove a material property from every subdomain that defines it.
+
+        For one subdomain use ``model.layers[name].remove_property(key)``.
+
+        Args:
+            key: Property name or alias.
+
+        Returns:
+            Names of the subdomains the property was removed from.
+
+        Raises:
+            KeyError: If no subdomain defines the property.
+        """
+
+        holders = [item for item in self.subdomains if key in item.properties]
+        if not holders:
+            raise KeyError(f"No subdomain of the model has property {key!r}")
+        for subdomain in holders:
+            subdomain.remove_property(key)
+        return [str(subdomain.name) for subdomain in holders]
 
     def __iadd__(
         self, other: Union[ModelSubdomain, RBFSurface, ImplicitSurface, ModelRegion]

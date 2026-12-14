@@ -761,6 +761,12 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         indent = kwargs.get("indent", 3)
         return json.dumps(self.to_fs(), cls=CustomJSONEncoder, indent=indent, **kwargs)
 
+    def _save_path(self) -> Path:
+        """Return the JSON path :meth:`save` writes in the project layout."""
+
+        file = self.project_path / "simulations" / f"{self.name}" / f"{self.name}"
+        return file.with_suffix(".json").resolve()
+
     def save(self, **json_kwargs) -> Path:
         """Write the simulation JSON file under this simulation's project path.
 
@@ -778,8 +784,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
 
         self.relocate(self.project_path)
 
-        file = self.project_path / "simulations" / f"{self.name}" / f"{self.name}"
-        file = file.with_suffix(".json").resolve()
+        file = self._save_path()
         if not file.parent.exists():
             file.parent.mkdir(parents=True, exist_ok=True)
 

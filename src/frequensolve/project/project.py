@@ -354,7 +354,7 @@ class Project:
         return project_file
 
     def _save_for_submission(self) -> None:
-        """Write the project JSON a submitted job needs to be reloaded.
+        """Write the project JSON a saved or submitted job needs to be reloaded.
 
         The default ``<name>.json`` is written, or rewritten so it lists every
         attached simulation. A project saved under another file name is left as
