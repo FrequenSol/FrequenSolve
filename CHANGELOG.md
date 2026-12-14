@@ -5,6 +5,32 @@ prepared.
 
 ## Unreleased
 
+- **Default units are SI, set per project, and always written out.** A bare
+  number for a dimensional input is read in the default unit for its
+  dimension, from one table: `simulation.units.defaults`, else the new
+  `fs.Project(units={"length": "km", "velocity": "km/s", ...})`, else SI
+  (`fs.units.BUILTIN_DEFAULT_UNITS`: m, m/s, kg/m^3, Pa, ...; time, frequency
+  and angle are fixed at s, Hz and rad). The project setting is saved with
+  the project and reaches loaded and copied simulations;
+  `sim.unit_defaults().table()` shows what is in effect. The SDK writes every
+  resolved value into the solver input with its units, so the solver's own
+  km / registered-unit fallbacks no longer decide anything. `check_units` and
+  `MissingUnitsWarning` name the assumed unit and where it came from.
+  **Breaking for bare numbers:** inputs that used to read bare values in km
+  (model limits, depths, mesh bounds and sizes, gradings, source and receiver
+  coordinates, fiber lengths, receiver-array offsets, borehole radii, RBF
+  surfaces, coordinate-system origins, output planes and grids), in the
+  solver's property units (`vp` km/s, `rho` g/cm^3, moduli GPa, viscosity cP,
+  `kappa` darcy, `sp` s/km) or in degrees (dips, strikes, fiber `angle`,
+  borehole sector and crack angles, transducer `start_angle`) now read them in
+  SI. Pass `Project(units={"length": "km", "velocity": "km/s", "density":
+  "g/cm^3", "pressure": "GPa"})` to keep km-based scripts, or give the values
+  Pint units. Inputs given as quantities are unchanged. Simulations saved before this change hold bare numbers in
+  the solver's old fallback units; reopen such a project with
+  `fs.Project(name=..., path=..., load_if_exists=True, units={...km table...})`
+  so they keep their meaning. Bare values of
+  properties with material controls keep the solver's property units (written
+  explicitly) until the solver optimizes in authored units.
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks

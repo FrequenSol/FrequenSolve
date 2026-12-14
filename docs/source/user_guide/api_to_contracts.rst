@@ -92,8 +92,10 @@ reserved for EM magnetic permeability in the material catalog.
 Units and Coordinates
 ---------------------
 
-Numeric values are interpreted in the :term:`simulation`'s configured unit
-system. :term:`Pint` quantities, :term:`xarray` metadata, and coordinate-aware
+Bare numeric values are read in the default unit for their dimension: the
+:term:`simulation`'s ``units.defaults``, else the project's
+``Project(units=...)``, else SI (see :ref:`units-and-defaults`). The exported
+contracts carry the units of every such value. :term:`Pint` quantities, :term:`xarray` metadata, and coordinate-aware
 objects make those units explicit and are recommended in release-quality
 notebooks.
 

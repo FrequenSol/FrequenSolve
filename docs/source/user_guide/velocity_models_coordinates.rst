@@ -31,8 +31,9 @@ the information needed to inspect the model later.
      - Unit behavior
    * - Number
      - Dimensionless properties such as ``Qp``.
-     - Read in the solver's units for that property (``km/s``, ``g/cm^3``,
-       ``GPa``, ...); submitting reports it (see `Missing Units`_).
+     - Read in the default unit for the property's dimension (SI, or the
+       project's or simulation's ``units``; see `Units and Defaults`_);
+       submitting reports it (see `Missing Units`_).
    * - :term:`Pint` quantity
      - Explicit dimensional values in tutorial and production scripts.
      - Serialized with ``value`` and ``units``.
@@ -43,52 +44,221 @@ the information needed to inspect the model later.
      - Coordinate-system-specific, file-backed, or expression-backed data.
      - Exported with explicit metadata so solver inputs remain inspectable.
 
-Units
------
+.. _units-and-defaults:
+
+Units and Defaults
+------------------
 
 The runtime units system uses dimensions rather than hard-coded unit choices.
 Base dimension symbols are ``L`` for length, ``T`` for time, ``M`` for mass, and
 ``I`` for electric current. Unit expressions such as ``km/s``, ``g/cm^3``,
 ``GPa``, and ``m^2`` are parsed and converted into solver scales.
 
-New examples should prefer explicit units for dimensional values:
+Give dimensional values units with :term:`Pint`; a quantity always means what
+it says, whatever the defaults:
 
 .. code-block:: python
 
+   u = fs.ureg
    model.add_layer(
        name="upper",
-       properties={
-           "Vp": 2.0 * fs.ureg.km / fs.ureg.s,
-           "Rho": 2.2 * fs.ureg.g / fs.ureg.cm**3,
-       },
+       properties={"Vp": 2.0 * u.km / u.s, "Rho": 2.2 * u.g / u.cm**3},
    )
 
-:term:`Simulation <simulation>` unit defaults are useful for compact examples, but explicit Pint
-quantities make notebooks more robust when copied into projects with different
-unit systems.
+A dimensional input given as a bare number is read in the default unit for its
+dimension. There is one table of defaults for every input (model limits, depths,
+properties, mesh bounds and sizes, gradings, coordinates, offsets, fibers,
+motion paths, output planes and grids, ...). With nothing set it is SI:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 20 50
+
+   * - Dimension
+     - Built-in default
+     - Examples
+   * - ``length``
+     - ``m``
+     - ``x_limits``, depths, mesh bounds, coordinates, offsets, ``gauge_length``
+   * - ``velocity``
+     - ``m/s``
+     - ``vp``, ``vs``, ``vadapt``, Scholte ``lower_bound``
+   * - ``density``
+     - ``kg/m^3``
+     - ``rho``, ``rho_fluid``, fracture ``fluid_density``
+   * - ``pressure`` (``modulus``, ``stress``)
+     - ``Pa``
+     - ``k``, ``mu``, ``yield_stress``, surface pressure loadings
+   * - ``viscosity``, ``area``, ``slowness``, ...
+     - ``Pa*s``, ``m^2``, ``s/m``, ...
+     - ``viscosity``, ``kappa``, ``sp``
+   * - ``time``, ``frequency``, ``angle`` (fixed)
+     - ``s``, ``Hz``, ``rad``
+     - ``dt``, ``f_adapt``, dips, fiber ``angle``
+
+``fs.units.BUILTIN_DEFAULT_UNITS`` holds the full table. Set the defaults for
+every simulation of a project, or for one simulation:
+
+.. code-block:: python
+
+   project = fs.Project(
+       name="survey",
+       path="./survey",
+       units={"length": "km", "velocity": "km/s", "density": "g/cm^3",
+              "pressure": "GPa"},
+   )
+   sim = project.new_simulation("sim", "acoustic", 2)   # inherits the project's
+   sim.units.defaults["length"] = "m"                   # overrides it for sim
+   sim.unit_defaults().table()   # {dimension: (units, "simulation"|"project"|"built-in")}
+
+Values may be unit strings or Pint units (``u.km``). The project setting is
+saved with the project, so loaded projects and ``sim.copy()`` keep it.
+Time, frequency and angle defaults cannot be changed, because those inputs are
+used as soon as they are given (time steps, wavelets, sweeps, dips); pass a
+quantity such as ``2 * u.ms`` or ``10 * u.deg`` instead.
+
+The solver input never contains a bare dimensional number from a bare input:
+the SDK writes each one with the units it was read in, so the solver's own
+fallbacks (``km``, ``km/s``, ``g/cm^3``, ``GPa``) never decide anything.
+Objects resolve bare numbers when they are exported or checked as part of a
+simulation; an object used on its own (for example a model sampled before it is
+added to a simulation) reads them in SI.
+
+Inputs that read bare numbers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+"Default" is the simulation's, else the project's, else SI. Pint quantities
+are read as given in every row.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 45 20 15 20
+
+   * - Input
+     - Dimension
+     - Bare value before
+     - Bare value now
+   * - ``LayeredModel`` ``x_limits``/``y_limits``, surface and fracture ``depth``/``gap``, ``depth_curve``, ``perturb(std=, L0=)``, ``sampling_grid``
+     - length
+     - km
+     - default length
+   * - ``dipping_plane_2d/3d`` ``dip``/``strike``
+     - angle
+     - deg
+     - rad
+   * - Layer properties (``vp``, ``vs``, ``vadapt``; ``rho``; ``k``, ``mu`` ...; viscosities; ``kappa``; ``sp``)
+     - velocity, density, pressure, viscosity, area, slowness
+     - km/s, g/cm^3, GPa, cP, darcy, s/km
+     - default for the dimension
+   * - Properties with a material control (``ParameterizedProperty``, imaging controls)
+     - property's
+     - solver units
+     - solver units, written explicitly (until the solver optimizes in authored units)
+   * - Property ``valid_range``; DataArray x/y/z coordinates without units
+     - property's; length
+     - property units; km
+     - default
+   * - ``Fracture``/``BoreholeFluidInterface``/``BoreholeLinearSlip`` constitutive values
+     - density, pressure, viscosity, Pa/m, length
+     - SI
+     - default for the dimension
+   * - ``RBFSurface`` lengths; ``BlendProperty`` ``width``
+     - length
+     - km
+     - default length
+   * - Hat/B-spline controls ``origin``/``spacing``/``knots``
+     - length
+     - km
+     - default length
+   * - Borehole ``x``/``y``/``axis``, ``r``, ``width``, plug ``top``/``bottom``, grading ``wall_size``, padding ``outer_radius``
+     - length
+     - km
+     - default length
+   * - Borehole ``add_radial_crack`` ``angle``, ``add_sector`` angles
+     - angle
+     - deg
+     - rad
+   * - ``RadialModel`` lengths
+     - length
+     - m
+     - default length
+   * - ``HexMeshGenerator`` ``l_bound``/``u_bound``, ``BlockMeshGenerator`` limits and spacings, borehole spacing ``padding``/``max_size``
+     - length
+     - km
+     - default length
+   * - Gradings ``d0``/``d1`` (source, receiver, surface)
+     - length
+     - km
+     - default length
+   * - ``set_adapt`` Scholte/guided ``lower_bound``
+     - velocity
+     - km/s
+     - default velocity
+   * - ``PML`` ``max_thickness``; ``pml_advanced`` ``size_limit``
+     - length
+     - m; km
+     - default length
+   * - ``Line``, ``Plane``, ``Cylinder``, ``Sphere``
+     - length
+     - m
+     - default length
+   * - Coordinate systems: ``origin``, ``earth_radius``, ``fixed_value``, offsets; ``CartesianGrid``
+     - length
+     - km
+     - default length
+   * - Source coordinates (``add_sources``, ``PointSource``, ``SourceGeometry``, SPS and HDF5 files without units)
+     - length
+     - km
+     - default length
+   * - Receiver coordinates (``CoordsArray``, files, grids, carpets)
+     - length
+     - km, or ``units.defaults``
+     - default length
+   * - ``ReceiverFiber`` ``gauge_length``, ``channel_spacing``, ``sample_spacing``, ``radius``, ``pitch``
+     - length
+     - km
+     - default length
+   * - ``ReceiverFiber`` ``angle``; transducer ``start_angle``
+     - angle
+     - deg
+     - rad
+   * - ``ReceiverArray`` ``offsets``; ``offset_domain`` ``min``/``max``
+     - length
+     - km
+     - default length
+   * - ``Motion`` ``positions``
+     - length
+     - m
+     - default length
+   * - Surface pressure loadings: pressure; coordinates
+     - pressure; length
+     - Pa; km
+     - default
+   * - Output planes ``value``/``tolerance``; wavefield and VTK grids
+     - length
+     - km
+     - default length
+   * - Times, time steps, wavelets, sweeps, ``f_list``, ``f_adapt``
+     - time, frequency
+     - s, Hz
+     - s, Hz (fixed)
 
 Missing Units
 -------------
 
-A dimensional input given as a bare number is read in fixed units: material
-properties in the solver's units for that property (``vp`` in ``km/s``,
-``rho`` in ``g/cm^3``, moduli in ``GPa``), frequencies in ``Hz``, times in
-``s``, and lengths in ``km``. Simulation ``units`` defaults apply only to
-receiver coordinates, so ``"rho": 2000.0`` is read as 2000 g/cm^3 and a bare
-surface depth of ``500`` as 500 km even when the rest of the model is in
-metres.
-
 Submitting a job lists every bare dimensional input with the units it will be
-read in. Items of one list share a row, so bare coordinates on 300 sources
-appear once as ``sources[*].coordinates`` with their range:
+read in and where those units come from. Items of one list share a row, so bare
+coordinates on 300 sources appear once as ``sources[*].coordinates`` with
+their range:
 
 .. code-block:: text
 
    2 inputs have no units (missing_units="warn"):
-     path                                                  expected   assumed  values
-     simulation.model.subdomains['sed'].properties['rho']  density    g/cm^3   2000
-     simulation.mesh.adapt.f_low                           frequency  Hz       5
+     path                                                  expected   assumed  from      values
+     simulation.model.subdomains['sed'].properties['rho']  density    kg/m^3   built-in  2000
+     simulation.mesh.mesh.u_bound                          length     km       project   2 .. 1
    Give them units, e.g. 1500 * u.m / u.s with `from frequensolve.units import ureg as u`, or attrs['units'] on a DataArray.
+   Bare numbers are read in the simulation's units.defaults, else the project's Project(units={...}), else SI (built-in).
    Project(missing_units="assume") accepts the assumed units.
 
 The project's ``missing_units`` setting decides what happens next:
@@ -112,11 +282,8 @@ The project's ``missing_units`` setting decides what happens next:
 
 ``simulation.check_units()`` and ``job.check_units()`` return the same report
 before submitting; print it to see the table, or iterate over it for each
-input's ``path``, ``dimension``, ``assumed`` units and ``value``. Zero is never
-reported, since it reads the same in every unit. Values the SDK converted to
-solver units when saving, such as frequencies and time steps, are trusted when
-a project is loaded again; bare material properties and coordinates are
-reported again until they are given units.
+input's ``path``, ``dimension``, ``assumed`` units, ``source`` and ``value``.
+Zero is never reported, since it reads the same in every unit.
 
 Coordinate Systems
 ------------------

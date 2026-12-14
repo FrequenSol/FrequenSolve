@@ -79,8 +79,10 @@ Volumes support intersection (``&``), union (``|``) and difference (``-``).
 Use ``cylinder.inside`` and ``cylinder.outside`` to select radial volumes.
 A bare cylinder also denotes its interior. Both volumes extend along the axis.
 For two flat ends, use two planes to define the shared axial span.
-Bare cylinder lengths use the line's units. Lines, spheres and planes use metres
-by default and accept length quantities. Graphs use the array's coordinate and
+Bare cylinder lengths use the line's units. Lines, spheres and planes read
+bare lengths in the simulation's default length (metres unless the project or
+simulation sets another; see :ref:`units-and-defaults`) and accept length
+quantities. Graphs use the array's coordinate and
 value units, or the explicit fallback. For a plane, ``positive`` is the side
 its normal points toward. For a graph, ``positive`` selects coordinates above
 the sampled value along the graph axis, and ``negative`` selects coordinates
