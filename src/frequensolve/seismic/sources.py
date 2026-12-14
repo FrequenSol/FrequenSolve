@@ -1928,6 +1928,26 @@ SourceEncodingStorage = Union[
 ]
 
 
+def _frequency_axis_in_hz(frequencies: Any) -> np.ndarray:
+    """Return encoding frequencies in Hz; bare numbers are already Hz."""
+
+    def in_hz(value: Any) -> Any:
+        if not is_quantity(value):
+            return value
+        try:
+            return value.to("Hz").magnitude
+        except Exception as exc:
+            raise ValueError(
+                "SourceEncoding frequencies must have frequency units"
+            ) from exc
+
+    if is_quantity(frequencies):
+        return np.asarray(in_hz(frequencies), dtype=np.float64)
+    if isinstance(frequencies, (list, tuple)):
+        frequencies = [in_hz(value) for value in frequencies]
+    return np.asarray(frequencies, dtype=np.float64)
+
+
 @dataclass(init=False)
 class SourceEncoding(ExtraFieldsMixin):
     """Optional source encoding with one concrete storage representation."""
@@ -1988,7 +2008,7 @@ class SourceEncoding(ExtraFieldsMixin):
         )
         frequency_axis = None
         if frequencies is not None:
-            frequency_axis = np.asarray(frequencies, dtype=np.float64)
+            frequency_axis = _frequency_axis_in_hz(frequencies)
             if frequency_axis.ndim != 1 or frequency_axis.size < 1:
                 raise ValueError("SourceEncoding frequencies must be one-dimensional")
             if not np.all(np.isfinite(frequency_axis)):
@@ -2493,7 +2513,8 @@ class SourceEncoding(ExtraFieldsMixin):
         Args:
             weights: Complex tensor with shape
                 ``(n_frequency, n_encoded, n_source)``.
-            frequencies: Physical frequency in Hz for every tensor slice.
+            frequencies: Physical frequency for every tensor slice, in Hz or
+                as a frequency quantity (``[5.0, 7.0] * u.Hz``).
             names: Optional encoded-field names.
             name: Optional encoding name.
             conjugate: Conjugate coefficients lazily in Sauce.
