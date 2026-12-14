@@ -51,8 +51,10 @@ from frequensolve.imaging.problem import (
 )
 from frequensolve.imaging.time_window import passband_hz
 from frequensolve.inversion.validation import gradient_taylor_test
+from frequensolve.simulation._acquisition_motion import source_points
 from frequensolve.simulation.jobs.transient import TransientJob
 from frequensolve.simulation.time import TimeFunction, TimeIntegration
+from frequensolve.units import _scalar_in_units
 
 __all__ = ["TransientImagingProblem", "TransientLinearization"]
 
@@ -67,6 +69,9 @@ _FIRST_ORDER = (
     "or curvature); use im.FWI with im.LBFGS"
 )
 _UNSET: Any = object()
+#: Stored planes per state (displacement, velocity, acceleration and a
+#: scheme auxiliary): an upper bound for the history size estimate.
+_STATE_PLANES = 4
 
 
 def _misfit_payload(
@@ -190,7 +195,11 @@ class _TransientContext:
 
     template: TransientJob
     store: Path
-    replay: Dict[str, int]
+    # Explicit ``slots``/``ram_slots``; ``None`` sizes the budget per job.
+    replay: Optional[Dict[str, int]]
+    replay_memory: float
+    dofs: Optional[int] = None
+    logged_budget: Optional[Dict[str, int]] = None
     cache: "OrderedDict[str, TransientLinearization]" = field(
         default_factory=OrderedDict
     )
@@ -222,7 +231,13 @@ class TransientImagingProblem(ImagingProblem):
         source: Source wavelet; defaults to the observed job's.
         point_source: ``"dirac"`` (required by transient FWI); defaults to the
             observed job's.
-        slots, ram_slots: Checkpoint budget of the adjoint replay.
+        slots, ram_slots: Checkpoint budget of the adjoint replay. By
+            default the whole state history is kept in memory (no forward
+            recomputation) when it fits in ``replay_memory``; above it the
+            replay keeps as many states as fit and recomputes the rest.
+        replay_memory: Memory for the stored history, bytes or a Pint
+            quantity; defaults to 25 % of the site's memory (this machine's
+            for local sites, 2 GiB when the site does not report it).
         forward: Explicit forward template (:meth:`ImagingProblem.from_forward`).
     """
 
@@ -248,6 +263,7 @@ class TransientImagingProblem(ImagingProblem):
         cache_capacity: int = 2,
         slots: Optional[int] = None,
         ram_slots: Optional[int] = None,
+        replay_memory: Any = None,
         forward: Optional[TransientJob] = None,
         outputs: Any = None,
         kernel_derivative: Any = None,
@@ -322,22 +338,41 @@ class TransientImagingProblem(ImagingProblem):
             time_domain=True,
         )
         shared.observed_source = observed
-        resolved = template.resolved_time
-        steps = _steps(resolved)
-        default_slots = min(4, steps + 1)
-        slots = default_slots if slots is None else slots
-        ram_slots = slots if ram_slots is None else ram_slots
-        if (
-            any(
-                isinstance(x, bool) or not isinstance(x, (int, np.integer))
-                for x in (slots, ram_slots)
-            )
-            or not 1 <= slots
-            or not 0 <= ram_slots <= slots
-        ):
-            raise ValueError("the replay budget must satisfy 0 <= ram_slots <= slots")
+        replay = None
+        if slots is not None or ram_slots is not None:
+            if slots is None:
+                raise ValueError("ram_slots= needs slots=")
+            ram_slots = slots if ram_slots is None else ram_slots
+            if (
+                any(
+                    isinstance(x, bool) or not isinstance(x, (int, np.integer))
+                    for x in (slots, ram_slots)
+                )
+                or not 1 <= slots
+                or not 0 <= ram_slots <= slots
+            ):
+                raise ValueError(
+                    "the replay budget must satisfy 1 <= slots and "
+                    "0 <= ram_slots <= slots"
+                )
+            replay = {"slots": int(slots), "ram_slots": int(ram_slots)}
+        if replay_memory is None:
+            memory = _site_memory_bytes(site)
+            budget = 2.0 * 1024**3 if memory is None else 0.25 * memory
+        else:
+            budget = _scalar_in_units(replay_memory, "byte", "replay_memory")
+            if not np.isfinite(budget) or budget <= 0:
+                raise ValueError("replay_memory must be positive")
         shared.transient = _TransientContext(  # type: ignore[attr-defined]
-            template, store, {"slots": int(slots), "ram_slots": int(ram_slots)}
+            template,
+            store,
+            replay,
+            float(budget),
+            dofs=(
+                None
+                if observed_data.transient_job is None
+                else _job_dofs(observed_data.transient_job)
+            ),
         )
         self._patches = None
         self._patch_runtime = None
@@ -464,7 +499,6 @@ class TransientImagingProblem(ImagingProblem):
             "domain": "time",
             "time": template._time_payload(),
             "transient_misfit": _misfit_payload(self.misfit, self.band),
-            "replay": dict(context.replay),
         }
 
     # -- validation -----------------------------------------------------------
@@ -646,6 +680,7 @@ class TransientImagingProblem(ImagingProblem):
         request = self._request(state, key, gradient=gradient, discover=discover)
         job = self._job(request)
         self.backend.run(job)
+        context.dofs = _job_dofs(job) or context.dofs
         if discover:
             shared.adopt_baseline(
                 ControlStateFile.read(_product(job, "control_state", "baseline.h5")),
@@ -693,7 +728,7 @@ class TransientImagingProblem(ImagingProblem):
             "gradient": "gradient.h5",
             "objective": "objective.h5",
             "misfit": _misfit_payload(self.misfit, self.band),
-            **context.replay,
+            **self._replay(),
         }
         if self._transient.route == "native":
             if not gradient:
@@ -722,6 +757,39 @@ class TransientImagingProblem(ImagingProblem):
             ).write(path)
             request["current"] = str(path)
         return request
+
+    def _replay(self) -> Dict[str, int]:
+        """Return the checkpoint budget of the next evaluation.
+
+        Explicit ``slots``/``ram_slots`` win. Otherwise every state is kept in
+        memory when the history fits in ``replay_memory``; the state size is
+        learned from the observed job or the previous evaluation (an empty
+        mapping leaves Sauce's own default for the very first evaluation).
+        """
+
+        context = self._transient
+        if context.replay is not None:
+            return dict(context.replay)
+        if context.dofs is None:
+            return {}
+        template = context.template
+        steps = _steps(template.resolved_time)
+        sources = max(1, len(source_points(template.effective_simulation.acquisition)))
+        state = float(context.dofs) * sources * 8.0 * _STATE_PLANES
+        slots = int(min(steps + 1, max(1, context.replay_memory // state)))
+        budget = {"slots": slots, "ram_slots": slots}
+        if budget != context.logged_budget:
+            logger.info(
+                "transient FWI replay keeps %d of %d states in memory (%.3g MB of "
+                "%.3g MB budget)%s",
+                slots,
+                steps + 1,
+                slots * state / 1e6,
+                context.replay_memory / 1e6,
+                "" if slots > steps else "; the rest are recomputed",
+            )
+            context.logged_budget = budget
+        return budget
 
     def _job(self, request: Mapping[str, Any]) -> TransientJob:
         template = self._transient.template
@@ -1052,6 +1120,35 @@ def _observed_store(
         samples = int(h5["data/time/value"].shape[1])
     _check_clock(f"observed store {store.name!r}", t0, dt, samples, time)
     return store
+
+
+def _job_dofs(job: TransientJob) -> Optional[int]:
+    """Return the wavefield size a finished transient job reports, if any."""
+
+    try:
+        misc = job.operation_result().metadata.get("misc", {})
+        value = int(misc["fine_grid_dofs"])
+    except Exception:
+        return None
+    return value if value > 0 else None
+
+
+def _site_memory_bytes(site: Any) -> Optional[float]:
+    """Return the memory one job may use on ``site`` (``None``: unknown)."""
+
+    config = getattr(site, "config", None)
+    for name in ("memory_per_node", "memory"):
+        value = getattr(config, name, None)
+        if isinstance(value, (int, float)) and value > 0:
+            return float(value) * 1024**2  # site configs state MB
+    if site is None or type(site).__name__ == "LocalSite":
+        try:
+            import os
+
+            return float(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+        except (AttributeError, OSError, ValueError):
+            return None
+    return None
 
 
 def _steps(time: TimeIntegration) -> int:

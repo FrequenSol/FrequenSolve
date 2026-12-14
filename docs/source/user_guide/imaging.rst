@@ -1448,6 +1448,14 @@ adjoint sweep (``value_only``). Older solvers compute the gradient on every
 evaluation, and the optimizer reuses a trial's gradient when it accepts the
 step. ``capabilities()["route"]`` reports ``"native"`` or ``"full"``.
 
+The adjoint sweep reads the forward states back from a checkpoint history.
+By default the problem keeps every state in memory when the history fits in
+``replay_memory`` (25 % of the site's memory, or 2 GiB when the site does not
+report it), so no forward step is recomputed; larger histories keep as many
+states as fit and recompute the rest. The state size is learned from the
+observed job or the previous evaluation. ``slots=`` and ``ram_slots=`` set
+the budget explicitly.
+
 .. note::
 
    The low-level form is a single job with ``control_sensitivities``. It

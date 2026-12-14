@@ -529,3 +529,32 @@ def test_checkpoint_resume_checks_the_stage_band(tmp_path, fake_results):
             optimizer=im.LBFGS(),
             checkpoint=checkpoint,
         ).run(resume=True)
+
+
+def test_replay_keeps_the_history_in_memory_when_it_fits(
+    tmp_path, fake_results, caplog
+):
+    problem, site = _problem(tmp_path, fake_results, replay_memory=1e6)
+    problem.gradient()
+    # Unknown state size: Sauce's own default for the first evaluation.
+    assert "slots" not in site.jobs[-1].control_sensitivities
+    problem._transient.dofs = 100  # 2 sources x 4 planes x 8 B = 6.4 kB a state
+    with caplog.at_level(logging.INFO):
+        problem.value(problem.state.values + 1.0)
+    request = site.jobs[-1].control_sensitivities
+    assert request["slots"] == request["ram_slots"] == 101  # every state of 0.4 s
+    problem._transient.dofs = 10_000  # 640 kB a state: one fits in 1 MB
+    with caplog.at_level(logging.INFO):
+        problem.value(problem.state.values + 2.0)
+    assert site.jobs[-1].control_sensitivities["slots"] == 1
+    assert "recomputed" in caplog.text
+
+
+def test_explicit_replay_budget_wins(tmp_path, fake_results):
+    problem, site = _problem(tmp_path, fake_results, slots=8, ram_slots=2)
+    problem._transient.dofs = 100
+    problem.gradient()
+    request = site.jobs[-1].control_sensitivities
+    assert (request["slots"], request["ram_slots"]) == (8, 2)
+    with pytest.raises(ValueError, match="needs slots"):
+        _problem(tmp_path, fake_results, ram_slots=2)
