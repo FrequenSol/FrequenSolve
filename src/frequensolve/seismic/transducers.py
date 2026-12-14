@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from frequensolve.units import Q_, _angle_in
+from frequensolve.units import Q_, _angle_in, _is_unitless, default_units
 from frequensolve.util.mixins import ExportContext
 
 if TYPE_CHECKING:
@@ -41,9 +41,11 @@ class CircularTransducerArray:
 
     Pressure is a reference incident amplitude, not a piezoelectric calibration.
     A 2D aperture represents an infinitely extended axial strip.
-    ``start_angle`` is the first element's center angle; a bare number is in
-    the default angle unit (degrees unless the project or simulation sets
-    another), and angular quantities are accepted.
+    ``start_angle`` is the first element's center angle, as an angular
+    quantity or a bare number in the default angle unit in scope when the
+    angles are used: degrees, or a project's inside
+    ``with fs.using_unit_defaults(project):``. :meth:`acquisition` places the
+    apertures when called, so wrap that call to use a project's angle unit.
     """
 
     radius: Any
@@ -128,6 +130,9 @@ class CircularTransducerArray:
         acquisition = Acquisition(
             max_batch=int(self.count), extra={"equivalent_sources": self.to_fs()}
         )
+        if _is_unitless(self.start_angle):
+            # The apertures are placed now; export checks the angle unit.
+            acquisition._bare_angle_units = default_units("angle")
         # Zero-strength catalog points provide stable RHS identities, not point loads.
         catalog = self.center + 0.99 * (self.centers - self.center)
         acquisition.add_sources(

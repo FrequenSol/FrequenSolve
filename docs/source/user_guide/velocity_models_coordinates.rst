@@ -118,14 +118,27 @@ Values may be unit strings or Pint units (``u.km``). The project setting is
 saved with the project, so loaded projects and ``sim.copy()`` keep it.
 Angles are the one exception to SI: bare angles are degrees, and
 ``units={"angle": "rad"}`` (project) or ``sim.units.defaults["angle"]``
-changes that for angles written at export (anisotropy angles, fiber
-``angle``, angular coordinate values and grids). Angles used as soon as they
-are given (``dipping_plane_2d/3d``, borehole ``add_sector`` and
-``add_radial_crack``, ``Motion`` ``rotation_angles``,
-``CircularTransducerArray.acquisition()``) read bare numbers in degrees.
+changes that like any other dimension. Bare angles kept on an object
+(anisotropy angles, fiber ``angle``, angular coordinate values and grids,
+borehole ``add_sector`` and ``add_radial_crack`` angles, ``Motion``
+``rotation_angles``) are read in the simulation's default angle when it is
+exported, as bare lengths are; bare sector and crack angles are checked
+against the quadrant seeds then. ``dipping_plane_2d``/``_3d`` and
+``CircularTransducerArray.acquisition()`` build their geometry when called,
+so they read bare angles in the defaults in scope at the call; to use a
+project's, call them inside ``with fs.using_unit_defaults(project):``.
+Exporting such a surface or acquisition in a simulation that reads bare
+angles in another unit raises ``ValueError``.
 Time and frequency defaults cannot be changed, because those inputs are
 used as soon as they are given (time steps, wavelets, sweeps); pass a
 quantity such as ``2 * u.ms`` instead.
+
+Simulations and jobs saved since bare numbers use the default units carry
+the units of every material property. A saved property without units was
+written by an older SDK in the solver's registered unit, and still loads in
+it: ``vp`` in km/s, ``rho`` in g/cm^3, anisotropy ``phi`` and ``theta`` in
+radians. Saved ``Motion`` paths are seconds, metres and radians in every
+version.
 
 Solvers that list the ``units.tagged_quantities`` capability also receive
 times, frequencies, angles and other values they read in fixed units as

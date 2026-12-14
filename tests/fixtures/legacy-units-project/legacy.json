@@ -1,0 +1,8 @@
+{
+  "name": "legacy",
+  "path": "legacy",
+  "version": "0+unknown",
+  "simulations": [
+    "simulations/sim/sim.json"
+  ]
+}

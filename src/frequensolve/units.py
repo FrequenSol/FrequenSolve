@@ -64,6 +64,7 @@ __all__ = [
     "quantity_to_fs",
     "unit_expression",
     "ureg",
+    "using_unit_defaults",
     "value_and_units_to_fs",
     "writing_tagged_quantities",
 ]
@@ -527,6 +528,8 @@ def _as_unit_defaults(defaults: Any) -> UnitDefaults:
         return defaults
     if defaults is None:
         return active_unit_defaults()
+    if callable(getattr(defaults, "unit_defaults", None)):
+        return defaults.unit_defaults()
     return UnitDefaults(simulation=dict(defaults))
 
 
@@ -537,10 +540,22 @@ def active_unit_defaults() -> UnitDefaults:
 
 
 @contextmanager
-def using_unit_defaults(defaults: Optional[UnitDefaults]) -> Iterator[UnitDefaults]:
-    """Read bare numbers with ``defaults`` while exporting or checking inputs.
+def using_unit_defaults(defaults: Any) -> Iterator[UnitDefaults]:
+    """Read bare numbers with ``defaults`` inside the ``with`` block.
 
-    ``None`` keeps the defaults already in effect.
+    Exports and unit checks put their simulation's defaults in scope. Helpers
+    that consume a bare angle when called, such as
+    :func:`~frequensolve.model.layered.surfaces.dipping_plane_2d` and
+    :meth:`~frequensolve.seismic.transducers.CircularTransducerArray.acquisition`,
+    read it in the defaults in scope then; wrap the call to use a project's::
+
+        with fs.using_unit_defaults(project):
+            depth = fs.dipping_plane_2d((0, 100), dip=0.1, x=x)
+
+    Args:
+        defaults: A :class:`Project`, simulation, :class:`UnitDefaults` or a
+            mapping of dimension to units; ``None`` keeps the defaults already
+            in effect.
     """
 
     resolved = _as_unit_defaults(defaults) if defaults is not None else None
@@ -592,6 +607,24 @@ def _angle_in(value: Any, units: str, name: str) -> float:
         return float(value.to(units).magnitude)
     except Exception as exc:
         raise ValueError(f"{name} must be an angle") from exc
+
+
+def _check_bare_angle_units(assumed: Optional[str], what: str, fix: str) -> None:
+    """Reject geometry built from bare angles read in another angle unit.
+
+    Helpers that consume a bare angle when called record the unit they read
+    it in; exporting under a simulation whose default angle differs raises.
+    """
+
+    if not assumed:
+        return
+    current = default_units("angle")
+    if not np.isclose(float(Q_(1.0, assumed).to(current).magnitude), 1.0):
+        raise ValueError(
+            f"{what} was built from bare angles read in {assumed}, but this "
+            f"simulation reads bare angles in {current}. Give the angles "
+            f"units, or {fix} inside fs.using_unit_defaults(project)."
+        )
 
 
 def _with_units(value: Any, dimension: str, units: Any = None) -> Any:

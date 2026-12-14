@@ -7,6 +7,7 @@ from typing import Any, Dict, Literal, Mapping, Optional, Union
 
 import xarray as xr
 
+from frequensolve._property_names import PROPERTY_UNITS
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.model.attenuation import AttenuationConfig
 from frequensolve.model.implicit_geometry import (
@@ -16,9 +17,14 @@ from frequensolve.model.implicit_geometry import (
     split_surface_payloads,
 )
 from frequensolve.model.parameterization import MeshPropertySpace
-from frequensolve.model.property import Property, PropertyMap
+from frequensolve.model.property import (
+    Property,
+    PropertyMap,
+    _write_default_units,
+    canonical_property_name,
+)
 from frequensolve.model.regions import ModelRegion
-from frequensolve.units import UnitInputs, default_units
+from frequensolve.units import UnitInputs, _reading_solver_input, default_units
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.mixins import (
     ExportContext,
@@ -29,6 +35,30 @@ from frequensolve.util.named_list import NamedList
 from frequensolve.util.physics import model_dimension
 
 __all__ = ["ModelSubdomain", "ModelBase"]
+
+
+def _saved_property_payload(name: str, value: Any) -> Any:
+    """Give a saved property without units its registered (contract) unit.
+
+    Simulations and jobs saved since bare properties are read in the default
+    units write every property's units. A saved property without units was
+    written in the solver contract's registered unit, the one bare
+    properties used to mean: anisotropy ``phi`` and ``theta`` in radians,
+    where bare input angles are now degrees. Inputs authored in code are not
+    loaded through here and keep the default units.
+    """
+
+    if not _reading_solver_input() or not isinstance(value, Mapping):
+        return value
+    try:
+        units = PROPERTY_UNITS.get(canonical_property_name(name))
+    except Exception:
+        units = None
+    if units is None or "units" in value:
+        return value
+    value = copy.deepcopy(dict(value))
+    _write_default_units(value, units)
+    return value
 
 
 @dataclass(kw_only=True)
@@ -222,7 +252,7 @@ class ModelSubdomain(ExtraFieldsMixin):
                     grid = CartesianGrid.from_fs(value["grid"]).as_xarray()
                 except Exception:
                     grid = None
-            props[prop] = value
+            props[prop] = _saved_property_payload(prop, value)
 
         data.pop("frame", None)
         return cls(

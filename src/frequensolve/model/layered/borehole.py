@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
+from numbers import Real
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -340,6 +341,106 @@ def _interface_si(name: str, value: Any) -> Any:
 
 
 _SECTOR_ANGLES = ("start_angle", "end_angle")
+_QUADRANT_CENTERS = np.arange(4) * 90.0
+
+
+def _authored_angle(value: Any, name: str) -> Any:
+    """Return degrees for an angle with units; keep a bare one for export.
+
+    A bare angle is stored as ``{"value": number}`` and read in the default
+    angle unit in scope when the borehole is exported, so it follows the
+    simulation's and project's ``units`` like bare lengths do.
+    """
+
+    if isinstance(value, Mapping) and not value.get("units"):
+        if set(value) - {"value", "units"} or "value" not in value:
+            raise ValueError(f"{name} requires a value/units mapping")
+        value = value["value"]
+    if is_quantity(value) or isinstance(value, Mapping):
+        return _angle_in(value, "deg", name)
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a real angle")
+    return {"value": float(value)}
+
+
+def _known_degrees(stored: Any) -> Optional[float]:
+    """Return a stored angle in degrees, or ``None`` while it is still bare."""
+
+    return None if isinstance(stored, Mapping) else float(stored)
+
+
+def _resolved_degrees(stored: Any, name: str) -> float:
+    """Return a stored angle in degrees, reading a bare one in the default."""
+
+    return _angle_in(stored, "deg", name) if isinstance(stored, Mapping) else stored
+
+
+def _checked_crack_angle(theta: float) -> float:
+    """Validate a radial crack angle in degrees and return it in [0, 360)."""
+
+    if not np.isfinite(theta) or not np.isclose(
+        (theta - 45) / 90, round((theta - 45) / 90), rtol=0, atol=1e-9
+    ):
+        raise ValueError("Radial crack angles must be at 45 + 90*n degrees")
+    return float(theta % 360)
+
+
+def _crack_overlaps(cracks: Any, layer: str, theta: float) -> bool:
+    return any(
+        crack["layer"] == layer
+        and _known_degrees(crack["angle"]) is not None
+        and np.isclose(_known_degrees(crack["angle"]), theta)
+        for crack in cracks
+    )
+
+
+def _sector_quadrants(start: float, end: float) -> np.ndarray:
+    """Validate sector angles in degrees and return the quadrants they cover."""
+
+    if not np.isfinite([start, end]).all() or not 0 < end - start <= 360:
+        raise ValueError("Sector angles require a positive span of at most 360 degrees")
+    boundaries = (np.array([start, end]) - 45) / 90
+    if not np.allclose(boundaries, np.rint(boundaries), rtol=0, atol=1e-9):
+        raise ValueError("Sector boundaries must be at 45 + 90*n degrees")
+    return (_QUADRANT_CENTERS - start) % 360 < end - start
+
+
+def _check_sectors(sectors: Any) -> None:
+    """Validate a layer's sectors with their angles resolved in degrees."""
+
+    covered = np.zeros(4, dtype=bool)
+    for sector in sectors:
+        occupied = _sector_quadrants(sector["start_angle"], sector["end_angle"])
+        if np.any(occupied & covered):
+            raise ValueError("Borehole material sectors must not overlap")
+        covered |= occupied
+
+
+def _with_resolved_angles(entries: Any, keys: Tuple[str, ...]) -> Any:
+    """Copy entries with bare stored angles read in the default angle unit."""
+
+    if not isinstance(entries, list):
+        return entries
+    return [
+        {
+            **entry,
+            **{key: _resolved_degrees(entry[key], key) for key in keys if key in entry},
+        }
+        for entry in entries
+    ]
+
+
+def _part_extra_to_fs(extra: Mapping[str, Any]) -> Dict[str, Any]:
+    """Copy a part's extra fields with its sectors checked and in degrees."""
+
+    extra = dict(extra)
+    if "sectors" in extra:
+        sectors = _with_resolved_angles(extra["sectors"], _SECTOR_ANGLES)
+        _check_sectors(sectors)
+        extra["sectors"] = _angles_in_degrees(
+            sectors, _SECTOR_ANGLES, tagged=tagged_quantities_enabled()
+        )
+    return extra
 
 
 def _angles_in_degrees(entries: Any, keys: Tuple[str, ...], *, tagged: bool) -> Any:
@@ -966,12 +1067,7 @@ class BoreholePart:
                 radius_name=self.name,
             ),
         }
-        extra = dict(self.extra)
-        if "sectors" in extra:
-            extra["sectors"] = _angles_in_degrees(
-                extra["sectors"], _SECTOR_ANGLES, tagged=tagged_quantities_enabled()
-            )
-        return merge_extra(payload, extra, "BoreholePart")
+        return merge_extra(payload, _part_extra_to_fs(self.extra), "BoreholePart")
 
 
 @dataclass(kw_only=True)
@@ -1397,15 +1493,21 @@ class Borehole(UnitInputs):
         }
         extra = copy.deepcopy(self.extra)
         if "radial_cracks" in extra:
+            cracks = []
+            for crack in _with_resolved_angles(extra["radial_cracks"], ("angle",)):
+                theta = _checked_crack_angle(crack["angle"])
+                if _crack_overlaps(cracks, crack["layer"], theta):
+                    raise ValueError("Radial cracks must not overlap")
+                cracks.append({**crack, "angle": theta})
             extra["radial_cracks"] = _angles_in_degrees(
-                extra["radial_cracks"], ("angle",), tagged=tagged_quantities_enabled()
+                cracks, ("angle",), tagged=tagged_quantities_enabled()
             )
         if self.grading is not None:
             _store_borehole_grading(extra, self.grading)
         return merge_extra(payload, extra, "Borehole")
 
     def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
-        """Yield the borehole's lengths and interface constants without units."""
+        """Yield the borehole's lengths, angles and interface constants without units."""
 
         defaults = _as_unit_defaults(defaults)
         length = defaults.unit_for("length")
@@ -1436,8 +1538,18 @@ class Borehole(UnitInputs):
                         defaults.unit_for(_INTERFACE_UNITS[name]),
                         value,
                     )
+        angle = defaults.unit_for("angle")
         for index, part in enumerate(self.parts):
             yield from radius(f"parts[{index}].r", getattr(part, "r", None))
+            for sector in part.extra.get("sectors", []):
+                for key in _SECTOR_ANGLES:
+                    if isinstance(sector[key], Mapping) and bare(sector[key]):
+                        name = f"parts[{index}].sectors[{sector['name']!r}].{key}"
+                        yield name, angle, sector[key]["value"]
+        for crack in self.extra.get("radial_cracks", []):
+            if isinstance(crack["angle"], Mapping) and bare(crack["angle"]):
+                name = f"radial_cracks[{crack['name']!r}].angle"
+                yield name, angle, crack["angle"]["value"]
         for index, plug in enumerate(self.plugs):
             yield from radius(f"plugs[{index}].r", plug.r)
             for name in ("top", "bottom"):
@@ -1599,7 +1711,7 @@ class Borehole(UnitInputs):
                 "name": part.name,
                 "mesh_block_id": part.mesh_block_id,
             },
-            part.extra,
+            _part_extra_to_fs(part.extra),
             "BoreholePart",
         )
         outer_index = self._outer_surface_index(index)
@@ -1962,9 +2074,9 @@ class Borehole(UnitInputs):
 
         The reduced acoustic sheet spans the layer thickness and borehole
         length. Its aperture is physical; the geometric faces remain coincident.
-        Angles are counterclockwise from +x, as Pint angles or bare numbers in
-        the default angle unit in scope when called (degrees unless a
-        simulation export sets another).
+        Angles are counterclockwise from +x, as Pint angles or bare numbers
+        read in the simulation's default angle unit (degrees unless the
+        project or simulation sets another) when the borehole is exported.
         Current conforming seeds require 45 + 90*n degrees and inviscid fluid.
         Cracks do not hydraulically penetrate adjacent casing or formation.
         """
@@ -1989,19 +2101,18 @@ class Borehole(UnitInputs):
             raise ValueError(
                 "Radial cracks cannot be combined with material sectors or wall interface laws"
             )
-        theta = _angle_in(angle, "deg", "angle")
-        if not np.isfinite(theta) or not np.isclose(
-            (theta - 45) / 90, round((theta - 45) / 90), rtol=0, atol=1e-9
-        ):
-            raise ValueError("Radial crack angles must be at 45 + 90*n degrees")
-        theta %= 360
+        theta = _authored_angle(angle, "angle")
+        if isinstance(theta, Mapping):
+            # A bare angle is checked when the borehole is exported, once the
+            # simulation's default angle unit is known.
+            if not np.isfinite(theta["value"]):
+                raise ValueError("Radial crack angles must be at 45 + 90*n degrees")
+        else:
+            theta = _checked_crack_angle(theta)
         cracks = self.extra.get("radial_cracks", [])
         if not name.strip() or any(crack["name"] == name for crack in cracks):
             raise ValueError("Radial crack names must be nonempty and unique")
-        if any(
-            crack["layer"] == layer and np.isclose(crack["angle"], theta)
-            for crack in cracks
-        ):
+        if not isinstance(theta, Mapping) and _crack_overlaps(cracks, layer, theta):
             raise ValueError("Radial cracks must not overlap")
         self.extra.setdefault("radial_cracks", []).append(
             {
@@ -2026,8 +2137,9 @@ class Borehole(UnitInputs):
         """Replace an annular sector with a separate material in a 3D borehole.
 
         Angles run counterclockwise from +x, as Pint angles or bare numbers
-        in the default angle unit in scope when called (degrees unless a
-        simulation export sets another). Current conforming seeds support boundaries at
+        read in the simulation's default angle unit (degrees unless the
+        project or simulation sets another) when the borehole is exported;
+        bare angles are checked then. Current conforming seeds support boundaries at
         45 + 90*n degrees, i.e. one or more whole quadrants. The central disk
         and borehole interface laws cannot be combined with sector overrides.
         The sector spans the selected layer's full thickness and axial extent.
@@ -2049,26 +2161,25 @@ class Borehole(UnitInputs):
                 "Borehole sectors cannot be combined with interface laws or radial cracks"
             )
         start, end = [
-            _angle_in(value, "deg", name)
+            _authored_angle(value, name)
             for name, value in (("start_angle", start_angle), ("end_angle", end_angle))
         ]
-        if not np.isfinite([start, end]).all() or not 0 < end - start <= 360:
-            raise ValueError(
-                "Sector angles require a positive span of at most 360 degrees"
-            )
-        boundaries = (np.array([start, end]) - 45) / 90
-        if not np.allclose(boundaries, np.rint(boundaries), rtol=0, atol=1e-9):
-            raise ValueError("Sector boundaries must be at 45 + 90*n degrees")
         part = self.parts[index]
         sectors = part.extra.get("sectors", [])
-        centers = np.arange(4) * 90.0
-        occupied = (centers - start) % 360 < end - start
-        for sector in sectors:
-            previous = (centers - sector["start_angle"]) % 360 < sector[
-                "end_angle"
-            ] - sector["start_angle"]
-            if np.any(occupied & previous):
-                raise ValueError("Borehole material sectors must not overlap")
+        if isinstance(start, Mapping) or isinstance(end, Mapping):
+            # Bare angles are checked when the borehole is exported, once the
+            # simulation's default angle unit is known.
+            values = [v["value"] if isinstance(v, Mapping) else v for v in (start, end)]
+            if not np.isfinite(values).all():
+                raise ValueError(
+                    "Sector angles require a positive span of at most 360 degrees"
+                )
+        else:
+            occupied = _sector_quadrants(start, end)
+            for sector in sectors:
+                bounds = [_known_degrees(sector[key]) for key in _SECTOR_ANGLES]
+                if None not in bounds and np.any(occupied & _sector_quadrants(*bounds)):
+                    raise ValueError("Borehole material sectors must not overlap")
         domain = ModelSubdomain(
             name=f"{self.name}_{name}",
             mesh_block_id=self._model._next_mesh_block_id(),

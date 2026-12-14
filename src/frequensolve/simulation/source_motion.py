@@ -49,11 +49,11 @@ class Motion(UnitInputs):
     vector or moment tensor; tensors transform as R M R.T. Positions interpolate
     linearly. Transient paths cover the integration interval.
     Times, positions and planar angles accept Pint arrays. Bare times are
-    seconds, bare angles are in the default angle unit when the path is made
-    (degrees unless set), and bare positions are read in the
-    simulation's default length (metres unless the project or simulation sets
-    another) when the path is used; ``positions`` always returns metres.
-    ``check_units`` reports bare times, positions and ``quadrature_dt``.
+    seconds. Bare positions and planar angles are read in the simulation's
+    default length and angle (metres and degrees unless the project or
+    simulation sets others) when the path is used; ``positions`` always
+    returns metres and ``rotation_angles`` radians. ``check_units`` reports
+    bare times, positions, planar angles and ``quadrature_dt``.
 
     ``quadrature_dt`` is the maximum Fourier source quadrature interval in
     seconds, required for frequency compilation. Transient jobs ignore it and
@@ -72,9 +72,18 @@ class Motion(UnitInputs):
         rotations: Any = None,
         quadrature_dt: float | None = None,
     ) -> None:
+        if isinstance(rotation_angles, Mapping):
+            if rotation_angles.get("units"):
+                rotation_angles = ureg.Quantity(
+                    np.asarray(rotation_angles["value"], dtype=float),
+                    rotation_angles["units"],
+                )
+            else:
+                rotation_angles = rotation_angles["value"]
         self._assumed_units = _assumed_inputs(
             ("times", "time", times),
             ("positions", "length", positions),
+            ("rotation_angles", "angle", rotation_angles),
             ("quadrature_dt", "time", quadrature_dt),
         )
         t = _motion_array(times, "s")
@@ -103,18 +112,19 @@ class Motion(UnitInputs):
             if quadrature_dt <= 0:
                 raise ValueError("quadrature_dt must be finite positive seconds")
         angles = None
+        self.rotation_angle_units = None
         if rotation_angles is not None:
-            if isinstance(rotation_angles, Mapping):
-                rotation_angles = ureg.Quantity(
-                    np.asarray(rotation_angles["value"], dtype=float),
-                    rotation_angles.get("units") or default_units("angle"),
-                )
-            elif not is_quantity(rotation_angles):
-                # Bare angles are in the default angle unit in scope now.
-                rotation_angles = ureg.Quantity(
-                    np.asarray(rotation_angles, dtype=float), default_units("angle")
-                )
-            angles = _motion_array(rotation_angles, "rad")
+            if is_quantity(rotation_angles):
+                try:
+                    ureg.Quantity(1.0, rotation_angles.units).to("rad")
+                except Exception as exc:
+                    raise ValueError("rotation_angles must be angles") from exc
+                self.rotation_angle_units = unit_expression(rotation_angles.units)
+                angles = np.array(rotation_angles.magnitude, dtype=float, copy=True)
+            else:
+                # Bare angles keep their numbers and are read in the default
+                # angle unit in scope when the path is used, like positions.
+                angles = np.array(rotation_angles, dtype=float, copy=True)
             if (
                 x.shape[1] != 2
                 or angles.shape != t.shape
@@ -159,7 +169,7 @@ class Motion(UnitInputs):
             d.flags.writeable = False
         t.flags.writeable = x.flags.writeable = False
         self.times, self._position_values, self.directions = t, x, d
-        self.rotation_angles, self.rotations = angles, q
+        self._rotation_angle_values, self.rotations = angles, q
         self.quadrature_dt = None if quadrature_dt is None else float(quadrature_dt)
 
     @property
@@ -172,6 +182,18 @@ class Motion(UnitInputs):
             self._position_values if scale == 1.0 else self._position_values * scale
         )
         values = np.array(values, copy=True)
+        values.flags.writeable = False
+        return values
+
+    @property
+    def rotation_angles(self) -> NDArray[np.float64] | None:
+        """Planar angles in radians; bare authored angles use the default angle."""
+
+        if self._rotation_angle_values is None:
+            return None
+        units = self.rotation_angle_units or default_units("angle")
+        scale = float(ureg.Quantity(1.0, units).to("rad").magnitude)
+        values = np.array(self._rotation_angle_values * scale, copy=True)
         values.flags.writeable = False
         return values
 
@@ -239,7 +261,7 @@ class Motion(UnitInputs):
         }
         if self.directions is not None:
             payload["directions"] = self.directions.tolist()
-        if self.rotation_angles is not None:
+        if self._rotation_angle_values is not None:
             payload["rotation_angles"] = contract_quantity(self.rotation_angles, "rad")
         if self.rotations is not None:
             payload["rotations"] = self.rotations.tolist()

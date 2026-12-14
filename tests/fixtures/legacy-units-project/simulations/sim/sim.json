@@ -1,0 +1,135 @@
+{
+  "_type": "SeismicSimulation",
+  "name": "sim",
+  "physics": "elastic",
+  "dimension": 2,
+  "project_path": "legacy",
+  "Model": {
+    "_type": "LayeredModel",
+    "name": "model",
+    "dimension": 2,
+    "subdomains": [
+      {
+        "mesh_block_id": 1,
+        "name": "rock",
+        "physics": "elastic",
+        "properties": {
+          "vp": {
+            "value": 3.0
+          },
+          "vs": {
+            "value": 1.5
+          },
+          "rho": {
+            "value": 2.4
+          },
+          "epsilon": {
+            "value": 0.1
+          },
+          "delta": {
+            "value": 0.05
+          },
+          "phi": {
+            "value": 0.5
+          },
+          "theta": {
+            "value": 0.25
+          }
+        }
+      }
+    ],
+    "x_limits": [
+      0.0,
+      1.0
+    ],
+    "ordering": "top_down",
+    "surfaces": [
+      {
+        "name": "top",
+        "interface": true,
+        "depth": {
+          "value": 0.0
+        }
+      },
+      {
+        "name": "bottom",
+        "interface": true,
+        "depth": {
+          "value": 1.0
+        }
+      }
+    ]
+  },
+  "Mesh": {
+    "adapt": {
+      "elems_per_wave": 2.0,
+      "order": 3,
+      "adapt_sources": 1
+    }
+  },
+  "Solver": {
+    "precision": "single"
+  },
+  "Discretization": {},
+  "schema": "fs-simulation-1",
+  "Acquisition": {
+    "schema": "fs-acquisition-2",
+    "receiver_groups": [
+      {
+        "name": "rover",
+        "motion": {
+          "times": [
+            0.0,
+            1.0
+          ],
+          "positions": [
+            [
+              0.2,
+              0.1
+            ],
+            [
+              0.3,
+              0.1
+            ]
+          ],
+          "rotation_angles": [
+            0.0,
+            1.0
+          ]
+        },
+        "device": {
+          "_type": "ReceiverNode",
+          "name": "n",
+          "components": [
+            {
+              "name": "p",
+              "field": "pressure"
+            }
+          ]
+        },
+        "coordinates": {
+          "_type": "CoordsArray",
+          "value": [
+            [
+              0.2,
+              0.1
+            ]
+          ]
+        }
+      }
+    ],
+    "source_geometry": {
+      "_type": "Inline",
+      "kind": "scalar",
+      "sources": [
+        {
+          "name": "source_000001",
+          "coordinates": [
+            0.5,
+            0.1
+          ]
+        }
+      ]
+    }
+  }
+}

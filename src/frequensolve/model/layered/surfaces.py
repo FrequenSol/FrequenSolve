@@ -26,6 +26,7 @@ from frequensolve.units import (
     _angle_in,
     _as_unit_defaults,
     _assumed_inputs,
+    _check_bare_angle_units,
     _is_unitless,
     _scalar_in_units,
     _with_units,
@@ -58,10 +59,27 @@ def _angle_radians(value: Any, name: str) -> float:
     """Return an angle in radians; a bare number is in the default angle unit.
 
     The surface is sampled when called, so the default in scope then applies:
-    degrees unless a simulation export sets another.
+    degrees, or a project's inside ``with fs.using_unit_defaults(project):``.
     """
 
     return _angle_in(value, "rad", name)
+
+
+# DataArray attribute naming the angle unit a sampled surface read its bare
+# angles in; the surface's export checks it against the simulation's.
+_BARE_ANGLE_UNITS = "frequensolve_bare_angle_units"
+
+
+def _record_bare_angles(out: xr.DataArray, *angles: Any) -> None:
+    if any(_is_unitless(angle) for angle in angles):
+        out.attrs[_BARE_ANGLE_UNITS] = default_units("angle")
+
+
+def _check_bare_angles(name: str, darr: Optional[xr.DataArray]) -> None:
+    """Reject a surface sampled from bare angles in another angle unit."""
+
+    assumed = None if darr is None else darr.attrs.get(_BARE_ANGLE_UNITS)
+    _check_bare_angle_units(assumed, f"Surface {name!r}", "sample the surface")
 
 
 def _sequence_length_units(value: Any) -> Optional[str]:
@@ -291,7 +309,12 @@ def dipping_plane_2d(
     Args:
         point: Point on the plane as ``(x, z)`` or ``{"x": ..., "z": ...}``.
         dip: Dip angle, positive for increasing depth in ``+x``, as a Pint
-            angle or a bare number in degrees (the default angle unit).
+            angle or a bare number in the default angle unit in scope when
+            called: degrees, or a project's inside
+            ``with fs.using_unit_defaults(project):``. The depths are
+            computed here, so the angle cannot wait for export as bare
+            lengths do; exporting the surface in a simulation that reads
+            bare angles in another unit raises ``ValueError``.
         x: One-dimensional x coordinates used to sample the plane.
         units: Optional length units for coordinates and returned depth.
             Bare lengths stay bare and are read in the simulation's default
@@ -319,6 +342,7 @@ def dipping_plane_2d(
     )
     if target_units is not None:
         out.attrs["units"] = target_units
+    _record_bare_angles(out, dip)
     return out
 
 
@@ -340,10 +364,10 @@ def dipping_plane_3d(
 
     Args:
         point: Point on the plane as ``(x, y, z)`` or a mapping.
-        dip: Dip angle, as a Pint angle or a bare number in degrees (the
-            default angle unit).
-        strike: Strike azimuth clockwise from positive y, as a Pint angle or
-            a bare number in degrees.
+        dip: Dip angle, as a Pint angle or a bare number in the default
+            angle unit in scope when called: degrees, or a project's inside
+            ``with fs.using_unit_defaults(project):``.
+        strike: Strike azimuth clockwise from positive y, read like ``dip``.
         x: One-dimensional x coordinates used to sample the plane.
         y: One-dimensional y coordinates used to sample the plane.
         units: Optional length units for coordinates and returned depth.
@@ -380,6 +404,7 @@ def dipping_plane_3d(
     )
     if target_units is not None:
         out.attrs["units"] = target_units
+    _record_bare_angles(out, dip, strike)
     return out
 
 
@@ -562,6 +587,7 @@ class SimpleSurface(UnitInputs):
             Solver-ready surface payload.
         """
 
+        _check_bare_angles(self.name, self.depth.darr)
         data: Dict[str, Any] = {
             "name": self.name,
             "interface": self.interface,

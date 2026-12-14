@@ -27,16 +27,22 @@ prepared.
   meaning, degrees (dips, strikes, fiber `angle`, borehole sector and crack
   angles, transducer `start_angle`); bare anisotropy angles `phi` and `theta`
   and `Motion(rotation_angles=...)`, which were radians, are now degrees too.
-  Angles that are resolved when they are made (`dipping_plane_2d`/`_3d` dip
-  and strike, borehole `add_sector`/`add_radial_crack`, `Motion`
-  `rotation_angles`, `CircularTransducerArray.acquisition()`) use the built-in
-  degrees unless given units; the project or simulation angle default applies
-  to angles written at export (anisotropy angles, fiber `angle`, angular
-  coordinate values and grids). Pass `Project(units={"length": "km", "velocity": "km/s", "density":
+  Bare borehole `add_sector`/`add_radial_crack` angles and `Motion`
+  `rotation_angles` are kept and read in the simulation's default angle at
+  export, like bare lengths; bare sector and crack angles are checked
+  against the quadrant seeds then rather than when added.
+  `dipping_plane_2d`/`_3d` dip and strike and
+  `CircularTransducerArray.acquisition()` build geometry when called, so they
+  read bare angles in the defaults in scope then: wrap the call in the new
+  `with fs.using_unit_defaults(project):` to use a project's. Exporting such
+  geometry under a different default angle raises `ValueError`. Pass `Project(units={"length": "km", "velocity": "km/s", "density":
   "g/cm^3", "pressure": "GPa"})` to keep km-based scripts, or give the values
   Pint units. Inputs given as quantities are unchanged. Simulations saved before this change hold bare numbers in
-  the solver's old fallback units; reopen such a project with
-  `fs.Project(name=..., path=..., load_if_exists=True, units={...km table...})`
+  the solver's old fallback units. Their material properties, which carry no
+  units in those files, load in the solver's registered units (`vp` km/s,
+  `rho` g/cm^3, `phi`/`theta` radians), and saved `Motion` rotation angles stay
+  radians. Other bare values, such as km lengths, need the project reopened
+  with `fs.Project(name=..., path=..., load_if_exists=True, units={...km table...})`
   so they keep their meaning. A property with a material control is written
   in the solver's property units (km/s, g/cm^3, GPa): its bare reference is
   read in the default units and converted, and its control coefficients are
