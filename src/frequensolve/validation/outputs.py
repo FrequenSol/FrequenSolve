@@ -57,6 +57,7 @@ _FIELD_SELECTOR_SUFFIXES = {
     "tt",
     "div",
     "curl",
+    "all",
 }
 
 
@@ -410,9 +411,9 @@ def _validate_field(field: Any, path: str, ctx: _ValidationContext) -> None:
         if physics in {"acoustic", "acoustic_axisym"}:
             allowed &= {"pressure", "velocity", "p_velocity", "s_velocity"}
         elif physics in {"elastic", "elastic_axisym"}:
-            allowed &= {"velocity", "p_velocity", "s_velocity"}
+            allowed &= {"velocity", "p_velocity", "s_velocity", "strain"}
         elif physics in {"coupled", "coupled_axisym"}:
-            allowed &= {"pressure", "velocity", "p_velocity", "s_velocity"}
+            allowed &= {"pressure", "velocity", "p_velocity", "s_velocity", "strain"}
     if ctx.workflow == "transient":
         # Velocity samples the Newmark rate (solids) or the accumulated
         # pressure integral (fluids); harmonic recovery is not used.
@@ -465,11 +466,8 @@ def _is_advanced_field(value: str) -> bool:
 
 
 def _is_component_selector(value: str, allowed: set[str]) -> bool:
-    for field in allowed:
-        prefix = f"{field}_"
-        if value.startswith(prefix):
-            return value.removeprefix(prefix) in _FIELD_SELECTOR_SUFFIXES
-    return False
+    field, separator, selector = value.rpartition("_")
+    return bool(separator and field in allowed and selector in _FIELD_SELECTOR_SUFFIXES)
 
 
 def _validate_requested_properties(

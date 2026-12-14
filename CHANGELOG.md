@@ -21,6 +21,11 @@ prepared.
   poroelastic jobs accept `strain`, and transient `anisotropic_acoustic` jobs
   accept `normal_stress`, `pressure_horizontal`, `pressure_axial` and
   `pressure` receivers.
+- **Receiver components take `time_derivative`.** `ReceiverComponent` and
+  `add_component` accept an integer power of the time derivative from -2 to
+  2, which the solver already reads; the component's `units` then describe the
+  differentiated measurement. Galerkin elastic and coupled receivers validate
+  `strain`, and tensor fields validate their `_all` (all components) selector.
 - Removed the `examples/` directory (`mixed_parameterizations_2d.py`,
   `meshed_controls_2d.py`); the tutorials are the runnable examples.
 - **Default units are SI, set per project, and always written out.** A bare

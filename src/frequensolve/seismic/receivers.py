@@ -205,6 +205,7 @@ class ReceiverComponent:
             Elastic-qualified names and tensor component suffixes are supported.
         direction: Optional measurement direction for vector fields.
         units: Optional output units for this component.
+        time_derivative: Integer power of the time derivative, from -2 to 2.
         weight: Optional constant complex weight applied to the component.
         transfer: Optional ReceiverTransferFunction mapping ideal to measured fields.
         response: Reserved for reciprocal surveys; not used for calibration.
@@ -215,6 +216,7 @@ class ReceiverComponent:
     expression: Optional[Dict[str, Any]] = None
     direction: Optional[Union[List[float], Direction]] = None
     units: Optional[str] = None
+    time_derivative: int = 0
     weight: Optional[Any] = None
     transfer: Optional[Any] = None
     response: Optional[Any] = dataclasses.field(default=None, repr=False)
@@ -224,6 +226,15 @@ class ReceiverComponent:
 
         if not isinstance(self.field, ReceiverExpression):
             self.field = canonical_field(self.field)
+        if (
+            isinstance(self.time_derivative, bool)
+            or not isinstance(self.time_derivative, Integral)
+            or not -2 <= self.time_derivative <= 2
+        ):
+            raise ValueError(
+                "Receiver time_derivative must be an integer between -2 and 2"
+            )
+        self.time_derivative = int(self.time_derivative)
         if self.weight is not None:
             _complex_to_fs(self.weight, label="receiver component weight")
 
@@ -241,7 +252,7 @@ class ReceiverComponent:
             raise ValueError(
                 "Typed receiver components need a simulation or explicit physics dimension"
             )
-        if self.units is not None:
+        if self.units is not None and self.time_derivative == 0:
             expression = expression.to(self.units)
         if self.direction is not None:
             if expression.rank != 1:
@@ -284,6 +295,9 @@ class ReceiverComponent:
                 if expression.rank == 0 or self.direction is not None
                 else f"{self.name}.{component.name}"
             )
+            component.time_derivative = self.time_derivative
+            if self.time_derivative:
+                component.units = self.units
             component.weight = self.weight
             component.transfer = self.transfer
             component.response = self.response
@@ -329,6 +343,11 @@ class ReceiverComponent:
             ),
             **({"units": self.units} if self.units is not None else {}),
             **(
+                {"time_derivative": self.time_derivative}
+                if self.time_derivative
+                else {}
+            ),
+            **(
                 {
                     "weight": _complex_to_fs(
                         self.weight,
@@ -361,16 +380,19 @@ class ReceiverComponent:
         if "direction" in data:
             data["direction"] = Direction.from_fs(data["direction"])
         field = canonical_field(data.get("field", data["name"]))
-        if data.get("time_derivative") == 1 and "expression" not in data:
+        time_derivative = data.get("time_derivative", 0)
+        if time_derivative == 1 and "expression" not in data:
             candidate = field.replace("strain", "strain_rate", 1)
             if _strain_rate_base(candidate) == field:
                 field = candidate
+                time_derivative = 0
         return cls(
             name=data["name"],
             field=field,
             expression=data.get("expression"),
             direction=data.get("direction"),
             units=data.get("units"),
+            time_derivative=time_derivative,
             weight=data.get("weight"),
             transfer=data.get("transfer"),
             response=data.get("response"),
@@ -566,6 +588,7 @@ class ReceiverDevice(UnitInputs, TypeTaggedMixin, ABC):
         direction: Optional[List[float]] = None,
         *,
         units: Optional[str] = None,
+        time_derivative: int = 0,
         weight: Optional[Any] = None,
         transfer: Optional[ReceiverTransferFunction] = None,
     ) -> "ReceiverComponent":
@@ -576,6 +599,7 @@ class ReceiverDevice(UnitInputs, TypeTaggedMixin, ABC):
             field: String field name or typed physical field/expression to measure.
             direction: Optional measurement direction for vector fields.
             units: Optional output units.
+            time_derivative: Integer power of the time derivative, from -2 to 2.
             weight: Optional constant complex component weight.
             transfer: Optional transfer function at the physical receiver nodes.
 
@@ -588,6 +612,7 @@ class ReceiverDevice(UnitInputs, TypeTaggedMixin, ABC):
             field=field,
             direction=direction,
             units=units,
+            time_derivative=time_derivative,
             weight=weight,
             transfer=transfer,
         )
