@@ -48,9 +48,9 @@ class RadialModel(ModelBase):
     another); the model's payload always states them.
 
     Material properties and per-layer ``physics`` follow ``LayeredModel``.
-    ``add_inclusion`` places disjoint disks (2D) or spheres (3D) within a named
-    layer. ``mesh`` writes a coarse curved seed for a 2D model of circular
-    layers; native adaptive refinement supplies the resolution.
+    ``add_inclusion`` changes a layer's properties inside disjoint disks (2D)
+    or spheres (3D). ``mesh`` writes a coarse curved seed for a 2D model of
+    circular layers; native adaptive refinement supplies the resolution.
     """
 
     dimension: int
@@ -140,27 +140,19 @@ class RadialModel(ModelBase):
         radius: Any,
         host: str,
         properties: Mapping[str, Any] | None,
-        physics: str | None = None,
-        fitted: bool = False,
     ) -> ModelSubdomain:
-        """Add a disk/sphere strictly inside a host, rejecting touching regions.
+        """Change a layer's properties inside a disk (2D) or sphere (3D).
 
-        By default the inclusion changes the host's material properties inside
-        the disk/sphere through coordinate expressions; it adds no mesh
-        entities, keeps the host physics and may set only properties the host
-        already has. ``RadialModel.mesh`` seeds such models directly.
-        ``fitted=True`` instead makes the inclusion its own material region
-        with its own ``physics`` (an elastic grain in a fluid, say), bounded by
-        an exact interface; that needs a mesh which fits the inclusion, made
-        elsewhere and attached with ``MeshManager(file=...)``.
-
-        The containment test is conservative for ellipses: it requires the
-        sphere's circumscribed radial margin to fit the host ellipse. The
-        inclusion name also identifies its implicit circle/sphere surface for
-        ``mesh.add_surface_grading(name, ...)``.
+        The inclusion keeps the host layer's physics and may set only
+        properties the host already has. Its properties are coordinate
+        expressions on the host, so it adds no mesh entities and
+        ``RadialModel.mesh`` seeds the model unchanged. It must lie strictly
+        inside its host and must not touch another inclusion; the containment
+        test is conservative for ellipses (the sphere's circumscribed radial
+        margin must fit the host ellipse). The inclusion name also identifies
+        its implicit circle/sphere surface for
+        ``mesh.add_surface_grading(name, ...)``. Returns the host subdomain.
         """
-        if not isinstance(fitted, bool):
-            raise TypeError("fitted must be a boolean")
         c = _length(center, self.units)
         radius_value = _length(radius, self.units)
         if c.shape != (self.dimension,) or radius_value.ndim != 0 or radius_value <= 0:
@@ -190,46 +182,24 @@ class RadialModel(ModelBase):
                 raise ValueError("Inclusions must not touch or overlap")
         if name in self._reserved_surface_names():
             raise ValueError(f"Surface name {name!r} is already used")
-        material = self._material(name, properties, physics)
         host_material = next(s for s in self.subdomains if s.name == host)
-        if not fitted:
-            own_region = "pass fitted=True to make it its own meshed region"
-            if physics is not None and physics != host_material.physics:
+        material = self._material(name, properties, host_material.physics)
+        shear = any(key.lower() == "vs" for key in material.properties)
+        if host_material.physics == "acoustic" and shear:
+            raise ValueError(
+                f"Inclusion {name!r} sets Vs inside acoustic host {host!r}; an "
+                f"inclusion keeps its host's physics"
+            )
+        for key in material.properties:
+            if key not in host_material.properties:
                 raise ValueError(
-                    f"Inclusion {name!r} must use the host physics "
-                    f"({host_material.physics}) to be material-only; {own_region}"
+                    f"Host {host!r} has no background property {key!r} for "
+                    f"inclusion {name!r}"
                 )
-            shear = any(key.lower() == "vs" for key in material.properties)
-            if host_material.physics == "acoustic" and shear:
-                raise ValueError(
-                    f"Inclusion {name!r} sets Vs inside acoustic host {host!r}, "
-                    f"which a material-only inclusion cannot; {own_region} with "
-                    f"physics='elastic'"
-                )
-            for key in material.properties:
-                if key not in host_material.properties:
-                    raise ValueError(
-                        f"Host {host!r} has no background property {key!r} for "
-                        f"material-only inclusion {name!r}; {own_region}"
-                    )
         self.add_implicit_surface(
             ImplicitSurface(name, "sphere", c=c.tolist(), r=r, units=self.units)
         )
-        self.inclusions.append(
-            dict(
-                name=name,
-                center=c.tolist(),
-                radius=r,
-                host=host,
-                mesh_block_id=(
-                    material.mesh_block_id if fitted else host_material.mesh_block_id
-                ),
-                fitted=fitted,
-            )
-        )
-        if fitted:
-            self.add_subdomain(material)
-            return material
+        self.inclusions.append(dict(name=name, center=c.tolist(), radius=r, host=host))
         self._add_material_inclusion(host_material, material, c, r)
         return host_material
 
@@ -315,11 +285,9 @@ class RadialModel(ModelBase):
         outside it; it creates no layer. ``core="ogrid"`` instead uses a
         central diamond and four surrounding quads (four sectors only).
 
-        The seed needs a 2D model with concentric circular layers. Inclusions
-        are allowed unless they are ``fitted=True``, since the default
-        material-only inclusions need no mesh entities. For a 3D pipe,
-        elliptical layers or fitted inclusions, author the mesh
-        elsewhere and attach it with ``MeshManager(file=...)``. The outer
+        The seed needs a 2D model with concentric circular layers; inclusions
+        need no mesh entities. For a 3D pipe or elliptical layers, author the
+        mesh elsewhere and attach it with ``MeshManager(file=...)``. The outer
         boundary is labelled ``radial_outer``; use ``model.pml()`` to request
         native automatic radial extrusion and stretching for frequency-domain
         and transient jobs.

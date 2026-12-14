@@ -32,13 +32,14 @@ def test_units_and_round_trip(dimension):
         host="fluid",
         center=[0] * dimension,
         radius=Q_(1000, "um"),
-        properties=STEEL,
-        physics="elastic",
-        fitted=True,
+        properties={"Vp": Q_(1600, "m/s")},
     )
     payload = model.to_fs()
     assert model.layers[1]["radii"] == [10.5, 10.5]
-    assert payload["subdomains"][3]["physics"] == "elastic"
+    assert len(payload["subdomains"]) == 3
+    assert payload["radial_geometry"]["inclusions"] == [
+        {"name": "grain", "center": [0.0] * dimension, "radius": 1.0, "host": "fluid"}
+    ]
     assert ModelBase.from_fs(payload).to_fs() == payload
 
 
@@ -79,8 +80,7 @@ def test_inclusions_respect_host(center, radius, host):
             center=center,
             radius=radius,
             host=host,
-            properties=STEEL,
-            fitted=True,
+            properties={"Vp": Q_(2000, "m/s")},
         )
     assert not model.inclusions
 
@@ -92,8 +92,7 @@ def test_inclusions_reject_overlap_and_end_contact():
         center=[0, 0, 0],
         radius=1,
         host="fluid",
-        properties=STEEL,
-        fitted=True,
+        properties={"Vp": Q_(2000, "m/s")},
     )
     for c in ([2, 0, 0], [0, 0, 3]):
         with pytest.raises(ValueError):
@@ -102,8 +101,7 @@ def test_inclusions_reject_overlap_and_end_contact():
                 center=c,
                 radius=1,
                 host="fluid",
-                properties=STEEL,
-                fitted=True,
+                properties={"Vp": Q_(2000, "m/s")},
             )
     assert len(model.inclusions) == 1
 
@@ -154,21 +152,6 @@ def test_seed_has_positive_curved_jacobians(tmp_path, options):
     _assert_positive_curved_jacobians(path)
 
 
-def _pipe_with_fitted_grain():
-    model = RadialModel(units="mm")
-    model.add_layer(name="fluid", radius=10, properties=WATER, physics="acoustic")
-    model.add_inclusion(
-        name="grain",
-        host="fluid",
-        center=[0, 0],
-        radius=1,
-        properties=STEEL,
-        physics="elastic",
-        fitted=True,
-    )
-    return model
-
-
 def _elliptical_pipe():
     model = RadialModel(units="mm")
     model.add_layer(name="fluid", radius=[10, 8], properties=WATER)
@@ -180,9 +163,8 @@ def _elliptical_pipe():
     [
         (lambda: pipe(dimension=3), "3D pipe"),
         (_elliptical_pipe, "elliptical"),
-        (_pipe_with_fitted_grain, r"inclusion surfaces \(grain\)"),
     ],
-    ids=["3d", "ellipse", "fitted"],
+    ids=["3d", "ellipse"],
 )
 def test_seed_names_the_geometry_it_cannot_mesh(tmp_path, build, message):
     with pytest.raises(ValueError, match=message) as error:
@@ -255,9 +237,7 @@ def test_inclusion_exposes_unit_bearing_surface_for_grading(dimension):
         host="fluid",
         center=center,
         radius=Q_(50, "um"),
-        properties=STEEL,
-        physics="elastic",
-        fitted=True,
+        properties={"Vp": Q_(1600, "m/s")},
     )
     payload = model.to_fs()
     surface = next(s for s in payload["surfaces"] if s["name"] == "grain")
@@ -290,16 +270,14 @@ def test_inclusion_surface_name_collision_is_atomic():
             host="fluid",
             center=[0, 0],
             radius=1,
-            properties=STEEL,
-            physics="elastic",
-            fitted=True,
+            properties={"Vp": Q_(1600, "m/s")},
         )
     assert len(model.subdomains) == count
     assert not model.inclusions
 
 
 @pytest.mark.parametrize("dimension", [2, 3])
-def test_material_only_inclusions_overlay_properties_without_new_domains(dimension):
+def test_inclusions_overlay_properties_without_new_domains(dimension):
     model = pipe(dimension)
     fluid = model.subdomains[0]
     model.add_inclusion(
@@ -308,11 +286,8 @@ def test_material_only_inclusions_overlay_properties_without_new_domains(dimensi
         center=[0] * dimension,
         radius=0.1,
         properties={"Vp": Q_(3000, "m/s"), "Rho": Q_(2650, "kg/m^3")},
-        physics="acoustic",
-        fitted=False,
     )
     assert len(model.subdomains) == 3
-    assert model.inclusions[0]["mesh_block_id"] == fluid.mesh_block_id
     axes = ("x", "z") if dimension == 2 else ("x", "y", "z")
     variables = {f"radial_{axis}": np.array([0.0, 0.5]) for axis in axes}
     fields = {name: value.get() for name, value in fluid.fields.items()}
@@ -322,7 +297,7 @@ def test_material_only_inclusions_overlay_properties_without_new_domains(dimensi
 
 
 @pytest.mark.parametrize("core,ntri,nquad", [("triangles", 4, 8), ("ogrid", 0, 13)])
-def test_circular_sector_seed_ignores_material_inclusions(tmp_path, core, ntri, nquad):
+def test_circular_sector_seed_ignores_inclusions(tmp_path, core, ntri, nquad):
     model = RadialModel(units="mm")
     for name, radius in [("fluid", 10), ("wall", 11), ("bath", 15)]:
         model.add_layer(name=name, radius=radius, physics="acoustic", properties=WATER)
@@ -332,7 +307,6 @@ def test_circular_sector_seed_ignores_material_inclusions(tmp_path, core, ntri, 
         center=[1, 2],
         radius=0.05,
         properties={"Vp": 3},
-        fitted=False,
     )
     path = tmp_path / "seed.gmp"
     model.mesh(path, sectors=4, core=core)
@@ -353,23 +327,7 @@ def test_circular_sector_seed_ignores_material_inclusions(tmp_path, core, ntri, 
     assert area == pytest.approx(2 * 15**2)
 
 
-def test_material_inclusion_rejects_physics_change_atomically():
-    model = pipe()
-    before = model.to_fs()
-    with pytest.raises(ValueError, match="host physics"):
-        model.add_inclusion(
-            name="grain",
-            host="fluid",
-            center=[0, 0],
-            radius=0.1,
-            properties=STEEL,
-            physics="elastic",
-            fitted=False,
-        )
-    assert model.to_fs() == before
-
-
-def test_inclusions_are_material_only_by_default(tmp_path):
+def test_inclusion_keeps_its_host_physics_atomically(tmp_path):
     model = RadialModel(units="mm")
     fluid = model.add_layer(
         name="fluid", radius=10, properties=WATER, physics="acoustic"
@@ -385,15 +343,13 @@ def test_inclusions_are_material_only_by_default(tmp_path):
     )
     assert added is fluid
     assert len(model.subdomains) == count
-    assert model.inclusions[0]["fitted"] is False
     model.mesh(tmp_path / "seed.gmp")
 
     before = model.to_fs()
-    with pytest.raises(ValueError, match="fitted=True") as error:
+    with pytest.raises(ValueError, match="keeps its host's physics"):
         model.add_inclusion(
             name="steel", host="fluid", center=[-3, 0], radius=0.5, properties=STEEL
         )
-    assert "physics='elastic'" in str(error.value)
     assert model.to_fs() == before
 
 
@@ -407,7 +363,6 @@ def test_small_triangle_core_is_mesh_only(tmp_path):
         center=[7, 0],
         radius=0.1,
         properties={"Vp": 3000},
-        fitted=False,
     )
     before = model.to_fs()
     path = tmp_path / "small_core.gmp"
