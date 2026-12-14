@@ -25,6 +25,10 @@ from frequensolve.orchestrator.sites.base import (
     RunResult,
 )
 from frequensolve.simulation.jobs import BaseJob
+from frequensolve.simulation.jobs._transient_fwi import (
+    fwi_capability,
+    transient_fwi_support,
+)
 from frequensolve.solver import SolverCapabilities
 from tests.imaging_fakes import layered_simulation
 
@@ -843,10 +847,13 @@ def test_regularization_jobs_take_a_transient_source(tmp_path, fake_results):
     assert state["status"] == "completed" and state["tasks"] == []
 
 
-def _bounded_problem(tmp_path, fake_results, boundary, time):
-    site = TransientFWISite()
+def _bounded_problem(
+    tmp_path, fake_results, boundary, time, operations=None, physics="acoustic"
+):
+    site = TransientFWISite(operations)
     fake_results.append(site)
     simulation = layered_simulation(tmp_path / "project", save=False)
+    simulation.physics = physics
     simulation.BCs = fs.BoundaryConditions(
         [
             fs.BoundaryCondition(boundaries=["z_min"], conditions=["free"]),
@@ -871,25 +878,25 @@ EXPLICIT = fs.TimeIntegration.explicit(
     0.0, 0.4, dt=DT, scheme="central_difference", f_max=20.0
 )
 WALLS = ["x_min", "x_max", "z_max"]
+PML = fs.BoundaryCondition(boundaries=WALLS, conditions=["pml:fixed"])
+FIXED = fs.BoundaryCondition(boundaries=WALLS, conditions=["fixed"])
+#: A catalog without the transient FWI support entries (earlier Sauce builds).
+OLD = frozenset({"imaging.transient.waveform"})
+#: Every transient FWI support entry (Sauce builds with PML and coupled adjoints).
+NEW = OLD | {
+    fwi_capability(route, physics, pml)
+    for route in ("implicit", "explicit")
+    for physics in ("acoustic", "elastic", "coupled")
+    for pml in (False, True)
+}
 
 
 @pytest.mark.parametrize(
-    "boundary, time, match",
+    "boundary, time, operations, match",
     [
-        (fs.PML(boundaries=WALLS), EXPLICIT, "explicit transient FWI"),
+        (PML, EXPLICIT, OLD, "imaging.transient.fwi.explicit.acoustic.pml"),
         (
-            fs.BoundaryCondition(boundaries=WALLS, conditions=["pml:fixed"]),
-            EXPLICIT,
-            "scheme='newmark'",
-        ),
-        (fs.PML(boundaries=WALLS), TIME, "conditions=\\['pml:fixed'\\]"),
-        (
-            fs.BoundaryCondition(boundaries=WALLS, conditions=["pml:impedance"]),
-            TIME,
-            "fixed outer termination",
-        ),
-        (
-            fs.BoundaryCondition(boundaries=WALLS, conditions=["pml:fixed"]),
+            PML,
             fs.TimeIntegration(
                 0.0,
                 0.4,
@@ -898,48 +905,140 @@ WALLS = ["x_min", "x_max", "z_max"]
                 rho_infinity=1.0,
                 f_max=20.0,
             ),
-            "generalized_alpha",
+            OLD,
+            "scheme='generalized_alpha' needs",
+        ),
+        (fs.PML(boundaries=WALLS), TIME, NEW, "conditions=\\['pml:fixed'\\]"),
+        (
+            fs.BoundaryCondition(boundaries=WALLS, conditions=["pml:impedance"]),
+            EXPLICIT,
+            NEW,
+            "fixed outer termination",
+        ),
+        (
+            fs.BoundaryCondition(boundaries=WALLS, conditions=["sponge"]),
+            TIME,
+            NEW,
+            "sponge layers",
         ),
         (
             fs.BoundaryCondition(boundaries=WALLS, conditions=["absorbing"]),
             TIME,
+            OLD,
             "'absorbing'",
         ),
     ],
 )
 def test_unsupported_boundaries_are_reported_before_any_job(
-    tmp_path, fake_results, boundary, time, match
+    tmp_path, fake_results, boundary, time, operations, match
 ):
     with pytest.raises(ValueError, match=match):
-        problem, site = _bounded_problem(tmp_path, fake_results, boundary, time)
-        report = problem.capabilities()
-        assert not report["ok"]
-        raise ValueError("; ".join(report["errors"]))
+        _bounded_problem(tmp_path, fake_results, boundary, time, operations)
     assert all(not site.jobs for site in fake_results)
 
 
 @pytest.mark.parametrize(
-    "boundary, time",
+    "boundary, time, operations, physics",
     [
-        (fs.BoundaryCondition(boundaries=WALLS, conditions=["fixed"]), EXPLICIT),
-        (fs.BoundaryCondition(boundaries=WALLS, conditions=["pml:fixed"]), TIME),
+        (FIXED, EXPLICIT, OLD, "acoustic"),
+        (PML, TIME, OLD, "acoustic"),
+        (PML, EXPLICIT, NEW, "elastic"),
+        (PML, TIME, NEW, "coupled"),
     ],
 )
-def test_supported_boundaries_pass(tmp_path, fake_results, boundary, time):
-    problem, _ = _bounded_problem(tmp_path, fake_results, boundary, time)
+def test_supported_boundaries_pass(
+    tmp_path, fake_results, boundary, time, operations, physics
+):
+    problem, _ = _bounded_problem(
+        tmp_path, fake_results, boundary, time, operations, physics
+    )
     report = problem.capabilities()
     assert report["ok"], report["errors"]
 
 
-def test_elastic_pml_is_reported():
-    from frequensolve.imaging._transient_problem import _boundary_errors
+@pytest.mark.parametrize(
+    "physics, scheme, rho, fix",
+    [
+        ("acoustic", "rk4", None, None),
+        ("elastic", "central_difference4", None, None),
+        ("coupled", "central_difference", None, None),
+        ("coupled", "rk4", None, "scheme='central_difference'"),
+        ("acoustic", "imex4", None, "scheme='rk4'"),
+        ("coupled", "newmark", None, None),
+        ("elastic", "generalized_alpha", 1.0, None),
+        ("acoustic", "generalized_alpha", 0.8, "rho_infinity=1.0"),
+        ("acoustic", "radau", None, None),
+        ("elastic", "gauss", None, "scheme='newmark'"),
+    ],
+)
+def test_pml_clocks_follow_the_solver_catalog(physics, scheme, rho, fix):
+    simulation = SimpleNamespace(physics=physics, BCs=[PML])
+    time = SimpleNamespace(scheme=scheme, rho_infinity=rho)
+    report = SolverCapabilities("fs2d_s", NEW)
+    errors, warnings = transient_fwi_support(simulation, time, report)
+    assert warnings == []
+    if fix is None:
+        assert errors == []
+    else:
+        (error,) = errors
+        assert fix in error
 
-    simulation = SimpleNamespace(
-        BCs=[fs.BoundaryCondition(boundaries=WALLS, conditions=["pml:fixed"])]
+
+def test_old_solvers_keep_the_earlier_physics_and_pml_limits():
+    report = SolverCapabilities("fs2d_s", OLD)
+    newmark = SimpleNamespace(scheme="newmark", rho_infinity=None)
+    coupled = SimpleNamespace(physics="coupled", BCs=[])
+    (error,) = transient_fwi_support(coupled, newmark, report)[0]
+    assert "imaging.transient.fwi.implicit.coupled;" in error
+    elastic = SimpleNamespace(physics="elastic", BCs=[PML])
+    (error,) = transient_fwi_support(elastic, newmark, report)[0]
+    assert "imaging.transient.fwi.implicit.elastic.pml" in error
+    assert "'fixed' walls" in error
+    acoustic = SimpleNamespace(physics="acoustic", BCs=[PML])
+    assert transient_fwi_support(acoustic, newmark, report) == ([], [])
+
+
+def test_missing_entries_name_what_works_instead():
+    implicit_only = {fwi_capability("implicit", "coupled", pml) for pml in (0, 1)}
+    report = SolverCapabilities("fs2d_s", frozenset(implicit_only))
+    explicit = SimpleNamespace(scheme="central_difference", rho_infinity=None)
+    simulation = SimpleNamespace(physics="coupled", BCs=[PML])
+    (error,) = transient_fwi_support(simulation, explicit, report)[0]
+    assert "imaging.transient.fwi.explicit.coupled.pml" in error
+    assert "use an implicit clock (e.g. scheme='newmark') or update Sauce" in error
+    # An unknown catalog is assumed to list the entries, with a warning.
+    assert transient_fwi_support(simulation, explicit, None) == (
+        [],
+        [
+            "explicit coupled transient FWI with a PML needs a Sauce build that "
+            "advertises imaging.transient.fwi.explicit.coupled.pml"
+        ],
     )
-    (error,) = _boundary_errors(simulation, TIME, "elastic")
-    assert error.startswith("elastic transient FWI supports fixed and free")
-    assert _boundary_errors(simulation, TIME, "acoustic") == []
+
+
+def test_coupled_jobs_are_gated_by_the_site_catalog(tmp_path):
+    from frequensolve.orchestrator.sites.base import BaseSite
+    from frequensolve.solver import SolverFeatureError
+
+    simulation = layered_simulation(tmp_path / "project", save=False)
+    simulation.physics = "coupled"
+    simulation.save()
+    job = fs.TransientJob(
+        "coupled",
+        simulation,
+        time=TIME,
+        source=WAVELET,
+        point_source="dirac",
+        control_sensitivities={"observed": "observed.h5"},
+    )
+    job.validate_outputs()
+    site = SimpleNamespace(
+        solver_capabilities=lambda **_: SolverCapabilities("fs2d_s", OLD)
+    )
+    with pytest.raises(SolverFeatureError, match="implicit.coupled; update Sauce"):
+        BaseSite._require_solver_features(site, job)
+    site.solver_capabilities = lambda **_: SolverCapabilities("fs2d_s", NEW)
+    BaseSite._require_solver_features(site, job)
 
 
 @pytest.mark.parametrize("cfl_dt", [0.385747e-3, 0.7e-3, 1.23e-3, 0.4e-3])

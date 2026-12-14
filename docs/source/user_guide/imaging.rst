@@ -1423,18 +1423,16 @@ Transient FWI computes objective values and gradients only, so it runs with
 ``problem.dry_run()`` report every unsupported setting before any job runs,
 naming the object and the fix. The current scope is:
 
-- Lossless Cartesian acoustic or elastic media (``attenuation_model="gsls"`` is
-  rejected), fixed mesh and fixed ``dt``, stationary unfiltered receivers,
-  Dirac point sources.
+- Lossless Cartesian acoustic, elastic or coupled acoustic–elastic media
+  (``attenuation_model="gsls"`` is rejected), fixed mesh and fixed ``dt``,
+  stationary unfiltered receivers, Dirac point sources.
 - Newmark, implicit generalized-alpha, Gauss, Radau, centered differences of
   orders two and four, RK4 and IMEX4.
 - Boundaries: ``"fixed"`` and ``"free"`` everywhere, one condition per
-  boundary entry. A PML needs an implicit acoustic clock other than
-  generalized-alpha (Newmark, Gauss or Radau) and a fixed outer termination,
+  boundary entry, and PML layers with a fixed outer termination,
   ``fs.BoundaryCondition(boundaries=[...], conditions=["pml:fixed"])``
-  (``fs.PML`` terminates with an impedance condition). Explicit schemes and
-  elastic media take no PML: use fixed walls far enough away that their
-  reflections arrive after the record.
+  (``fs.PML`` terminates with an impedance condition; sponges are rejected).
+  The material controls do not act in the PML.
 - Material controls (``DepthProfile``, ``GridParameters``; ``MeshParameters``
   needs a solver that advertises ``imaging.transient.waveform``).
 - Tikhonov model regularization (``regularization=im.Tikhonov(...)`` on
@@ -1449,6 +1447,36 @@ naming the object and the fix. The current scope is:
 - Every receiver group uses the same misfit, without weights, normalization,
   projection or preprocessing hooks; ``band=`` must stay below the Nyquist
   frequency of the clock.
+
+Physics and PML support follow the solver catalog entries
+``imaging.transient.fwi.<route>.<physics>`` (fixed and free boundaries) and
+``imaging.transient.fwi.<route>.<physics>.pml``, with route ``implicit`` or
+``explicit`` and physics ``acoustic``, ``elastic`` or ``coupled``. Solvers that
+list them take a PML on these clocks:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 16 28 28 28
+
+   * - Route
+     - Acoustic
+     - Elastic
+     - Coupled
+   * - Explicit
+     - ``central_difference``, ``central_difference4``, ``rk4``
+     - ``central_difference``, ``central_difference4``, ``rk4``
+     - ``central_difference``, ``central_difference4``
+   * - Implicit
+     - ``newmark``, ``gauss``, ``radau``
+     - ``newmark``
+     - ``newmark``
+
+Implicit ``generalized_alpha`` takes a PML with ``rho_infinity=1``; ``imex4``
+takes none. Solvers without these entries take acoustic or elastic media and a
+PML only on implicit acoustic Newmark, Gauss or Radau clocks; elsewhere use
+fixed walls far enough away that their reflections arrive after the record.
+A missing entry raises before any job runs and names what works instead;
+an unknown catalog adds a warning to ``capabilities()``.
 
 The problem queries the solver catalog. Solvers that list
 ``imaging.transient.waveform`` evaluate line-search trials without the
@@ -1519,7 +1547,8 @@ the budget explicitly.
    ``Regularization`` mapping adds the model regularization to the objective
    (``job.control_objective_terms`` returns the misfit and regularization
    parts) and ``Smoothing`` maps the written covector, keeping the unsmoothed
-   one.
+   one. A site with a known solver catalog checks the physics and PML of the
+   job against the ``imaging.transient.fwi`` entries above before the run.
 
 Regularization, smoothing and preconditioning
 ---------------------------------------------

@@ -25,6 +25,12 @@ Tikhonov energy inside each job, with the same material callback and stage
 context as the frequency route's regularization jobs, and returns the
 objective with its misfit and regularization parts and the covector with the
 regularization gradient.
+
+Physics and boundaries follow the catalog entries
+``imaging.transient.fwi.<route>.<physics>`` and ``...<physics>.pml``: solvers
+that list them take coupled acoustic-elastic physics and ``"pml:fixed"``
+layers on the clocks they support; older solvers take acoustic or elastic
+physics and a PML only on implicit acoustic Newmark, Gauss or Radau clocks.
 """
 
 from __future__ import annotations
@@ -64,6 +70,7 @@ from frequensolve.imaging.problem import (
 from frequensolve.imaging.time_window import passband_hz
 from frequensolve.inversion.validation import gradient_taylor_test
 from frequensolve.simulation._acquisition_motion import source_points
+from frequensolve.simulation.jobs._transient_fwi import transient_fwi_support
 from frequensolve.simulation.jobs.transient import TransientJob
 from frequensolve.simulation.time import TimeFunction, TimeIntegration
 from frequensolve.units import _scalar_in_units
@@ -616,7 +623,11 @@ class TransientImagingProblem(ImagingProblem):
 
         Returns ``errors`` (combinations Sauce rejects; each names the fix),
         ``warnings``, the solver ``route`` when the site's solver catalog is
-        known (``"native"`` or ``"full"``) and the trace ``band``.
+        known (``"native"`` or ``"full"``) and the trace ``band``. Physics,
+        boundaries and clock are checked against the catalog's
+        ``imaging.transient.fwi.<route>.<physics>[.pml]`` entries; an unknown
+        catalog is assumed to list them, with a warning when the setup needs
+        them.
         """
 
         shared = self._shared
@@ -627,19 +638,10 @@ class TransientImagingProblem(ImagingProblem):
         warnings: List[str] = []
         if extension is not None:
             errors.append("transient FWI updates material controls; remove extension")
-        physics = str(getattr(simulation, "physics", "") or "")
-        if physics not in {"acoustic", "elastic"} or getattr(
-            simulation, "axisymmetric", False
-        ):
-            errors.append(
-                "transient FWI requires Cartesian acoustic or elastic physics "
-                f"(simulation {simulation.name!r} uses {physics!r}"
-                + (
-                    ", axisymmetric)"
-                    if getattr(simulation, "axisymmetric", False)
-                    else ")"
-                )
-            )
+        report = self._solver_catalog()
+        support, notes = transient_fwi_support(simulation, template.time, report)
+        errors.extend(support)
+        warnings.extend(notes)
         model = getattr(simulation, "model", None)
         attenuation = getattr(model, "attenuation_model", None)
         if isinstance(attenuation, str) and attenuation.strip().lower() not in {"none"}:
@@ -656,7 +658,6 @@ class TransientImagingProblem(ImagingProblem):
                 "GridParameters, MeshParameters); remove " + ", ".join(others)
             )
         errors.extend(_template_errors(template))
-        errors.extend(_boundary_errors(simulation, template.time, physics))
         names = [group.name for group in shared.groups]
         misfit = self.misfit
         errors.extend(_misfit_errors(misfit, names))
@@ -683,7 +684,6 @@ class TransientImagingProblem(ImagingProblem):
                         f"{window!r} holds fewer than two samples of the "
                         f"{float(time.dt) * 1e3:g} ms clock; Wasserstein needs two"
                     )
-        report = self._solver_catalog()
         route = None
         regularized = self.regularization is not None or self.smoothing is not None
         if regularized:
@@ -1357,70 +1357,6 @@ def _template(
         template.mass_damping = forward.mass_damping
         template.checkpoint = copy.deepcopy(forward.checkpoint)
     return template
-
-
-def _boundary_errors(simulation: Any, time: TimeIntegration, physics: str) -> List[str]:
-    """Return the boundary setups Sauce's transient material adjoints reject.
-
-    Explicit schemes take fixed and free boundaries only. Implicit schemes
-    also take a PML with a fixed outer termination (``"pml:fixed"``) for
-    acoustic Newmark/Gauss/Radau clocks, not elastic or generalized-alpha.
-    One condition per boundary entry.
-    """
-
-    from frequensolve.simulation.time import _EXPLICIT_SCHEMES
-
-    explicit = time.scheme in _EXPLICIT_SCHEMES
-    errors: List[str] = []
-    for bc in getattr(simulation, "BCs", None) or []:
-        conditions = [str(c).strip().lower() for c in (bc.conditions or [])]
-        label = (
-            f"boundary condition {bc.name!r}"
-            if getattr(bc, "name", None)
-            else f"boundaries {list(bc.boundaries)}"
-        )
-        if len(conditions) != 1:
-            errors.append(
-                f"transient FWI needs one condition per boundary entry; {label} "
-                f"combines {conditions}"
-            )
-            continue
-        condition = conditions[0]
-        if condition in {"fixed", "free"}:
-            continue
-        absorbing = condition.split(":", 1)[0] in {"pml", "sponge"}
-        if not absorbing:
-            errors.append(
-                f"transient FWI supports fixed, free and (implicit clocks) "
-                f"'pml:fixed' boundaries; {label} uses {condition!r}"
-            )
-        elif explicit:
-            errors.append(
-                f"explicit transient FWI (scheme={time.scheme!r}) supports fixed and "
-                f"free boundaries only; {label} uses {condition!r}: replace it by "
-                "'fixed' walls far enough away that their reflections miss the "
-                "record, or use an implicit clock (e.g. scheme='newmark') with "
-                "conditions=['pml:fixed']"
-            )
-        elif physics == "elastic":
-            errors.append(
-                f"elastic transient FWI supports fixed and free boundaries only; "
-                f"{label} uses {condition!r}: replace it by 'fixed' walls far "
-                "enough away that their reflections miss the record"
-            )
-        elif time.scheme == "generalized_alpha":
-            errors.append(
-                f"transient FWI with scheme='generalized_alpha' supports fixed and "
-                f"free boundaries only; {label} uses {condition!r}: use "
-                "scheme='newmark' (or a Gauss/Radau scheme) with the PML"
-            )
-        elif not condition.endswith(":fixed"):
-            errors.append(
-                f"transient FWI needs a PML with a fixed outer termination; {label} "
-                f"uses {condition!r} (impedance by default): use "
-                "fs.BoundaryCondition(boundaries=..., conditions=['pml:fixed'])"
-            )
-    return errors
 
 
 def _template_errors(template: TransientJob) -> List[str]:

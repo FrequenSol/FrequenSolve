@@ -1482,7 +1482,7 @@ class BaseSite:
         return report is not None and report.supports(UNIT_TAGGED_QUANTITIES)
 
     def _require_solver_features(self, job: Any) -> None:
-        """Reject saved job inputs that the configured solver would silently ignore."""
+        """Reject saved job inputs that the configured solver would ignore or reject."""
 
         simulation = getattr(job, "effective_simulation", None)
         if simulation is None:
@@ -1518,6 +1518,24 @@ class BaseSite:
                     "The configured solver does not support borehole material sectors; "
                     "update it before running this model. Older backends ignore the sectors."
                 )
+        if getattr(job, "control_sensitivities", None) is not None:
+            from frequensolve.simulation.jobs._transient_fwi import (
+                transient_fwi_support,
+            )
+            from frequensolve.simulation.jobs.transient import TransientJob
+
+            if isinstance(job, TransientJob):
+                report = self.solver_capabilities(
+                    **solver_backend_selection(simulation)
+                )
+                # An unknown or unqueried catalog leaves the checks to the solver.
+                if report is not None and getattr(report, "operations", ()) is not None:
+                    errors, _ = transient_fwi_support(simulation, job.time, report)
+                    if errors:
+                        raise SolverFeatureError(
+                            "Transient material sensitivities are not supported by "
+                            "the configured solver: " + "; ".join(errors)
+                        )
 
     def _job_validation_options(self, job: Any) -> Dict[str, Any]:
         """Return execution-site-specific preflight options for one job."""

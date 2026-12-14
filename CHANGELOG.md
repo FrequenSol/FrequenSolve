@@ -190,10 +190,21 @@ prepared.
   regularization jobs on the transient job, as in the frequency domain;
   `RegularizationJob` accepts a `TransientJob` source with an explicit input
   vector. `capabilities()` reports boundaries the transient adjoints reject
-  (any PML on explicit clocks, elastic media or generalized-alpha; a PML
-  without `pml:fixed` termination) before any job runs. Observed traces on a
-  CFL-chosen clock whose end is not a step multiple are checked against the
-  solver's whole-step count instead of a rounded one.
+  before any job runs. Observed traces on a CFL-chosen clock whose end is not
+  a step multiple are checked against the solver's whole-step count instead
+  of a rounded one.
+- Transient FWI takes coupled acoustic-elastic physics and `pml:fixed` layers
+  on solvers that advertise `imaging.transient.fwi.<route>.<physics>` and its
+  `.pml` entry (route `implicit` or `explicit`; physics `acoustic`, `elastic`
+  or `coupled`): explicit `central_difference`, `central_difference4` and
+  `rk4` (coupled: centered differences only), implicit `newmark` and
+  `generalized_alpha` with `rho_infinity=1`, and acoustic `gauss`/`radau`.
+  `imex4`, sponges and impedance terminations stay rejected. Solvers without
+  these entries keep the earlier limits (acoustic or elastic; a PML only on
+  implicit acoustic Newmark, Gauss or Radau). `capabilities()` and sites with
+  a known catalog raise before any job runs, naming the missing entry and what
+  works instead; `TransientJob(control_sensitivities=...)` accepts coupled
+  physics.
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks

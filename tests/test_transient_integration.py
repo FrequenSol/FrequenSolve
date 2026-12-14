@@ -546,3 +546,62 @@ def test_local_angular_tasks_loading_and_restart(tmp_path):
     np.testing.assert_allclose(
         resumed.values[:, 0], modes.values[:, -1], rtol=1e-4, atol=0
     )
+
+
+def test_coupled_pml_fwi_gradient(tmp_path):
+    """Coupled Newmark FWI with PML on every side, through the imaging API.
+
+    Runs only on a solver that advertises the catalog entry. The observed
+    source is 10 % stronger than the modeled one, so the misfit is nonzero.
+    """
+    from frequensolve import imaging as im
+    from frequensolve.solver import query_local_solver_capabilities
+
+    executable = os.environ["FS_TEST_TRANSIENT_EXECUTABLE"]
+    needed = "imaging.transient.fwi.implicit.coupled.pml"
+    if not query_local_solver_capabilities(executable).supports(needed):
+        pytest.skip(f"the solver does not advertise {needed}")
+    sim = simulation(tmp_path / "project", "coupled")
+    sim.BCs = fs.BoundaryConditions(
+        [
+            fs.BoundaryCondition(
+                name="pml",
+                boundaries=["x_min", "x_max", "z_min", "z_max"],
+                conditions=["pml:fixed"],
+            )
+        ]
+    )
+    sim.acquisition.add_receiver_group(
+        "water",
+        fs.ReceiverNode(components=[fs.ReceiverComponent(name="p", field="pressure")]),
+        coords=[[0.3, 0.1], [0.7, 0.1]],
+    )
+    time = fs.TimeIntegration(0, 0.3, dt=0.004, scheme="newmark", pml_frequency=8)
+    observed = fs.TransientJob(
+        "observed",
+        sim,
+        time=time,
+        source=fs.TimeFunction.ricker(8, delay=0.15, amplitude=1.1),
+        point_source="dirac",
+    )
+    site = LocalSite(
+        solver=executable,
+        solver_policy="off",
+        n_workers=1,
+        threads_per_worker=1,
+        shutdown_on_completion=True,
+        environment={"OMPI_MCA_btl": "self", "VECLIB_MAXIMUM_THREADS": "1"},
+    )
+    assert site.run(observed, check=True).successful
+    problem = im.ImagingProblem(
+        sim,
+        controls=im.DepthProfile("vp", "layer1", count=3),
+        observed=observed,
+        source=fs.TimeFunction.ricker(8, delay=0.15),
+        site=site,
+    )
+    assert problem.capabilities()["ok"]
+    evaluation = problem.linearize()
+    assert evaluation.value > 0
+    gradient = evaluation.gradient.values
+    assert np.isfinite(gradient).all() and np.abs(gradient).max() > 0

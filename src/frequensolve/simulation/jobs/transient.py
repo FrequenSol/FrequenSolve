@@ -90,10 +90,13 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     if the new run will write to that same directory.
 
     Set ``control_sensitivities={"observed": trace_store, "active": ["vp"]}``
-    to compute a lossless acoustic or elastic objective and a native
+    to compute a lossless acoustic, elastic or coupled objective and a native
     model-control covector (the low-level form of transient FWI; see
     ``imaging.ImagingProblem`` for the workflow API). This route uses fixed
-    acquisition, Dirac sources, and CPU checkpoint replay. Optional keys are
+    acquisition, Dirac sources, and CPU checkpoint replay. Coupled physics and
+    PML layers need a solver that advertises
+    ``imaging.transient.fwi.<route>.<physics>[.pml]``; sites with a known
+    catalog reject other setups before the run. Optional keys are
     ``current`` for a baseline control vector, ``slots`` and ``ram_slots`` for
     replay, and result-relative ``gradient`` and ``objective`` filenames. The
     optional ``misfit`` mapping selects ``comparison="wasserstein"`` or the
@@ -1183,14 +1186,16 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         """Validate the supported physical and output boundary before export."""
         sim: Any = self.effective_simulation
         if self.control_sensitivities is not None:
+            # Coupled physics and PML layers depend on the solver catalog,
+            # which the site checks before the run.
             if (
-                sim.physics not in {"acoustic", "elastic"}
+                sim.physics not in {"acoustic", "elastic", "coupled"}
                 or sim.axisymmetric
                 or self.n_modes is not None
             ):
                 raise ValueError(
-                    "Transient material sensitivities require Cartesian acoustic "
-                    "or elastic physics"
+                    "Transient material sensitivities require Cartesian acoustic, "
+                    "elastic or coupled physics"
                 )
             if self.point_source != "dirac" or self.source_motion is not None:
                 raise ValueError(
