@@ -256,14 +256,16 @@ def test_local_native_wave_output_and_restart(tmp_path, physics, schedule):
     )
     result = site.run(job, check=True)
     assert result.successful
+    # The job-level schedule also writes the first and final steps.
+    steps = np.union1d(schedule.steps(job.time), [0, job.time.steps])
     traces = job.traces.open().read("receivers")
     assert traces.sizes["receiver"] == 2
-    np.testing.assert_array_equal(traces.step, schedule.steps(job.time))
+    np.testing.assert_array_equal(traces.step, steps)
     data = job.wavefields.open()
-    np.testing.assert_array_equal(data.steps, schedule.steps(job.time))
+    np.testing.assert_array_equal(data.steps, steps)
     values = data.read("field")
     assert np.isfinite(values).all() and np.max(np.abs(values)) > 0
-    assert_paraview(job, schedule.steps(job.time), field)
+    assert_paraview(job, steps, field)
     assert job.is_run_current()
     # Authoritative registration must not also advertise a harmonic shard.
     assert all(
