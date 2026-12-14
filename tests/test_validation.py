@@ -213,6 +213,17 @@ def test_validation_catches_receiver_field_typos(tmp_path):
         job.validate(raise_errors=True)
 
 
+@pytest.mark.parametrize("method", ["DPG", "Galerkin"])
+@pytest.mark.parametrize("field", ["strain_rate", "strain-rate_zz", "strain_rate_all"])
+def test_validation_accepts_native_strain_rate(tmp_path, method, field):
+    job = _simple_job(tmp_path, physics="elastic", receiver_field=field)
+    job.simulation.discretization = Discretization(method=method)
+
+    report = job.validate()
+
+    assert report.ok, report.issues
+
+
 def test_validation_accepts_component_and_derived_field_selectors(tmp_path):
     job = _simple_job(tmp_path, physics="elastic", receiver_field="velocity_z")
     job += WavefieldOutput(
