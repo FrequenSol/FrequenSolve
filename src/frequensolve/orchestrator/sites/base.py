@@ -30,6 +30,7 @@ from frequensolve.simulation.jobs.run_state import SkipPolicy
 from frequensolve.solver import (
     BOREHOLE_MATERIAL_SECTORS,
     BOREHOLE_RADIAL_CRACKS,
+    UNIT_TAGGED_QUANTITIES,
     SolverCapabilities,
     SolverFeatureError,
     require_held_control_support,
@@ -37,7 +38,7 @@ from frequensolve.solver import (
 )
 from frequensolve.solver_warnings import SolverWarning
 from frequensolve.solver_warnings import warn as warn_solver_warnings
-from frequensolve.units import MISSING_UNITS_DEFAULT
+from frequensolve.units import MISSING_UNITS_DEFAULT, writing_tagged_quantities
 
 from .execution import ExecutionDetails
 
@@ -601,10 +602,26 @@ class RunResult:
     _logs_fn: Optional[Callable[..., Any]] = field(default=None, repr=False)
 
     @property
+    def result_path(self) -> Optional[Path]:
+        """Return the job's local result directory, as ``job.result_path``."""
+
+        return getattr(self.job, "result_path", None)
+
+    @property
     def successful(self) -> bool:
         """Return whether the run completed successfully."""
 
         return self.status.is_successful
+
+    @property
+    def device(self) -> Optional[str]:
+        """Return the device the solver ran on: ``"gpu"``, ``"cpu"`` or ``None``.
+
+        Read from the committed solver results (see ``RunMetadata.device``);
+        ``None`` when the site returned no local run metadata.
+        """
+
+        return getattr(self.run_metadata, "device", None)
 
     def raise_for_status(self) -> None:
         """Raise ``RunFailedError`` if the run did not succeed."""
@@ -627,6 +644,8 @@ class RunResult:
         if self.site is not None:
             site = cast(_TraceFetchingSite, self.site)
             return site.fetch_traces(self.job, upscale=upscale)
+        if getattr(self.job, "workflow", None) == "transient":
+            return self.job.traces.open(upscale)
         from frequensolve.seismic.traces import TraceDataset
 
         return TraceDataset.from_job(self.job, upscale=upscale)
@@ -756,6 +775,17 @@ class RunResult:
         return fetched
 
 
+def _writes_receiver_traces(job: Any) -> bool:
+    """Return whether a job requests receiver traces (any receiver group)."""
+
+    try:
+        outputs = getattr(job, "trace_outputs", None)
+    except Exception:
+        # The manifest read reports any configuration error itself.
+        return True
+    return outputs is None or bool(getattr(outputs, "groups", True))
+
+
 class RunFailedError(RuntimeError):
     """Raised when a run reaches an unsuccessful terminal status."""
 
@@ -877,7 +907,10 @@ class RunHandle:
         )
         trace_manifest = (
             getattr(self.job, "trace_manifest", None)
-            if status.is_successful and not failed_tasks and not remote
+            if status.is_successful
+            and not failed_tasks
+            and not remote
+            and _writes_receiver_traces(self.job)
             else None
         )
         return RunResult(
@@ -1340,8 +1373,11 @@ class BaseSite:
                 getattr(project, "missing_units", MISSING_UNITS_DEFAULT)
             )
         if hasattr(job, "save"):
-            job.save()
-            self._require_solver_features(job)
+            with writing_tagged_quantities(self._reads_tagged_quantities(job)):
+                job.save()
+                self._require_solver_features(job)
+                if hasattr(project, "_save_for_submission"):
+                    project._save_for_submission()
         if sync_project and project is not None and hasattr(self, "sync"):
             self.sync(project)
         return job
@@ -1356,6 +1392,22 @@ class BaseSite:
         """
 
         return None
+
+    def _reads_tagged_quantities(self, job: Any) -> bool:
+        """Whether the backend that runs ``job`` reads contract-unit values with units.
+
+        Only a backend that lists the capability gets tagged values; one that
+        cannot be queried gets bare numbers in the contract units, which every
+        backend reads.
+        """
+
+        simulation = getattr(job, "effective_simulation", None)
+        if simulation is None:
+            simulation = getattr(job, "simulation", None)
+        if simulation is None:
+            return False
+        report = self.solver_capabilities(**solver_backend_selection(simulation))
+        return report is not None and report.supports(UNIT_TAGGED_QUANTITIES)
 
     def _require_solver_features(self, job: Any) -> None:
         """Reject saved job inputs that the configured solver would silently ignore."""

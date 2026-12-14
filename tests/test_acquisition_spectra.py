@@ -320,6 +320,84 @@ def test_time_gather_amplitude_does_not_depend_on_wavelet_sampling(tmp_path, ups
         np.testing.assert_allclose(td, expected, atol=1e-6)
 
 
+@pytest.mark.parametrize(
+    "f_max, T_max",
+    [(25.0, 1.5), (12.0, 2.5), (24.6, 2.0), (40.0, 3.3), (60.0, 0.7), (99.9, 4.1)],
+)
+def test_wavelet_filters_every_frequency_of_a_time_domain_sweep(tmp_path, f_max, T_max):
+    from frequensolve.seismic import TraceDataset
+    from frequensolve.simulation.sampling import UniformSweepSampling
+
+    # TimeDomainJob solves arange(df, f_max + df/2, df) with df = 1 / T_max;
+    # the trace reader rebuilds df from those rounded frequencies.
+    df = 1.0 / T_max
+    frequency = np.arange(df, f_max + df / 2, df)
+    path = tmp_path / "traces.h5"
+    with h5py.File(path, "w") as h5:
+        h5["frequency"] = frequency
+        h5["laplace"] = np.zeros(frequency.size)
+        h5["survey/packed_layout_kind"] = np.asarray(
+            ["packed_frequency_trace_v1"], dtype=h5py.string_dtype()
+        )
+        data = np.zeros((frequency.size, 1, 1, 1, 2), dtype="f4")
+        data[..., 0] = 1.0
+        ds = h5.create_dataset("r", data=data)
+        ds.attrs["dims"] = ["receiver", "component", "shot", "frequency"]
+        ds.attrs["component"] = ["p"]
+        ds.attrs["shot"] = [1]
+        ds.attrs["receiver"] = [1]
+    traces = TraceDataset.open(path)
+
+    gather = traces.time_domain("r", "p", source=1, wavelet=RickerWavelet(f=10.0))
+    assert np.isfinite(gather.values).all()
+
+    # The reader's synthesis clock reaches the sweep's top frequency.
+    clock = UniformSweepSampling(
+        f_min=0.0, f_max=frequency[-1], df=traces.metadata["df"]
+    )
+    dt = clock.T_list[1] - clock.T_list[0]
+    assert 0.5 / dt == pytest.approx(frequency[-1], rel=4 * np.finfo(float).eps)
+
+    # A clock built from the smallest raw difference still accepts the sweep.
+    sweep = UniformSweepSampling(
+        f_min=0.0, f_max=frequency[-1], df=np.diff(frequency).min()
+    )
+    sampled = RickerWavelet(f=10.0).sample(sweep.T_list[:-1])
+    assert np.isfinite(sampled.at_frequencies(frequency)).all()
+    assert np.isfinite(sampled.frequency_jet(frequency)).all()
+    with pytest.raises(ValueError, match="Nyquist"):
+        sampled.at_frequencies([frequency[-1] + 0.5 * np.diff(frequency).min()])
+
+
+def test_time_domain_defaults_to_the_dataset_upscale(tmp_path):
+    from frequensolve.seismic import TraceDataset
+
+    frequency = np.arange(1.0, 21.0)
+    path = tmp_path / "traces.h5"
+    with h5py.File(path, "w") as h5:
+        h5["frequency"] = frequency
+        h5["laplace"] = np.zeros(frequency.size)
+        h5["survey/packed_layout_kind"] = np.asarray(
+            ["packed_frequency_trace_v1"], dtype=h5py.string_dtype()
+        )
+        data = np.zeros((frequency.size, 1, 1, 1, 2), dtype="f4")
+        data[..., 0] = 1.0
+        ds = h5.create_dataset("r", data=data)
+        ds.attrs["dims"] = ["receiver", "component", "shot", "frequency"]
+        ds.attrs["component"] = ["p"]
+        ds.attrs["shot"] = [1]
+        ds.attrs["receiver"] = [1]
+
+    base = TraceDataset.open(path).time_domain("r", "p", 1)
+    traces = TraceDataset.open(path, upscale=4)
+    upscaled = traces.time_domain("r", "p", 1)
+    assert upscaled.sizes["time"] == 4 * base.sizes["time"]
+    np.testing.assert_allclose(
+        np.diff(upscaled["time"].values), np.diff(base["time"].values)[0] / 4
+    )
+    assert traces.td("r", "p", 1, upscale=1).sizes["time"] == base.sizes["time"]
+
+
 def test_segy_wavelet_retains_recording_delay_and_units(tmp_path):
     segyio = pytest.importorskip("segyio")
     path = tmp_path / "wavelet.sgy"

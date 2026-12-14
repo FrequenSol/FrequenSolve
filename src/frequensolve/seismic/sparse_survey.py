@@ -12,12 +12,29 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import h5py
 import numpy as np
 
-from frequensolve.units import value_and_units_to_fs
+from frequensolve.units import (
+    UnitInputs,
+    _as_unit_defaults,
+    _is_unitless,
+    _with_units,
+    value_and_units_to_fs,
+)
 from frequensolve.util.mixins import (
     ExportContext,
     ExtraFieldsMixin,
@@ -749,7 +766,7 @@ SparseSurveyStorage = Union[
 
 
 @dataclass(init=False)
-class SparseSurvey(ExtraFieldsMixin):
+class SparseSurvey(UnitInputs, ExtraFieldsMixin):
     """Named fast solver sparse survey layout.
 
     The default form exports inline JSON accepted by the fast solver's ``Sparse`` layout
@@ -1011,7 +1028,11 @@ class SparseSurvey(ExtraFieldsMixin):
         kind: str = "OffsetDomain",
         **kwargs: Any,
     ) -> "SparseSurvey":
-        """Create a survey that selects traces by source-receiver offset."""
+        """Create a survey that selects traces by source-receiver offset.
+
+        Bare ``min`` and ``max`` are read in the simulation's default length
+        (metres unless the project or simulation sets another).
+        """
 
         offset_domain: Dict[str, Any] = {
             "metric": metric,
@@ -1175,12 +1196,24 @@ class SparseSurvey(ExtraFieldsMixin):
         if self.relation_file is not None:
             payload["relation_file"] = _path_to_fs(self.relation_file, ctx)
         if isinstance(self._storage, _OffsetSparseSurvey):
-            payload["offset_domain"] = copy.deepcopy(dict(self._storage.offset_domain))
+            domain = copy.deepcopy(dict(self._storage.offset_domain))
+            for key in ("min", "max"):
+                if domain.get(key) is not None:
+                    domain[key] = _with_units(domain[key], "length")
+            payload["offset_domain"] = domain
 
         if kind == "sparse":
             payload["traces"] = self._trace_rows(component_map)
 
         return merge_extra(payload, self.extra, "SparseSurvey")
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        defaults = _as_unit_defaults(defaults)
+        if isinstance(self._storage, _OffsetSparseSurvey):
+            for key in ("min", "max"):
+                value = self._storage.offset_domain.get(key)
+                if _is_unitless(value):
+                    yield f"offset_domain[{key!r}]", defaults.unit_for("length"), value
 
     def _trace_rows(
         self,

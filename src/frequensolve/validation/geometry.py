@@ -15,7 +15,13 @@ from frequensolve.mesh.mesh_manager import MeshManager
 from frequensolve.model.layered import LayeredModel
 from frequensolve.model.property import canonical_property_name
 from frequensolve.seismic.receivers import CoordsArray, CoordsFromFile
-from frequensolve.units import is_quantity, unit_expression, ureg
+from frequensolve.units import (
+    default_units,
+    is_quantity,
+    unit_expression,
+    ureg,
+    using_unit_defaults,
+)
 from frequensolve.util.physics import model_dimension as simulation_model_dimension
 
 from .report import ValidationReport
@@ -662,6 +668,22 @@ def _validate_units(
 
 
 def _infer_domain_bounds(ctx: _ValidationContext) -> Optional[_DomainBounds]:
+    # Bare model and mesh lengths resolve in the simulation's default units.
+    with using_unit_defaults(_simulation_unit_defaults(ctx)):
+        return _infer_domain_bounds_in_scope(ctx)
+
+
+def _simulation_unit_defaults(ctx: _ValidationContext) -> Any:
+    unit_defaults = getattr(ctx.simulation, "unit_defaults", None)
+    try:
+        return unit_defaults() if callable(unit_defaults) else None
+    except Exception:
+        return None
+
+
+def _infer_domain_bounds_in_scope(
+    ctx: _ValidationContext,
+) -> Optional[_DomainBounds]:
     mesh = getattr(ctx.simulation, "mesh", None)
     model = getattr(ctx.simulation, "model", None)
     generator = None
@@ -1015,13 +1037,13 @@ def _model_property_names(simulation: Any) -> set[str]:
 
 
 def _default_length_units(ctx: _ValidationContext) -> Optional[str]:
-    units = getattr(ctx.simulation, "units", None)
-    defaults = getattr(units, "defaults", {}) or {}
-    value = defaults.get("length")
-    if value is None:
-        return None
+    """Return the length bare coordinates are read in for this simulation."""
+
+    unit_defaults = _simulation_unit_defaults(ctx)
     try:
-        return unit_expression(value)
+        if unit_defaults is not None:
+            return unit_defaults.unit_for("length")
+        return default_units("length")
     except Exception:
         return None
 

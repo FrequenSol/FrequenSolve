@@ -5,6 +5,7 @@ import json
 import pickle
 import warnings
 
+import numpy as np
 import pytest
 import xarray as xr
 
@@ -40,11 +41,15 @@ def test_bare_density_is_reported_with_its_assumed_units(tmp_path):
     report = sim.check_units()
 
     assert [(m.path, m.dimension, m.assumed) for m in report] == [
-        ("model.subdomains['sed'].properties['rho']", "density", "g/cm^3")
+        ("model.subdomains['sed'].properties['rho']", "density", "kg/m^3")
     ]
+    assert report.missing[0].source == "built-in"
     table = str(report)
     assert table.splitlines()[0] == "1 input has no units:"
-    assert "model.subdomains['sed'].properties['rho']  density   g/cm^3   2000" in table
+    assert (
+        "model.subdomains['sed'].properties['rho']  density   kg/m^3   built-in  2000"
+        in table
+    )
     assert 'Project(missing_units="assume")' in table
 
 
@@ -77,13 +82,13 @@ def test_frequencies_times_and_lengths_count(tmp_path):
 
     assert {m.path: m.assumed for m in job.check_units()} == {
         "f_list": "Hz",
-        "simulation.mesh.mesh.u_bound": "km",
+        "simulation.mesh.mesh.u_bound": "m",
         "simulation.mesh.adapt.f_low": "Hz",
-        "simulation.acquisition.source_geometry.coordinates": "km",
+        "simulation.acquisition.source_geometry.coordinates": "m",
     }
 
 
-def test_default_length_units_cover_receiver_coordinates_only(tmp_path):
+def test_default_length_units_cover_every_bare_length(tmp_path):
     _, sim = _simulation(tmp_path, rho=2.0 * u.g / u.cm**3, length="m")
     sim.mesh.mesh = HexMeshGenerator(l_bound=[0, 0], u_bound=[1000, 500], n=[2, 1])
     acquisition = fs.Acquisition()
@@ -93,9 +98,14 @@ def test_default_length_units_cover_receiver_coordinates_only(tmp_path):
     acquisition.add_receiver_group(name="line", device=node, coords=[[100, 50]])
     sim += acquisition
 
-    # The SDK writes default length units onto receiver coordinates; the solver
-    # reads other bare lengths, and every material property, in fixed units.
-    assert [m.path for m in sim.check_units()] == ["mesh.mesh.u_bound"]
+    # The simulation's default length applies to every bare length.
+    assert {m.path: (m.assumed, m.source) for m in sim.check_units()} == {
+        "mesh.mesh.u_bound": ("m", "simulation"),
+        "acquisition.receiver_groups['line'].coordinates.coordinates": (
+            "m",
+            "simulation",
+        ),
+    }
 
 
 def test_converted_inputs_keep_their_units_through_copies(tmp_path):
@@ -121,6 +131,50 @@ def test_reloaded_simulation_trusts_values_the_sdk_converted(tmp_path):
     restored = fs.FrequencyDomainJob.load(job.job_file)
 
     assert not restored.check_units()
+
+
+def test_time_domain_job_sweep_with_units_is_unit_known(tmp_path):
+    _, sim = _simulation(tmp_path, rho=2.0 * u.g / u.cm**3)
+    bare = fs.TimeDomainJob("bare", sim, f_max=25.0, T_max=2.0)
+    job = fs.TimeDomainJob("td", sim, f_max=25 * u.Hz, T_max=2000 * u.ms)
+    by_df = fs.TimeDomainJob("df", sim, f_max=0.025 * u.kHz, df=500 * u.mHz)
+    damped = fs.TimeDomainJob(
+        "damped",
+        sim,
+        f_min=1 * u.Hz,
+        f_max=25 * u.Hz,
+        T_max=2 * u.s,
+        laplace=0.5 * u.Hz,
+    )
+
+    assert job.f_list == pytest.approx(bare.f_list)
+    assert by_df.f_list == pytest.approx(bare.f_list)
+    assert job.target_df == pytest.approx(0.5)
+    assert damped.f_list[0] == pytest.approx(1.0 - 0.5j)
+    for unit_job in (job, by_df, damped):
+        assert not unit_job.check_units()
+    assert [(m.path, m.assumed) for m in bare.check_units()] == [("f_list", "Hz")]
+    mixed = fs.TimeDomainJob("mixed", sim, f_max=25 * u.Hz, T_max=2.0)
+    assert [m.path for m in mixed.check_units()] == ["f_list"]
+
+    hermite = fs.TimeDomainJob(
+        "hermite",
+        sim,
+        f_max=25 * u.Hz,
+        T_max=2 * u.s,
+        reconstruction="hermite",
+        high_frequency_taper=500 * u.mHz,
+        interpolation_time_shift=100 * u.ms,
+    )
+    assert hermite.high_frequency_taper == pytest.approx(0.5)
+    assert hermite.interpolation_time_shift == pytest.approx(0.1)
+
+    job.save()
+    assert not fs.TimeDomainJob.load(job.job_file).check_units()
+    assert not fs.TimeDomainJob.from_fs(job.to_fs()).check_units()
+
+    with pytest.raises(ValueError, match="compatible with s"):
+        fs.TimeDomainJob("bad", sim, f_max=25 * u.Hz, T_max=2 * u.Hz)
 
 
 def test_project_setting_validates_and_persists(tmp_path):
@@ -198,7 +252,124 @@ def test_table_gives_list_items_one_row():
         "acquisition.sources[*].coordinates",
         "length",
         "km",
+        "built-in",
         "0.02",
         "..",
         "30",
     ]
+
+
+def _report(obj):
+    return {m.path: m.assumed for m in fs.check_units(obj)}
+
+
+def test_geometry_lengths_report_bare_numbers_and_accept_quantities():
+    from frequensolve.model.implicit_geometry import RBFSurface
+
+    model = fs.LayeredModel(name="m", dimension=2, x_limits=[0, 4] * u.km)
+    model.add_surface(name="top", depth=0 * u.m)
+    model.add_layer(
+        name="l", properties={"vp": 2 * u.km / u.s, "rho": 2 * u.g / u.cm**3}
+    )
+    depth = xr.DataArray(
+        [1.0, 1.2], dims=("x",), coords={"x": [0.0, 4.0]}, attrs={"units": "km"}
+    )
+    model.add_surface(name="bottom", depth=depth)
+    model += RBFSurface(
+        name="salt",
+        support_radius=800.0,
+        centers=[[1000.0, 900.0]],
+        coefficients=[-100.0],
+        bias=50.0,
+    )
+    assert _report(model) == {
+        "surfaces['bottom'].depth.coords['x']": "m",
+        "implicit_surfaces['salt'].support_radius": "m",
+        "implicit_surfaces['salt'].centers": "m",
+        "implicit_surfaces['salt'].coefficients": "m",
+        "implicit_surfaces['salt'].bias": "m",
+    }
+
+    salt = RBFSurface(
+        name="salt",
+        support_radius=0.8 * u.km,
+        centers=[[1000, 900]] * u.m,
+        coefficients=[-100] * u.m,
+        bias=50 * u.m,
+    )
+    assert not fs.check_units(salt)
+    assert (salt.support_radius, salt.units) == (800.0, "m")
+    assert RBFSurface.from_fs(salt.to_fs()).units == "m"
+    with pytest.raises(ValueError, match="no units"):
+        RBFSurface(
+            name="s", support_radius=1 * u.km, centers=[[0.0, 1.0]], coefficients=[1.0]
+        )
+
+    builder = fs.ModelBuilder(name="b", dimension=3)
+    rho = 1 * u.g / u.cm**3
+    builder.add_region(
+        fs.Region(
+            "ball",
+            volume=fs.geometry.Sphere((0, 7, 1), radius=4, name="ball"),
+            physics="acoustic",
+            properties={"Vp": 1.5 * u.km / u.s, "Rho": rho},
+        )
+    )
+    axis = fs.geometry.Line(origin=(1, 0, 0), direction="x", units="mm")
+    builder.add_region(
+        fs.Region(
+            "pipe",
+            volume=fs.geometry.Cylinder(axis=axis, radius=26, name="pipe"),
+            physics="acoustic",
+            properties={"Vp": 1.5 * u.km / u.s, "Rho": rho},
+        )
+    )
+    assert _report(builder) == {
+        "implicit_surfaces['ball'].center": "m",
+        "implicit_surfaces['ball'].radius": "m",
+    }
+
+
+def test_receiver_motion_and_fracture_inputs_report_bare_numbers():
+    fiber = fs.ReceiverFiber(
+        gauge_length=10.0, sample_spacing=2 * u.m, angle=60, radius=0.02
+    )
+    assert _report(fiber) == {"gauge_length": "m", "radius": "m", "angle": "deg"}
+
+    source = fs.PointSource(
+        [0.4, 0.5] * u.km, motion=fs.Motion([0, 1], [[400, 500], [700, 500]])
+    )
+    assert _report(source) == {"motion.times": "s", "motion.positions": "m"}
+    assert not fs.check_units(fs.Motion([0, 1] * u.s, [[400, 500], [700, 500]] * u.m))
+
+    fracture = fs.Fracture(
+        name="f",
+        depth=0.5 * u.km,
+        gap=xr.DataArray(
+            [0.0, 1e-3, 0.0],
+            dims=("x",),
+            coords={
+                "x": xr.DataArray([1.0, 1.5, 2.0], dims=("x",), attrs={"units": "km"})
+            },
+            attrs={"units": "m"},
+        ),
+        fracture_model="lower_dimensional_fluid",
+        constitutive={"fluid_density": 1 * u.g / u.cm**3, "dynamic_viscosity": 1e-3},
+    )
+    assert fracture.to_fs()["constitutive"] == pytest.approx(
+        {"fluid_density": 1000.0, "dynamic_viscosity": 1e-3}
+    )
+    assert _report(fracture) == {"constitutive['dynamic_viscosity']": "Pa*s"}
+
+
+def test_perturbation_lengths_accept_quantities():
+
+    depth = xr.DataArray(
+        np.linspace(1.0, 1.2, 9), dims=("x",), coords={"x": np.linspace(0.0, 4.0, 9)}
+    )
+    a, b = fs.SimpleSurface("a", True, depth=depth), fs.SimpleSurface(
+        "b", True, depth=depth
+    )
+    a.perturb(std=0.005 * u.km, L0=[0.2 * u.km], seed=1)
+    b.perturb(std=5.0, L0=200.0, seed=1)  # bare lengths: metres, like the depth
+    np.testing.assert_allclose(a.depth.darr.values, b.depth.darr.values)

@@ -21,6 +21,7 @@ from frequensolve.seismic.sources import (
     SourceEncoding,
     SourceGeometry,
 )
+from frequensolve.units import is_quantity
 from frequensolve.util.named_list import NamedList
 
 
@@ -103,6 +104,10 @@ def add_compound_source(
         "add_sources() plus add_encoded_source()",
     )
 
+    coord_units = None
+    if is_quantity(coords):
+        coord_units = coords.units
+        coords = coords.magnitude
     coords = np.asarray(coords, dtype=np.float64)
     weights = np.asarray(weights, dtype=float)
     if coords.ndim != 2:
@@ -131,6 +136,7 @@ def add_compound_source(
     geometry = SourceGeometry.points(
         kind=kind,
         coords=coords,
+        units=coord_units,
         names=point_names,
         domain=domain,
         direction=direction if direction is None or direction.ndim == 1 else None,

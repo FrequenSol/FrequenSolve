@@ -33,6 +33,9 @@ from frequensolve.simulation.artifact_contract import (
     ArtifactContractError,
     ArtifactRecord,
     ArtifactRequest,
+    load_operation_result,
+    operation_result_path,
+    task_result_path,
 )
 from frequensolve.simulation.task_index import (
     TaskIndex,
@@ -52,6 +55,35 @@ __all__ = [
 ]
 
 
+# Solver counters that are positive only when a solve or time step ran on a GPU:
+# the resident FS_MG solve, the implicit transient device state and the
+# explicit device volume.
+_GPU_COUNTERS = (
+    "gpu_solve_start_ranks",
+    "transient_device_state_rank0",
+    "transient_gpu_volume",
+)
+
+
+def _result_device(path: Path) -> Optional[str]:
+    """Return the device one committed task or operation result ran on."""
+
+    try:
+        result = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(result, Mapping):
+        return None
+    misc = result.get("misc")
+    if not isinstance(misc, Mapping):
+        return "cpu"
+    gpu = any(
+        isinstance(misc.get(key), (int, float)) and misc[key] > 0
+        for key in _GPU_COUNTERS
+    )
+    return "gpu" if gpu else "cpu"
+
+
 @dataclass(frozen=True)
 class RunMetadata:
     """Logical task artifacts and Python orchestration state for one run."""
@@ -61,12 +93,29 @@ class RunMetadata:
     artifacts: tuple[ArtifactRecord, ...] = ()
     task_status: Dict[int, str] = field(default_factory=dict)
     tasks: Mapping[int, TaskIndexEntry] = field(default_factory=dict)
+    operation_status: Dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def read(
-        cls, result_path: Union[str, Path], *, tasks: Iterable[int] = ()
+        cls,
+        result_path: Union[str, Path],
+        *,
+        tasks: Iterable[int] = (),
+        operations: Iterable[str] = (),
     ) -> "RunMetadata":
-        """Read the fixed task index and Python state without discovery."""
+        """Read the fixed task index and Python state without discovery.
+
+        Args:
+            result_path: Job result directory.
+            tasks: One-based solver tasks whose committed results to read.
+            operations: Non-frequency operations, such as ``"transient"``,
+                whose committed results to read from their fixed paths. An
+                operation that has not committed a result is skipped.
+
+        Returns:
+            Run metadata with the artifacts of every committed task and
+            operation.
+        """
 
         result_path = _as_path(result_path)
         state_path = result_path / "_fs_python_run.json"
@@ -93,23 +142,55 @@ class RunMetadata:
             artifacts = index.artifacts
             task_status = {task: entry.status for task, entry in index.tasks.items()}
             indexed_tasks = index.tasks
+        operation_status = {}
+        for operation in dict.fromkeys(operations):
+            if not operation_result_path(result_path, operation).is_file():
+                continue
+            committed = load_operation_result(result_path, operation)
+            artifacts = artifacts + committed.artifacts
+            operation_status[operation] = committed.state
         return cls(
             state=dict(state),
             result_path=result_path,
             artifacts=artifacts,
             task_status=task_status,
             tasks=indexed_tasks,
+            operation_status=operation_status,
         )
 
     @property
     def successful(self) -> bool:
-        """Return whether Python state or every indexed task is successful."""
+        """Return whether Python state or every task and operation succeeded."""
 
         if self.state:
             return self.state.get("status") in {"completed", "skipped"}
-        return bool(self.task_status) and all(
-            status in {"success", "skipped"} for status in self.task_status.values()
+        statuses = [*self.task_status.values(), *self.operation_status.values()]
+        return bool(statuses) and all(
+            status in {"success", "skipped"} for status in statuses
         )
+
+    @property
+    def device(self) -> Optional[str]:
+        """Return the device the solver ran on: ``"gpu"``, ``"cpu"`` or ``None``.
+
+        ``"gpu"`` means at least one committed task or operation ran its
+        solves or time steps on a GPU, ``"cpu"`` that every committed result
+        ran on the CPU, and ``None`` that no committed result could be read.
+        ``SolverConfig(execution=...)`` chooses the device; with ``"auto"``
+        the solver uses a GPU when its build and the machine have one.
+        """
+
+        if self.result_path is None:
+            return None
+        paths = [task_result_path(self.result_path, task) for task in self.task_status]
+        paths += [
+            operation_result_path(self.result_path, operation)
+            for operation in self.operation_status
+        ]
+        devices = {device for device in map(_result_device, paths) if device}
+        if not devices:
+            return None
+        return "gpu" if "gpu" in devices else "cpu"
 
     def output_files(
         self,

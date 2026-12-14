@@ -1,5 +1,6 @@
 """Recorded transient signatures preserve clocks, amplitudes and serialization."""
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -163,3 +164,48 @@ def test_sampled_schema_validates_payload_and_rejects_mixed_fields():
     assert list(
         validator.iter_errors({"kind": "constant", "samples": [0, 1], "dt": 0.1})
     )
+
+
+@pytest.mark.parametrize("f", [5.0, 20.0])
+def test_ricker_delayed_by_common_onsets_starts_quietly(f):
+    # A 1.2/f delay leaves about 2e-5 of the peak at t = 0, a 1.25/f delay
+    # quiets the second derivative too; a 1/f delay leaves 1e-3.
+    fs.TimeFunction.ricker(f, delay=1.2 / f).require_quiet_start(0.0)
+    fs.TimeFunction.ricker(f, delay=1.2 / f).require_quiet_start(0.0, derivative=1)
+    fs.TimeFunction.ricker(f, delay=1.25 / f).require_quiet_start(0.0, derivative=2)
+    with pytest.raises(ValueError, match="initially quiet"):
+        fs.TimeFunction.ricker(f, delay=1.0 / f).require_quiet_start(0.0)
+
+
+@pytest.mark.parametrize("derivative", [0, 1, 2])
+@pytest.mark.parametrize("start", [0.0, 0.05])
+def test_minimum_delay_is_the_quiet_start_threshold(derivative, start):
+    minimum = fs.TimeFunction.ricker(10, delay=0.1).minimum_delay(
+        start, derivative=derivative
+    )
+    fs.TimeFunction.ricker(10, delay=minimum).require_quiet_start(
+        start, derivative=derivative
+    )
+    with pytest.raises(ValueError, match="use delay >="):
+        fs.TimeFunction.ricker(10, delay=0.99 * minimum).require_quiet_start(
+            start, derivative=derivative
+        )
+
+
+@pytest.mark.parametrize(
+    "pulse",
+    [
+        fs.TimeFunction.ricker(10),
+        fs.TimeFunction.ricker(37 * fs.ureg.Hz),
+        fs.TimeFunction.gaussian(0.02),
+    ],
+    ids=["ricker", "ricker-quantity", "gaussian"],
+)
+def test_default_delay_is_the_smallest_quiet_one(pulse):
+    for derivative in (0, 1, 2):
+        pulse.require_quiet_start(0.0, derivative=derivative)
+    # Minimal: 1 % earlier, the loudest channel fails, naming the minimum.
+    early = dataclasses.replace(pulse, delay=0.99 * pulse.delay)
+    with pytest.raises(ValueError, match=r"use delay >= [0-9.e-]+ s"):
+        early.require_quiet_start(0.0, derivative=2)
+    assert not fs.check_units(fs.TimeFunction.ricker(10 * fs.ureg.Hz))

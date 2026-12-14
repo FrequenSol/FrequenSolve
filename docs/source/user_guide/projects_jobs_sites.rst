@@ -43,6 +43,10 @@ contains:
          logs/
          results/
 
+``job.job_file`` is the job JSON and ``job.result_path`` is its ``results/``
+directory, where the solver writes ParaView files, trace packs and run records;
+a run's ``result.result_path`` is the same directory. Both are read-only.
+
 ``site.submit(job)`` saves the simulation and job before launch. Calling
 ``project.save()`` explicitly is still useful when you want to inspect generated
 :term:`JSON`/:term:`HDF5` inputs before running.

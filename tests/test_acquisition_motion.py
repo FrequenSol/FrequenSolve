@@ -20,12 +20,12 @@ def acquisition():
             kind="pressure_monopole",
             sources=[
                 fs.PointSource(
-                    [0.4, 0.5],
+                    [400, 500],
                     motion=motion,
                     time_function=fs.TimeFunction.ricker(4, delay=0.45),
                 ),
                 fs.PointSource(
-                    [0.6, 0.5], time_function=fs.TimeFunction.ricker(6, delay=0.5)
+                    [600, 500], time_function=fs.TimeFunction.ricker(6, delay=0.5)
                 ),
             ],
         ),
@@ -40,9 +40,9 @@ def acquisition():
                         ),
                     ]
                 ),
-                np.array([[0.7, 0.5], [0.8, 0.5]]),
+                np.array([[700, 500], [800, 500]]),
                 motion=fs.Motion(
-                    [0, 1], [[700, 500], [800, 500]], rotation_angles=[0, np.pi / 2]
+                    [0, 1], [[700, 500], [800, 500]], rotation_angles=[0, 90]
                 ),
             )
         ],
@@ -157,7 +157,10 @@ def test_stationary_frequency_sources_own_their_emission_windows(tmp_path):
     )
     assert [
         row["coordinates"] for row in effective.source_geometry.to_fs()["sources"]
-    ] == [[0.4, 0.5], [0.5, 0.6]]
+    ] == [
+        {"value": [0.4, 0.5], "units": "m"},
+        {"value": [0.5, 0.6], "units": "m"},
+    ]
 
 
 def test_coherent_source_transform_preserves_distinct_waveforms():
@@ -242,7 +245,7 @@ def test_transient_reports_the_source_with_an_active_waveform(tmp_path):
     message = str(exc.value)
     assert "time.start=0 s" in message
     assert "ricker waveform's value" in message
-    assert "above the limit 1e-08" in message
+    assert "above the limit 0.0001" in message
     assert "source delay is 0.1 s" in message
     assert "Decrease time.start or increase the source delay" in message
 
@@ -372,7 +375,7 @@ def test_receiver_rotation_3d():
                     )
                 ]
             ),
-            np.array([[0, 0, 0], [0.1, 0, 0]]),
+            np.array([[0, 0, 0], [100, 0, 0]]),
             motion=fs.Motion(
                 [0, 1], [[0, 0, 0], [0, 0, 0]], rotations=[[1, 0, 0, 0], [0, 0, 0, 1]]
             ),

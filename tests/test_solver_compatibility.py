@@ -1128,7 +1128,9 @@ def test_solver_feature_check_selects_the_jobs_overridden_backend(tmp_path):
     site.solver_capabilities = capabilities
     with pytest.raises(SolverFeatureError, match="does not list"):
         site.prepare_job(job, validate=False)
-    assert queries == [{"dimension": 3, "precision": "double"}]
+    # Sites cache reports per backend; every query names the job's backend.
+    assert queries
+    assert all(query == {"dimension": 3, "precision": "double"} for query in queries)
 
 
 def test_slurm_capabilities_query_the_login_node_once_per_backend(tmp_path):

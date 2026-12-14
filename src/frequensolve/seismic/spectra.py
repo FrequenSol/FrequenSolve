@@ -17,6 +17,8 @@ import numpy as np
 from numpy.typing import ArrayLike, DTypeLike
 from xarray import DataArray
 
+from frequensolve.units import _magnitude_in
+
 __all__ = [
     "SampledWavelet",
     "TabulatedSpectrum",
@@ -103,8 +105,10 @@ def _taper_loud_ends(
 def _coordinates(
     frequencies: ArrayLike, laplace: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    f = _axis(frequencies, "frequencies", nonnegative=True)
-    laplace = float(laplace)
+    f = _axis(
+        _magnitude_in(frequencies, "Hz", "frequencies"), "frequencies", nonnegative=True
+    )
+    laplace = float(_magnitude_in(laplace, "Hz", "laplace"))
     if not np.isfinite(laplace) or laplace > 0:
         raise ValueError("laplace must be a nonpositive imaginary frequency in Hz")
     return f, f + 1j * laplace
@@ -114,6 +118,22 @@ def _jet_order(order: int) -> int:
     if isinstance(order, bool) or not isinstance(order, (int, np.integer)) or order < 0:
         raise ValueError("derivative order must be a nonnegative integer")
     return int(order)
+
+
+def _check_nyquist(f: np.ndarray, dt: float, count: int) -> None:
+    """Reject frequencies above the Nyquist frequency of a recording clock.
+
+    Clocks rebuilt from a frequency sweep, for example ``1 / df`` periods
+    split into ``2 (n - 1)`` samples with ``df`` taken from the solved
+    frequencies, put their Nyquist frequency up to about ``n`` ulps away from
+    the sweep's own top frequency. The bound therefore allows one ulp per
+    sample; that stays far below one frequency bin, ``2 / count`` of the
+    Nyquist frequency.
+    """
+
+    nyquist = 0.5 / dt
+    if np.any(f > nyquist * (1.0 + max(8, count) * np.finfo(float).eps)):
+        raise ValueError("Requested frequency exceeds recording Nyquist")
 
 
 def _finite(values: np.ndarray) -> np.ndarray:
@@ -170,7 +190,7 @@ class TransferFunction:
 class GainDelay(TransferFunction):
     """Transfer function for constant complex gain and delay in seconds.
 
-    Positive delay is later.
+    Positive delay is later. ``delay`` may be a time quantity.
 
     A constant phase offset can be represented explicitly by a complex gain.
     A complex gain need not represent a real impulse response at DC/Nyquist.
@@ -180,7 +200,8 @@ class GainDelay(TransferFunction):
     delay: float = 0.0
 
     def __post_init__(self) -> None:
-        gain, delay = complex(self.gain), float(self.delay)
+        gain = complex(self.gain)
+        delay = float(_magnitude_in(self.delay, "s", "delay"))
         if not np.isfinite(gain) or not np.isfinite(delay):
             raise ValueError("gain and delay must be finite")
         object.__setattr__(self, "gain", gain)
@@ -273,6 +294,7 @@ class SampledWavelet(TransferFunction):
     ``normalization='dft'`` matches Sauce trace-store Fourier extraction;
     ``'integral'`` approximates the continuous transform by multiplying by dt.
     No peak normalization, window, phase conversion, or resampling is implicit.
+    ``dt`` and ``t0`` are seconds, or time quantities.
     """
 
     samples: np.ndarray
@@ -291,7 +313,8 @@ class SampledWavelet(TransferFunction):
         units: str = "1",
     ) -> None:
         samples = _axis(samples, "samples")
-        dt, t0 = float(dt), float(t0)
+        dt = float(_magnitude_in(dt, "s", "dt"))
+        t0 = float(_magnitude_in(t0, "s", "t0"))
         if not np.isfinite(dt) or dt <= 0 or not np.isfinite(t0):
             raise ValueError("dt must be positive and t0 finite, in seconds")
         if normalization not in {"dft", "integral"}:
@@ -398,9 +421,7 @@ class SampledWavelet(TransferFunction):
         batch_bytes: int = 64 * 1024**2,
     ) -> np.ndarray:
         f, z = _coordinates(frequencies, laplace)
-        nyquist = 0.5 / self.dt
-        if np.any(f > nyquist + 8 * np.finfo(float).eps * nyquist):
-            raise ValueError("Requested frequency exceeds recording Nyquist")
+        _check_nyquist(f, self.dt, len(self.samples))
         if not isinstance(batch_bytes, int) or batch_bytes <= 0:
             raise ValueError("batch_bytes must be a positive integer")
         count = len(self.samples)
@@ -443,9 +464,7 @@ class SampledWavelet(TransferFunction):
         """Exact raw derivatives: the time moments sum x[n] (-2 pi i t[n])^k exp(-2 pi i z t[n])."""
         order = _jet_order(order)
         f, z = _coordinates(frequencies, laplace)
-        nyquist = 0.5 / self.dt
-        if np.any(f > nyquist + 8 * np.finfo(float).eps * nyquist):
-            raise ValueError("Requested frequency exceeds recording Nyquist")
+        _check_nyquist(f, self.dt, len(self.samples))
         time = self.times
         work = np.array(
             [self.samples * (-2j * np.pi * time) ** k for k in range(order + 1)]

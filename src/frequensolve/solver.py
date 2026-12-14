@@ -66,6 +66,10 @@ KERNEL_DERIVATIVE_NORMAL_DIRECTIONS = "imaging.normal.kernel_derivative_directio
 #: Catalog operation of a backend whose extension time axes are symmetric
 #: ``half_lags``; older builds read full-delay ``lags`` (``lag = 2 * tau``).
 EXTENSION_HALF_LAGS = "imaging.extension.half_lags"
+#: Catalog operation of a backend that reads contract-unit keys (times in s,
+#: frequencies in Hz, fracture constants in SI) as ``{"value", "units"}`` and
+#: angular coordinate systems' ``angle_units``; older builds read bare numbers.
+UNIT_TAGGED_QUANTITIES = "units.tagged_quantities"
 _CONTROL_MAP_KINDS = (None, "hat", "bspline", "tensor_hat", "tensor_bspline")
 
 CompatibilityPolicy = Literal["warn", "strict", "off"]
@@ -94,6 +98,7 @@ __all__ = [
     "SolverIdentityQuery",
     "SolverWarning",
     "PreferredSolver",
+    "UNIT_TAGGED_QUANTITIES",
     "check_solver_compatibility",
     "held_control_maps",
     "load_solver_compatibility",

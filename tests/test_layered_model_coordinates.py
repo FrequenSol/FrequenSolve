@@ -79,7 +79,7 @@ def test_layer_surface_lookup_rejects_an_unbounded_layer():
 def test_dipping_plane_2d_samples_depth_along_dip():
     plane = dipping_plane_2d(
         point={"x": 0.0, "z": 10.0},
-        dip=45.0,
+        dip=45.0 * u.deg,
         x=[0.0, 1.0],
         units="m",
         name="interface",
@@ -95,7 +95,7 @@ def test_dipping_plane_2d_samples_depth_along_dip():
 def test_dipping_plane_3d_samples_depth_from_strike_and_dip():
     plane = dipping_plane_3d(
         point=(0.0, 0.0, 10.0),
-        dip=45.0,
+        dip=45.0 * u.deg,
         strike=0.0,
         x=[0.0, 1.0],
         y=[0.0, 2.0],
@@ -281,11 +281,13 @@ def test_layered_model_exports_fracture_geometry():
         "_type": "Fracture",
         "name": "frac",
         "interface": False,
-        "depth": {"value": 0.5},
+        # Bare lengths are written in the default length.
+        "depth": {"value": 0.5, "units": "m"},
         "gap": {
             "dims": ["x"],
-            "coords": {"x": {"data": [0.0, 0.5, 1.0]}},
+            "coords": {"x": {"data": [0.0, 0.5, 1.0], "units": "m"}},
             "data": [0.0, 0.01, 0.0],
+            "units": "m",
         },
     }
     assert (
@@ -331,7 +333,10 @@ def test_layered_model_fracture_creates_material_subdomain():
         "mesh_block_id": 2,
         "name": "frac",
         "physics": "acoustic",
-        "properties": {"vp": {"value": 1.5}, "rho": {"value": 1.0}},
+        "properties": {
+            "vp": {"value": 1.5, "units": "m/s"},
+            "rho": {"value": 1.0, "units": "kg/m^3"},
+        },
     }
     roundtrip = LayeredModel.from_fs(payload).to_fs()
     assert roundtrip["surfaces"] == payload["surfaces"]
@@ -428,12 +433,15 @@ def test_layered_model_exports_boreholes_and_material_subdomains():
         "mesh_block_id": 20,
         "name": "bh1_fluid",
         "physics": "acoustic",
-        "properties": {"vp": {"value": 1.48}, "rho": {"value": 1.03}},
+        "properties": {
+            "vp": {"value": 1.48, "units": "m/s"},
+            "rho": {"value": 1.03, "units": "kg/m^3"},
+        },
     }
     assert payload["boreholes"] == [
         {
             "name": "bh1",
-            "axis": {"x": 0.45},
+            "axis": {"x": {"value": 0.45, "units": "m"}},
             "extent": {
                 "top": {"surface": "top"},
                 "bottom": {"surface": "bottom"},
@@ -458,16 +466,19 @@ def test_layered_model_exports_boreholes_and_material_subdomains():
                 },
             ],
             "surfaces": [
-                {"name": "bh1_surface_1", "r": {"value": 0.035}},
-                {"name": "bh1_surface_2", "r": {"value": 0.041}},
-                {"name": "bh1_surface_3", "r": {"value": 0.065}},
+                {"name": "bh1_surface_1", "r": {"value": 0.035, "units": "m"}},
+                {"name": "bh1_surface_2", "r": {"value": 0.041, "units": "m"}},
+                {"name": "bh1_surface_3", "r": {"value": 0.065, "units": "m"}},
             ],
         }
     ]
 
     roundtrip = LayeredModel.from_fs(payload).to_fs()
     assert roundtrip["boreholes"] == payload["boreholes"]
-    assert roundtrip["subdomains"][2]["properties"]["vs"] == {"value": 3.2}
+    assert roundtrip["subdomains"][2]["properties"]["vs"] == {
+        "value": 3.2,
+        "units": "m/s",
+    }
 
 
 def test_borehole_part_rejects_legacy_outer_radius():
@@ -490,7 +501,7 @@ def test_borehole_from_fs_accepts_contract_x_shorthand_and_optional_part_name():
             "parts": [
                 {
                     "mesh_block_id": 20,
-                    "r": {"value": 0.035},
+                    "r": {"value": 0.035, "units": "m"},
                     "inner_surface": "bh1_axis",
                     "outer_surface": "bh1_fluid_wall",
                 }
@@ -511,7 +522,7 @@ def test_borehole_from_fs_accepts_contract_x_shorthand_and_optional_part_name():
             }
         ],
         "surfaces": [
-            {"name": "bh1_fluid_wall", "r": {"value": 0.035}},
+            {"name": "bh1_fluid_wall", "r": {"value": 0.035, "units": "m"}},
         ],
     }
 
@@ -545,9 +556,9 @@ def test_borehole_builder_adds_plug_obstruction_subdomain():
         "name": "bh1_strainmeter",
         "physics": "elastic:iso",
         "properties": {
-            "vp": {"value": 3.0},
-            "vs": {"value": 1.4},
-            "rho": {"value": 2.0},
+            "vp": {"value": 3.0, "units": "m/s"},
+            "vs": {"value": 1.4, "units": "m/s"},
+            "rho": {"value": 2.0, "units": "kg/m^3"},
         },
     }
     assert payload["boreholes"][0]["plugs"] == [
@@ -599,9 +610,9 @@ def test_layered_model_add_borehole_accepts_plug_specs():
         {
             "name": "tool",
             "mesh_block_id": 3,
-            "top": 0.25,
-            "bottom": 0.5,
-            "r": {"value": 0.04},
+            "top": {"value": 0.25, "units": "m"},
+            "bottom": {"value": 0.5, "units": "m"},
+            "r": {"value": 0.04, "units": "m"},
         }
     ]
 
@@ -667,8 +678,8 @@ def test_borehole_builder_adds_layers_between_implicit_axis_and_surfaces():
         },
     ]
     assert payload["boreholes"][0]["surfaces"] == [
-        {"name": "fluid_wall", "r": {"value": 0.035}},
-        {"name": "casing_wall", "r": {"value": 0.041}},
+        {"name": "fluid_wall", "r": {"value": 0.035, "units": "m"}},
+        {"name": "casing_wall", "r": {"value": 0.041, "units": "m"}},
     ]
 
 
@@ -716,10 +727,10 @@ def test_borehole_builder_allows_consecutive_geometry_surfaces():
         },
     ]
     assert payload["surfaces"] == [
-        {"name": "fluid_refine", "r": {"value": 0.025}},
-        {"name": "fluid_wall", "r": {"value": 0.035}},
-        {"name": "casing_refine", "r": {"value": 0.038}},
-        {"name": "casing_wall", "r": {"value": 0.041}},
+        {"name": "fluid_refine", "r": {"value": 0.025, "units": "m"}},
+        {"name": "fluid_wall", "r": {"value": 0.035, "units": "m"}},
+        {"name": "casing_refine", "r": {"value": 0.038, "units": "m"}},
+        {"name": "casing_wall", "r": {"value": 0.041, "units": "m"}},
     ]
     assert LayeredModel.from_fs(model.to_fs()).to_fs()["boreholes"] == [payload]
 
@@ -752,7 +763,9 @@ def test_borehole_canonical_layers_and_surfaces_schema_roundtrips():
             "outer_surface": "fluid_wall",
         }
     ]
-    assert payload["surfaces"] == [{"name": "fluid_wall", "r": {"value": 0.035}}]
+    assert payload["surfaces"] == [
+        {"name": "fluid_wall", "r": {"value": 0.035, "units": "m"}}
+    ]
     assert Borehole.from_fs(payload).to_fs() == payload
 
 
@@ -869,8 +882,8 @@ def test_borehole_builder_supports_iadd_layer_and_surface_objects():
         },
     ]
     assert payload["boreholes"][0]["surfaces"] == [
-        {"name": "fluid_wall", "r": {"value": 0.035}},
-        {"name": "bh1_surface_2", "r": {"value": 0.05}},
+        {"name": "fluid_wall", "r": {"value": 0.035, "units": "m"}},
+        {"name": "bh1_surface_2", "r": {"value": 0.05, "units": "m"}},
     ]
 
 
@@ -900,7 +913,9 @@ def test_borehole_builder_allows_optional_axis_alias():
 
     assert payload["layers"][0]["inner_surface"] == "axis"
     assert payload["layers"][0]["outer_surface"] == "fluid_wall"
-    assert payload["surfaces"] == [{"name": "fluid_wall", "r": {"value": 0.035}}]
+    assert payload["surfaces"] == [
+        {"name": "fluid_wall", "r": {"value": 0.035, "units": "m"}}
+    ]
 
 
 def test_borehole_builder_requires_closing_pending_layer():
@@ -968,7 +983,10 @@ def test_layered_model_exports_3d_borehole_meshing_contract():
     assert payload["boreholes"] == [
         {
             "name": "bh1",
-            "axis": {"x": 0.45, "y": 0.55},
+            "axis": {
+                "x": {"value": 0.45, "units": "m"},
+                "y": {"value": 0.55, "units": "m"},
+            },
             "extent": {
                 "top": {"surface": "top"},
                 "bottom": {"surface": "bottom"},
@@ -983,11 +1001,11 @@ def test_layered_model_exports_3d_borehole_meshing_contract():
             "surfaces": [
                 {
                     "name": "fluid_refine",
-                    "r": {"value": 0.025},
+                    "r": {"value": 0.025, "units": "m"},
                 },
                 {
                     "name": "fluid_wall",
-                    "r": {"value": 0.035},
+                    "r": {"value": 0.035, "units": "m"},
                 },
             ],
             "annular_padding": {
@@ -1216,17 +1234,24 @@ def test_layered_mesh_generator_exports_borehole_spacing_controls():
 
     mesh.refine_around_borehole(
         "bh1",
-        padding=0.08,
+        padding=0.08 * u.km,
         max_size=0.005,
         max_growth=1.5,
     )
 
     payload = mesh.to_fs()
 
+    # Bare lengths are written in the default length (SI unless overridden).
     assert payload["horizontal_spacing"] == {
         "include_borehole_edges": True,
         "max_growth": 1.5,
-        "controls": [{"around_borehole": "bh1", "padding": 0.08, "max_size": 0.005}],
+        "controls": [
+            {
+                "around_borehole": "bh1",
+                "padding": {"value": 0.08, "units": "km"},
+                "max_size": {"value": 0.005, "units": "m"},
+            }
+        ],
     }
     assert (
         LayeredMeshGenerator.from_fs(payload).to_fs()["horizontal_spacing"]
@@ -2151,6 +2176,8 @@ def test_layered_model_plot_draws_borehole_boundaries():
         surfaces=False,
         boreholes=True,
         add_colorbar=False,
+        # Bare model lengths are metres; plot in them.
+        axes_units={"x": "m", "z": "m"},
     )
 
     assert len(ax.lines) >= 3
@@ -2206,7 +2233,14 @@ def test_layered_model_plot_hides_borehole_boundaries_by_default():
     )
 
     fig, ax = plt.subplots()
-    model.plot("Vp", resolution=[11, 3], ax=ax, surfaces=False, add_colorbar=False)
+    model.plot(
+        "Vp",
+        resolution=[11, 3],
+        ax=ax,
+        surfaces=False,
+        add_colorbar=False,
+        axes_units={"x": "m", "z": "m"},
+    )
 
     assert len(ax.lines) == 0
     assert ax.images[0].get_array().min() == pytest.approx(1.48)

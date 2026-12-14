@@ -61,6 +61,7 @@ from frequensolve.simulation.jobs.artifacts import TraceOutputSpec
 from frequensolve.simulation.jobs.base import BaseJob
 from frequensolve.simulation.outputs import JobOutputs, Output
 from frequensolve.simulation.simulation import BaseSimulation
+from frequensolve.units import _solver_frequencies_in_hz
 from frequensolve.util.atomic import atomic_output_path
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import ExportContext
@@ -113,14 +114,15 @@ _DEFAULT_MISFIT: Dict[str, Any] = {"objective": {"kind": "l2"}}
 def _normalized_frequencies(
     values: Union[Sequence[Union[float, complex]], np.ndarray],
 ) -> list:
-    """Normalize Laplace samples to the solver's negative-imaginary convention."""
+    """Normalize Laplace samples to the solver's negative-imaginary convention.
 
-    frequencies = np.asarray(values)
-    if frequencies.size == 0:
+    Values may be Pint quantities; bare numbers are hertz.
+    """
+
+    frequencies = _solver_frequencies_in_hz(values)
+    if not frequencies:
         raise ValueError("imaging jobs require at least one frequency")
-    if np.iscomplexobj(frequencies):
-        return [complex(value.real, -abs(value.imag)) for value in frequencies]
-    return frequencies.astype(float).tolist()
+    return frequencies
 
 
 def _job_path(

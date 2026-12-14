@@ -1,0 +1,99 @@
+{
+   "schema": "fs-job-1",
+   "_type": "FrequencyDomainJob",
+   "name": "freq",
+   "project_path": "/legacy-project-root",
+   "simulation": "simulations/sim/sim.json",
+   "workflow": "forward",
+   "f_list": [
+      10.0
+   ],
+   "Outputs": {
+      "traces": {
+         "_type": "TraceOutput",
+         "path": "traces"
+      },
+      "ParaView": [
+         {
+            "_type": "ParaviewOutput",
+            "name": "slice",
+            "path": "ParaView",
+            "show_pml": true,
+            "writer": {
+               "format": "vtu",
+               "encoding": "appended"
+            },
+            "fields": [
+               "pressure"
+            ],
+            "target": {
+               "kind": "surface",
+               "mesh": {
+                  "show_pml": true
+               },
+               "selection": [
+                  {
+                     "kind": "plane",
+                     "system": "global",
+                     "axis": "z",
+                     "value": 0.3
+                  }
+               ]
+            }
+         },
+         {
+            "_type": "ParaviewOutput",
+            "name": "grid",
+            "path": "ParaView",
+            "show_pml": true,
+            "writer": {
+               "format": "vtr",
+               "encoding": "appended"
+            },
+            "fields": [
+               "pressure"
+            ],
+            "target": {
+               "kind": "grid",
+               "grid": {
+                  "_type": "CartesianGrid",
+                  "dims": [
+                     "x",
+                     "z"
+                  ],
+                  "n": [
+                     5,
+                     3
+                  ],
+                  "x0": [
+                     0.0,
+                     0.0
+                  ],
+                  "x1": [
+                     2.0,
+                     1.0
+                  ],
+                  "dx": [
+                     0.5,
+                     0.5
+                  ]
+               }
+            }
+         }
+      ]
+   },
+   "artifact_contract": {
+      "schema": "fs-job-artifact-metadata-1",
+      "versions": {
+         "task_result": "fs-task-result-2",
+         "operation_result": "fs-operation-result-1",
+         "task_index": "fs-task-index-1",
+         "collection": "fs-sharded-array-1"
+      },
+      "output_request": {
+         "schema": "fs-output-request-fingerprint-1",
+         "digest": "sha256:d1d4616774d7e54f9e41ccf45bb5794916190bddea5f664298fb1e8501f52485"
+      }
+   },
+   "result_path": "jobs/sim/freq/results"
+}

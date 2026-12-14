@@ -194,3 +194,13 @@ def test_super_patch_appends_to_extra():
     config = SolverConfig(grids=2)
     config += SuperPatch(grid=1, domain=3, warning_acknowledged=True)
     assert config.to_fs()["super_patches"] == [{"grid": 1, "domain": [3]}]
+
+
+def test_execution_is_a_validated_solver_option():
+    assert "execution" not in SolverConfig().to_fs()
+    cpu = SolverConfig(execution="CPU")
+    assert cpu.to_fs()["execution"] == "cpu"
+    assert SolverConfig.from_fs(cpu.to_fs()).execution == "cpu"
+    assert SolverConfig.from_fs({"execution": "gpu"}).extra == {}
+    with pytest.raises(ValueError, match="execution must be"):
+        SolverConfig(execution="metal")

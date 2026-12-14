@@ -79,8 +79,10 @@ Volumes support intersection (``&``), union (``|``) and difference (``-``).
 Use ``cylinder.inside`` and ``cylinder.outside`` to select radial volumes.
 A bare cylinder also denotes its interior. Both volumes extend along the axis.
 For two flat ends, use two planes to define the shared axial span.
-Bare cylinder lengths use the line's units. Lines, spheres and planes use metres
-by default and accept length quantities. Graphs use the array's coordinate and
+Bare cylinder lengths use the line's units. Lines, spheres and planes read
+bare lengths in the simulation's default length (metres unless the project or
+simulation sets another; see :ref:`units-and-defaults`) and accept length
+quantities. Graphs use the array's coordinate and
 value units, or the explicit fallback. For a plane, ``positive`` is the side
 its normal points toward. For a graph, ``positive`` selects coordinates above
 the sampled value along the graph axis, and ``negative`` selects coordinates
@@ -309,6 +311,20 @@ extras) and ``"mr"`` for transient solves. ``mode`` is ``None``, ``"fast"``,
 ``"robust"`` or ``"memory"``. Unset ``solver``, ``mode``, ``tolerance`` and
 ``max_iter`` are omitted from solver JSON so the backend defaults apply;
 ``precision`` (``"single"`` or ``"double"``) is always written.
+
+``execution`` chooses the device: ``"auto"`` (default; the solver decides),
+``"cpu"`` or ``"gpu"``. ``"gpu"`` needs a GPU build and iterative fine and
+coarse solvers, because MUMPS runs on the CPU. It replaces the raw
+``simulation_overrides={"Solver/execution": "cpu"}`` passthrough, which still
+works:
+
+.. code-block:: python
+
+   sim += fs.SolverConfig(execution="cpu")
+
+A finished run reports the device it used as ``result.device`` (``"gpu"``,
+``"cpu"``, or ``None`` when no local solver result was read), for example
+``site.submit(job).wait().device``.
 
 Set the multigrid traversal with ``cycle`` and the smoothing sweeps with
 ``pre_smooth`` and ``post_smooth``. These settings can also be updated on

@@ -170,6 +170,7 @@ from frequensolve.solver_warnings import (
     read_solver_warnings,
     select_warning_files,
 )
+from frequensolve.units import contract_value
 from frequensolve.util.atomic import atomic_output_path
 from frequensolve.util.setup_logger import init_logger
 
@@ -3230,7 +3231,7 @@ class SlurmSite(BaseSite):
         if frequencies is None:
             return None
         try:
-            return len(frequencies)
+            return len(contract_value(frequencies, "Hz", "f_list"))
         except TypeError:
             return None
 

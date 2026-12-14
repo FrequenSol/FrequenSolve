@@ -293,7 +293,7 @@ def test_point_source_axis_direction_roundtrips_from_pinned_schema():
             "sources": [
                 {
                     "name": "shot",
-                    "coordinates": [0.5, 0.05],
+                    "coordinates": {"value": [0.5, 0.05], "units": "km"},
                     "direction": {"direction": "z"},
                 }
             ],

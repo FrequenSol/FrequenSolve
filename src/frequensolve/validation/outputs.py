@@ -29,7 +29,16 @@ from .geometry import (
 )
 from .report import ValidationReport
 
-_ADVANCED_FIELD_PREFIXES = {"acoustic", "elastic", "poroelastic", "em", "EM"}
+# "expression" fields are typed receiver expressions (frequensolve.physics);
+# an expression-aware Sauce backend resolves them.
+_ADVANCED_FIELD_PREFIXES = {
+    "acoustic",
+    "elastic",
+    "poroelastic",
+    "em",
+    "EM",
+    "expression",
+}
 _FIELD_SELECTOR_SUFFIXES = {
     "x",
     "y",

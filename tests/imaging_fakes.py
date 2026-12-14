@@ -2252,7 +2252,7 @@ def layered_simulation(
     subdomains for :class:`~frequensolve.imaging.controls.DepthProfile`), an
     rbf ``salt_top`` surface, ``sources`` scalar point sources and one
     hydrophone receiver group per name in ``groups``.  The source points
-    declare ``source_units`` (``None``: Sauce's default ``km``).
+    declare ``source_units`` (``None``: the default length).
     """
 
     from frequensolve.model import LayeredModel

@@ -27,6 +27,8 @@ from frequensolve.units import (
     MISSING_UNITS_DEFAULT,
     MissingUnits,
     UnitConfig,
+    UnitDefaults,
+    default_units_mapping,
     missing_units_policy,
 )
 from frequensolve.util.atomic import atomic_write_json
@@ -77,6 +79,13 @@ class Project:
             those inputs and the units assumed for them, ``"error"`` raises
             ``MissingUnitsError`` with the table, and ``"assume"`` accepts the
             assumed units.
+        units: Default units for bare numbers in every simulation of the
+            project, by dimension, e.g. ``{"length": "km", "velocity":
+            "km/s", "density": "g/cm^3", "pressure": "GPa"}``. Values may be
+            strings or Pint units. Dimensions left out use SI
+            (:data:`frequensolve.units.BUILTIN_DEFAULT_UNITS`); a simulation's
+            ``units.defaults`` overrides the project's. Time, frequency and
+            angle defaults stay s, Hz and rad.
         log_level: FrequenSolve logger level.
         log_file: Optional file path for FrequenSolve logs.
         log_to_console: Whether to emit FrequenSolve logs to the console.
@@ -95,6 +104,7 @@ class Project:
     path: Union[str, Path]
     version: str = field(default_factory=_current_sdk_version)
     missing_units: MissingUnits = MISSING_UNITS_DEFAULT
+    units: Optional[Mapping[str, Any]] = None
     log_level: Union[int, str] = logging.INFO
     log_file: Optional[Union[str, Path]] = None
     log_to_console: bool = False
@@ -109,15 +119,19 @@ class Project:
         self.path = Path(self.path).expanduser().resolve()
         self.version = str(self.version)
         self.missing_units = missing_units_policy(self.missing_units)
+        self.units = default_units_mapping(self.units, "Project units")
         logging_options = self._logging_options()
 
         if self.load_if_exists:
             project_file = self._project_file(self.path, self.name)
             if project_file.exists():
                 missing_units = self.missing_units
+                units = self.units
                 loaded = type(self).load(project_file)
                 self.__dict__.update(loaded.__dict__)
                 self.missing_units = missing_units
+                if units:
+                    self.units = units
                 self._restore_logging_options(logging_options)
                 self._configure_logging()
                 return
@@ -191,6 +205,7 @@ class Project:
                 path=project_file.parent,
                 version=str(version),
                 missing_units=data.get("missing_units", MISSING_UNITS_DEFAULT),
+                units=data.get("units"),
                 log_level=logging_config.get("level", logging.INFO),
                 log_file=logging_config.get("file"),
                 log_to_console=logging_config.get("console", False),
@@ -272,6 +287,8 @@ class Project:
                 pretty_name=kwargs.get("pretty_name", source.pretty_name),
                 path=dest,
                 version=kwargs.get("version", source.version),
+                missing_units=kwargs.get("missing_units", source.missing_units),
+                units=kwargs.get("units", source.units),
                 log_level=kwargs.get("log_level", source.log_level),
                 log_file=kwargs.get("log_file", source.log_file),
                 log_to_console=kwargs.get("log_to_console", source.log_to_console),
@@ -323,6 +340,8 @@ class Project:
         }
         if self.missing_units != MISSING_UNITS_DEFAULT:
             payload["missing_units"] = self.missing_units
+        if self.units:
+            payload["units"] = dict(self.units)
         logging_payload = self._logging_payload()
         if logging_payload:
             payload["logging"] = logging_payload
@@ -333,6 +352,18 @@ class Project:
         indent = json_kwargs.pop("indent", 3)
         self._write_json_file(project_file, payload, indent=indent, **json_kwargs)
         return project_file
+
+    def _save_for_submission(self) -> None:
+        """Write the project JSON a submitted job needs to be reloaded.
+
+        The default ``<name>.json`` is written, or rewritten so it lists every
+        attached simulation. A project saved under another file name is left as
+        it is, so submitting never adds a second project file.
+        """
+
+        default = self._project_local_path(f"{self.name}.json")
+        if default.exists() or not any(self.path.glob("*.json")):
+            self.save()
 
     def as_json(self, **kwargs) -> str:
         """Return the project payload as formatted JSON.
@@ -365,6 +396,15 @@ class Project:
                 for extra in self.extras.values()
             ],
         }
+
+    def unit_defaults(self) -> UnitDefaults:
+        """Return the default units of this project's simulations.
+
+        Returns:
+            :class:`frequensolve.units.UnitDefaults` holding ``units``.
+        """
+
+        return UnitDefaults(project=dict(self.units or {}))
 
     def check_version(self) -> None:
         """Warn when a project was saved by a different SDK version."""

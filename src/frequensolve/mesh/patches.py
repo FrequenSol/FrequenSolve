@@ -126,7 +126,7 @@ def _acquisition_coordinates(
         raise NotImplementedError(
             "Patch preparation requires a locally available physical source catalog"
         )
-    default = simulation.units.defaults.get("length", "km")
+    default = simulation.unit_defaults().unit_for("length")
     sources = []
     for i, coordinates in enumerate(geometry.coordinate_values(), start=1):
         values, units, system = coordinate_array_metadata(coordinates)

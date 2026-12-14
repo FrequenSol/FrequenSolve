@@ -23,14 +23,23 @@ from frequensolve.mesh.mesh_manager import MeshManager
 from frequensolve.model.model import ModelBase
 from frequensolve.seismic.acquisition import Acquisition
 from frequensolve.seismic.receivers import CoordsArray
+from frequensolve.simulation._legacy_units import (
+    is_legacy_simulation_file,
+    legacy_unit_defaults,
+    migrate_legacy_simulation,
+    reading_legacy_input,
+    write_metadata,
+)
 from frequensolve.simulation.config import SimulationConfig
 from frequensolve.simulation.discretization import Discretization
 from frequensolve.simulation.solver import SolverConfig
 from frequensolve.units import (
     UnitConfig,
+    UnitDefaults,
     UnitReport,
     check_units,
     reading_solver_input,
+    using_unit_defaults,
 )
 from frequensolve.util.atomic import atomic_write_json
 from frequensolve.util.class_registry import class_registry, register_class
@@ -134,6 +143,22 @@ class BaseSimulation(SimulationConfig):
     discretization: Discretization = field(default_factory=Discretization)
     _project: Optional["Project"] = None
 
+    def __deepcopy__(self, memo: Dict[int, Any]) -> "BaseSimulation":
+        """Copy the simulation; the copy stays in the same project.
+
+        ``_project`` is a back-reference to the owning project, not part of
+        the simulation, so it is shared rather than cloned.
+        """
+
+        clone = self.__class__.__new__(self.__class__)
+        memo[id(self)] = clone
+        project = self.__dict__.get("_project")
+        if project is not None:
+            memo.setdefault(id(project), project)
+        for key, value in self.__dict__.items():
+            clone.__dict__[key] = copy.deepcopy(value, memo)
+        return clone
+
     def __post_init__(self):
         """Normalize member objects supplied as mappings or generators."""
 
@@ -192,7 +217,15 @@ class BaseSimulation(SimulationConfig):
         class_name = data["_type"]
         if class_name in class_registry:
             sim_class = class_registry[class_name]
-            sim = sim_class.from_fs(data)
+            if is_legacy_simulation_file(path):
+                # Saved before default units: bare numbers keep the units the
+                # SDK and solver read them in then.
+                data = migrate_legacy_simulation(data)
+                with reading_legacy_input():
+                    sim = sim_class.from_fs(data)
+                sim._legacy_unit_defaults = legacy_unit_defaults()
+            else:
+                sim = sim_class.from_fs(data)
             sim._file = path
             project = (
                 Path(project_path).expanduser().resolve()
@@ -245,6 +278,19 @@ class BaseSimulation(SimulationConfig):
             ),
         }
         mesh = payload.get("Mesh")
+        adapt_hp = None
+        if isinstance(mesh, dict) and isinstance(mesh.get("adapt"), dict):
+            adapt_hp = mesh["adapt"].pop("hp", None)
+        if adapt_hp is not None:
+            # Sauce reads adaptive hp p-order rules only from Solver/hp, so
+            # MeshManager.set_adapt(hp=...) is written there.
+            solver = payload.setdefault("Solver", {})
+            if "hp" in solver and solver["hp"] != adapt_hp:
+                raise ValueError(
+                    "hp is set both by mesh.set_adapt(hp=...) and by the solver "
+                    "settings with different values; set it in one place"
+                )
+            solver["hp"] = adapt_hp
         if mesh is not None and self.BCs:
             adapt = mesh["adapt"]
             if "absorbing_resolution" not in adapt:
@@ -453,6 +499,9 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         file = self.save()
         sim_copy = self.__class__.load(file)
         sim_copy.name = name
+        # Reloading drops the project binding; the copy stays in this project
+        # so its jobs follow the project's settings, such as missing_units.
+        sim_copy._project = self._project
 
         for key, value in kwargs.items():
             setattr(sim_copy, key, value)
@@ -462,7 +511,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             if grp.coordinates.__class__.__name__ == "CoordsFromFile":
                 coord_ref = grp.coordinates
                 coords = coord_ref.get()
-                units = coord_ref.units or sim_copy.units.defaults.get("length")
+                units = coord_ref.units or sim_copy.unit_defaults().unit_for("length")
                 grp.coordinates = CoordsArray(
                     coordinates=coords,
                     units=units,
@@ -559,8 +608,29 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         )
         return _SimulationSurface(self, system)
 
+    def unit_defaults(self) -> UnitDefaults:
+        """Return the default units bare numbers of this simulation are read in.
+
+        ``units.defaults`` overrides the project's ``Project(units=...)``,
+        which overrides the built-in SI table.
+
+        Returns:
+            :class:`frequensolve.units.UnitDefaults`; ``.table()`` lists every
+            dimension with its units and where they come from.
+        """
+
+        project = getattr(self, "_project", None)
+        return UnitDefaults(
+            simulation=dict(self.units.defaults),
+            project=dict(getattr(project, "units", None) or {}),
+            legacy=dict(getattr(self, "_legacy_unit_defaults", None) or {}),
+        )
+
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
         """Serialize the complete seismic simulation to solver JSON.
+
+        Bare dimensional numbers are written with the units of
+        :meth:`unit_defaults`.
 
         Args:
             ctx: Optional export context.
@@ -569,12 +639,16 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             JSON-compatible ``fs-simulation-1`` payload.
         """
 
+        with using_unit_defaults(self.unit_defaults()):
+            return self._to_fs(ctx)
+
+    def _to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
         self._synchronize_gravity_surface_loadings()
         ctx = copy.copy(ctx or self.export_context())
         ctx.physics = self.physics
         ctx.dimension = self.dimension
         if getattr(ctx, "default_length_units", None) is None:
-            ctx.default_length_units = self.units.defaults.get("length")
+            ctx.default_length_units = self.unit_defaults().unit_for("length")
         payload = super().to_fs(ctx)
         payload["schema"] = "fs-simulation-1"
         payload["_type"] = self.__class__.__name__
@@ -735,6 +809,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             file,
             _file_status(file),
         ):
+            write_metadata(file)
             return file
         self._saved_identity = None
         atomic_write_json(
@@ -760,6 +835,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
                     ctx.store.path,
                     reclaimed / (1024**3),
                 )
+        write_metadata(file)
         if identity is not None:
             self._saved_identity = (identity, file, _file_status(file))
         return file
@@ -773,11 +849,12 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         """Find dimensional inputs of this simulation given as bare numbers.
 
         Returns:
-            Report of each input without units and the units assumed for it.
-            Print it to see a table.
+            Report of each input without units, the units assumed for it and
+            where they come from. Print it to see a table.
         """
 
-        return check_units(self)
+        with using_unit_defaults(self.unit_defaults()):
+            return check_units(self)
 
     def validate(
         self,
@@ -800,11 +877,12 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
 
         from frequensolve.validation import validate_simulation
 
-        return validate_simulation(
-            self,
-            raise_errors=raise_errors,
-            allow_unverified_remote_files=allow_unverified_remote_files,
-        )
+        with using_unit_defaults(self.unit_defaults()):
+            return validate_simulation(
+                self,
+                raise_errors=raise_errors,
+                allow_unverified_remote_files=allow_unverified_remote_files,
+            )
 
     def relocate(
         self,

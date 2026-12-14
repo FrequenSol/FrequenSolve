@@ -40,6 +40,7 @@ from frequensolve.seismic.sparse_survey import (
     SparseSurvey,
     SparseTrace,
 )
+from frequensolve.units import _check_bare_angle_units
 from frequensolve.util.mixins import (
     ExportContext,
     ExtraFieldsMixin,
@@ -118,7 +119,14 @@ def _loading_boundary_name(loading: Any) -> Optional[str]:
 
 @dataclass(init=False)
 class Acquisition(ExtraFieldsMixin):
-    """Physical sources, optional RHS encoding, receivers, and surveys."""
+    """Physical sources, optional RHS encoding, receivers, and surveys.
+
+    ``write_vtk`` controls the source and receiver schematic the solver writes
+    to ``results/ParaView/Acquisition`` during the first task, independent of
+    ``VtkOutput`` requests. When omitted, the solver writes it for surveys with
+    fewer than one million source and receiver points; pass ``write_vtk=False``
+    to skip it.
+    """
 
     source_geometry: Optional[SourceGeometry] = None
     source_signature: Optional[Any] = None
@@ -296,6 +304,11 @@ class Acquisition(ExtraFieldsMixin):
             JSON-compatible acquisition block.
         """
 
+        _check_bare_angle_units(
+            getattr(self, "_bare_angle_units", None),
+            "This acquisition",
+            "call CircularTransducerArray.acquisition()",
+        )
         all_boundary_loadings = [
             *self.boundary_loadings,
             *_coerce_boundary_loadings(boundary_loadings),

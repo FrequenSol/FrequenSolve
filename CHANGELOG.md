@@ -5,6 +5,72 @@ prepared.
 
 ## Unreleased
 
+- **Default units are SI, set per project, and always written out.** A bare
+  number for a dimensional input is read in the default unit for its
+  dimension, from one table: `simulation.units.defaults`, else the new
+  `fs.Project(units={"length": "km", "velocity": "km/s", ...})`, else SI
+  (`fs.units.BUILTIN_DEFAULT_UNITS`: m, m/s, kg/m^3, Pa, ...; time and
+  frequency are fixed at s and Hz). Angles are the one exception to SI: bare
+  angles are degrees, and `Project(units={"angle": "rad"})` or
+  `sim.units.defaults["angle"]` changes that. The project setting is saved with
+  the project and reaches loaded and copied simulations;
+  `sim.unit_defaults().table()` shows what is in effect. The SDK writes every
+  resolved value into the solver input with its units, so the solver's own
+  km / registered-unit fallbacks no longer decide anything. `check_units` and
+  `MissingUnitsWarning` name the assumed unit and where it came from.
+  **Breaking for bare numbers:** inputs that used to read bare values in km
+  (model limits, depths, mesh bounds and sizes, gradings, source and receiver
+  coordinates, fiber lengths, receiver-array offsets, borehole radii, RBF
+  surfaces, coordinate-system origins, output planes and grids), in the
+  solver's property units (`vp` km/s, `rho` g/cm^3, moduli GPa, viscosity cP,
+  `kappa` darcy, `sp` s/km) now read them in SI. Bare angles keep their old
+  meaning, degrees (dips, strikes, fiber `angle`, borehole sector and crack
+  angles, transducer `start_angle`); bare anisotropy angles `phi` and `theta`
+  and `Motion(rotation_angles=...)`, which were radians, are now degrees too.
+  Bare borehole `add_sector`/`add_radial_crack` angles and `Motion`
+  `rotation_angles` are kept and read in the simulation's default angle at
+  export, like bare lengths; bare sector and crack angles are checked
+  against the quadrant seeds then rather than when added.
+  `dipping_plane_2d`/`_3d` dip and strike and
+  `CircularTransducerArray.acquisition()` build geometry when called, so they
+  read bare angles in the defaults in scope then: wrap the call in the new
+  `with fs.using_unit_defaults(project):` to use a project's. Exporting such
+  geometry under a different default angle raises `ValueError`. Pass `Project(units={"length": "km", "velocity": "km/s", "density":
+  "g/cm^3", "pressure": "GPa"})` to keep km-based scripts, or give the values
+  Pint units. Inputs given as quantities are unchanged. Simulations saved
+  before this change load with their old meaning automatically: a simulation
+  file without the SDK's new `<name>.fsmeta` metadata reads its
+  bare numbers in `fs.units.LEGACY_DEFAULT_UNITS` (lengths km, velocities
+  km/s, densities g/cm^3, pressures GPa, angles deg) ahead of any project or
+  simulation default, bare material properties in the solver's registered
+  units (`phi`/`theta` radians), and the fields that were SI then
+  (coordinate-system origins, borehole fluid interfaces, linear-slip
+  stiffnesses, borehole wall sizes) in SI. Receiver coordinates written in the
+  then `units.defaults["length"]` keep those units, saved `Motion` paths stay
+  metres and radians, and saved output requests pass to the solver as
+  written. Bare coordinates in an angular coordinate system raise
+  `LegacyUnitsError`, since their lengths and angles cannot be told apart.
+  Saving such a simulation writes every value with its units and the
+  metadata, so it loads as a current file afterwards; until it is reopened,
+  bare numbers added to it read in the legacy table too (`check_units()`
+  reports them with source `"legacy"`). A property with a material control is written
+  in the solver's property units (km/s, g/cm^3, GPa): its bare reference is
+  read in the default units and converted, and its control coefficients are
+  read in those solver units, until the solver optimizes controls in authored
+  units.
+- **Solver inputs carry their units for every dimensional value.** When the
+  solver's capability catalog lists `units.tagged_quantities`, the SDK writes
+  the values Sauce used to read in fixed units as `{"value", "units"}`: mesh
+  adaptation frequencies, PML `cfs_frequency`, job `f_list`, transient start,
+  end, time step, alignment, mass damping, PML sizing frequency, `f_0`,
+  `fit_band`, output intervals and times, time-function delay, frequency,
+  width, `dt` and `t0`, point-source `f_max`, source and receiver motion
+  times, positions and rotation angles, surface-pressure frequencies, time
+  origin and step, convolution-filter `dt`, fracture and borehole fluid
+  constitutive values, linear-slip stiffnesses, borehole sector and crack
+  angles and attenuation frequencies. Bare numbers in an angular coordinate
+  system are written with one unit per axis. Older solvers get the same values
+  as bare numbers in the units they read.
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks
@@ -14,6 +80,30 @@ prepared.
   `job.check_units()` return the report ahead of time. The setting is saved
   with the project only when it is not the default; solver inputs and task
   fingerprints are unchanged.
+- Model authoring takes tabulated depths with units directly:
+  `model.add_surface(name="dome", x=x, depth=depth)` with Pint arrays, or
+  `fs.depth_curve(x, depth)` for any depth or aperture `DataArray` (also
+  fracture `depth=`/`gap=`). `model.sampling_grid(10 * u.m)` returns the
+  zero grid that `layer.perturb(..., grid=...)` needs for a constant property,
+  which now raises a clear error without one.
+- `MeshManager.set_adapt` names its guided-wave sizing options: `scholte=True`
+  and `gravity_surface=True` (or mappings with `enabled`, `lower_bound`,
+  `normal`, `tangential`), and `krauklis=` / `stoneley=` grading mappings,
+  sent as `Mesh/adapt/<name>` and checked against the keys the solver reads.
+- `TimeFunction.as_wavelet()` turns a Ricker, Gaussian or sampled source
+  function into a wavelet for `time_domain(wavelet=...)`; Ricker and Gaussian
+  spectra are evaluated exactly at real and damped frequencies.
+  `TimeIntegration.dt_quantity` gives the step as a Pint quantity, and a step
+  chosen from `period_error`/`window_error` is no longer reported as a bare
+  input by `check_units`, so `dt=gauss.dt` can be passed on as is.
+- An `InterfaceParameters` block takes its id from its `ControlSpace` key like
+  every other block: `ControlSpace(salt=InterfaceParameters("salt_boundary"))`
+  is `model.salt` in `space.sizes`, not `model.salt_boundary` (an explicit
+  `id=` or a control id already on the surface still wins).
+- `ReflectivityField` takes the layer by name and the chart axis by
+  coordinate name, inferring it from the field name:
+  `ReflectivityField("ip", layer="sediment", basis="vp")`. Integer indices
+  keep working.
 - Solver warnings reach Python. When a run finishes, every site (local, SLURM,
   cloud) reads the warning files the solver writes under `results/_fs_run` and
   emits each distinct message once as the new `fs.SolverWarning` category,
@@ -280,8 +370,11 @@ prepared.
   bounds retained checkpoint bytes. `minimize_proximal_gradient` gains
   `initial_step`, `relative_tolerance` and `curvature_steps`. FWI requests
   receiver probes for `Diagonal(probes="receiver")`; patch FWI rejects them.
-- Deferred the experimental HV and AWI objectives; removed their Python
-  configurations and `ImagingProblem` adapters.
+- Replaced the first experimental HV and AWI objective configurations and
+  their `ImagingProblem` adapters. Both objectives are available again as
+  experimental views: `problem.awi(im.AWI(...))` (band-coupled adaptive
+  waveform inversion) and `problem.hv(im.HV(...))` (native receiver-line HV,
+  with `FS_ENABLE_HV=1` solvers); see the imaging guide.
 - Receiver linearization, JVP and VJP cover multiple groups sharing the same
   PDE solves; group adjoint loads are combined before solving.
 

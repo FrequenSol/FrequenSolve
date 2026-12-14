@@ -5,7 +5,7 @@ from __future__ import annotations
 import glob
 import re
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Union
 
 import h5py
 import numpy as np
@@ -56,6 +56,14 @@ _SOURCE_KINDS = {
     "isotropic_moment",
 }
 _PROPERTY_SPACE_SCHEMA = "fs-property-space-3"
+
+
+def _length_units(ctx: Any) -> str:
+    """Return the simulation's default length, resolved like an export."""
+
+    from frequensolve.units import default_units
+
+    return _default_length_units(ctx) or default_units("length")
 
 
 def _validate_simulation(ctx: _ValidationContext) -> None:
@@ -220,7 +228,62 @@ def _validate_model(model: Any, ctx: _ValidationContext) -> None:
                 )
             seen_ids.add(mesh_block_id)
         _validate_property_map(getattr(subdomain, "properties", {}), sub_path, ctx)
+        _validate_parameter_space(subdomain, sub_path, ctx)
     _validate_property_space_artifacts(model, ctx)
+
+
+# Moduli/velocity spaces of Sauce's acoustic and isotropic elastic
+# parameterizations (problems/Physics/{Acoustic,Elastic}/physics.f90). Every
+# accepted set takes its names from one space and forbids the other spaces'.
+_PARAMETER_SPACES = {
+    "acoustic": ({"vp"}, {"sp"}, {"k"}, {"beta"}),
+    "elastic": (
+        {"vp", "vs"},
+        {"sp", "ss"},
+        {"k", "ks"},
+        {"kp", "ks"},
+        {"lambda", "mu"},
+    ),
+}
+
+
+def _parameter_family(physics: Any) -> Optional[str]:
+    name = str(physics or "").casefold()
+    if name in {"acoustic", "acoustic_axisym"}:
+        return "acoustic"
+    if name == "elastic" or name.startswith("elastic_"):
+        return "elastic"
+    return None
+
+
+def _validate_parameter_space(
+    subdomain: Any, path: str, ctx: _ValidationContext
+) -> None:
+    """Reject material properties that mix parameter spaces, which no solver set accepts."""
+
+    family = _parameter_family(
+        getattr(subdomain, "physics", None) or getattr(ctx.simulation, "physics", None)
+    )
+    if family is None:
+        return
+    spaces = _PARAMETER_SPACES[family]
+    known = set().union(*spaces)
+    names = {
+        canonical_property_name(name)
+        for name in (getattr(subdomain, "properties", None) or {})
+    }
+    used = names & known
+    if used and not any(used <= space for space in spaces):
+        accepted = ", ".join("+".join(sorted(space)) + "+rho" for space in spaces)
+        ctx.report.error(
+            "model.property_set.mixed",
+            f"{family.capitalize()} material properties {sorted(used)} mix "
+            "parameterizations; the solver accepts one of: "
+            f"{accepted}.",
+            path=f"{path}.properties",
+            hint="Give the material in a single parameterization, for example "
+            "vp, vs and rho.",
+        )
 
 
 def _validate_property_space_artifacts(model: Any, ctx: _ValidationContext) -> None:
@@ -537,7 +600,7 @@ def _validate_source_point(
         values,
         path=f"{path}.coordinates",
         ctx=ctx,
-        units=units or _default_length_units(ctx),
+        units=units or _length_units(ctx),
         system=system,
     )
     _validate_direction(
@@ -691,7 +754,7 @@ def _validate_hdf5_source_geometry(
                 units=(
                     unit_expression(geometry.units)
                     if getattr(geometry, "units", None) is not None
-                    else _default_length_units(ctx)
+                    else _length_units(ctx)
                 ),
                 system=getattr(geometry, "system", None),
                 code_prefix="acquisition.source_geometry",
@@ -1044,7 +1107,7 @@ def _validate_source_reference_coordinates(
         values,
         path=path,
         ctx=ctx,
-        units=units or _default_length_units(ctx),
+        units=units or _length_units(ctx),
         system=system,
     )
 
@@ -1373,7 +1436,7 @@ def _validate_receiver_coordinates(
             values,
             path=path,
             ctx=ctx,
-            units=units or _default_length_units(ctx),
+            units=units or _length_units(ctx),
             system=system,
             axes=axes,
         )
@@ -1398,7 +1461,7 @@ def _validate_receiver_coordinates(
             np.asarray(upper, dtype=float),
             path=path,
             ctx=ctx,
-            units=units or _default_length_units(ctx),
+            units=units or _length_units(ctx),
             system=system,
             axes=axes or None,
         )
@@ -1422,7 +1485,7 @@ def _validate_receiver_coordinates(
             np.asarray(upper, dtype=float),
             path=path,
             ctx=ctx,
-            units=units or _default_length_units(ctx),
+            units=units or _length_units(ctx),
             system=system,
             axes=coords.axes,
         )
@@ -1475,7 +1538,7 @@ def _validate_receiver_coordinates(
                         values,
                         path=path,
                         ctx=ctx,
-                        units=coords.units or _default_length_units(ctx),
+                        units=coords.units or _length_units(ctx),
                         system=coords.system,
                         code_prefix="acquisition.receiver_coordinates",
                     )
@@ -1495,7 +1558,7 @@ def _validate_receiver_coordinates(
             np.asarray(upper, dtype=float),
             path=path,
             ctx=ctx,
-            units=coords.units or _default_length_units(ctx),
+            units=coords.units or _length_units(ctx),
             system=coords.system,
             axes=axes,
         )
@@ -1509,11 +1572,22 @@ def _validate_receiver_coordinates(
 
 
 def _validate_domain_id(
-    domain: Optional[int],
+    domain: Optional[Union[int, str]],
     path: str,
     ctx: _ValidationContext,
 ) -> None:
     if domain is None:
+        return
+    if isinstance(domain, str) and domain.strip() and not domain.strip().isdigit():
+        # A receiver or source domain may name a material layer exactly.
+        names = _model_domain_names(ctx.simulation)
+        if names and domain not in names:
+            ctx.report.error(
+                "domain.name.unknown",
+                f"Domain {domain!r} does not name a model layer or subdomain.",
+                path=path,
+                hint=f"Known names are: {sorted(names)}.",
+            )
         return
     try:
         value = int(domain)
@@ -1532,6 +1606,19 @@ def _validate_domain_id(
             path=path,
             hint=f"Known subdomain ids are: {sorted(subdomains)}.",
         )
+
+
+def _model_domain_names(simulation: Any) -> set[str]:
+    model = getattr(simulation, "model", None)
+    names = set()
+    for item in [
+        *(getattr(model, "layers", None) or []),
+        *(getattr(model, "subdomains", None) or []),
+    ]:
+        name = getattr(item, "name", None)
+        if isinstance(name, str) and name:
+            names.add(name)
+    return names
 
 
 def _model_subdomain_ids(simulation: Any) -> set[int]:

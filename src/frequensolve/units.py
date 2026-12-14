@@ -3,10 +3,14 @@
 Pint quantities are accepted at API boundaries and serialized into the solver's
 contract form: {"value": ..., "units": "..."}.
 
-Dimensional inputs given as bare numbers are read in an assumed unit.
-:func:`check_units` finds them, and ``Project(missing_units=...)`` decides
-whether submitting a job with such inputs raises, warns, or accepts the
-assumed units.
+Dimensional inputs given as bare numbers are read in a default unit for their
+dimension. One table, :data:`BUILTIN_DEFAULT_UNITS` (SI), gives the defaults;
+``Project(units=...)`` replaces entries for every simulation of a project and
+``simulation.units.defaults`` replaces them for one simulation. The SDK writes
+each resolved value into the solver input with its units, so the solver never
+guesses. :func:`check_units` finds bare numbers and names the unit each is read
+in and where that unit came from; ``Project(missing_units=...)`` decides
+whether submitting a job with such inputs raises, warns, or accepts them.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from itertools import chain
 from numbers import Complex, Real
 from os import PathLike
-from types import FrameType
+from types import FrameType, MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -43,6 +47,9 @@ if TYPE_CHECKING:
     import pint
 
 __all__ = [
+    "BUILTIN_DEFAULT_UNITS",
+    "UnitDefaults",
+    "default_units",
     "MissingUnit",
     "MissingUnits",
     "MissingUnitsError",
@@ -51,11 +58,15 @@ __all__ = [
     "UnitConfig",
     "UnitReport",
     "check_units",
+    "contract_quantity",
+    "contract_value",
     "is_quantity",
     "quantity_to_fs",
     "unit_expression",
     "ureg",
+    "using_unit_defaults",
     "value_and_units_to_fs",
+    "writing_tagged_quantities",
 ]
 
 
@@ -185,6 +196,23 @@ def _scalar_in_units(value: Any, units: str, name: str) -> float:
     return _KnownReal(value) if known else float(value)
 
 
+def _magnitude_in(value: Any, units: str, name: str) -> Any:
+    """Return a quantity's magnitude in ``units``; other values pass unchanged.
+
+    For analysis and plotting options, where a bare number already means
+    ``units``. Lists and tuples may mix quantities and bare numbers.
+    """
+
+    if is_quantity(value):
+        try:
+            return value.to(units).magnitude
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must have units compatible with {units}") from exc
+    if isinstance(value, (list, tuple)) and any(is_quantity(item) for item in value):
+        return type(value)(_magnitude_in(item, units, name) for item in value)
+    return value
+
+
 def _frequencies_in_hz(values: Any) -> list:
     """Convert frequencies to Hz, preserving complex Laplace samples.
 
@@ -196,6 +224,22 @@ def _frequencies_in_hz(values: Any) -> list:
         _known(v.to("Hz").magnitude) if is_quantity(v) else _carry_units(v, _python(v))
         for v in values
     ]
+
+
+def _solver_frequencies_in_hz(values: Any) -> list:
+    """Convert frequencies to Hz in the solver's Laplace convention.
+
+    Real samples become floats. When any sample is complex, every sample
+    becomes complex with a nonpositive imaginary (Laplace) part. Values
+    converted from quantities remember that they had units.
+    """
+    frequencies = _frequencies_in_hz(values)
+    if any(isinstance(value, complex) for value in frequencies):
+        return [
+            _carry_units(value, complex(value.real, -abs(value.imag)))
+            for value in frequencies
+        ]
+    return [_carry_units(value, float(value)) for value in frequencies]
 
 
 def _python(value: Any) -> Any:
@@ -267,6 +311,469 @@ def value_and_units_to_fs(value: Any, units: Optional[Any] = None) -> Any:
     if detected_units:
         return {"value": plain, "units": unit_expression(detected_units)}
     return plain
+
+
+# --- Default units ------------------------------------------------------------
+
+BUILTIN_DEFAULT_UNITS: Mapping[str, str] = MappingProxyType(
+    {
+        "length": "m",
+        "time": "s",
+        "frequency": "Hz",
+        "mass": "kg",
+        "velocity": "m/s",
+        "slowness": "s/m",
+        "density": "kg/m^3",
+        "pressure": "Pa",
+        "viscosity": "Pa*s",
+        "force": "N",
+        "moment": "N*m",
+        "acceleration": "m/s^2",
+        "temperature": "K",
+        "compressibility": "1/Pa",
+        "area": "m^2",
+        "volume": "m^3",
+        "wavenumber": "1/m",
+        "number density": "1/m^3",
+        "specific stiffness": "Pa/m",
+        "conductivity": "S/m",
+        "resistivity": "ohm*m",
+        "permittivity": "F/m",
+        "magnetic permeability": "H/m",
+        "magnetic field": "T",
+        "thermal conductivity": "W/m/K",
+        "angle": "deg",
+    }
+)
+"""Units a bare number is read in, by dimension, when nothing else is set.
+
+The table is SI except for angles, which are degrees. ``Project(units=...)``
+replaces entries for every simulation of a project and
+``simulation.units.defaults`` replaces them for one simulation. Time and
+frequency stay fixed (see :data:`FIXED_DIMENSIONS`).
+"""
+
+FIXED_DIMENSIONS = frozenset({"time", "frequency"})
+"""Dimensions whose default unit cannot be changed.
+
+Inputs in these dimensions are used as soon as they are given (time steps,
+wavelets, sweeps), before the object knows its simulation, so a project or
+simulation default could not reach them consistently. Give such inputs as
+quantities, e.g. ``2 * u.ms``, to use other units.
+"""
+
+_DIMENSION_ALIASES = {
+    "distance": "length",
+    "speed": "velocity",
+    "mass density": "density",
+    "modulus": "pressure",
+    "stress": "pressure",
+    "permeability": "magnetic permeability",
+}
+
+
+def _canonical_dimension(key: Any) -> str:
+    name = " ".join(str(key).strip().lower().replace("_", " ").split())
+    return _DIMENSION_ALIASES.get(name, name)
+
+
+def _unit_text(units: Any, name: str) -> str:
+    """Return ``units`` (a string, Pint unit or unit quantity) as a unit expression."""
+
+    if is_quantity(units):
+        if units.magnitude != 1:
+            raise ValueError(f"{name} must be a unit such as u.km, not {units!r}")
+        units = units.units
+    text = unit_expression(units)
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError(f"{name} must be a unit such as 'km' or u.km")
+    try:
+        ureg.Unit(text)
+    except Exception as exc:
+        raise ValueError(f"{name}: unknown unit {text!r}") from exc
+    return text
+
+
+def _checked_default(dimension: str, units: Any, name: str) -> str:
+    """Validate a default unit for a named dimension and return its expression."""
+
+    text = _unit_text(units, name)
+    builtin = BUILTIN_DEFAULT_UNITS[dimension]
+    unit, reference = ureg.Unit(text), ureg.Unit(builtin)
+    if unit.dimensionality != reference.dimensionality:
+        raise ValueError(
+            f"{name}: {text!r} is not a {dimension} unit (like {builtin!r})"
+        )
+    if dimension in FIXED_DIMENSIONS and unit != reference:
+        raise ValueError(
+            f"{name}: the {dimension} default is fixed at {builtin!r}; give "
+            f"{dimension} inputs as quantities to use {text!r}"
+        )
+    return text
+
+
+def default_units_mapping(values: Any, name: str = "units") -> Dict[str, str]:
+    """Validate a ``{dimension: units}`` mapping of default units.
+
+    Args:
+        values: Mapping of dimension names (see :data:`BUILTIN_DEFAULT_UNITS`;
+            ``"modulus"`` and ``"stress"`` mean ``"pressure"``) to unit strings,
+            Pint units or unit quantities, or ``None``.
+        name: Name used in error messages.
+
+    Returns:
+        Mapping of canonical dimension names to unit expressions.
+
+    Raises:
+        TypeError: If ``values`` is not a mapping.
+        ValueError: If a dimension is unknown, a unit does not match its
+            dimension, or a fixed dimension is given another unit.
+    """
+
+    if values is None:
+        return {}
+    if not isinstance(values, Mapping):
+        raise TypeError(
+            f"{name} must map dimension names to units, e.g. "
+            "{'length': 'km', 'velocity': 'km/s'}"
+        )
+    out: Dict[str, str] = {}
+    for key, units in values.items():
+        dimension = _canonical_dimension(key)
+        if dimension not in BUILTIN_DEFAULT_UNITS:
+            known = ", ".join(sorted(BUILTIN_DEFAULT_UNITS))
+            raise ValueError(f"{name}: unknown dimension {key!r}; use one of {known}")
+        out[dimension] = _checked_default(dimension, units, f"{name}[{key!r}]")
+    return out
+
+
+def _dimension_key(dimension: Any) -> Optional[str]:
+    """Return the table name for a dimension name or a unit of that dimension."""
+
+    name = _canonical_dimension(dimension)
+    if name in BUILTIN_DEFAULT_UNITS:
+        return name
+    named = _dimension_name(str(dimension))
+    return named if named in BUILTIN_DEFAULT_UNITS else None
+
+
+def _si_units(units: str) -> str:
+    """Return the SI base-unit expression of a unit outside the table."""
+
+    try:
+        return unit_expression(ureg.Quantity(1, units).to_base_units().units)
+    except Exception:
+        return units
+
+
+@dataclass(frozen=True)
+class UnitDefaults:
+    """The default units in effect for one simulation.
+
+    A bare number of a dimension is read in the simulation's default
+    (``simulation.units.defaults``), else the project's (``Project(units=)``),
+    else :data:`BUILTIN_DEFAULT_UNITS`. A simulation loaded from a file saved
+    before this table existed reads its bare numbers in
+    :data:`LEGACY_DEFAULT_UNITS` first, as the SDK and solver did then.
+
+    Args:
+        simulation: Defaults set on the simulation.
+        project: Defaults set on the project.
+        legacy: Units of a file saved before default units; they take
+            precedence.
+    """
+
+    simulation: Mapping[str, Any] = field(default_factory=dict)
+    project: Mapping[str, Any] = field(default_factory=dict)
+    legacy: Mapping[str, Any] = field(default_factory=dict)
+
+    def resolve(self, dimension: Any) -> Tuple[str, str]:
+        """Return ``(units, source)`` for a dimension name or unit.
+
+        ``source`` is ``"legacy"``, ``"simulation"``, ``"project"`` or
+        ``"built-in"``.
+        """
+
+        name = _dimension_key(dimension)
+        if name is None:
+            return _si_units(str(dimension)), "built-in"
+        for source, table in (
+            ("legacy", self.legacy),
+            ("simulation", self.simulation),
+            ("project", self.project),
+        ):
+            for key, units in (table or {}).items():
+                if units is not None and _canonical_dimension(key) == name:
+                    where = f"{source} units[{key!r}]"
+                    return _checked_default(name, units, where), source
+        return BUILTIN_DEFAULT_UNITS[name], "built-in"
+
+    def unit_for(self, dimension: Any) -> str:
+        """Return the units a bare number of ``dimension`` is read in."""
+
+        return self.resolve(dimension)[0]
+
+    def source_for(self, dimension: Any) -> str:
+        """Return where the default for ``dimension`` comes from."""
+
+        return self.resolve(dimension)[1]
+
+    def table(self) -> Dict[str, Tuple[str, str]]:
+        """Return ``{dimension: (units, source)}`` for every dimension."""
+
+        return {name: self.resolve(name) for name in BUILTIN_DEFAULT_UNITS}
+
+
+_BUILTIN_DEFAULTS = UnitDefaults()
+
+# How files saved before the default-units table read their bare numbers.
+# The SDK and the solver then read bare lengths in km (model limits, depths,
+# surfaces, mesh bounds and gradings, source and receiver coordinates, fiber
+# lengths, receiver-array offsets, control and blend lengths), bare material
+# properties in the solver's registered units, and bare authored angles in
+# degrees. Fields that read bare numbers otherwise are rewritten with their
+# units when such a file is loaded.
+LEGACY_DEFAULT_UNITS: Mapping[str, str] = MappingProxyType(
+    {
+        "length": "km",
+        "velocity": "km/s",
+        "slowness": "s/km",
+        "density": "g/cm^3",
+        "pressure": "GPa",
+        "angle": "deg",
+    }
+)
+_ACTIVE_DEFAULTS: ContextVar[Optional[UnitDefaults]] = ContextVar(
+    "frequensolve_unit_defaults", default=None
+)
+
+
+def _as_unit_defaults(defaults: Any) -> UnitDefaults:
+    if isinstance(defaults, UnitDefaults):
+        return defaults
+    if defaults is None:
+        return active_unit_defaults()
+    if callable(getattr(defaults, "unit_defaults", None)):
+        return defaults.unit_defaults()
+    return UnitDefaults(simulation=dict(defaults))
+
+
+def active_unit_defaults() -> UnitDefaults:
+    """Return the default units in effect, built-in outside any simulation."""
+
+    return _ACTIVE_DEFAULTS.get() or _BUILTIN_DEFAULTS
+
+
+@contextmanager
+def using_unit_defaults(defaults: Any) -> Iterator[UnitDefaults]:
+    """Read bare numbers with ``defaults`` inside the ``with`` block.
+
+    Exports and unit checks put their simulation's defaults in scope. Helpers
+    that consume a bare angle when called, such as
+    :func:`~frequensolve.model.layered.surfaces.dipping_plane_2d` and
+    :meth:`~frequensolve.seismic.transducers.CircularTransducerArray.acquisition`,
+    read it in the defaults in scope then; wrap the call to use a project's::
+
+        with fs.using_unit_defaults(project):
+            depth = fs.dipping_plane_2d((0, 100), dip=0.1, x=x)
+
+    Args:
+        defaults: A :class:`Project`, simulation, :class:`UnitDefaults` or a
+            mapping of dimension to units; ``None`` keeps the defaults already
+            in effect.
+    """
+
+    resolved = _as_unit_defaults(defaults) if defaults is not None else None
+    token = _ACTIVE_DEFAULTS.set(resolved or _ACTIVE_DEFAULTS.get())
+    try:
+        yield active_unit_defaults()
+    finally:
+        _ACTIVE_DEFAULTS.reset(token)
+
+
+def default_units(dimension: Any) -> str:
+    """Return the units a bare number of ``dimension`` is read in right now.
+
+    Args:
+        dimension: Dimension name such as ``"length"``, or a unit of it.
+
+    Returns:
+        Unit expression from the active simulation, its project, or
+        :data:`BUILTIN_DEFAULT_UNITS`.
+    """
+
+    return active_unit_defaults().unit_for(dimension)
+
+
+def _units_or_default(units: Any, dimension: str) -> str:
+    """Return ``units`` as an expression, or the default for ``dimension``."""
+
+    if units is None or (isinstance(units, str) and not units.strip()):
+        return default_units(dimension)
+    return unit_expression(units)
+
+
+def _angle_in(value: Any, units: str, name: str) -> float:
+    """Return a scalar angle in ``units``; a bare number is in the default angle.
+
+    The default is the one in scope: the simulation's or project's while it
+    exports or checks inputs, else :data:`BUILTIN_DEFAULT_UNITS` (degrees).
+    """
+
+    if isinstance(value, Mapping):
+        if set(value) - {"value", "units"} or "value" not in value:
+            raise ValueError(f"{name} requires a value/units mapping")
+        value = Q_(value["value"], value.get("units") or default_units("angle"))
+    if not is_quantity(value):
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+            raise ValueError(f"{name} must be a real angle")
+        value = Q_(float(value), default_units("angle"))
+    try:
+        return float(value.to(units).magnitude)
+    except Exception as exc:
+        raise ValueError(f"{name} must be an angle") from exc
+
+
+def _check_bare_angle_units(assumed: Optional[str], what: str, fix: str) -> None:
+    """Reject geometry built from bare angles read in another angle unit.
+
+    Helpers that consume a bare angle when called record the unit they read
+    it in; exporting under a simulation whose default angle differs raises.
+    """
+
+    if not assumed:
+        return
+    current = default_units("angle")
+    if not np.isclose(float(Q_(1.0, assumed).to(current).magnitude), 1.0):
+        raise ValueError(
+            f"{what} was built from bare angles read in {assumed}, but this "
+            f"simulation reads bare angles in {current}. Give the angles "
+            f"units, or {fix} inside fs.using_unit_defaults(project)."
+        )
+
+
+def _with_units(value: Any, dimension: str, units: Any = None) -> Any:
+    """Return a dimensional value in payload form, ``{"value", "units"}``.
+
+    Quantities keep their units, mappings and DataArrays that carry units keep
+    them, and bare numbers take ``units`` or the default for ``dimension``.
+    ``None`` stays ``None``.
+    """
+
+    if value is None:
+        return None
+    if is_quantity(value):
+        return quantity_to_fs(value)
+    if isinstance(value, Mapping) and "value" in value:
+        payload = _plain_value(value)
+        if not payload.get("units"):
+            payload["units"] = _units_or_default(units, dimension)
+        return payload
+    if _has_dataarray_values(value) and value.attrs.get("units"):
+        return {"value": _plain_value(value.values), "units": value.attrs["units"]}
+    if isinstance(value, (list, tuple)) and any(is_quantity(v) for v in value):
+        target = _units_or_default(units, dimension)
+        return {
+            "value": [_plain_value(_magnitude_in(v, target, dimension)) for v in value],
+            "units": target,
+        }
+    plain = value.values if _has_dataarray_values(value) else value
+    return {"value": _plain_value(plain), "units": _units_or_default(units, dimension)}
+
+
+# --- Contract-unit quantities -------------------------------------------------
+#
+# Some solver keys have a unit fixed by their contract: times in s, frequencies
+# in Hz, fracture constants in SI. The SDK holds such values in that unit.
+# Solvers advertising ``units.tagged_quantities`` read them as
+# ``{"value", "units"}``; older solvers read only the bare number, so the tag is
+# written only while :func:`writing_tagged_quantities` is active.
+
+_TAGGED_QUANTITIES: ContextVar[bool] = ContextVar(
+    "frequensolve_tagged_quantities", default=False
+)
+
+
+@contextmanager
+def writing_tagged_quantities(enabled: bool = True) -> Iterator[bool]:
+    """Write contract-unit values as ``{"value", "units"}`` while active.
+
+    Args:
+        enabled: Whether the target solver reads the tagged form.
+    """
+
+    token = _TAGGED_QUANTITIES.set(bool(enabled))
+    try:
+        yield bool(enabled)
+    finally:
+        _TAGGED_QUANTITIES.reset(token)
+
+
+def tagged_quantities_enabled() -> bool:
+    """Whether contract-unit values are written with their units right now."""
+
+    return _TAGGED_QUANTITIES.get()
+
+
+def contract_quantity(value: Any, units: str) -> Any:
+    """Return a value held in its contract unit as written for the solver.
+
+    Args:
+        value: Number, array or nested list already in ``units``; ``None``
+            stays ``None``.
+        units: The key's contract unit, such as ``"s"`` or ``"Hz"``.
+
+    Returns:
+        ``{"value": ..., "units": units}`` while tagged quantities are written,
+        otherwise the plain value.
+    """
+
+    if value is None:
+        return None
+    plain = _plain_value(value)
+    if not _TAGGED_QUANTITIES.get():
+        return plain
+    return {"value": plain, "units": units}
+
+
+def contract_value(value: Any, units: str, name: str = "value") -> Any:
+    """Read a contract-unit payload value, bare or ``{"value", "units"}``.
+
+    Args:
+        value: Bare number or list (already in ``units``), a value/units
+            mapping, or a Pint quantity.
+        units: The key's contract unit.
+        name: Name used in error messages.
+
+    Returns:
+        The plain number or (nested) list in ``units``.
+    """
+
+    if isinstance(value, Mapping) and "value" in value:
+        extra = set(value) - {"value", "units"}
+        if extra:
+            raise ValueError(f"{name} has unexpected keys {sorted(extra)}")
+        if not value.get("units"):
+            return _plain_value(value["value"])
+        value = Q_(np.asarray(value["value"], dtype=float), value["units"])
+    if is_quantity(value):
+        try:
+            return _plain_value(value.to(units).magnitude)
+        except Exception as exc:
+            raise ValueError(f"{name} must have units compatible with {units}") from exc
+    return value
+
+
+def contract_values(
+    data: Mapping[str, Any], units: Mapping[str, str]
+) -> Dict[str, Any]:
+    """Return a copy of ``data`` with the listed keys read by :func:`contract_value`."""
+
+    out = dict(data)
+    for key, unit in units.items():
+        if out.get(key) is not None:
+            out[key] = contract_value(out[key], unit, key)
+    return out
 
 
 def _has_dataarray_values(value: Any) -> bool:
@@ -456,6 +963,12 @@ def reading_solver_input() -> Iterator[None]:
         _SOLVER_INPUT.reset(token)
 
 
+def _reading_solver_input() -> bool:
+    """Return whether saved solver input is being loaded."""
+
+    return _SOLVER_INPUT.get()
+
+
 def _units_known(value: Any) -> bool:
     return (
         isinstance(value, _Known)
@@ -486,38 +999,51 @@ def _carry_units(source: Any, value: Any) -> Any:
 class UnitInputs:
     """Mixin for authoring objects that take dimensional inputs.
 
-    ``_unit_inputs`` maps attribute names to the units a bare number in that
-    attribute is read in. :func:`check_units` reports each such attribute that
-    holds a bare number. When the object has a ``units`` attribute that is set,
-    it gives all of them units. Classes whose bare numbers follow the
-    simulation's ``default_units`` set ``_honors_default_units``.
+    ``_unit_inputs`` maps attribute names to the dimension of that input, a
+    key of :data:`BUILTIN_DEFAULT_UNITS` such as ``"length"``. A bare number
+    there is read in the default unit for that dimension, and
+    :func:`check_units` reports it. When the object has a ``units`` attribute
+    that is set, it gives all of them units. Objects that hold inputs outside
+    their attributes record the bare ones with :func:`_assumed_inputs` in
+    ``_assumed_units``.
     """
 
     _unit_inputs: ClassVar[Mapping[str, str]] = {}
-    _honors_default_units: ClassVar[bool] = False
+    _honors_default_units: ClassVar[bool] = True
+    _assumed_units: Tuple[Tuple[str, str, Any], ...] = ()
 
-    def _unitless_inputs(
-        self, defaults: Mapping[str, Any]
-    ) -> Iterator[Tuple[str, str, Any]]:
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
         """Yield ``(attribute, assumed units, value)`` for bare-number inputs.
 
         Args:
-            defaults: The enclosing simulation's ``default_units``.
+            defaults: The enclosing simulation's :class:`UnitDefaults` (or a
+                mapping of simulation defaults).
         """
 
+        defaults = _as_unit_defaults(defaults)
         if getattr(self, "units", None) is not None:
             return
-        for name, units in self._unit_inputs.items():
-            if self._honors_default_units and _dimension_name(units) in defaults:
-                continue
+        for name, dimension in self._unit_inputs.items():
             value = getattr(self, name, None)
             if _is_unitless(value):
-                yield name, units, value
+                yield name, defaults.unit_for(dimension), value
+        for name, dimension, value in self._assumed_units:
+            yield name, defaults.unit_for(dimension), value
 
     def _unit_children(self) -> Iterator[Tuple[str, Any]]:
         """Yield ``(attribute, object)`` for inputs held outside public fields."""
 
         return iter(())
+
+
+def _assumed_inputs(*inputs: Tuple[str, str, Any]) -> Tuple[Tuple[str, str, Any], ...]:
+    """Return the ``(name, dimension, value)`` inputs given as bare numbers.
+
+    Call this on the raw arguments before converting them, so the result
+    records which inputs had no units.
+    """
+
+    return tuple(item for item in inputs if _is_unitless(item[2]))
 
 
 def _is_unitless(value: Any) -> bool:
@@ -553,11 +1079,15 @@ class MissingUnit:
         path: Where the input sits, relative to the checked object.
         assumed: Units the bare number is read in.
         value: The bare value.
+        source: Where ``assumed`` comes from: ``"simulation"``
+            (``simulation.units.defaults``), ``"project"``
+            (``Project(units=)``) or ``"built-in"`` (SI).
     """
 
     path: str
     assumed: str
     value: Any = field(default=None, repr=False, compare=False)
+    source: str = field(default="built-in", compare=False)
 
     @property
     def dimension(self) -> str:
@@ -607,25 +1137,29 @@ class UnitReport:
         if not self.missing:
             return "Every dimensional input has units."
         # One row per input; list items that differ only by index share a row.
-        groups: Dict[Tuple[str, str], List[Any]] = {}
+        groups: Dict[Tuple[str, str, str], List[Any]] = {}
         for item in self.missing:
-            key = (_LIST_INDEX.sub("[*]", item.path), item.assumed)
+            key = (_LIST_INDEX.sub("[*]", item.path), item.assumed, item.source)
             groups.setdefault(key, []).append(item.value)
-        rows = [("path", "expected", "assumed", "values")] + [
-            (path, _dimension_name(assumed), assumed, _value_summary(values))
-            for (path, assumed), values in groups.items()
+        rows = [("path", "expected", "assumed", "from", "values")] + [
+            (path, _dimension_name(assumed), assumed, source, _value_summary(values))
+            for (path, assumed, source), values in groups.items()
         ]
         count = len(rows) - 1
         noun = "input has" if count == 1 else "inputs have"
         setting = f' (missing_units="{policy}")' if policy else ""
-        widths = [max(len(row[column]) for row in rows) for column in range(3)]
+        widths = [max(len(row[column]) for row in rows) for column in range(4)]
         lines = [f"{count} {noun} no units{setting}:"]
         for row in rows:
             cells = [cell.ljust(width) for cell, width in zip(row, widths)]
-            lines.append("  " + "  ".join(cells + [row[3]]).rstrip())
+            lines.append("  " + "  ".join(cells + [row[4]]).rstrip())
         lines.append(
             "Give them units, e.g. 1500 * u.m / u.s with "
             "`from frequensolve.units import ureg as u`, or attrs['units'] on a DataArray."
+        )
+        lines.append(
+            "Bare numbers are read in the simulation's units.defaults, else the "
+            "project's Project(units={...}), else SI (built-in)."
         )
         if policy != "assume":
             lines.append('Project(missing_units="assume") accepts the assumed units.')
@@ -662,25 +1196,36 @@ def check_units(obj: Any) -> UnitReport:
         Report listing each input without units and the units assumed for it.
     """
 
-    return UnitReport(tuple(_walk_unitless(obj, "", {}, set())))
+    return UnitReport(tuple(_walk_unitless(obj, "", active_unit_defaults(), set())))
 
 
 def _walk_unitless(
-    obj: Any, path: str, defaults: Mapping[str, Any], seen: set
+    obj: Any, path: str, defaults: UnitDefaults, seen: set
 ) -> Iterator[MissingUnit]:
     if id(obj) in seen:
         return
     seen.add(id(obj))
     config = getattr(obj, "units", None)
     if isinstance(config, UnitConfig):
-        defaults = config.defaults
-    children = _child_nodes(obj)
-    if isinstance(obj, UnitInputs):
-        for name, units, value in obj._unitless_inputs(defaults):
-            yield MissingUnit(_join_path(path, name), units, value)
-        children = chain(children, obj._unit_children())
-    for name, child in children:
-        yield from _walk_unitless(child, _join_path(path, name), defaults, seen)
+        own = getattr(obj, "unit_defaults", None)
+        defaults = (
+            own()
+            if callable(own)
+            else UnitDefaults(
+                simulation=config.defaults,
+                project=defaults.project,
+                legacy=defaults.legacy,
+            )
+        )
+    with using_unit_defaults(defaults):
+        children = _child_nodes(obj)
+        if isinstance(obj, UnitInputs):
+            for name, units, value in obj._unitless_inputs(defaults):
+                source = defaults.source_for(units)
+                yield MissingUnit(_join_path(path, name), units, value, source)
+            children = chain(children, obj._unit_children())
+        for name, child in list(children):
+            yield from _walk_unitless(child, _join_path(path, name), defaults, seen)
 
 
 def _child_nodes(obj: Any) -> Iterator[Tuple[str, Any]]:
@@ -701,7 +1246,9 @@ def _child_nodes(obj: Any) -> Iterator[Tuple[str, Any]]:
     else:
         return
     for name, value in items:
-        if isinstance(value, (Mapping, list, tuple)) or _is_dataclass_instance(value):
+        if isinstance(
+            value, (Mapping, list, tuple, UnitInputs)
+        ) or _is_dataclass_instance(value):
             yield name, value
 
 
@@ -724,28 +1271,8 @@ def _join_path(path: str, name: str) -> str:
     return f"{path}.{name}"
 
 
-_DIMENSION_REFERENCES = (
-    ("length", "m"),
-    ("time", "s"),
-    ("frequency", "Hz"),
-    ("velocity", "m/s"),
-    ("slowness", "s/m"),
-    ("density", "kg/m^3"),
-    ("pressure", "Pa"),
-    ("viscosity", "Pa*s"),
-    ("force", "N"),
-    ("moment", "N*m"),
-    ("acceleration", "m/s^2"),
-    ("temperature", "K"),
-    ("compressibility", "1/Pa"),
-    ("area", "m^2"),
-    ("number density", "1/m^3"),
-    ("conductivity", "S/m"),
-    ("resistivity", "ohm*m"),
-    ("permittivity", "F/m"),
-    ("magnetic permeability", "H/m"),
-    ("magnetic field", "T"),
-    ("thermal conductivity", "W/m/K"),
+_DIMENSION_REFERENCES = tuple(
+    item for item in BUILTIN_DEFAULT_UNITS.items() if item[0] != "angle"
 )
 
 
@@ -757,7 +1284,8 @@ def _dimension_name(units: str) -> str:
     except Exception:
         return "unknown"
     if unit.dimensionless:
-        return "angle" if str(unit) in ("radian", "degree") else "dimensionless"
+        angles = ("radian", "degree", "arcminute", "arcsecond", "turn")
+        return "angle" if str(unit) in angles else "dimensionless"
     for name, reference in _DIMENSION_REFERENCES:
         if unit.dimensionality == ureg.Unit(reference).dimensionality:
             return name

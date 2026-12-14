@@ -11,6 +11,7 @@ from typing import Any, Dict, Literal, Mapping, Optional, Union, cast
 import numpy as np
 
 from frequensolve.units import (
+    contract_quantity,
     is_quantity,
     quantity_to_fs,
     unit_expression,
@@ -374,11 +375,13 @@ def _normalize_reference_frequency(
 
 def _frequency_to_fs(value: Any, name: str = "reference_frequency") -> Any:
     normalized = _normalize_reference_frequency(value, name)
-    return (
-        quantity_to_fs(normalized)
-        if is_quantity(normalized)
-        else copy.deepcopy(normalized)
-    )
+    # Frequency is fixed at Hz, which Sauce reads bare numbers in; solvers
+    # that read contract-unit quantities get it tagged.
+    if is_quantity(normalized):
+        return quantity_to_fs(normalized)
+    if normalized is None or isinstance(normalized, Mapping):
+        return copy.deepcopy(normalized)
+    return contract_quantity(normalized, "Hz")
 
 
 def _frequency_hz(value: Any, name: str = "reference_frequency") -> float:

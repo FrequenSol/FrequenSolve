@@ -8,7 +8,14 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import xarray as xr
 
-from frequensolve.units import ureg
+from frequensolve.units import (
+    UnitInputs,
+    _as_unit_defaults,
+    _units_or_default,
+    contract_quantity,
+    default_units,
+    ureg,
+)
 from frequensolve.util.mixins import ExportContext
 
 __all__ = ["SurfacePressureLoading"]
@@ -132,9 +139,26 @@ def _reference_coordinate(
         )
     system = str(data.attrs.get("system", data.attrs.get("coord_system", "global")))
     payload: Dict[str, Any] = {"value": values.tolist(), "system": system}
-    if nonempty_units:
-        payload["units"] = nonempty_units.pop()
+    # Bare spatial coordinates are in the simulation's default length.
+    payload["units"] = (
+        nonempty_units.pop() if nonempty_units else default_units("length")
+    )
     return payload
+
+
+def _with_coordinate_units(
+    packed: xr.DataArray, spatial_dims: Sequence[str]
+) -> xr.DataArray:
+    """Give bare spatial coordinates the default length for the HDF5 axis units."""
+
+    length = default_units("length")
+    for dim in spatial_dims:
+        coordinate = packed.coords[dim]
+        if not str(coordinate.attrs.get("units", "")).strip():
+            coordinate = coordinate.copy()
+            coordinate.attrs["units"] = length
+            packed = packed.assign_coords({dim: coordinate})
+    return packed
 
 
 def _pack_frequency_field(
@@ -186,13 +210,16 @@ def _pack_time_field(
 
 
 @dataclass
-class SurfacePressureLoading:
+class SurfacePressureLoading(UnitInputs):
     """Pressure applied to a gravity-surface boundary condition.
 
     ``pressure`` may be a common-grid DataArray with an optional ``source``
     dimension, a Dataset whose variables are sources, or a mapping from source
     names to independently gridded DataArrays. Each array must contain exactly
-    one ``frequency`` or ``time`` dimension.
+    one ``frequency`` or ``time`` dimension. Values without a ``units``
+    attribute are in the simulation's default pressure and spatial coordinates
+    without one in its default length (Pa and m unless the project or
+    simulation sets others); frequencies are in Hz and times in s.
     """
 
     pressure: Any
@@ -213,6 +240,25 @@ class SurfacePressureLoading:
             raise ValueError("Surface pressure must contain at least one source")
         if len(names) != len(set(names)):
             raise ValueError("Surface-pressure source names must be unique")
+
+    def _unitless_inputs(self, defaults: Any) -> Any:
+        """Report pressure values and spatial coordinates without units."""
+
+        defaults = _as_unit_defaults(defaults)
+        for name, data in _single_source_arrays(self.pressure):
+            if not str(data.attrs.get("units", "")).strip():
+                yield f"pressure[{name!r}]", defaults.unit_for("pressure"), data.values
+            selection = "frequency" if "frequency" in data.dims else "time"
+            for dim in data.dims:
+                if dim == selection or dim not in data.coords:
+                    continue
+                coordinate = data.coords[dim]
+                if not str(coordinate.attrs.get("units", "")).strip():
+                    yield (
+                        f"pressure[{name!r}].coords[{dim!r}]",
+                        defaults.unit_for("length"),
+                        coordinate.values,
+                    )
 
     def source_names(self) -> List[str]:
         """Return the ordered logical RHS/source labels."""
@@ -266,7 +312,9 @@ class SurfacePressureLoading:
                 )
             selection_dim = "frequency" if has_frequency else "time"
             spatial_dims = _spatial_dimensions(data, selection_dim)
-            units = str(data.attrs.get("units", "Pa")).strip() or "Pa"
+            units = _units_or_default(
+                str(data.attrs.get("units", "")).strip() or None, "pressure"
+            )
             try:
                 (1.0 * ureg(units)).to("Pa")
             except Exception as exc:
@@ -284,19 +332,23 @@ class SurfacePressureLoading:
             if has_frequency:
                 packed, frequencies = _pack_frequency_field(data, spatial_dims)
                 field_payload.update(
-                    {"domain": "frequency", "frequencies": frequencies}
+                    {
+                        "domain": "frequency",
+                        "frequencies": contract_quantity(frequencies, "Hz"),
+                    }
                 )
             else:
                 packed, t0, dt = _pack_time_field(data, spatial_dims)
                 field_payload.update(
                     {
                         "domain": "time",
-                        "time_origin": t0,
-                        "time_step": dt,
+                        "time_origin": contract_quantity(t0, "s"),
+                        "time_step": contract_quantity(dt, "s"),
                         "window": self.window,
                         "detrend": self.detrend,
                     }
                 )
+            packed = _with_coordinate_units(packed, spatial_dims)
             rhs_normalization = float(np.max(np.abs(np.asarray(data.values))))
             if not np.isfinite(rhs_normalization) or rhs_normalization <= 0.0:
                 raise ValueError(

@@ -1,0 +1,261 @@
+{
+   "_type": "SeismicSimulation",
+   "name": "well",
+   "physics": "elastic",
+   "dimension": 2,
+   "project_path": "/legacy-project-root",
+   "Model": {
+      "_type": "LayeredModel",
+      "name": "model",
+      "dimension": 2,
+      "subdomains": [
+         {
+            "mesh_block_id": 3,
+            "name": "rock",
+            "physics": "elastic",
+            "properties": {
+               "vp": {
+                  "value": 3.0
+               },
+               "vs": {
+                  "value": 1.5
+               },
+               "rho": {
+                  "value": 2.4
+               },
+               "epsilon": {
+                  "value": 0.1
+               },
+               "delta": {
+                  "value": 0.05
+               },
+               "phi": {
+                  "value": 0.5
+               },
+               "theta": {
+                  "value": 0.25
+               }
+            }
+         },
+         {
+            "mesh_block_id": 1,
+            "name": "well_casing",
+            "physics": "elastic",
+            "properties": {
+               "vp": {
+                  "value": 5.9
+               },
+               "vs": {
+                  "value": 3.2
+               },
+               "rho": {
+                  "value": 7.85
+               }
+            }
+         },
+         {
+            "mesh_block_id": 2,
+            "name": "well_cement",
+            "physics": "elastic",
+            "properties": {
+               "vp": {
+                  "value": 3.0
+               },
+               "vs": {
+                  "value": 1.6
+               },
+               "rho": {
+                  "value": 1.9
+               }
+            }
+         }
+      ],
+      "x_limits": [
+         0.0,
+         0.02
+      ],
+      "ordering": "top_down",
+      "surfaces": [
+         {
+            "name": "top",
+            "interface": true,
+            "depth": {
+               "value": 0.0
+            }
+         },
+         {
+            "name": "bottom",
+            "interface": true,
+            "depth": {
+               "value": 0.04
+            }
+         }
+      ],
+      "boreholes": [
+         {
+            "name": "well",
+            "axis": {
+               "x": 0.0
+            },
+            "extent": {
+               "top": {
+                  "surface": "top"
+               },
+               "bottom": {
+                  "surface": "bottom"
+               }
+            },
+            "layers": [
+               {
+                  "name": "casing",
+                  "mesh_block_id": 1,
+                  "outer_surface": "well_surface_1"
+               },
+               {
+                  "name": "cement",
+                  "mesh_block_id": 2,
+                  "outer_surface": "well_surface_2",
+                  "inner_surface": "well_surface_1"
+               }
+            ],
+            "surfaces": [
+               {
+                  "name": "well_surface_1",
+                  "r": {
+                     "value": 0.0001
+                  },
+                  "interface": {
+                     "model": "lower_dimensional_fluid",
+                     "aperture": 0.001,
+                     "constitutive": {
+                        "fluid_density": 1000.0,
+                        "fluid_bulk_modulus": 2250000000.0
+                     }
+                  }
+               },
+               {
+                  "name": "well_surface_2",
+                  "r": {
+                     "value": 0.00030000000000000003
+                  }
+               }
+            ],
+            "nearfield": {
+               "h0": 0.002,
+               "growth": 2.0
+            }
+         }
+      ]
+   },
+   "Mesh": {
+      "adapt": {
+         "elems_per_wave": 2.0,
+         "order": 3,
+         "adapt_sources": 1
+      }
+   },
+   "Solver": {
+      "precision": "single"
+   },
+   "Discretization": {},
+   "schema": "fs-simulation-1",
+   "Units": {
+      "defaults": {
+         "length": "m"
+      }
+   },
+   "coordinate_systems": [
+      {
+         "type": "cartesian",
+         "name": "local",
+         "origin": [
+            100.0,
+            5.0
+         ]
+      }
+   ],
+   "Acquisition": {
+      "schema": "fs-acquisition-2",
+      "receiver_groups": [
+         {
+            "name": "metres",
+            "device": {
+               "_type": "ReceiverNode",
+               "name": "geo",
+               "components": [
+                  {
+                     "name": "p",
+                     "field": "pressure"
+                  }
+               ]
+            },
+            "coordinates": {
+               "_type": "CoordsArray",
+               "value": [
+                  [
+                     10.0,
+                     20.0
+                  ]
+               ],
+               "units": "m"
+            }
+         },
+         {
+            "name": "rover",
+            "motion": {
+               "times": [
+                  0.0,
+                  1.0
+               ],
+               "positions": [
+                  [
+                     12.0,
+                     20.0
+                  ],
+                  [
+                     13.0,
+                     20.0
+                  ]
+               ],
+               "rotation_angles": [
+                  0.0,
+                  1.0
+               ]
+            },
+            "device": {
+               "_type": "ReceiverNode",
+               "name": "geo",
+               "components": [
+                  {
+                     "name": "p",
+                     "field": "pressure"
+                  }
+               ]
+            },
+            "coordinates": {
+               "_type": "CoordsArray",
+               "value": [
+                  [
+                     12.0,
+                     20.0
+                  ]
+               ],
+               "units": "m"
+            }
+         }
+      ],
+      "source_geometry": {
+         "_type": "Inline",
+         "kind": "pressure_monopole",
+         "sources": [
+            {
+               "name": "source_000001",
+               "coordinates": [
+                  0.005,
+                  0.02
+               ]
+            }
+         ]
+      }
+   }
+}

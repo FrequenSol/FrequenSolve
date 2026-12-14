@@ -10,6 +10,7 @@ from typing import Any, Mapping
 import h5py
 import numpy as np
 
+from frequensolve.units import contract_quantity, contract_value, is_quantity
 from frequensolve.util.mixins import ExportContext
 
 __all__ = ["ConvolutionFilters"]
@@ -27,7 +28,12 @@ class ConvolutionFilters:
     dt: float
     shape: tuple[int, ...]
 
-    def __init__(self, taps: Any, *, dt: float) -> None:
+    def __init__(self, taps: Any, *, dt: Any) -> None:
+        if is_quantity(dt):
+            try:
+                dt = float(dt.to("s").magnitude)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Convolution filter dt must be a time") from exc
         if (
             not isinstance(dt, Real)
             or isinstance(dt, (bool, np.bool_))
@@ -78,7 +84,10 @@ class ConvolutionFilters:
         values = self.taps
         # Flatten encoding/component together for the native bank.
         native = values.reshape((-1, *values.shape[-2:]))
-        payload: dict[str, Any] = {"dt": self.dt, "shape": list(values.shape)}
+        payload: dict[str, Any] = {
+            "dt": contract_quantity(self.dt, "s"),
+            "shape": list(values.shape),
+        }
         store = getattr(ctx, "store", None)
         if store is None:
             payload["taps"] = native.ravel().tolist()
@@ -97,7 +106,7 @@ class ConvolutionFilters:
     @classmethod
     def from_fs(cls, data: Mapping[str, Any]) -> ConvolutionFilters:
         shape = tuple(data["shape"])
-        dt = data["dt"]
+        dt = contract_value(data["dt"], "s", "dt")
         if (
             len(shape) not in (3, 4)
             or any(
@@ -111,9 +120,9 @@ class ConvolutionFilters:
         ):
             raise ValueError("Invalid convolution filter metadata")
         if "taps" in data:
-            return cls(np.asarray(data["taps"]).reshape(data["shape"]), dt=data["dt"])
+            return cls(np.asarray(data["taps"]).reshape(data["shape"]), dt=dt)
         result = cls.__new__(cls)
-        result.dt = float(data["dt"])
+        result.dt = float(dt)
         result.shape = tuple(data["shape"])
         result.file, result.dataset = data["file"], data["dataset"]
         result._taps = None

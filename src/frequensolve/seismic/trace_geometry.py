@@ -13,6 +13,7 @@ import xarray as xr
 # exports during initialization.
 import frequensolve.seismic.trace_record as _trace_record  # noqa: F401
 from frequensolve.geometry.grids import CartesianGrid
+from frequensolve.units import _magnitude_in
 
 
 @dataclass(frozen=True)
@@ -147,7 +148,8 @@ def select_time(trace: xr.DataArray, t_max: float | None = None) -> xr.DataArray
 
     Args:
         trace: Time-domain trace array.
-        t_max: Optional final time.
+        t_max: Optional final time, in the time coordinate's units or as a
+            time quantity.
 
     Returns:
         Trace sliced through ``t_max``.
@@ -156,7 +158,8 @@ def select_time(trace: xr.DataArray, t_max: float | None = None) -> xr.DataArray
     if t_max is None:
         return trace
     require_dims(trace, "time")
-    return trace.sel(time=slice(None, t_max))
+    units = str(trace.coords["time"].attrs.get("units") or "s")
+    return trace.sel(time=slice(None, _magnitude_in(t_max, units, "T_max")))
 
 
 def select_frequency(
@@ -233,9 +236,13 @@ def receiver_axis(
 
     require_dims(trace, "receiver")
     try:
-        coords = np.asarray(trace.fs.receiver_group.coordinates, dtype=float)
+        receiver_coords = trace.fs.receiver_group.coordinates
+        coords = np.asarray(receiver_coords.get(None), dtype=float)
     except Exception:
         coords = None
+    else:
+        if not units and scale == 1.0:
+            units = str(getattr(receiver_coords, "units", None) or "")
 
     if (
         coords is not None
@@ -265,7 +272,7 @@ def source_coordinate(trace: xr.DataArray, axis: int | None) -> float | None:
     if axis is None:
         return None
     try:
-        coords = np.asarray(trace.fs.source_coordinates, dtype=float)
+        coords = np.asarray(trace.fs.source_coordinates.magnitude, dtype=float)
     except Exception:
         return None
     if coords.ndim == 0 or axis >= coords.size:

@@ -1168,6 +1168,20 @@ def test_remote_restart_stages_complete_directory(tmp_path):
     )
 
 
+def test_run_result_traces_open_transient_samples(tmp_path):
+    from frequensolve.orchestrator.sites.base import JobStatus, RunResult
+    from frequensolve.orchestrator.sites.local.site import LocalSite
+
+    job = job_at(
+        tmp_path, outputs=fs.TraceOutput(), output_schedule=fs.TimeOutput(stride=5)
+    )
+    commit(job)
+    result = RunResult(job=job, status=JobStatus(state="completed", return_code=0))
+    assert result.traces().read("pressure").sizes["time"] == 3
+    site = LocalSite.__new__(LocalSite)
+    assert site.fetch_traces(job).read("pressure").sizes["time"] == 3
+
+
 def test_relocated_result_reader(tmp_path):
     import shutil
 
@@ -1182,6 +1196,63 @@ def test_relocated_result_reader(tmp_path):
     data = job.traces.open(project_path=target)
     assert data.groups == ("pressure",)
     assert data.read("pressure").sizes["time"] == 3
+
+
+def test_run_metadata_lists_transient_operation_artifacts(tmp_path):
+    job = job_at(tmp_path, outputs=fs.TraceOutput())
+    assert job.run_metadata.output_files() == []
+    payload = commit(job)
+    root = job._result_path
+    paraview = []
+    for name in ("ParaView/ps.pvd", "ParaView/ps_00000.vtu", "ParaView/ps_00001.vtu"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("vtk")
+        paraview.append(
+            dict(
+                id=name,
+                role="visualization",
+                representation=name.rsplit(".", 1)[-1],
+                schema="vtk-1",
+                path=name,
+                retention="durable",
+                bytes=3,
+            )
+        )
+    payload["artifacts"] += paraview
+    job.result_manifest_file.write_text(json.dumps(payload))
+
+    for metadata in (job.run_metadata, fs.BaseJob.load(job.job_file).run_metadata):
+        assert metadata.operation_status == {"transient": "success"}
+        assert metadata.output_files(base="ps", suffix=".pvd", existing=True) == [
+            root / "ParaView/ps.pvd"
+        ]
+        assert len(metadata.output_files(base="ps", suffix=".vtu")) == 2
+        assert (
+            len(metadata.output_files(kind="simulated_traces"))
+            == len(payload["artifacts"]) - len(paraview) - 1
+        )
+
+
+def test_equal_schedules_give_identical_time_labels(tmp_path):
+    readings = []
+    for name, dt in (("coarse", 0.1), ("fine", 0.02)):
+        job = job_at(
+            tmp_path / name,
+            outputs=fs.TraceOutput(),
+            output_schedule=fs.TimeOutput(interval=0.3),
+        )
+        job.time = job.time.with_dt(dt)
+        job.save()
+        commit(job)
+        readings.append(job.traces.open().read("pressure"))
+    coarse, fine = readings
+    # 3 * 0.1 and 15 * 0.02 differ by an ulp; the labels come from the schedule.
+    np.testing.assert_array_equal(coarse["time"].values, fine["time"].values)
+    # The legacy schedule also writes the first and last steps.
+    np.testing.assert_allclose(coarse["time"].values, [0.0, 0.3, 0.6, 0.9, 1.0])
+    assert coarse["time"].attrs["units"] == "s"
+    assert coarse.attrs["units"] == "Pa"
+    assert (fine - coarse).sizes["time"] == coarse.sizes["time"]
 
 
 def test_pending_run_state_does_not_report_failure(tmp_path):
@@ -1456,7 +1527,7 @@ def test_volume_injection_reports_the_initial_derivative(tmp_path):
     job = job_at(tmp_path)
     job.simulation.acquisition.add_sources(kind="volume_injection", coords=[[0.5, 0.5]])
     # The Ricker value passes the quiet-start check at this delay, but its slope fails.
-    job.source = fs.TimeFunction.ricker(10, delay=150 * fs.ureg.ms)
+    job.source = fs.TimeFunction.ricker(10, delay=115 * fs.ureg.ms)
     with pytest.raises(ValueError, match=r"volume_injection.*first derivative"):
         job.validate_outputs()
 
@@ -1986,3 +2057,22 @@ def test_wavefield_adaptive_explicit_losses(tmp_path, scheme, physics, pml, gsls
     )
     job.save()
     assert fs.TransientJob.load(job.job_file).time == time
+
+
+def test_output_interval_below_the_step_is_rejected_and_the_grid_reaches_end(
+    tmp_path,
+):
+    job = job_at(tmp_path)
+    job.time = fs.TimeIntegration.implicit(
+        0, 2, scheme="gauss", f_max=12, period_error=1e-3
+    )
+    automatic = job.time.dt
+    job += fs.VtkOutput(
+        name="pressure", fields=["pressure"], schedule=fs.TimeOutput(interval=0.03)
+    )
+    assert job.resolved_time.dt == automatic
+    assert job.resolved_time.actual_end == 2
+
+    job.outputs.vtk[0].schedule = fs.TimeOutput(interval=0.004)
+    with pytest.raises(ValueError, match="shorter than the integration step"):
+        job.to_fs()

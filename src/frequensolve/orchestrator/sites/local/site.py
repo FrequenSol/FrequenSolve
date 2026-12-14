@@ -79,6 +79,7 @@ from frequensolve.solver import (
     solver_backend_name,
 )
 from frequensolve.solver_warnings import SolverWarning, read_solver_warnings
+from frequensolve.units import contract_value
 
 logger = logging.getLogger(__name__)
 
@@ -248,6 +249,7 @@ def _job_task_frequency(job_file: Union[str, Path], task_id: int) -> Optional[co
     frequencies = data.get("f_list")
     if frequencies is None:
         return None
+    frequencies = contract_value(frequencies, "Hz", "f_list")
     if not isinstance(frequencies, list) or task_id >= len(frequencies):
         raise ArtifactContractError(
             f"job f_list does not define local task {task_id + 1}"
@@ -454,6 +456,16 @@ def _failed_tasks_message(
     if logs:
         message = f"{message}; logs: {os.path.dirname(logs)}"
     return message
+
+
+def _failed_run_message(
+    task_status: Mapping[str, Any], task_results: Iterable[Mapping[str, Any]]
+) -> str:
+    """Return the task counts, plus each failed task's error and the log directory."""
+
+    message = _local_task_status_message(task_status)
+    failed = [result for result in task_results if not _task_result_successful(result)]
+    return f"{message}; {_failed_tasks_message(failed)}" if failed else message
 
 
 def _job_requires_postprocess(job: Any) -> bool:
@@ -1519,7 +1531,7 @@ class LocalSite(BaseSite):
                 state="failed",
                 return_code=1,
                 job_id=run.id,
-                message=_local_task_status_message(task_status),
+                message=_failed_run_message(task_status, task_results),
                 raw={
                     "statuses": statuses,
                     "task_states": states,
@@ -1562,7 +1574,7 @@ class LocalSite(BaseSite):
                 state="failed" if task_failed else "completed",
                 return_code=1 if task_failed else 0,
                 job_id=run.id,
-                message=_local_task_status_message(task_status),
+                message=_failed_run_message(task_status, task_results),
                 raw={
                     "statuses": statuses,
                     "task_states": states,
@@ -1846,6 +1858,11 @@ class LocalSite(BaseSite):
                         f"{_task_summary_message(task_summary)}; failure tolerance "
                         f"exceeded ({failed} failed, tolerate_failures="
                         f"{tolerate_failures})"
+                        + (
+                            f"; {_failed_tasks_message(task_errors)}"
+                            if task_errors
+                            else ""
+                        )
                     ),
                     raw={
                         "tasks": task_results,
@@ -1871,11 +1888,15 @@ class LocalSite(BaseSite):
             }
             if smooth_result is not None:
                 raw["smooth"] = smooth_result
+            message = _task_summary_message(task_summary)
+            if task_errors:
+                # Tolerated failures complete the run but still name their errors.
+                message = f"{message}; {_failed_tasks_message(task_errors)}"
             status = JobStatus(
                 state="completed",
                 return_code=0,
                 job_id=run.id,
-                message=_task_summary_message(task_summary),
+                message=message,
                 raw=raw,
             )
             return run._make_result(status)
@@ -2247,6 +2268,9 @@ class LocalSite(BaseSite):
 
         project_path = Path(path).resolve() if path is not None else None
         if isinstance(job, BaseJob):
+            if getattr(job, "workflow", None) == "transient":
+                # Transient traces are native time samples, not a frequency pack.
+                return job.traces.open(upscale, project_path=project_path)
             db = TraceDataset.from_job(job, upscale, project_path=project_path)
             return db
         if combine:

@@ -7,6 +7,8 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 import numpy as np
 
+from frequensolve.units import _frequencies_in_hz, _magnitude_in
+
 __all__ = [
     "ContinuationResult",
     "ContinuationSchedule",
@@ -16,9 +18,12 @@ __all__ = [
 
 
 def _frequencies(values: Sequence[complex]) -> tuple[complex, ...]:
-    """Normalize one ordered, non-empty complex-frequency collection."""
+    """Normalize one ordered, non-empty complex-frequency collection.
 
-    frequencies = tuple(complex(value) for value in values)
+    Values may be Pint quantities; bare numbers are hertz.
+    """
+
+    frequencies = tuple(complex(value) for value in _frequencies_in_hz(values))
     if not frequencies:
         raise ValueError("a continuation stage requires at least one frequency")
     for value in frequencies:
@@ -169,7 +174,8 @@ class ContinuationSchedule:
         nondecreasing ``frequency_counts`` sequence selects progressively
         longer frequency prefixes for a cheaper triangular schedule. A
         terminal damping of zero is an ordinary final continuation sample
-        rather than a separate real-data phase.
+        rather than a separate real-data phase. Frequencies and damping values
+        may be Pint quantities; bare numbers are hertz.
         """
 
         authored_bands = tuple(bands)
@@ -184,7 +190,12 @@ class ContinuationSchedule:
             if not name:
                 raise ValueError("continuation band name cannot be empty")
             band_names.append(name)
-            frequencies = tuple(float(value) for value in band["frequencies_hz"])
+            frequencies = tuple(
+                float(value)
+                for value in _magnitude_in(
+                    band["frequencies_hz"], "Hz", "frequencies_hz"
+                )
+            )
             if not frequencies:
                 raise ValueError(f"continuation band {name!r} requires frequencies")
             if len(set(frequencies)) != len(frequencies):
@@ -196,7 +207,12 @@ class ContinuationSchedule:
                     f"continuation band {name!r} frequencies must be finite and "
                     "nonnegative"
                 )
-            damping = tuple(float(value) for value in band["laplace_damping_hz"])
+            damping = tuple(
+                float(value)
+                for value in _magnitude_in(
+                    band["laplace_damping_hz"], "Hz", "laplace_damping_hz"
+                )
+            )
             if not damping:
                 raise ValueError(
                     f"continuation band {name!r} requires Laplace damping values"
@@ -315,13 +331,21 @@ class ContinuationSchedule:
         ``frequency_bands_hz[i]`` defines the complete real-frequency set for
         stage ``i``. The corresponding nonnegative damping magnitude is placed
         on the imaginary axis using ``damping_sign``; Sauce's current transform
-        convention uses ``damping_sign=-1``.
+        convention uses ``damping_sign=-1``. Frequencies and damping values may
+        be Pint quantities; bare numbers are hertz.
         """
 
         bands = tuple(
-            tuple(float(value) for value in band) for band in frequency_bands_hz
+            tuple(
+                float(value)
+                for value in _magnitude_in(band, "Hz", "frequency_bands_hz")
+            )
+            for band in frequency_bands_hz
         )
-        damping = tuple(float(value) for value in laplace_damping_hz)
+        damping = tuple(
+            float(value)
+            for value in _magnitude_in(laplace_damping_hz, "Hz", "laplace_damping_hz")
+        )
         if not bands or len(bands) != len(damping):
             raise ValueError(
                 "frequency bands and Laplace damping must have equal length"

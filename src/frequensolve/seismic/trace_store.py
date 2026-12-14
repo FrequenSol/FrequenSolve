@@ -24,7 +24,8 @@ from frequensolve.seismic.spectra import (
     _ProductResponse,
 )
 from frequensolve.seismic.wavelet import Wavelet
-from frequensolve.simulation.sampling import UniformSweepSampling
+from frequensolve.simulation.sampling import UniformSweepSampling, _sweep_step
+from frequensolve.units import _magnitude_in
 from frequensolve.util.fft import get_fft_backend
 
 __all__: list[str] = []
@@ -133,6 +134,81 @@ def _dataset_ints(h5, path: str) -> np.ndarray:
     if path not in h5:
         return np.asarray([], dtype=np.int64)
     return np.asarray(h5[path][()]).ravel().astype(np.int64)
+
+
+_SOURCE_ID_PATH = "survey/sources/source_id"
+_SOURCE_NAME_PATH = "survey/sources/source_name"
+
+
+@dataclass(frozen=True)
+class _SourceNames:
+    """Source-record names stored with a trace file.
+
+    ``stored`` is false when the solver compressed default names into an
+    integer-suffix encoding instead of writing a name column.
+    """
+
+    by_id: Dict[int, str]
+    stored: bool
+
+    def resolve(self, source: Any, group: str) -> int:
+        """Return the source id selected by a source name or id."""
+
+        if isinstance(source, (bytes, np.bytes_)):
+            source = source.decode("utf-8")
+        if not isinstance(source, str):
+            return source
+        for identifier, name in self.by_id.items():
+            if name == source:
+                return identifier
+        if self.by_id:
+            available = ", ".join(repr(name) for name in self.by_id.values())
+            hint = f"available source names: {available}"
+        else:
+            hint = "the trace file stores no source names; select sources by id"
+        raise KeyError(f"Source {source!r} was not found in group {group!r}; {hint}")
+
+
+def _generated_source_names(dset: Any, ids: np.ndarray) -> Optional[list[str]]:
+    """Expand the solver's integer-suffix encoding of default source names."""
+
+    attrs = dset.attrs
+    if _attr_strings(attrs.get("name_encoding", [])) != ["integer_suffix_v1"]:
+        return None
+    prefix = _attr_strings(attrs.get("name_prefix", [""]))
+    separator = _attr_strings(attrs.get("name_separator", [""]))
+    width = np.asarray(attrs.get("name_integer_width", 0)).reshape(-1)
+    if len(prefix) != 1 or len(separator) != 1 or width.size != 1:
+        return None
+    digits = int(width[0])
+    return [
+        (
+            f"{prefix[0]}{separator[0]}{int(value):0{digits}d}"
+            if value >= 0
+            else f"{prefix[0]}{separator[0]}{int(value)}"
+        )
+        for value in ids
+    ]
+
+
+def _source_names(h5: Any) -> _SourceNames:
+    """Read source-record names keyed by the ids used on the trace source axis."""
+
+    if _SOURCE_ID_PATH not in h5:
+        return _SourceNames(by_id={}, stored=False)
+    ids_dset = h5[_SOURCE_ID_PATH]
+    ids = np.asarray(ids_dset[()]).reshape(-1).astype(np.int64)
+    stored = _SOURCE_NAME_PATH in h5
+    names = (
+        _dataset_strings(h5, _SOURCE_NAME_PATH)
+        if stored
+        else _generated_source_names(ids_dset, ids)
+    )
+    if names is None or len(names) != len(ids):
+        return _SourceNames(by_id={}, stored=False)
+    return _SourceNames(
+        by_id={int(value): name for value, name in zip(ids, names)}, stored=stored
+    )
 
 
 def _source_strength_table(h5: h5py.File) -> Optional[Dict[str, Any]]:
@@ -286,6 +362,7 @@ class TraceStore:
     _packed_group_files: Dict[str, Path]
     _packed_segment_entries: List[Dict[str, Any]]
     _physical_value_cache: Dict[Any, Any]
+    _source_name_cache: Dict[Any, _SourceNames]
     _consolidated: Optional[Path] = None
     _cache_dir: Optional[Path] = None
 
@@ -308,6 +385,7 @@ class TraceStore:
         self._packed_group_files = {}
         self._packed_segment_entries = []
         self._physical_value_cache = {}
+        self._source_name_cache = {}
 
     @classmethod
     def from_job(cls, job, upscale: int = 1):
@@ -330,10 +408,7 @@ class TraceStore:
                 f_map[key] = value.real
         f_list = np.sort(list(f_map.values()))
         f_max = f_list[-1]
-        if len(f_list) > 1:
-            df = np.diff(f_list).min()
-        else:
-            df = 1.0
+        df = _sweep_step(f_list)
 
         meta = {
             "project": proj_path,
@@ -490,6 +565,42 @@ class TraceStore:
         """Compatibility alias for ``sources``."""
 
         return self.sources(group)
+
+    def _source_name_table(self, group: str) -> _SourceNames:
+        path = self._trace_file_for_group(group)
+        key = str(path)
+        if key not in self._source_name_cache:
+            with h5py.File(path, "r") as f:
+                self._source_name_cache[key] = _source_names(f)
+        return self._source_name_cache[key]
+
+    def source_names(self, group) -> list[Optional[str]]:
+        """Return source names aligned with ``sources(group)``.
+
+        Entries are ``None`` for sources the trace file does not name.
+        """
+
+        by_id = self._source_name_table(group).by_id
+        return [by_id.get(int(value)) for value in self.sources(group)]
+
+    def resolve_source(self, group: str, source: Any) -> int:
+        """Return the source id selected by a source name or id.
+
+        Args:
+            group: Receiver or wavefield group name.
+            source: Source name given to the acquisition, or a one-based
+                source id. Ids are returned unchanged.
+
+        Returns:
+            Source id used on the trace ``source`` axis.
+
+        Raises:
+            KeyError: If ``source`` is a name the trace file does not store.
+        """
+
+        if not isinstance(source, (str, bytes, np.bytes_)):
+            return source
+        return self._source_name_table(group).resolve(source, group)
 
     def frequencies(self, group) -> np.ndarray:
         """Return frequencies available in a trace group."""
@@ -703,12 +814,27 @@ class TraceStore:
             shot = self.shots(group)
             comp = self.components(group)
 
+            names = self._source_name_table(group)
+            shot_names = (
+                [names.by_id.get(int(value)) for value in shot] if names.stored else []
+            )
+            if any(name is not None for name in shot_names):
+                labels = [
+                    str(value) if name is None else name
+                    for value, name in zip(shot, shot_names)
+                ]
+                if len(labels) > 4:
+                    labels = [*labels[:2], "...", labels[-1]]
+                shot_label = f" ({', '.join(labels)})"
+            else:
+                shot_label = ""
+
             out += f"{group}\n"
             out += f"  {_gray('Receivers')}\t: {recv[0]} - {recv[-1]}\n"
             if len(shot) > 1:
-                out += f"  {_gray('Shots')}\t\t: {shot[0]} - {shot[-1]}\n"
+                out += f"  {_gray('Shots')}\t\t: {shot[0]} - {shot[-1]}{shot_label}\n"
             else:
-                out += f"  {_gray('Shot')}\t\t: {shot[0]}\n"
+                out += f"  {_gray('Shot')}\t\t: {shot[0]}{shot_label}\n"
             out += f"  {_gray('Components')}\t: {comp}\n"
             if len(freq) > 1:
                 df = freq[1] - freq[0]
@@ -730,16 +856,13 @@ class TraceStore:
         *,
         colorize: Optional[bool] = None,
         file: Optional[Any] = None,
-    ) -> TraceSummary:
-        """Print and return a trace summary.
+    ) -> None:
+        """Print the trace summary; :attr:`summary` returns it.
 
         Args:
             colorize: Whether to include ANSI color codes. Defaults to terminal
                 detection.
             file: Optional text stream.
-
-        Returns:
-            Printed ``TraceSummary``.
         """
 
         file = sys.stdout if file is None else file
@@ -748,7 +871,6 @@ class TraceStore:
             colorize = bool(isatty()) if callable(isatty) else False
         summary = self.format_summary(colorize=colorize)
         print(str(summary), end="" if str(summary).endswith("\n") else "\n", file=file)
-        return summary
 
     def __str__(self) -> str:
         return str(self.summary)
@@ -2084,7 +2206,7 @@ class TraceStore:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
         *,
         fill_missing: bool = True,
@@ -2096,7 +2218,7 @@ class TraceStore:
         Args:
             group: Receiver group name.
             component: Component name.
-            source: One-based source id.
+            source: Source name or one-based source id.
             wavelet: Optional wavelet used to scale frequency samples.
             fill_missing: Replace absent samples with zero (legacy behavior).
             frequency_chunk_size: Frequency rows per lazy chunk for consolidated data.
@@ -2106,6 +2228,7 @@ class TraceStore:
             Complex ``xarray.DataArray`` indexed by frequency and receiver axes.
         """
 
+        source = self.resolve_source(group, source)
         dset = self.read_h5(group, frequency_chunk_size=frequency_chunk_size)
         gather = self._select_gather(dset, group, component, source)
         fd = gather.sel(complex="real") + 1j * gather.sel(complex="imag")
@@ -2135,6 +2258,7 @@ class TraceStore:
     ) -> Dict[str, Any]:
         attrs: Dict[str, Any] = {
             "source_id": source,
+            **self._source_name_attr(group, source),
             "receiver_group": group,
             "project_path": str(self.metadata["project"]),
             "simulation": str(self.metadata["simulation"]),
@@ -2151,6 +2275,17 @@ class TraceStore:
                 attrs["wavefield_path"] = wavefield["path"]
         attrs.update(self._physical_value_attrs(group, component, source))
         return attrs
+
+    def _source_name_attr(self, group: str, source: Any) -> Dict[str, str]:
+        if isinstance(source, (bool, np.bool_)) or not isinstance(
+            source, (int, np.integer)
+        ):
+            return {}
+        try:
+            name = self._source_name_table(group).by_id.get(int(source))
+        except (FileNotFoundError, KeyError, OSError):
+            return {}
+        return {} if name is None else {"source_name": name}
 
     def _physical_value_attrs(
         self, group: str, component: str, source: Any
@@ -2714,7 +2849,7 @@ class TraceStore:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
         upscale: int = 1,
         T_max: Optional[float] = None,
@@ -2730,12 +2865,14 @@ class TraceStore:
         Args:
             group: Receiver group name.
             component: Component name.
-            source: One-based source id.
+            source: Source name or one-based source id.
             wavelet: Wavelet used for inverse transformation. A
                 ``SampledWavelet`` is treated as a continuous signal, so trace
                 amplitudes do not depend on its ``dt`` or ``normalization``.
             upscale: Time-sampling refinement factor; preserves trace amplitudes.
-            T_max: Optional maximum time to return.
+            T_max: Optional maximum time to return, in seconds or as a time
+                quantity. ``target_df``, ``high_frequency_taper`` (a width)
+                and ``interpolation_time_shift`` likewise accept quantities.
             laplace_compensation: ``"auto"``, ``"on"``, ``"off"``, or boolean
                 compatibility value controlling Laplace damping compensation.
             reconstruction: ``"standard"`` or derivative-assisted ``"hermite"``.
@@ -2754,6 +2891,15 @@ class TraceStore:
             Time-domain ``xarray.DataArray``.
         """
 
+        source = self.resolve_source(group, source)
+        T_max = _magnitude_in(T_max, "s", "T_max")
+        target_df = _magnitude_in(target_df, "Hz", "target_df")
+        high_frequency_taper = _magnitude_in(
+            high_frequency_taper, "Hz", "high_frequency_taper"
+        )
+        interpolation_time_shift = _magnitude_in(
+            interpolation_time_shift, "s", "interpolation_time_shift"
+        )
         self._check_source_filter(
             self._physical_value_attrs(group, component, source),
             wavelet,
@@ -2945,7 +3091,7 @@ class TraceStore:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
         upscale: int = 1,
         T_max: Optional[float] = None,
@@ -2975,9 +3121,15 @@ class TraceStore:
             tf: End time of the flat window.
             taper: Taper duration on each side.
 
+        Times are seconds, or time quantities.
+
         Returns:
             Window ``DataArray`` indexed by time.
         """
+
+        t0 = _magnitude_in(t0, "s", "t0")
+        tf = _magnitude_in(tf, "s", "tf")
+        taper = _magnitude_in(taper, "s", "taper")
 
         sampling = UniformSweepSampling(
             f_min=0.0,
@@ -3011,7 +3163,7 @@ class TraceStore:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Wavelet | TransferFunction,
         window: DataArray,
         N_window: int,
@@ -3024,7 +3176,7 @@ class TraceStore:
         Args:
             group: Receiver group name.
             component: Component name.
-            source: One-based source id.
+            source: Source name or one-based source id.
             wavelet: Wavelet used for inverse transformation.
             window: Time-domain window.
             N_window: Number of frequency bins on each side of the window
@@ -3037,6 +3189,8 @@ class TraceStore:
             Windowed time-domain ``xarray.DataArray``.
         """
 
+        source = self.resolve_source(group, source)
+        T_max = _magnitude_in(T_max, "s", "T_max")
         sampling = UniformSweepSampling(
             f_min=0.0,
             f_max=self.metadata["f_max"],

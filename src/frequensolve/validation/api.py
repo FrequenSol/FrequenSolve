@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 
 from frequensolve.simulation.outputs import JobOutputs
-from frequensolve.units import ureg
+from frequensolve.units import ureg, using_unit_defaults
 from frequensolve.util.physics import canonical_dimension
 
 from .geometry import _build_context, _ValidationContext
@@ -44,12 +44,13 @@ def validate_simulation(
     """
 
     report = ValidationReport.for_package_validators()
-    ctx = _build_context(
-        simulation,
-        report,
-        allow_unverified_remote_files=allow_unverified_remote_files,
-    )
-    _validate_simulation(ctx)
+    with using_unit_defaults(_unit_defaults(simulation)):
+        ctx = _build_context(
+            simulation,
+            report,
+            allow_unverified_remote_files=allow_unverified_remote_files,
+        )
+        _validate_simulation(ctx)
     if raise_errors:
         report.raise_for_errors()
     return report
@@ -91,17 +92,25 @@ def validate_job(
             report.raise_for_errors()
         return report
 
-    ctx = _build_context(
-        simulation,
-        report,
-        allow_unverified_remote_files=allow_unverified_remote_files,
-    )
-    ctx.workflow = getattr(job, "workflow", None)
-    _validate_simulation(ctx)
-    _validate_job(job, ctx)
+    with using_unit_defaults(_unit_defaults(simulation)):
+        ctx = _build_context(
+            simulation,
+            report,
+            allow_unverified_remote_files=allow_unverified_remote_files,
+        )
+        ctx.workflow = getattr(job, "workflow", None)
+        _validate_simulation(ctx)
+        _validate_job(job, ctx)
     if raise_errors:
         report.raise_for_errors()
     return report
+
+
+def _unit_defaults(simulation: Any) -> Any:
+    """Return the simulation's default units, or ``None`` to keep the active ones."""
+
+    defaults = getattr(simulation, "unit_defaults", None)
+    return defaults() if callable(defaults) else None
 
 
 def _validate_job(job: Any, ctx: _ValidationContext) -> None:

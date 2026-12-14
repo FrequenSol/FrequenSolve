@@ -122,6 +122,8 @@ class SuperPatch(ExtraFieldsMixin):
 _SOLVER_SELECTORS = ("auto", "mumps", "pcg", "gmres", "shifted_laplace", "mr")
 _GMRES_RESTART = re.compile(r"gmres\(([1-9][0-9]*)\)")
 _SOLVER_MODES = ("fast", "robust", "memory")
+# Device selections Sauce accepts for Solver/execution.
+_EXECUTIONS = ("auto", "cpu", "gpu")
 _LEGACY_SOLVE_ON = ("final", "all")
 _SOLVE_ON_DEPRECATION = (
     "SolverConfig solve_on is deprecated and ignored: the solver never read it "
@@ -167,6 +169,10 @@ class SolverConfig(ExtraFieldsMixin):
         cycle: Multigrid traversal or custom visits/anchor/coarse schedule.
         pre_smooth: Smoothing sweeps before descending to the coarser grid.
         post_smooth: Smoothing sweeps after applying the coarse correction.
+        execution: Device that runs the solve: ``"auto"`` (default, the
+            solver's own choice, omitted from solver JSON), ``"cpu"`` or
+            ``"gpu"``. ``"gpu"`` requires a GPU build and iterative fine and
+            coarse solvers (MUMPS runs on the CPU).
         **extra: Additional solver-facing fields passed through unchanged,
             for example ``grids`` or ``relaxed_assembly``.
 
@@ -185,6 +191,7 @@ class SolverConfig(ExtraFieldsMixin):
     cycle: Union[str, int, Mapping[str, Any]] = "auto"
     pre_smooth: int = 1
     post_smooth: int = 1
+    execution: str = "auto"
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
@@ -198,6 +205,7 @@ class SolverConfig(ExtraFieldsMixin):
         cycle: Union[str, int, Mapping[str, Any]] = "auto",
         pre_smooth: int = 1,
         post_smooth: int = 1,
+        execution: str = "auto",
         **kwargs: Any,
     ) -> None:
         """Create solver settings."""
@@ -224,6 +232,7 @@ class SolverConfig(ExtraFieldsMixin):
         self.cycle = copy.deepcopy(dict(cycle)) if isinstance(cycle, Mapping) else cycle
         self.pre_smooth = pre_smooth
         self.post_smooth = post_smooth
+        self.execution = execution.lower() if isinstance(execution, str) else execution
         self._validate()
         self._multigrid_fields()
         self._init_extra(None, **kwargs)
@@ -260,6 +269,11 @@ class SolverConfig(ExtraFieldsMixin):
             )
         if self.precision not in {"single", "double"}:
             raise ValueError("Solver precision must be 'single' or 'double'")
+        if self.execution not in _EXECUTIONS:
+            raise ValueError(
+                f"SolverConfig execution must be 'auto', 'cpu' or 'gpu'; "
+                f"got {self.execution!r}"
+            )
 
     @classmethod
     def from_fs(cls, data: Mapping[str, Any]) -> "SolverConfig":
@@ -286,6 +300,7 @@ class SolverConfig(ExtraFieldsMixin):
             cycle=payload.pop("cycle", "auto"),
             pre_smooth=payload.pop("pre_smooth", 1),
             post_smooth=payload.pop("post_smooth", 1),
+            execution=payload.pop("execution", "auto"),
         )
         obj._init_extra(payload)
         return obj
@@ -331,6 +346,8 @@ class SolverConfig(ExtraFieldsMixin):
         if self.max_iter is not None:
             payload["max_iter"] = int(self.max_iter)
         payload["precision"] = self.precision
+        if self.execution != "auto":
+            payload["execution"] = self.execution
         payload.update(self._multigrid_fields())
         return merge_extra(
             payload,

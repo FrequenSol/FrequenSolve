@@ -1812,6 +1812,13 @@
       "remediation": "Use one of the known mesh-block ids listed in the diagnostic message."
     },
     {
+      "code": "domain.name.unknown",
+      "severity": "error",
+      "path": "*.domain",
+      "explanation": "A domain given by name does not match any model layer or subdomain name.",
+      "remediation": "Use one of the known layer or subdomain names listed in the diagnostic message, or an integer mesh-block id."
+    },
+    {
       "code": "field.missing",
       "severity": "error",
       "path": "acquisition.*.components[*] or outputs.*.fields[*]",
@@ -2069,6 +2076,13 @@
       "path": "model.subdomains[*].properties.*.units",
       "explanation": "A model property uses an invalid value-unit expression.",
       "remediation": "Use valid physical units appropriate for the model property."
+    },
+    {
+      "code": "model.property_set.mixed",
+      "severity": "error",
+      "path": "model.subdomains[*].properties",
+      "explanation": "An acoustic or elastic material mixes properties from different parameterizations (for example vp with mu); no solver parameterization accepts the set.",
+      "remediation": "Give each material in one parameterization: vp/vs, Sp/Ss, K/Ks, Kp/Ks or lambda/mu (elastic), or vp, Sp, K or beta (acoustic), each with rho."
     },
     {
       "code": "model.property_space.artifact.unsupported",

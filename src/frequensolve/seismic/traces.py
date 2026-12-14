@@ -13,7 +13,7 @@ from frequensolve.seismic.spectra import TransferFunction
 from frequensolve.seismic.trace_store import TraceStore, TraceSummary
 from frequensolve.seismic.wavelet import Wavelet
 from frequensolve.simulation.jobs.artifacts import TraceManifest
-from frequensolve.simulation.sampling import UniformSweepSampling
+from frequensolve.simulation.sampling import UniformSweepSampling, _sweep_step
 
 __all__ = ["TraceDataset"]
 
@@ -46,7 +46,7 @@ class TraceDataset:
         """Return normalized trace metadata used by ``TraceStore``."""
 
         f_list = np.sort(np.asarray(list(self.manifest.frequencies.values())))
-        df = float(np.diff(f_list).min()) if len(f_list) > 1 else 1.0
+        df = _sweep_step(f_list)
         laplace_values: Dict[Union[int, str], float] = {
             key: value for key, value in self.manifest.laplace.items()
         }
@@ -512,6 +512,17 @@ class TraceDataset:
 
         return self.store.sources(group)
 
+    def source_names(self, group: str) -> List[Optional[str]]:
+        """Return source names aligned with ``sources(group)``.
+
+        Names are the ones given to the acquisition (for example
+        ``Acquisition.add_sources(..., names=[...])``); any of them can be
+        passed as ``source=`` to the trace readers. Entries are ``None`` for
+        sources the trace file does not name.
+        """
+
+        return self.store.source_names(group)
+
     def receivers(self, group: str):
         """Return receiver coordinate metadata for a group."""
 
@@ -555,10 +566,10 @@ class TraceDataset:
         *,
         colorize: Optional[bool] = None,
         file: Optional[Any] = None,
-    ) -> TraceSummary:
-        """Print and return a trace summary."""
+    ) -> None:
+        """Print the trace summary; :attr:`summary` returns it."""
 
-        return self.store.print_summary(colorize=colorize, file=file)
+        self.store.print_summary(colorize=colorize, file=file)
 
     def open_frequency_domain(self, group: str):
         """Open a raw frequency-domain xarray object for ``group``."""
@@ -574,7 +585,7 @@ class TraceDataset:
         self,
         group: str,
         component: str,
-        source: int = 1,
+        source: Union[int, str] = 1,
         wavelet: Optional[Wavelet | TransferFunction] = None,
         **kwargs,
     ):
@@ -583,7 +594,7 @@ class TraceDataset:
         Args:
             group: Receiver group name.
             component: Component name.
-            source: One-based source id.
+            source: Source name or one-based source id.
             wavelet: Optional wavelet used to scale the frequency-domain data.
             **kwargs: Additional ``TraceStore.read_FD`` options.
         """
@@ -594,9 +605,9 @@ class TraceDataset:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
-        upscale: int = 1,
+        upscale: Optional[int] = None,
         T_max: Optional[float] = None,
         laplace_compensation: str = "auto",
         reconstruction: Optional[str] = None,
@@ -610,9 +621,10 @@ class TraceDataset:
         Args:
             group: Receiver group name.
             component: Component name.
-            source: One-based source id.
+            source: Source name or one-based source id.
             wavelet: Wavelet used for inverse transform.
-            upscale: Reconstruction upscaling factor.
+            upscale: Reconstruction upscaling factor. Defaults to the
+                dataset's ``upscale``.
             T_max: Optional maximum time to return.
             laplace_compensation: Laplace compensation mode.
             reconstruction: ``"standard"`` or derivative-assisted ``"hermite"``.
@@ -623,6 +635,9 @@ class TraceDataset:
             interpolation_time_shift: Optional linear-phase removal time in
                 seconds for Hermite interpolation.
             **kwargs: Additional ``TraceStore.read_TD`` options.
+
+        Times and frequencies may be Pint quantities; bare numbers are seconds
+        and hertz.
         """
 
         return self.store.read_TD(
@@ -630,7 +645,7 @@ class TraceDataset:
             component,
             source,
             wavelet,
-            upscale=upscale,
+            upscale=self.upscale if upscale is None else upscale,
             T_max=T_max,
             laplace_compensation=laplace_compensation,
             reconstruction=reconstruction,
@@ -644,20 +659,20 @@ class TraceDataset:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
-        upscale: int = 1,
+        upscale: Optional[int] = None,
         T_max: Optional[float] = None,
         **kwargs,
     ):
-        """Read one Laplace-domain gather."""
+        """Read one Laplace-domain gather (``upscale`` defaults to the dataset's)."""
 
         return self.store.read_LD(
             group,
             component,
             source,
             wavelet,
-            upscale=upscale,
+            upscale=self.upscale if upscale is None else upscale,
             T_max=T_max,
             **kwargs,
         )
@@ -666,7 +681,7 @@ class TraceDataset:
         self,
         group: str,
         component: str,
-        source: int = 1,
+        source: Union[int, str] = 1,
         wavelet: Optional[Wavelet | TransferFunction] = None,
         **kwargs,
     ):
@@ -684,9 +699,9 @@ class TraceDataset:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
-        upscale: int = 1,
+        upscale: Optional[int] = None,
         T_max: Optional[float] = None,
         laplace_compensation: str = "auto",
         reconstruction: Optional[str] = None,
@@ -716,9 +731,9 @@ class TraceDataset:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
-        upscale: int = 1,
+        upscale: Optional[int] = None,
         T_max: Optional[float] = None,
         **kwargs,
     ):

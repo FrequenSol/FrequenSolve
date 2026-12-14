@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 from xarray import DataArray, register_dataarray_accessor
@@ -109,6 +109,10 @@ def _coordinate_scale(
     output_unit: Any,
     ureg: Any,
 ) -> float:
+    if units is None and default_units is None:
+        from frequensolve.units import default_units as _default_units
+
+        default_units = _default_units("length")
     input_units = unit_expression(units) if units is not None else default_units
     return float(ureg(input_units).to(output_unit).magnitude)
 
@@ -173,10 +177,21 @@ class TraceAccessor:
         return _source_field(self._trace)
 
     @property
-    def source_coordinates(self) -> np.ndarray:
-        """Return source-field reference coordinates for this trace."""
+    def source_coordinates(self) -> Any:
+        """Return source-field reference coordinates for this trace.
 
-        return _source_coordinates(self._trace)
+        Returns:
+            A Pint quantity in the authored coordinate units, or in the default
+            length (metres unless set otherwise) when the trace records none.
+            ``.magnitude`` gives the plain array.
+        """
+
+        from frequensolve.units import default_units, ureg
+
+        values, units, _ = coordinate_array_metadata(
+            _source_coordinates(self._trace, preserve_metadata=True)
+        )
+        return ureg.Quantity(values, str(units) if units else default_units("length"))
 
     @property
     def receiver_group(self) -> ReceiverGroup:
@@ -193,7 +208,7 @@ class TraceAccessor:
     def to_segy(
         self,
         file: str | Path,
-        units_in: str = "km",
+        units_in: Optional[str] = None,
         units_out: str = "m",
         **kwargs: Any,
     ) -> Path:
@@ -202,7 +217,7 @@ class TraceAccessor:
         Args:
             file: Destination SEG-Y file path.
             units_in: Assumed input coordinate units when trace metadata does
-                not provide units.
+                not provide units; the default length (metres) when omitted.
             units_out: Output coordinate units, either ``"m"`` or ``"ft"``.
             **kwargs: Optional export controls, including ``T_max`` and
                 ``preview``.
@@ -321,7 +336,7 @@ def array_to_segy(
     samples: np.ndarray,
     data: np.ndarray,
     fname: str,
-    units_in: str = "km",
+    units_in: Optional[str] = None,
     units_out: str = "m",
     **kwargs: Any,
 ) -> None:
@@ -332,7 +347,8 @@ def array_to_segy(
         data: Trace values with shape ``(n_samples, n_traces)`` or compatible
             one-dimensional input.
         fname: Destination SEG-Y file path.
-        units_in: Assumed input coordinate units for metadata.
+        units_in: Assumed input coordinate units for metadata; the default
+            length (metres) when omitted.
         units_out: Output coordinate units, either ``"m"`` or ``"ft"``.
         **kwargs: Optional SEG-Y header and preview controls.
     """
@@ -354,6 +370,10 @@ def array_to_segy(
     ureg: pint.UnitRegistry = pint.UnitRegistry()
     if units_out not in {"m", "ft"}:
         raise ValueError("units_out must be 'm' or 'ft'")
+    if units_in is None:
+        from frequensolve.units import default_units
+
+        units_in = default_units("length")
     iunit = ureg(units_in)
 
     if units_out.lower() == "m":

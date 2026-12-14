@@ -22,6 +22,7 @@ import numpy as np
 
 from frequensolve.imaging._artifacts import ControlStateFile
 from frequensolve.model.property import rsf_binary_path
+from frequensolve.simulation._legacy_units import write_metadata
 from frequensolve.simulation.jobs.remote import _PROJECT_FILE_REFERENCE_KEYS
 from frequensolve.simulation.simulation import CustomJSONEncoder
 
@@ -251,6 +252,7 @@ class PatchStageSnapshot:
                 raise ValueError("Prepared parent geometry changed while copying")
             geometry["parent_file"] = "parent.gmp"
             _write_json(root / "simulation.json", payload)
+            write_metadata(root / "simulation.json")
             _write_json(root / "geometry.json", geometry)
             _write_json(root / "acquisition.json", prepared.acquisition)
             control_state.write(root / "control_state.h5")

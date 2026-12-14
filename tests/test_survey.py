@@ -340,8 +340,8 @@ def test_offset_domain_survey_exports_compact_solver_rule():
         "offset_domain": {
             "metric": "horizontal",
             "absolute": True,
-            "min": 0.0,
-            "max": 1.0,
+            "min": {"value": 0.0, "units": "m"},
+            "max": {"value": 1.0, "units": "m"},
         },
     }
     assert SparseSurvey.from_fs(payload["surveys"][0]).to_fs() == payload["surveys"][0]

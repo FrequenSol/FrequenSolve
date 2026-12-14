@@ -66,6 +66,37 @@ def _amplitude_limit(values: np.ndarray, limit: Any | None) -> float:
     return maximum if maximum > 0 else 1.0
 
 
+def _gain_and_clip_options(
+    A: Any | None, time_gain: float | None, clip_percentile: float | None
+) -> None:
+    if time_gain is not None and not np.isfinite(float(time_gain)):
+        raise ValueError("time_gain must be a finite power of time")
+    if clip_percentile is not None:
+        if A is not None:
+            raise ValueError("Pass either A or clip_percentile, not both")
+        if not 0.0 < float(clip_percentile) <= 100.0:
+            raise ValueError("clip_percentile must be in (0, 100]")
+
+
+def _apply_time_gain(trace: xr.DataArray, power: float | None) -> xr.DataArray:
+    """Multiply a ``(time, receiver)`` gather by ``max(t, 0) ** power``."""
+
+    if power is None:
+        return trace
+    time = coordinate_values(trace, "time", require_numeric=True)
+    weights = np.maximum(time, 0.0) ** float(power)
+    return trace.copy(data=trace_values(trace) * weights[:, None])
+
+
+def _percentile_limit(values: np.ndarray, percentile: float) -> float:
+    magnitude = np.abs(np.asarray(values))
+    finite = magnitude[np.isfinite(magnitude)]
+    if finite.size == 0:
+        return 1.0
+    limit = float(np.percentile(finite, float(percentile)))
+    return limit if limit > 0 else _amplitude_limit(finite, None)
+
+
 def _finalize_figure(fig, *, save: str | Path | None, show: bool) -> None:
     fig.tight_layout()
     if save is not None:
@@ -110,7 +141,7 @@ def _prepare_time_gather(
             "plot_gather expects time-domain traces. Use traces.td(...) before "
             "plot_gather, or use plot_xf(...) for frequency-domain traces."
         )
-    trace = select_time(trace, T_max)
+    trace = select_time(trace, T_max if T_max is not None else Tf)
     require_dims(trace, "time", "receiver")
     trace = trace.transpose("time", "receiver")
     time = coordinate_values(trace, "time", require_numeric=True)
@@ -273,6 +304,8 @@ def plot_gather(
     show: bool = False,
     grid: bool = False,
     colorbar: bool = False,
+    time_gain: float | None = None,
+    clip_percentile: float | None = None,
     **imshow_kwargs: Any,
 ):
     """Plot a time-domain trace gather.
@@ -284,8 +317,44 @@ def plot_gather(
     ``axes`` is a one-dimensional array. In that case, ``ax`` may supply one axis
     per wavenumber. The panels preserve k-domain values; no spatial inverse
     transform or averaging is performed.
+
+    A standard display gain is ``time_gain=1`` with ``clip_percentile=97``:
+    samples are scaled by ``t`` (zero before ``t = 0``) and the color range is
+    clipped at the 97th percentile of the gained absolute amplitude.
+
+    Args:
+        trace: Time-domain gather with ``time`` and ``receiver`` dimensions.
+        ax: Optional Matplotlib axes, or one axis per wavenumber.
+        A: Optional symmetric amplitude limit, applied after any gain.
+            Defaults to the largest absolute amplitude.
+        units: Receiver axis display units label.
+        cmap: Matplotlib colormap.
+        figsize: Figure size when creating axes.
+        fontsize: Optional global font size.
+        Tf: Deprecated alias for ``T_max``.
+        T_max: Optional final time to show, in the time coordinate's units or
+            as a time quantity.
+        T_scale: Time-axis display scale factor.
+        aspect: Image aspect setting.
+        interpolation: Image interpolation method.
+        title: Optional axes title (figure title for wavenumber panels).
+        save: Optional output image path.
+        show: Whether to show the figure.
+        grid: Whether to draw grid lines.
+        colorbar: Whether to add a colorbar.
+        time_gain: Optional display gain power ``p``; each sample is
+            multiplied by ``max(t, 0) ** p`` using the time coordinate.
+            ``None`` (default) applies no gain.
+        clip_percentile: Optional percentile in ``(0, 100]`` of the (gained)
+            absolute amplitude used as the symmetric color limit, shared by
+            all wavenumber panels. Mutually exclusive with ``A``.
+        **imshow_kwargs: Additional image keyword arguments.
+
+    Returns:
+        ``(fig, ax)``, or ``(fig, axes)`` for wavenumber panels.
     """
 
+    _gain_and_clip_options(A, time_gain, clip_percentile)
     trace = as_trace_array(trace, caller="plot_gather")
     if "wavenumber" in trace.dims:
         if "wavenumber" not in trace.coords:
@@ -296,11 +365,17 @@ def plot_gather(
         if not len(wavenumbers) or not np.all(np.isfinite(wavenumbers)):
             raise ValueError("Wavenumber coordinates must be nonempty and finite")
         gathers = [
-            _prepare_time_gather(trace.isel(wavenumber=i), T_max=T_max, Tf=Tf)
+            _apply_time_gain(
+                _prepare_time_gather(trace.isel(wavenumber=i), T_max=T_max, Tf=Tf),
+                time_gain,
+            )
             for i in range(len(wavenumbers))
         ]
-        amplitude = _amplitude_limit(
-            np.stack([trace_values(gather) for gather in gathers]), A
+        stacked = np.stack([trace_values(gather) for gather in gathers])
+        amplitude = (
+            _percentile_limit(stacked, clip_percentile)
+            if clip_percentile is not None
+            else _amplitude_limit(stacked, A)
         )
         _apply_font_size(fontsize)
         if ax is None:
@@ -342,10 +417,12 @@ def plot_gather(
         _finalize_figure(fig, save=save, show=show)
         return fig, axes
 
-    trace = _prepare_time_gather(trace, T_max=T_max, Tf=Tf)
+    trace = _apply_time_gain(_prepare_time_gather(trace, T_max=T_max, Tf=Tf), time_gain)
     values = trace_values(trace)
     x_axis = receiver_axis(trace, units=units)
     time = coordinate_values(trace, "time", scale=T_scale, require_numeric=True)
+    if clip_percentile is not None:
+        A = _percentile_limit(values, clip_percentile)
     vmin, vmax = _image_clim(values, A, symmetric=True)
 
     fig, ax = _figure_axis(ax, figsize=figsize, fontsize=fontsize)
