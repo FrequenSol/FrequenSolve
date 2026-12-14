@@ -45,7 +45,7 @@ from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
 from tests.native_solver_fixture import native_candidate_solver
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("rwi_enabled")]
 
 DEFAULT_EXECUTABLE = Path("/tmp/FS_stage-imaging-merge/agent/install/fs2d_s")
 FREQUENCY = 6.0

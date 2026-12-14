@@ -351,6 +351,10 @@ prepared.
 - Versioned the customer Cloud readiness contract to `2.0.0`; readiness now
   reports authoritative Solver Compute Unit availability and usage instead of
   the retired legacy compute-credit balance.
+- RWI (`ImagingProblem.rwi`) is disabled for now: calling it raises
+  `NotImplementedError`, and `RWIProblem`/`RWILinearization` are no longer
+  exported from `frequensolve.imaging`. It will return after its inner fit
+  is reworked.
 
 ## 0.0.1
 

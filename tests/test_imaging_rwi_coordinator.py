@@ -6,7 +6,7 @@ import pytest
 from frequensolve.imaging._rwi import _ReflectivitySystem
 from frequensolve.inversion._krylov import _preconditioned_cg
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("rwi_enabled")]
 
 
 @pytest.mark.parametrize("weights", [[0.3, 2.0, 0.0], [1.0, 1.0, 1.0]])
