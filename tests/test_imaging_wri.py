@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from scipy.sparse.linalg import cg
 
+import frequensolve as fs
 from frequensolve import imaging as im
 from frequensolve.imaging import ControlSpace, DepthProfile, ImagingProblem
 from frequensolve.imaging._artifacts import (
@@ -447,3 +448,39 @@ def test_view_shares_state_and_reports_identity(tmp_path, fake):
     wri.state = new
     np.testing.assert_allclose(problem.state.values, new.values)
     assert isinstance(im.WRIProblem(problem, 1.0), im.WRIProblem)
+
+
+def test_low_level_wri_job_reduces_native_covectors(tmp_path, fake):
+    from frequensolve.imaging._backend import reduce_covectors
+    from frequensolve.imaging.problem import _vector_from_file
+
+    wri = _problem(tmp_path, fake).wri(10.0)
+    lin = wri.linearize()
+    job = im.FWIOperatorJob(
+        "low_level",
+        wri.simulation,
+        FREQUENCIES,
+        action="wri",
+        wri={"penalty": 10.0, "objective_normalization": lin.report.normalization},
+        objective="objective.h5",
+        covector="gradient.h5",
+        control_active=["vp", "rho"],
+    )
+    fake.submit(job).wait()
+    reduced = reduce_covectors(job)
+    assert reduced.native
+    np.testing.assert_allclose(
+        _vector_from_file(reduced, lin.space).values, lin.gradient.values, rtol=1e-12
+    )
+    assert job.objective_value() == pytest.approx(lin.value, rel=1e-12)
+
+
+def test_stage_frequencies_accept_quantities():
+    u = fs.ureg
+    stages = im.Stage.bands([[3, 4] * u.Hz, [4000, 5000, 6000] * u.mHz], 2)
+    assert [list(s.frequencies) for s in stages] == [[3.0, 4.0], [4.0, 5.0, 6.0]]
+    assert list(im.Stage([3, 4] * u.Hz, 1).frequencies) == [3.0, 4.0]
+    assert list(im.Stage(5 * u.Hz, 1).frequencies) == [5.0]
+    assert list(im.Stage([3.0, 4.0], 1).frequencies) == [3.0, 4.0]
+    with pytest.raises(TypeError, match="hertz"):
+        im.Stage([3, 4] * u.m, 1)
