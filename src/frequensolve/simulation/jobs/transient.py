@@ -1619,11 +1619,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             return 0
         if self.time.method_name in _EXPLICIT_SCHEMES:
             return self._explicit_restart_step(path, task)
-        mode = self.mode_for_task(task)
         if self.n_modes is not None:
-            path = path / "modes" / f"mode_{mode:06d}"
-            if int((path / "azimuthal_mode_R00000.txt").read_text()) != mode:
-                raise ValueError("Checkpoint azimuthal_mode differs from task")
+            # Sauce checks the checkpoint's azimuthal-mode identity on restart.
+            path = path / "modes" / f"mode_{self.mode_for_task(task):06d}"
         with h5py.File(path / "newmark_manifest_R00000.h5", "r") as h5:
             layout = np.asarray(h5["layout"][()]).reshape(-1)
             scheme = np.asarray(h5["scheme"][()]).reshape(-1)

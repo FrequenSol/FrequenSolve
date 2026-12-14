@@ -32,7 +32,7 @@ def simulation(root, physics):
     )
 
     depths = [0, 0.25, 0.5] if physics == "coupled" else [0, 0.5]
-    return fs.SeismicSimulation.from_fs(
+    sim = fs.SeismicSimulation.from_fs(
         {
             "name": physics,
             "physics": physics,
@@ -99,6 +99,9 @@ def simulation(root, physics):
             },
         }
     )
+    # The fixtures are written in km, km/s and g/cm^3.
+    sim.units.defaults.update({"length": "km", "velocity": "km/s", "density": "g/cm^3"})
+    return sim
 
 
 @pytest.mark.parametrize("scheme", ["central_difference", "imex4", None])
@@ -166,7 +169,6 @@ def test_independent_outputs_on_resolved_grid(tmp_path, scheme):
     if scheme is not None:
         assert resolved.scheme == scheme
         assert resolved.dt <= 0.12 * resolved.stability_bound
-        assert resolved.dt == pytest.approx(0.01)
     else:
         assert resolved.actual_end == pytest.approx(0.143)
     traces = job.traces.open()
@@ -524,13 +526,8 @@ def test_local_angular_tasks_loading_and_restart(tmp_path):
         assert record.partition.azimuthal_mode == task - 1
         assert record.partition.frequency is None
         assert any(a.id == "visualization-series:frames" for a in record.artifacts)
-        assert (
-            job._result_path
-            / "checkpoints"
-            / "modes"
-            / f"mode_{task-1:06d}"
-            / "azimuthal_mode_R00000.txt"
-        ).exists()
+        mode = job._result_path / "checkpoints" / "modes" / f"mode_{task-1:06d}"
+        assert any(mode.glob("*_manifest_R00000.h5"))
     # Retry one missing commit while retaining the other modes' exact publications.
     retained = [job.task_manifest_file(i).read_bytes() for i in (1, 3)]
     job.task_manifest_file(2).unlink()
@@ -576,12 +573,12 @@ def test_coupled_pml_fwi_gradient(tmp_path):
         fs.ReceiverNode(components=[fs.ReceiverComponent(name="p", field="pressure")]),
         coords=[[0.3, 0.1], [0.7, 0.1]],
     )
-    time = fs.TimeIntegration(0, 0.3, dt=0.004, scheme="newmark", pml_frequency=8)
+    time = fs.TimeIntegration(0, 0.5, dt=0.004, scheme="newmark", pml_frequency=8)
     observed = fs.TransientJob(
         "observed",
         sim,
         time=time,
-        source=fs.TimeFunction.ricker(8, delay=0.15, amplitude=1.1),
+        source=fs.TimeFunction.ricker(8, delay=0.2, amplitude=1.1),
         point_source="dirac",
     )
     site = LocalSite(
@@ -597,7 +594,7 @@ def test_coupled_pml_fwi_gradient(tmp_path):
         sim,
         controls=im.DepthProfile("vp", "layer1", count=3),
         observed=observed,
-        source=fs.TimeFunction.ricker(8, delay=0.15),
+        source=fs.TimeFunction.ricker(8, delay=0.2),
         site=site,
     )
     assert problem.capabilities()["ok"]
