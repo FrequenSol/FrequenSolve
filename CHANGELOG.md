@@ -5,6 +5,22 @@ prepared.
 
 ## Unreleased
 
+- RWI and extension (FWIME) inner fits scale their damping automatically.
+  `problem.rwi()` and `Extension(...)` default to `damping="auto"`: at the
+  start of each stage the solver estimates the largest eigenvalue `rho` of the
+  inner normal `B^H W B` (a Lanczos iteration of at most 20 normal products)
+  and sets `lambda = relative_damping * rho` with `relative_damping=1e-3`.
+  `lambda` is frozen for the stage, stored under `<workdir>/rwi/` or
+  `<workdir>/extension/` and in FWI checkpoints, and reported by
+  `.inner_damping`. Default tolerances are now `1e-3` relative (RWI fits and
+  responses, extension fits and Schur responses); `require_convergence=False`
+  warns and returns the fixed-coefficient gradient on every route instead of
+  raising. Extension auto damping needs the solver capability
+  `imaging.inner_fit.relative_damping`; pass a number for older solvers.
+- **Breaking:** a numeric `Extension(damping=...)` is now `lambda` in
+  `B^H B + lambda I` (objective `+ lambda/2 ||x||^2`), the same convention as
+  `problem.rwi(damping=...)`. It used to be an amplitude that entered squared;
+  pass the old value squared (`damping=0.1` becomes `damping=0.01`).
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks

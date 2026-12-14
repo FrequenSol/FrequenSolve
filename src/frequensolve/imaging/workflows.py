@@ -2338,6 +2338,10 @@ class FWI:
         )
         metadata["state_path"] = str(state_path)
         metadata.update(self._stage_declarations(index, stage, view, space))
+        record = getattr(view, "_checkpoint_record", None)
+        if callable(record):
+            # Objective views pin per-stage settings (WRI normalization) for resume.
+            metadata["objective_record"] = json.dumps(record(), sort_keys=True)
         metadata["uncertainty_config"] = json.dumps(
             None if self.uncertainty is None else dataclasses.asdict(self.uncertainty)
         )
@@ -2729,6 +2733,10 @@ class FWI:
                 f"checkpoint stage {index} frequencies {meta.get('frequencies')} "
                 f"differ from the configured {expected_frequencies}"
             )
+        restore = getattr(stage.view(problem), "_restore_checkpoint_record", None)
+        if callable(restore):
+            recorded = meta.get("objective_record")
+            restore(None if recorded is None else json.loads(recorded))
         state_path = Path(str(meta.get("state_path", "")))
         if not state_path.is_file():
             raise FileNotFoundError(

@@ -2580,8 +2580,7 @@ full-delay request.
 
    ext = Extension(
        fields=[HalfLags("vp", count=5, origin=-10 * u.ms, spacing=5 * u.ms)],
-       damping=0.1, lag_penalty=1.0, lag_scale=10 * u.ms,
-       tolerance=1e-6, max_iterations=100, require_convergence=True,
+       lag_penalty=1.0, lag_scale=10 * u.ms,   # damping="auto", tolerance=1e-3 by default
    )
    xp = problem.restrict(active=["vp"]).extend(ext)   # material blocks only; shares state, site and cache
    xp.capabilities()                         # real or complex frequencies; waveform terms, no source blocks
@@ -2593,6 +2592,39 @@ full-delay request.
    taps, report = xp.solve(v)                # one shared fit over the whole band
    taps.to_xarray()["vp"].sel(tau=0).plot()
    result = im.FWI(xp, stages=stages).run()  # FWIME
+
+.. _imaging-inner-damping:
+
+Both inner fits, the extension taps and the RWI reflectivity, solve a Tikhonov
+system ``(B^H W B + lambda I + P) x = B^H W d`` (``P`` is the lag or offset axis
+penalty). ``damping`` sets ``lambda``, with one convention in both methods: the
+objective gains ``lambda / 2 * ||x||^2``. The default ``damping="auto"`` scales
+it to the problem. At the start of each stage the solver estimates the largest
+eigenvalue ``rho`` of ``B^H W B`` (frequency weights and data weighting
+included) with a short Lanczos iteration and sets
+``lambda = relative_damping * rho`` (default ``relative_damping=1e-3``). This
+bounds the condition number of the fit by about ``1 / relative_damping``,
+whatever the data amplitude, so the default ``tolerance=1e-3`` is reached in
+tens to a few hundred CG iterations. ``lambda`` is then frozen for the stage:
+every trial background of a stage minimizes the same objective, so line searches
+and reduced gradients stay consistent. A new stage (other frequencies, weights,
+active blocks of the inner fit or extension axes) estimates its own value.
+
+The estimate costs at most 20 normal products, usually 5-10. For extensions it
+runs inside the first solve job and adds no job; for SDK-coordinated RWI the
+Lanczos vectors also warm-start the first fit, so little of that work is lost.
+``xp.inner_damping`` / ``rwi.inner_damping`` return ``rho``,
+``relative_damping`` and ``lambda`` (one value per frequency for independent
+extension fits). The values are stored in ``<workdir>/extension/damping.json``
+or ``<workdir>/rwi/damping.json`` keyed by stage and starting model, and in each
+``FWI`` checkpoint, so restarts and reruns reuse the frozen ``lambda``.
+
+A number is an absolute ``lambda`` and skips the estimate; use it to reproduce a
+known setting. Raise ``relative_damping`` (for example to ``1e-2``) when the fit
+needs too many iterations; lower it for a closer fit. Combining a number with
+``relative_damping`` raises. Axis penalties (``lag_penalty``,
+``offset_penalty``) remain absolute weights, so with automatic damping, size
+them against the reported ``lambda``.
 
 ``Extension`` defaults to ``frequency_coupling="shared"``. One tap vector is
 fit to all frequencies: weighted data normals and right-hand sides are summed
@@ -2670,7 +2702,7 @@ RWI fits one shared acoustic or elastic reflectivity at each trial background be
 returning its reduced objective and gradient. Select the inner contrast blocks
 explicitly when other reflectivity fields should stay frozen::
 
-   rwi = problem.rwi(reflectivity=["refl.ip"], damping=1e-4)
+   rwi = problem.rwi(reflectivity=["refl.ip"])        # damping="auto"
    fit = rwi.linearize()
    curvature = fit.normal
    product = fit.apply_normal(direction)
@@ -2681,18 +2713,21 @@ explicitly when other reflectivity fields should stay frozen::
 coordinates the fit and reduced Gauss-Newton response using ordinary frequency
 tasks. Frequencies can run concurrently or in waves through the configured site;
 they share physical coefficients and a common supported basis. Frequency weights
-belong on the problem. The coefficient penalty ``damping / 2 * ||r||²`` is added
-once after frequency reduction. The shared response inverts the summed
+belong on the problem. The coefficient penalty ``lambda / 2 * ||r||²`` is added
+once after frequency reduction; ``damping`` chooses ``lambda`` as described in
+:ref:`imaging-inner-damping`. The shared response inverts the summed
 reflectivity normal; summing separately reduced frequency operators would give
 a different result.
 
-``relative_tolerance`` (default ``1e-4``), ``absolute_tolerance`` (default zero),
+``relative_tolerance`` (default ``1e-3``), ``absolute_tolerance`` (default zero),
 and ``max_iterations`` (default 50) control both inner fits and curvature
 responses. Fit tolerances use the zero-reflectivity right-hand side as their
 reference, independent of the warm start; response tolerances use the response
 right-hand side. Fits require independently recomputed stationarity; responses require
 a true residual check. An unconverged solve raises before publishing a reduced
-result, including when ``require_convergence=False``. ``fit.reports`` records
+result. With ``require_convergence=False`` it warns instead and returns the
+fixed-reflectivity gradient (``fit.reports[i]["gradient_kind"]``), which is not a
+reduced gradient. ``fit.reports`` records
 fit diagnostics; ``fit.response_reports`` records curvature solve diagnostics.
 If CG's recurrence residual passes but its recomputed residual does not, the
 SDK automatically restarts from the recomputed residual within the remaining

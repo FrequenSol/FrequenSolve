@@ -109,7 +109,7 @@ def test_response_failure_and_absolute_tolerance():
         system.reduced_normal([1.0])
     assert "after 0 iterations" in str(failure.value)
     assert "1 relative" in str(failure.value)
-    assert "raise damping" in str(failure.value)
+    assert "raise relative_damping, damping" in str(failure.value)
     response, report = system.solve([1e-10])
     np.testing.assert_array_equal(response, 0)
     assert report["converged"]
@@ -282,7 +282,7 @@ def test_recomputed_stationarity_is_required(tmp_path, monkeypatch):
 
     fake = FakeImagingSite(block_sizes={"reflectivity.ip": 5}, seed=3)
     _, problem = _problem(tmp_path, fake)
-    rwi = problem.rwi(damping=0.2, require_convergence=False)
+    rwi = problem.rwi(damping=0.2)
     linearize = type(problem)._linearize_state
 
     def inconsistent(self, state, **kwargs):
@@ -295,6 +295,12 @@ def test_recomputed_stationarity_is_required(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="not stationary"):
         rwi.linearize()
     assert not rwi._fits and rwi._warm is None
+    # require_convergence=False keeps the fit and its fixed-reflectivity gradient.
+    lenient = problem.rwi(damping=0.2, require_convergence=False)
+    with pytest.warns(RuntimeWarning, match="fixed-reflectivity gradient"):
+        fit = lenient.linearize()
+    assert fit.reports[0]["gradient_kind"] == "fixed_reflectivity"
+    assert np.all(np.isfinite(fit.gradient.values))
 
 
 def test_warm_start_keeps_the_same_absolute_stationarity_target():
