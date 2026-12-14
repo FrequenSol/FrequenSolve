@@ -1609,10 +1609,12 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 f"Explicit restart time step {saved_dt:g} s differs from this "
                 f"job's {time.dt:g} s"
             )
-        if saved_end > time.actual_end * (1 + tolerance):
+        # A CFL-chosen step is known only after the solver's mesh setup.
+        end = time.actual_end if time.dt is not None else time.end
+        if saved_end > end * (1 + tolerance):
             raise ValueError(
                 f"Explicit restart interval ends at {saved_end:g} s, after this "
-                f"job's end {time.actual_end:g} s"
+                f"job's end {end:g} s"
             )
         if step < 0 or (time.dt is not None and step > time.steps):
             raise ValueError(

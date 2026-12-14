@@ -520,6 +520,14 @@ def test_explicit_checkpoint_resume_job(tmp_path):
     with pytest.raises(FileNotFoundError, match="explicit_state.h5"):
         resumed.restart_step()
 
+    # With a CFL-chosen step the solver resolves dt; the SDK checks the rest.
+    job.time = fs.TimeIntegration.explicit(0, 1, scheme="rk4", cfl=0.5)
+    _explicit_state(checkpoint, step=7, dt=0.013)
+    assert job.with_restart(checkpoint, name="cfl-resumed").restart_step() == 7
+    _explicit_state(checkpoint, step=7, end=1.5, dt=0.013)
+    with pytest.raises(ValueError, match="after this job's end"):
+        job.with_restart(checkpoint, name="cfl-late")
+
 
 @pytest.mark.parametrize("scheme", ["central_difference", "rk4"])
 def test_explicit_coupled_job_with_impedance_roundtrip(tmp_path, scheme):
