@@ -1149,26 +1149,6 @@ orders/objectives is not yet fused. The result exposes value, gradient, JVP,
 VJP and Gauss--Newton actions, rather than a serialized ``Misfit`` kind or a
 drop-in workflow problem.
 
-Centered WRI also accepts the raw derivative/window selection through ``FWIOperatorJob``:
-
-.. code-block:: python
-
-   job = im.FWIOperatorJob(
-       "windowed_wri", simulation, [1.0-0.2j, 2.0-0.2j, 3.0-0.2j],
-       action="wri", observed=observed, covector="gradient.h5",
-       objective="objective.h5", wri={"penalty": 10.0},
-       kernel_derivative={"residual": "window", "window": [0, 0, 0, 0, 1 / 3**4]},
-   )
-
-This reconstructs the windowed reference prediction against equally windowed
-observations while keeping the base-frequency PDE-energy metric. An identity
-window gives ordinary centered WRI. Degree ``n`` costs ``n+2`` solves for the
-objective/reconstruction, or ``2*(n+1)`` including its gradient, per source batch.
-It requires fixed frequency/material-independent receiver rows. Material gradients
-accept ``gram_derivative="total"``; the default ``"frozen"`` omits material Gram
-terms. Neither option differentiates the Gram matrix in frequency. The original
-formulation and spectral WRI normals/diagonals are not supported.
-
 The default source policy is ``frozen``; supported total source spectra can be
 included for gradients, but Born/GN actions currently require frozen sources.
 The time-window interpretation applies to the complete signal only when the
@@ -1622,31 +1602,6 @@ common receiver weights up to an order scalar and frequency/material-independent
 channels. Spectral windows are not supported by this shared-diagonal path.
 Postprocessing aggregates each diagonal with the gradient's frequency weights,
 without applying gradient smoothing or an amplitude calibration.
-
-WRI jobs may request ``wri={"penalty": 10, "diagonal": "diagonal.h5"}``.
-Use ``wri={"penalty": 10, "formulation": "original"}`` for the original
-broken-test residual objective; ``"centered"`` is the default. Centered WRI
-subtracts the current model's minimum PDE energy and gradient using an ordinary
-forward reference solve. Both variants reconstruct the same wavefield. The
-fixed-wavefield diagonal remains an uncentered preconditioner, not the Hessian
-of the centered objective.
-
-For a normal action, supply ``direction="direction.h5"``. Centered WRI defaults
-to ``wri={"penalty": ..., "curvature": "metric_frozen"}``, requiring two
-additional solves per source RHS. This positive approximation includes the
-reference-wavefield response and agrees with centered GN at exact self-data.
-Choose ``"exact_gn"`` for the full centered residual normal (four additional
-solves). Both freeze Gram and receiver weights, but differentiate the reference
-and reconstructed normal equations. Original WRI defaults to ``"joint_schur"``;
-explicit ``"fixed_wavefield"`` and ``"joint_schur"`` remain uncentered surrogates
-when used with the centered objective. The local diagonal described below is
-not a diagonal of either new centered action.
-
-``job.diagonal_file(task)`` contains the fixed-wavefield GN diagonal, with the
-same normalization as its gradient. Aggregate both using
-``job.wri_reduction_weights()`` before division. This local approximation
-omits wavefield relaxation; it overestimates the original formulation's reduced
-GN curvature, not necessarily the centered formulation's curvature.
 
 :class:`~frequensolve.imaging.Diagonal` estimates
 :math:`\operatorname{diag}(\operatorname{Re} J^{\mathsf H} W J + R^{\mathsf T} R)`
@@ -2730,6 +2685,171 @@ are not supported. The normal is reduced Gauss-Newton,
 not the exact reduced Hessian at nonzero residual. Damping uses physical
 coefficient units; its default is not a noise-calibrated prior.
 
+Wavefield reconstruction inversion
+----------------------------------
+
+Wavefield reconstruction inversion (WRI) replaces the FWI objective by
+:math:`F(m) = \min_u E(m, u) + \tfrac{\lambda}{2}\,\|S^{-1}(P u - d)\|^2`
+per source and frequency, where :math:`E` is the DPG PDE-residual energy and
+:math:`\lambda` the penalty. ``problem.wri(penalty)`` returns a
+:class:`~frequensolve.imaging.WRIProblem`: the problem's controls, observed
+data, frequencies, weights and state with the WRI objective. It follows the
+problem protocol, so :class:`~frequensolve.imaging.FWI`,
+:class:`~frequensolve.imaging.Stage`, regularization and checkpoints work
+unchanged. Each action (objective and gradient, one curvature product, a
+diagonal) is one ``fwi_operator`` job over all frequencies of the view:
+
+.. code-block:: python
+
+   wri = problem.wri(penalty=1e-5)
+   print(wri.balance([1e-7, 1e-6, 1e-5, 1e-4, 1e-3]))   # PDE/data split per penalty
+   lin = wri.linearize()
+   lin.value, lin.gradient, lin.report   # report: pde, data, relative_data_residual
+   lin.normal                            # scipy LinearOperator (one job per product)
+
+   # data-fitting wavefields first, then a lower penalty and a wider band
+   stages = im.Stage.bands([[3, 4], [3, 4], [4, 5, 6]], iterations=6,
+                           penalty=[1e-4, 1e-5, None])
+   result = im.FWI(wri, stages, optimizer=im.LBFGS(memory=5)).run()
+
+``wri.state`` is ``problem.state``: after the run ``im.FWI(problem, ...)``
+continues with ordinary FWI from the WRI model.
+
+**Penalty.** A small penalty keeps the reconstructed wavefields at the forward
+solution: the objective tends to the FWI misfit and its gradient to the FWI
+gradient. A large penalty lets the wavefields fit the data at the cost of PDE
+residual, which makes the objective less prone to cycle skipping. Where the
+transition lies depends on the data scale and the model, so choose the penalty
+from ``wri.balance``; with ``data_scale="auto"`` it can lie far from one (between
+``1e-6`` and ``1e-3`` for a small 2D acoustic marine model with hydrophones).
+``wri.balance(penalties)`` evaluates the objective for several penalties at the
+current model, one job per penalty submitted together and no gradients, and
+returns a :class:`~frequensolve.imaging.WRIBalance` (``penalties``, ``values``,
+``pde``, ``data``, ``pde_fraction``, ``relative_data_residual``; its ``repr`` is
+a table). ``relative_data_residual`` is :math:`\|P u - d\|/\|d\|` of the
+reconstructed wavefields (weighted over frequencies): at small penalties it is
+the FWI residual, near zero the data are fitted. ``Stage(penalty=...)`` changes the penalty
+from that stage on (``None`` keeps the previous stage's) and ``Stage.bands``
+accepts one penalty or one per band. ``penalty`` on a stage of an ordinary
+problem is rejected: model penalties belong in ``regularization=``.
+
+**Objective scale.** Every WRI job divides by the fixed divisor
+:math:`\lambda \sum_f w_f E_f`, with :math:`E_f` the observed-data energy at
+frequency :math:`f` in data-scale units and :math:`w_f` the frequency weights,
+so the objective does not change scale during line searches; at small
+penalties ``value = pde + data`` tends to the relative FWI misfit
+:math:`\sum_f w_f \|P u_0 - d\|^2 / (2 \sum_f w_f E_f)`, and once the data
+are fitted it falls as ``1 / penalty``. The first action runs one calibration job
+(observed data only, no solves) for the frequencies it has not seen; the
+energies are kept under ``<workdir>/wri/calibration.json`` and reused by every
+later stage and run with the same observations, misfit and data scale.
+``wri.normalization`` returns the divisor of a view. FWI checkpoints record each
+stage's penalty, frequencies, weights and energies; ``run(resume=True)`` reuses
+them and raises when the configured stage differs.
+
+**Formulation and data scale.** ``formulation="centered"`` (default) subtracts
+the PDE energy of the ordinary forward solution, so exact data give a zero
+objective and gradient; ``"original"`` keeps the uncentered broken-test
+residual energy, which retains the discretization floor. Both reconstruct the
+same wavefield. ``data_scale="auto"`` weights each receiver component by one
+solver unit; a positive number sets :math:`S` in the receivers' units and
+therefore the effective data weight. ``lin.report`` (a
+:class:`~frequensolve.imaging.WRIReport`) carries the per-frequency values,
+``reference_pde`` (centered) and the data scales Sauce applied.
+
+**Curvature.** ``lin.normal`` is the reduced Gauss--Newton operator selected by
+``problem.wri(..., curvature=...)``: ``"metric_frozen"`` (default, two extra
+solves per source RHS; positive, includes the reference-wavefield response and
+agrees with centered Gauss--Newton at exact data) or ``"exact_gn"`` (the full
+centered residual normal, four extra solves). ``"fixed_wavefield"`` and
+``"joint_schur"`` are the uncentered surrogates of ``formulation="original"``.
+All modes freeze Gram and receiver weights. Products of one
+``apply_normal_batch`` call run as concurrent jobs and are memoized per
+linearization, so :class:`~frequensolve.imaging.GaussNewton`,
+:class:`~frequensolve.imaging.NewtonCG` and ``scaling="curvature"`` use them
+directly. ``lin.diagonal()`` (one job) is the fixed-wavefield Gauss--Newton
+diagonal. It omits wavefield relaxation, so use it as a preconditioner, not as
+the diagonal of ``lin.normal``. WRI has no data-space Jacobian:
+``wri.jacobian()``, ``LSRTM`` and receiver-probe ``Diagonal`` preconditioners
+are rejected; use Rademacher probes.
+
+**Requirements.** ``problem.wri()`` checks the problem when it is created and
+raises before any job runs, naming the setting to change:
+
+- material controls authored in the simulation (``DepthProfile``,
+  ``GridParameters``); source, reflectivity, mesh and interface blocks and
+  patches are rejected;
+- DPG (the simulation's default for frequency-domain jobs); 2.5-D is not
+  supported;
+- ``Misfit.l2()`` waveform terms with the default normalization, unit term
+  weights and the identity receiver projection;
+- residual hooks Sauce evaluates per receiver row (``component_scale``,
+  ``frequency_weight``, ``offset_power``, ``offset_taper``, ``trace_mask``,
+  ``trace_weight``, ``source_spectrum_correction``). Hooks that can differ
+  between sources, and sparse receiver groups, need
+  ``Acquisition(max_batch=1)``; hooks that couple receivers (whitening,
+  wavenumber filters) are rejected;
+- one physical sample per receiver row (no fiber gauge averaging or
+  post-processed receivers);
+- a solver whose capability catalog lists ``imaging.wri`` (and
+  ``imaging.wri.curvature.<mode>`` for curvature actions). Catalogs without
+  any ``imaging.wri`` entry predate these names and are not checked.
+
+``wri.capabilities()`` returns the same report without raising.
+
+Windowed WRI
+~~~~~~~~~~~~
+
+A problem with ``kernel_derivative`` (``residual="derivative"`` or
+``"window"``) gives centered WRI of the windowed reference prediction against
+equally windowed observations, keeping the base-frequency PDE-energy metric.
+An identity window gives ordinary centered WRI. Degree ``n`` costs ``n+2``
+solves for the objective or ``2*(n+1)`` with its gradient, per source batch. It
+requires frequency- and material-independent receiver rows and one polynomial
+window for all receivers. Windowed WRI has no curvature or diagonal action, so
+use :class:`~frequensolve.imaging.LBFGS`.
+
+Low-level WRI jobs
+~~~~~~~~~~~~~~~~~~
+
+:class:`~frequensolve.imaging.WRIProblem` submits
+``FWIOperatorJob(action="wri", wri={...})``. Use the job directly for options
+the view does not expose (``misfit`` carries the observed data, e.g.
+``problem.misfit.to_fs(problem.observed_groups)``):
+
+.. code-block:: python
+
+   calibration = im.FWIOperatorJob(
+       "wri_scale", simulation, frequencies, action="wri", misfit=misfit,
+       wri={"penalty": 10.0, "normalization_only": True}, objective="scale.h5",
+   )
+   site.submit(calibration).wait()
+   divisor = calibration.wri_normalization_divisor()
+   job = im.FWIOperatorJob(
+       "wri", simulation, frequencies, action="wri", misfit=misfit,
+       wri={"penalty": 10.0, "objective_normalization": divisor},
+       objective="objective.h5", covector="gradient.h5",
+   )
+
+The calibration job performs no assembly or solves. Keep its divisor for every
+model update and line search; recalibrate when the observation selection,
+weights, penalty or data scales change. Without ``objective_normalization``
+each task divides by its own ``penalty * observed_energy``;
+``job.objective_value()`` and the covector reduction then combine tasks with
+``job.wri_reduction_weights()`` (a ratio of weighted sums over frequencies, not
+a sum of ratios). ``"none"`` selects the unnormalized objective.
+
+``direction="direction.h5"`` makes the job a curvature product
+(``wri["curvature"]`` defaults to ``"metric_frozen"`` for centered and
+``"joint_schur"`` for original WRI); ``wri["diagonal"]="diagonal.h5"`` adds the
+fixed-wavefield diagonal to a gradient job, read with ``job.diagonal_file(task)``
+in the gradient's normalization. Objective gradients accept
+``gram_derivative="total"`` (fluid and solid domains); the default ``"frozen"``
+omits the material dependence of the Gram metric, and curvature actions
+require it. The job supports full-dimensional coupled acoustic-elastic DPG with
+classic elasticity; the PDE objective includes the interface continuity
+penalties.
+
 Low-level jobs
 --------------
 
@@ -2840,39 +2960,6 @@ Unsupported formulations and model-dependent terms are rejected explicitly
 producing incomplete gradients. Model extension supports real or complex
 frequencies and requires waveform comparisons and no active source or geometry
 blocks; relaxed assembly is accepted as an approximation.
-
-WRI observed-data calibration
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-WRI defaults to ``objective_normalization="observed_energy"``: a common
-observed-energy divisor scales the objective, gradient and curvature without
-changing the reconstructed wavefield or PDE/data penalty balance. This is not
-illumination compensation. ``job.objective_value()`` and the backend's covector
-reduction use a ratio of weighted sums over frequencies, not a sum of ratios.
-
-For a fixed pre-inversion calibration, run a ``FWIOperatorJob(action="wri",
-wri={"penalty": penalty, "normalization_only": True}, objective="scale.h5")``
-with the same observations, preprocessing and frequency weights as inversion.
-It performs no wavefield assembly or solves and needs no covector output.
-Read ``divisor = calibration_job.wri_normalization_divisor()`` and set
-``wri={"penalty": penalty, "objective_normalization": divisor}`` on subsequent
-inversion jobs. Retain this divisor throughout model updates and line searches.
-``"none"`` selects the unnormalized objective; a zero observed-energy automatic
-calibration is rejected. Recalibrate when the observation selection, weights,
-penalty or data scales change, not when the model changes.
-
-``FWIOperatorJob(action="wri")`` supports full-dimensional coupled acoustic–elastic
-DPG with classic elasticity. All WRI curvature modes
-require frozen Gram weights and unwindowed material controls; relaxed assembly
-is accepted as an approximation. The PDE objective includes the interface continuity penalties.
-``gram_derivative="total"`` applies to objective gradients in both the fluid and
-solid domains; it does not enable total-Gram curvature. WRI still excludes 2.5-D.
-
-These capabilities require a Sauce build containing the coupled-WRI and
-complex-frequency extension updates. The unchanged ``fs-job-1`` schema version
-alone does not establish backend support; older executables may reject these
-jobs. The FrequenSolve contract fixture records the targeted compatibility
-updates separately from its historical Sauce pin.
 
 Spectral field storage
 ~~~~~~~~~~~~~~~~~~~~~~

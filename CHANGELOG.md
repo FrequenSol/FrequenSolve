@@ -5,6 +5,21 @@ prepared.
 
 ## Unreleased
 
+- Wavefield reconstruction inversion runs through the ordinary imaging
+  workflows: `problem.wri(penalty, curvature="metric_frozen",
+  formulation="centered", data_scale="auto")` returns an
+  `imaging.WRIProblem` that `im.FWI` and `im.Stage` accept like the problem
+  itself. `lin = wri.linearize()` gives `lin.value`, `lin.gradient`,
+  `lin.report` (PDE/data split, relative data residual, per-frequency values),
+  `lin.normal` (a SciPy `LinearOperator`) and `lin.diagonal()`; each action is
+  one job over all frequencies. `wri.balance([1e-6, 1e-5, 1e-4])` reports the
+  PDE/data split per penalty at the current model. `Stage(penalty=...)` and
+  `Stage.bands(..., penalty=[...])` change the penalty per stage (`None`
+  keeps the previous one). The objective is divided by
+  `penalty * sum_f w_f E_f`, with observed energies `E_f` calibrated once by a
+  job without solves, pinned per stage and recorded in FWI checkpoints.
+  Unsupported misfits, controls, preprocessing and receivers are rejected
+  before any job runs.
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks
