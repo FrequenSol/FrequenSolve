@@ -73,6 +73,9 @@ prepared.
   solver keeps native quadrature for every `fwi_operator` action, so FWI
   gradients are exact covectors of the discrete objective; unweighted nodal
   tensor sampling is for RTM images, or explicit `"tensor_points"`.
+- `diff_gathers(..., stack="vertical")` labels the shared receiver axis once
+  under the bottom panel and the time axis on every panel, and defaults to a
+  tall figure.
 - **Solver inputs carry their units for every dimensional value.** When the
   solver's capability catalog lists `units.tagged_quantities`, the SDK writes
   the values Sauce used to read in fixed units as `{"value", "units"}`: mesh
