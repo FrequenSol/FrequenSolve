@@ -15,7 +15,10 @@ from frequensolve.units import (
     UnitInputs,
     _assumed_inputs,
     _scalar_in_units,
+    default_units,
     is_quantity,
+    unit_expression,
+    ureg,
 )
 
 __all__ = ["Motion", "SourceMotion"]
@@ -28,7 +31,7 @@ def _motion_array(value: Any, units: str) -> NDArray[np.float64]:
 
 
 class Motion(UnitInputs):
-    """Piecewise linear Cartesian path, in metres, at times in seconds.
+    """Piecewise linear Cartesian path at times in seconds.
 
     ``directions`` gives normalized, linearly interpolated absolute directions
     for forces/dipoles. Alternatively, ``rotation_angles`` gives unwrapped 2D
@@ -36,9 +39,11 @@ class Motion(UnitInputs):
     with shortest-arc spherical interpolation. Rotations act on the authored
     vector or moment tensor; tensors transform as R M R.T. Positions interpolate
     linearly. Transient paths cover the integration interval.
-    Times, positions and planar angles accept Pint arrays and use seconds,
-    metres and radians respectively for bare values; ``check_units`` reports
-    bare times, positions and ``quadrature_dt``.
+    Times, positions and planar angles accept Pint arrays. Bare times are
+    seconds, bare angles radians, and bare positions are read in the
+    simulation's default length (metres unless the project or simulation sets
+    another) when the path is used; ``positions`` always returns metres.
+    ``check_units`` reports bare times, positions and ``quadrature_dt``.
 
     ``quadrature_dt`` is the maximum Fourier source quadrature interval in
     seconds, required for frequency compilation. Transient jobs ignore it and
@@ -58,12 +63,19 @@ class Motion(UnitInputs):
         quadrature_dt: float | None = None,
     ) -> None:
         self._assumed_units = _assumed_inputs(
-            ("times", "s", times),
-            ("positions", "m", positions),
-            ("quadrature_dt", "s", quadrature_dt),
+            ("times", "time", times),
+            ("positions", "length", positions),
+            ("quadrature_dt", "time", quadrature_dt),
         )
         t = _motion_array(times, "s")
-        x = _motion_array(positions, "m")
+        if is_quantity(positions):
+            if not positions.check("[length]"):
+                raise ValueError("SourceMotion positions must be lengths")
+            self.position_units = unit_expression(positions.units)
+            x = np.array(positions.magnitude, dtype=float, copy=True)
+        else:
+            self.position_units = None
+            x = np.array(positions, dtype=float, copy=True)
         if t.ndim != 1 or len(t) < 2 or not np.isfinite(t).all():
             raise ValueError("SourceMotion times require at least two finite samples")
         if not np.all(np.diff(t) > 0):
@@ -128,9 +140,22 @@ class Motion(UnitInputs):
                 )
             d.flags.writeable = False
         t.flags.writeable = x.flags.writeable = False
-        self.times, self.positions, self.directions = t, x, d
+        self.times, self._position_values, self.directions = t, x, d
         self.rotation_angles, self.rotations = angles, q
         self.quadrature_dt = None if quadrature_dt is None else float(quadrature_dt)
+
+    @property
+    def positions(self) -> NDArray[np.float64]:
+        """Path knots in metres; bare authored positions use the default length."""
+
+        units = self.position_units or default_units("length")
+        scale = float(ureg.Quantity(1.0, units).to("m").magnitude)
+        values = (
+            self._position_values if scale == 1.0 else self._position_values * scale
+        )
+        values = np.array(values, copy=True)
+        values.flags.writeable = False
+        return values
 
     def rotation_matrices(self, times: Any) -> NDArray[np.float64] | None:
         """Evaluate active Cartesian rotations: planar angles or shortest-arc SLERP."""
@@ -188,6 +213,8 @@ class Motion(UnitInputs):
         )
 
     def to_fs(self) -> dict:
+        # fs-time-domain-1 reads source_motion times in seconds and positions
+        # in metres, with no unit-tagged form; write those units.
         payload: dict[str, Any] = {
             "times": self.times.tolist(),
             "positions": self.positions.tolist(),
@@ -214,7 +241,15 @@ class Motion(UnitInputs):
         }
         if unknown:
             raise ValueError(f"Unknown SourceMotion fields: {sorted(unknown)}")
-        return cls(**data)
+        payload = dict(data)
+        # Saved paths are seconds and metres.
+        payload["times"] = ureg.Quantity(np.asarray(payload["times"], float), "s")
+        payload["positions"] = ureg.Quantity(
+            np.asarray(payload["positions"], float), "m"
+        )
+        if payload.get("quadrature_dt") is not None:
+            payload["quadrature_dt"] = ureg.Quantity(payload["quadrature_dt"], "s")
+        return cls(**payload)
 
 
 # The original source-only name remains a backward-compatible alias.

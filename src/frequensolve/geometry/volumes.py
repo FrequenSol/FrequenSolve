@@ -1,4 +1,10 @@
-"""Constructive solid geometry in physical Cartesian coordinates."""
+"""Constructive solid geometry in physical Cartesian coordinates.
+
+Bare lengths are in a primitive's ``units``, else in the simulation's default
+length (metres unless the project or simulation sets another). They are read
+when the geometry is used (exported, sectioned or checked), so a project's
+default reaches primitives built before the simulation.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from frequensolve.units import _assumed_inputs, ureg
+from frequensolve.units import _assumed_inputs, default_units, is_quantity, ureg
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -27,9 +33,10 @@ def _length(
 ) -> _FloatArray:
     """Convert a scalar, coordinate array, or sequence of quantities to metres.
 
-    Bare numbers are in ``units``, or metres when ``units`` is None.
+    Bare numbers are in ``units``, or in the default length in effect when
+    ``units`` is None.
     """
-    units = "m" if units is None else units
+    units = default_units("length") if units is None else units
     if hasattr(value, "to"):
         data = np.asarray(value.to("m").magnitude, dtype=float)
     elif isinstance(value, (list, tuple)) and any(hasattr(v, "to") for v in value):
@@ -61,10 +68,75 @@ def _direction(value: str | ArrayLike) -> _FloatArray:
 def _bare_lengths(
     units: Any, *inputs: tuple[str, Any]
 ) -> tuple[tuple[str, str, Any], ...]:
-    """Return the inputs given as bare numbers read in the default metres."""
+    """Return the inputs given as bare numbers, read in the default length."""
     if units is not None:
         return ()
-    return _assumed_inputs(*((name, "m", value) for name, value in inputs))
+    return _assumed_inputs(*((name, "length", value) for name, value in inputs))
+
+
+def _has_quantity(value: Any) -> bool:
+    return is_quantity(value) or (
+        isinstance(value, (list, tuple)) and any(is_quantity(v) for v in value)
+    )
+
+
+def _native(value: Any, units: Any, shape: tuple[int, ...] | None = None) -> Any:
+    """Return lengths in metres when their units are known, else bare as given.
+
+    Used to name surfaces: bare inputs keep their numbers, so primitives that
+    coincide under every default length share one surface.
+    """
+    if units is not None or _has_quantity(value):
+        return [_length(value, units or "m", shape).tolist(), "m"]
+    data = np.asarray(value, dtype=float)
+    if (shape is not None and data.shape != shape) or not np.isfinite(data).all():
+        raise ValueError(f"Expected finite lengths with shape {shape}")
+    return [data.tolist(), None]
+
+
+def _geometry_surface_class() -> type:
+    from frequensolve.model.implicit_geometry import ImplicitSurface
+
+    class _GeometrySurface(ImplicitSurface):
+        """Implicit surface of a primitive, written in metres when exported.
+
+        ``fields`` holds the primitive's lengths as authored (metres, or bare
+        numbers in the default length); ``to_fs`` resolves them then.
+        """
+
+        def __init__(self, name: str, kind: str, fields: dict, owner: Any) -> None:
+            super().__init__(name, kind, fields)
+            self._owner = owner
+
+        def to_fs(self, ctx: Any = None) -> dict[str, Any]:
+            return {"_type": self.type, "name": self.name, **self._owner._fields()}
+
+        def __reduce__(self) -> Any:
+            return (
+                _rebuild_geometry_surface,
+                (self.name, self.type, self.fields, self._owner, self._assumed_units),
+            )
+
+    return _GeometrySurface
+
+
+_GEOMETRY_SURFACE: list[type] = []
+
+
+def _geometry_surface(
+    name: str, kind: str, fields: dict, owner: Any
+) -> ImplicitSurface:
+    if not _GEOMETRY_SURFACE:
+        _GEOMETRY_SURFACE.append(_geometry_surface_class())
+    return _GEOMETRY_SURFACE[0](name, kind, fields, owner)
+
+
+def _rebuild_geometry_surface(
+    name: str, kind: str, fields: dict, owner: Any, assumed: Any
+) -> ImplicitSurface:
+    surface = _geometry_surface(name, kind, fields, owner)
+    surface._assumed_units = assumed
+    return surface
 
 
 def _surface(
@@ -72,6 +144,7 @@ def _surface(
     name: str | None,
     fields: dict[str, Any],
     assumed: tuple[tuple[str, str, Any], ...] = (),
+    owner: Any = None,
 ) -> ImplicitSurface:
     from frequensolve.model.implicit_geometry import ImplicitSurface
 
@@ -81,7 +154,10 @@ def _surface(
         name = f"{kind}_{digest[:16]}"
     if not isinstance(name, str) or not name or any(c.isspace() for c in name):
         raise ValueError("Surface names must be nonempty and contain no spaces")
-    surface = ImplicitSurface(name, kind, fields)
+    if owner is None:
+        surface = ImplicitSurface(name, kind, fields)
+    else:
+        surface = _geometry_surface(name, kind, fields, owner)
     # check_units reports the lengths the user gave without units.
     surface._assumed_units = assumed
     return surface
@@ -90,7 +166,8 @@ def _surface(
 class Line:
     """An oriented axis through an origin. Distances along it increase in direction.
 
-    Bare lengths are in ``units``, or metres when ``units`` is None.
+    Bare lengths are in ``units``, else in the default length (metres unless
+    the project or simulation sets another).
     """
 
     def __init__(
@@ -102,8 +179,14 @@ class Line:
     ) -> None:
         self.units = units
         self._bare = _bare_lengths(units, ("origin", origin))
-        self.origin = _length(origin, units, (3,))
+        self._origin = origin
+        self._origin_native = _native(origin, units, (3,))
         self.direction = _direction(direction)
+
+    @property
+    def origin(self) -> _FloatArray:
+        """Origin in metres, bare inputs read in the default length in effect."""
+        return _length(self._origin, self.units, (3,))
 
 
 class Volume:
@@ -205,7 +288,8 @@ class _OrientedSurface(_NamedSurface):
 class Plane(_OrientedSurface):
     """An oriented plane. Its negative half-space lies opposite the normal.
 
-    Bare lengths are in ``units``, or metres when ``units`` is None.
+    Bare lengths are in ``units``, else in the default length (metres unless
+    the project or simulation sets another).
     """
 
     def __init__(
@@ -218,19 +302,37 @@ class Plane(_OrientedSurface):
     ) -> None:
         self.units = units
         bare = _bare_lengths(units, ("point", point))
-        self.point = _length(point, units, (3,))
+        self._point = point
+        native, native_units = _native(point, units, (3,))
         self.normal = _direction(normal)
         # An unnamed plane shared by adjacent solids can have opposite outward normals
         # and different points on it. Give both half-spaces the same native surface.
         dominant = int(np.argmax(abs(self.normal)))
         self._native_sign = 1 if self.normal[dominant] > 0 else -1
+        p0, n = self._plane_fields(np.asarray(native))
+        self._surface = _surface(
+            "plane",
+            name,
+            dict(p0=p0, n=n, units=native_units),
+            bare,
+            owner=self,
+        )
+
+    @property
+    def point(self) -> _FloatArray:
+        """A point on the plane in metres (bare inputs in the default length)."""
+        return _length(self._point, self.units, (3,))
+
+    def _plane_fields(self, point: _FloatArray) -> tuple[list, list]:
         n = self._native_sign * self.normal
-        origin = n * (n @ self.point)
+        origin = n * (n @ point)
         n[n == 0] = 0.0
         origin[origin == 0] = 0.0
-        self._surface = _surface(
-            "plane", name, dict(p0=origin.tolist(), n=n.tolist(), units="m"), bare
-        )
+        return origin.tolist(), n.tolist()
+
+    def _fields(self) -> dict[str, Any]:
+        p0, n = self._plane_fields(self.point)
+        return dict(p0=p0, n=n, units="m")
 
     def _halfspace_bounds(self, sign: int) -> _Bounds:
         lo, hi = np.full(3, -np.inf), np.full(3, np.inf)
@@ -260,17 +362,36 @@ class Cylinder(_NamedSurface, Volume):
     ) -> None:
         self.axis = axis if isinstance(axis, Line) else Line(direction=axis)
         units = units or self.axis.units
+        self._units = units
         bare = tuple(("center", u, v) for _, u, v in self.axis._bare)
         bare += _bare_lengths(units, ("radius", radius))
-        self.radius = float(_length(radius, units, ()))
-        if self.radius <= 0:
+        self._radius = radius
+        native_radius = _native(radius, units, ())
+        if native_radius[0] <= 0:
             raise ValueError("Cylinder requires a positive radius")
-        o, n = self.axis.origin, self.axis.direction
         self._surface = _surface(
             "cylinder",
             name,
-            dict(center=o.tolist(), axis=n.tolist(), radius=self.radius, units="m"),
+            dict(
+                center=self.axis._origin_native,
+                axis=self.axis.direction.tolist(),
+                radius=native_radius,
+            ),
             bare,
+            owner=self,
+        )
+
+    @property
+    def radius(self) -> float:
+        """Radius in metres (a bare radius in the default length)."""
+        return float(_length(self._radius, self._units, ()))
+
+    def _fields(self) -> dict[str, Any]:
+        return dict(
+            center=self.axis.origin.tolist(),
+            axis=self.axis.direction.tolist(),
+            radius=self.radius,
+            units="m",
         )
 
     @property
@@ -309,16 +430,32 @@ class Sphere(_NamedSurface, Volume):
         self, center: Any, radius: Any, *, name: str | None = None, units: Any = None
     ) -> None:
         bare = _bare_lengths(units, ("center", center), ("radius", radius))
-        self.center = _length(center, units, (3,))
-        self.radius = float(_length(radius, units, ()))
-        if self.radius <= 0:
+        self.units = units
+        self._center, self._radius = center, radius
+        native_center = _native(center, units, (3,))
+        native_radius = _native(radius, units, ())
+        if native_radius[0] <= 0:
             raise ValueError("Sphere radius must be positive")
         self._surface = _surface(
             "sphere",
             name,
-            dict(c=self.center.tolist(), r=self.radius, units="m"),
+            dict(c=native_center, r=native_radius),
             bare,
+            owner=self,
         )
+
+    @property
+    def center(self) -> _FloatArray:
+        """Centre in metres (bare inputs in the default length)."""
+        return _length(self._center, self.units, (3,))
+
+    @property
+    def radius(self) -> float:
+        """Radius in metres (a bare radius in the default length)."""
+        return float(_length(self._radius, self.units, ()))
+
+    def _fields(self) -> dict[str, Any]:
+        return dict(c=self.center.tolist(), r=self.radius, units="m")
 
     def _compile(self, register: _RegisterSurface) -> dict[str, Any]:
         return {"surface": register(self._surface)}
@@ -397,7 +534,7 @@ class _Section:
         """Plot a filled section. Limits are two increasing pairs in the display units."""
         import matplotlib.pyplot as plt
 
-        units = units or self.plane.units or "m"
+        units = units or self.plane.units or default_units("length")
         scale = float(_length(1, units))
         n = self.plane.normal
         # Prefer Cartesian axes for coordinate-aligned cuts.

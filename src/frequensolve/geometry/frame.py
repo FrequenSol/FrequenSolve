@@ -8,6 +8,10 @@ from typing import Any, Dict, List, Mapping, Optional, Union
 import numpy as np
 
 from frequensolve.units import (
+    UnitInputs,
+    _is_unitless,
+    _with_units,
+    default_units,
     is_quantity,
     quantity_to_fs,
     unit_expression,
@@ -27,18 +31,23 @@ __all__ = [
 
 
 @dataclass
-class CoordinateValue:
+class CoordinateValue(UnitInputs):
     """Coordinate values tagged with units and an optional coordinate system.
 
     Args:
         value: Scalar, array-like, mapping, or xarray object containing the
             coordinate values.
-        units: Optional units for ``value``. Pint units and unit strings are
-            accepted.
+        units: Optional length units for ``value``. Pint units and unit
+            strings are accepted. Without them, bare lengths are written in
+            the simulation's default length (metres unless the project or
+            simulation sets another); angular axes such as longitude and
+            latitude stay unitless.
         system: Optional coordinate-system name that gives meaning to the
             coordinate values.
         extra: Additional solver-facing fields preserved during serialization.
     """
+
+    _unit_inputs = {"value": "length"}
 
     value: Any
     units: Optional[Any] = None
@@ -81,6 +90,12 @@ class CoordinateValue:
         payload = _coordinate_value_and_units_to_fs(self.value, self.units)
         if not isinstance(payload, dict):
             payload = {"value": payload}
+        if (
+            _is_unitless(payload.get("value"))
+            and not payload.get("units")
+            and not _has_angular_axes(self.system)
+        ):
+            payload["units"] = default_units("length")
         if self.system is not None:
             payload["system"] = self.system
         return merge_extra(payload, self.extra, "CoordinateValue")
@@ -208,7 +223,7 @@ class Direction:
 
 
 @dataclass
-class Axis:
+class Axis(UnitInputs):
     """Named coordinate axis mapped to a physical direction.
 
     Args:
@@ -218,9 +233,12 @@ class Axis:
         positive: Optional positive orientation, primarily used by
             surface-relative axes.
         origin: Optional axis origin. Unit-bearing values are serialized with
-            ``value``/``units``.
+            ``value``/``units``; a bare origin is in the simulation's default
+            length (metres unless the project or simulation sets another).
         extra: Additional solver-facing fields preserved during serialization.
     """
+
+    _unit_inputs = {"origin": "length"}
 
     name: str
     direction: str
@@ -267,17 +285,17 @@ class Axis:
         if self.positive is not None:
             payload["positive"] = self.positive
         if self.origin is not None:
-            payload["origin"] = (
-                dict(self.origin)
-                if isinstance(self.origin, Mapping)
-                else value_and_units_to_fs(self.origin)
-            )
+            payload["origin"] = _with_units(self.origin, "length")
         return merge_extra(payload, self.extra, "Axis")
 
 
 @dataclass
-class CoordinateSystem:
+class CoordinateSystem(UnitInputs):
     """Named coordinate system used by solver inputs and xarray-backed data.
+
+    Bare lengths (``origin``, ``earth_radius``, a length ``fixed_value``) are
+    written in the simulation's default length (metres unless the project or
+    simulation sets another).
 
     Args:
         type: Coordinate-system family, such as ``"cartesian"`` or
@@ -299,6 +317,8 @@ class CoordinateSystem:
         fixed_value: Optional fixed coordinate value for ``fixed_axis``.
         extra: Additional solver-facing fields preserved during serialization.
     """
+
+    _unit_inputs = {"origin": "length", "earth_radius": "length"}
 
     type: str = "cartesian"
     name: Optional[str] = None
@@ -448,6 +468,10 @@ class CoordinateSystem:
             extra=payload,
         )
 
+    def __post_init__(self) -> None:
+        if self.name is not None and str(self.type).lower() in _ANGULAR_SYSTEM_TYPES:
+            _ANGULAR_SYSTEM_NAMES.add(str(self.name))
+
     def _payload(self, ctx: Any = None) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"type": self.type}
         if self.name is not None:
@@ -463,18 +487,27 @@ class CoordinateSystem:
         if self.surface_ref is not None:
             payload["surface"] = self.surface_ref
         if self.earth_radius is not None:
-            payload["earth_radius"] = value_and_units_to_fs(self.earth_radius)
+            payload["earth_radius"] = _with_units(self.earth_radius, "length")
         if self.ndim is not None:
             payload["ndim"] = self.ndim
         if self.fixed_axis is not None:
             payload["fixed_axis"] = self.fixed_axis
         if self.fixed_value is not None:
-            payload["fixed_value"] = (
-                dict(self.fixed_value)
-                if isinstance(self.fixed_value, Mapping)
-                else value_and_units_to_fs(self.fixed_value)
+            payload["fixed_value"] = _with_units(
+                self.fixed_value, _fixed_value_dimension(self.fixed_axis)
             )
         return payload
+
+    def _unitless_inputs(self, defaults: Any) -> Any:
+        """Also report a bare ``fixed_value``."""
+
+        yield from super()._unitless_inputs(defaults)
+        if _is_unitless(self.fixed_value):
+            from frequensolve.units import _as_unit_defaults
+
+            dimension = _fixed_value_dimension(self.fixed_axis)
+            units = _as_unit_defaults(defaults).unit_for(dimension)
+            yield "fixed_value", units, self.fixed_value
 
     def to_fs(self, ctx: Any = None) -> Dict[str, Any]:
         """Serialize the coordinate system for solver input.
@@ -794,6 +827,40 @@ class SurfaceCoordinateSystem(CoordinateSystem):
         return merge_extra(payload, self.extra, "SurfaceCoordinateSystem")
 
 
+_ANGLE_AXES = {
+    "theta",
+    "phi",
+    "azimuth",
+    "polar",
+    "colatitude",
+    "lon",
+    "longitude",
+    "lat",
+    "latitude",
+}
+
+
+# Names of coordinate systems whose axes include angles. The solver applies a
+# coordinate value's units to every axis, so bare values in these systems are
+# left for the solver to read rather than tagged with the default length.
+_ANGULAR_SYSTEM_NAMES: set = set()
+_ANGULAR_SYSTEM_TYPES = {"cylindrical", "spherical", "geographic"}
+
+
+def _has_angular_axes(system: Optional[str]) -> bool:
+    return system is not None and str(system) in _ANGULAR_SYSTEM_NAMES
+
+
+def _is_angle_axis(name: Optional[str]) -> bool:
+    """Return whether the solver reads values on this axis as angles."""
+
+    return str(name or "").strip().lower() in _ANGLE_AXES
+
+
+def _fixed_value_dimension(axis: Optional[str]) -> str:
+    return "angle" if _is_angle_axis(axis) else "length"
+
+
 def _split_quantity(
     value: Any, units: Optional[Any] = None
 ) -> tuple[Any, Optional[Any]]:
@@ -961,7 +1028,21 @@ def coordinate_value_to_fs(value: Any) -> Any:
         return value.to_fs()
     if is_quantity(value):
         return _coordinate_value_and_units_to_fs(value)
-    return _coordinate_plain_value(value)
+    if isinstance(value, Mapping):
+        payload = _coordinate_plain_value(value)
+        if (
+            "value" in payload
+            and not payload.get("units")
+            and _is_unitless(payload["value"])
+            and not _has_angular_axes(payload.get("system"))
+        ):
+            payload["units"] = default_units("length")
+        return payload
+    plain = _coordinate_plain_value(value)
+    if _is_unitless(plain):
+        # Bare coordinates are lengths in the simulation's default length.
+        return {"value": plain, "units": default_units("length")}
+    return plain
 
 
 def direction_to_fs(value: Any) -> Any:

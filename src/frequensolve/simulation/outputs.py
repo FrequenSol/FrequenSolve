@@ -25,12 +25,22 @@ from typing import (
 import numpy as np
 import xarray as xr
 
+from frequensolve.geometry.frame import _has_angular_axes, _is_angle_axis
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.seismic.receivers import (
     ReceiverComponent,
     ReceiverDevice,
 )
-from frequensolve.units import is_quantity, unit_expression, value_and_units_to_fs
+from frequensolve.units import (
+    UnitInputs,
+    _as_unit_defaults,
+    _frequencies_in_hz,
+    _is_unitless,
+    _with_units,
+    default_units,
+    is_quantity,
+    unit_expression,
+)
 from frequensolve.util.fields import canonical_fields
 from frequensolve.util.mixins import (
     ExtraFieldsMixin,
@@ -213,13 +223,42 @@ def _paraview_upscale(value: Any) -> int:
     return upscale
 
 
+def _plane_dimension(axis: Any) -> str:
+    return "angle" if _is_angle_axis(axis) else "length"
+
+
+def _plane_payload(
+    system: Any,
+    axis: Any,
+    value: Any,
+    units: Any = None,
+    tolerance: Any = None,
+    tolerance_units: Any = None,
+) -> Dict[str, Any]:
+    """Return a plane selection with its value and tolerance given units."""
+
+    dimension = _plane_dimension(axis)
+    payload = {
+        "kind": "plane",
+        "system": system,
+        "axis": axis,
+        "value": _with_units(value, dimension, units),
+    }
+    if tolerance is not None:
+        payload["tolerance"] = _with_units(tolerance, dimension, tolerance_units)
+    return payload
+
+
 @dataclass(frozen=True, init=False)
-class AxisAlignedPlane:
+class AxisAlignedPlane(UnitInputs):
     """Axis-aligned ParaView surface-selection plane.
 
     Pass exactly one coordinate keyword, such as ``AxisAlignedPlane(x=0.5*u.km)``,
     or pass an explicit axis name with a value, such as
-    ``AxisAlignedPlane("offset", 0.5*u.km)``.
+    ``AxisAlignedPlane("offset", 0.5*u.km)``. A bare value or tolerance is in
+    ``units`` / ``tolerance_units``, else in the simulation's default length
+    (metres unless the project or simulation sets another); on angular axes
+    such as ``theta`` it is in radians.
     """
 
     axis: str
@@ -257,21 +296,26 @@ class AxisAlignedPlane:
         object.__setattr__(self, "tolerance", tolerance)
         object.__setattr__(self, "tolerance_units", tolerance_units)
 
+    def _unitless_inputs(self, defaults: Any) -> Any:
+        """Report a bare value or tolerance without their units."""
+
+        units = _as_unit_defaults(defaults).unit_for(_plane_dimension(self.axis))
+        if self.units is None and _is_unitless(self.value):
+            yield "value", units, self.value
+        if self.tolerance_units is None and _is_unitless(self.tolerance):
+            yield "tolerance", units, self.tolerance
+
     def to_fs(self, ctx=None) -> Dict[str, Any]:
         """Serialize to the solver surface-selection payload."""
 
-        payload = {
-            "kind": "plane",
-            "system": self.system,
-            "axis": self.axis,
-            "value": value_and_units_to_fs(self.value, self.units),
-        }
-        if self.tolerance is not None:
-            payload["tolerance"] = value_and_units_to_fs(
-                self.tolerance,
-                self.tolerance_units,
-            )
-        return payload
+        return _plane_payload(
+            self.system,
+            self.axis,
+            self.value,
+            self.units,
+            self.tolerance,
+            self.tolerance_units,
+        )
 
 
 @dataclass(kw_only=True)
@@ -397,6 +441,13 @@ class TraceOutput(Output):
             raise TypeError("rate_operator must be boolean")
         self.shard_samples = shard_samples
         self.rate_operator = rate_operator
+        if kwargs.get("frequencies_hz") is not None:
+            # The solver reads this comb in Hz; quantities are converted here.
+            kwargs["frequencies_hz"] = _frequencies_in_hz(
+                _as_list(kwargs["frequencies_hz"])
+                if not is_quantity(kwargs["frequencies_hz"])
+                else kwargs["frequencies_hz"]
+            )
         self._init_extra(None, **kwargs)
 
     def to_fs(self, ctx=None) -> Dict:
@@ -1285,17 +1336,14 @@ class VtkOutput(Output):
     def _plane_selection(self, plane: Any) -> Dict[str, Any]:
         if isinstance(plane, AxisAlignedPlane):
             return plane.to_fs()
-        payload = {
-            "kind": "plane",
-            "system": plane.get("system", "global"),
-            "axis": plane["axis"],
-            "value": value_and_units_to_fs(plane["value"], plane.get("units")),
-        }
-        if "tolerance" in plane:
-            payload["tolerance"] = value_and_units_to_fs(
-                plane["tolerance"], plane.get("tolerance_units")
-            )
-        return payload
+        return _plane_payload(
+            plane.get("system", "global"),
+            plane["axis"],
+            plane["value"],
+            plane.get("units"),
+            plane.get("tolerance"),
+            plane.get("tolerance_units"),
+        )
 
     @classmethod
     def from_fs(cls, data: Dict) -> "VtkOutput":
@@ -1366,13 +1414,16 @@ def _paraview_items(
 
 
 @dataclass(kw_only=True)
-class WavefieldOutput(Output):
+class WavefieldOutput(UnitInputs, Output):
     """Grid-backed wavefield output request.
 
     The grid is described with xarray-style dimensions and coordinates. Pass an
     ``xarray.DataArray``/``Dataset`` directly, or pass ``dims`` and ``coords``.
     Coordinate arrays may be nonuniform, but each coordinate must be 1D and
-    strictly monotonic.
+    strictly monotonic. Coordinates without units are written in the
+    simulation's default length (metres unless the project or simulation sets
+    another), except angular axes and axes of cylindrical, spherical or
+    geographic systems.
 
     Args:
         name: Logical output name written into job metadata.
@@ -1463,6 +1514,15 @@ class WavefieldOutput(Output):
         )
         self._init_extra(None, **kwargs)
 
+    def _unitless_inputs(self, defaults: Any) -> Any:
+        """Report grid coordinates given without units."""
+
+        if self.grid is None:
+            return
+        units = _as_unit_defaults(defaults).unit_for("length")
+        for dim in _bare_grid_axes(self.grid):
+            yield f"grid.coords[{dim!r}]", units, self.grid["coords"][dim].get("data")
+
     @property
     def component_names(self) -> List[str]:
         """Return the output component names in solver write order."""
@@ -1518,7 +1578,7 @@ class WavefieldOutput(Output):
             "_type": self.__class__.__name__,
             "name": self.name,
             "path": self.path,
-            "grid": copy.deepcopy(self.grid),
+            "grid": _grid_with_default_units(self.grid),
             **self._schedule_payload(),
         }
         if self.device is not None:
@@ -1567,6 +1627,32 @@ class WavefieldOutput(Output):
             sources=data.pop("sources", None),
             **data,
         )
+
+
+def _bare_grid_axes(grid: Mapping[str, Any]) -> List[str]:
+    """Return the length axes of a grid payload that carry no units."""
+
+    if grid.get("units") or _has_angular_axes(grid.get("system")):
+        return []
+    return [
+        dim
+        for dim, coord in (grid.get("coords") or {}).items()
+        if isinstance(coord, Mapping)
+        and not coord.get("units")
+        and not _is_angle_axis(dim)
+    ]
+
+
+def _grid_with_default_units(grid: Mapping[str, Any]) -> Dict[str, Any]:
+    """Copy a grid payload, giving bare length axes the default length."""
+
+    payload = copy.deepcopy(dict(grid))
+    bare = _bare_grid_axes(payload)
+    if bare:
+        length = default_units("length")
+        for dim in bare:
+            payload["coords"][dim]["units"] = length
+    return payload
 
 
 def _wavefield_device(

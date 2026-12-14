@@ -10,6 +10,7 @@ from typing import Any, Mapping
 import h5py
 import numpy as np
 
+from frequensolve.units import is_quantity
 from frequensolve.util.mixins import ExportContext
 
 __all__ = ["ConvolutionFilters"]
@@ -27,7 +28,12 @@ class ConvolutionFilters:
     dt: float
     shape: tuple[int, ...]
 
-    def __init__(self, taps: Any, *, dt: float) -> None:
+    def __init__(self, taps: Any, *, dt: Any) -> None:
+        if is_quantity(dt):
+            try:
+                dt = float(dt.to("s").magnitude)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Convolution filter dt must be a time") from exc
         if (
             not isinstance(dt, Real)
             or isinstance(dt, (bool, np.bool_))

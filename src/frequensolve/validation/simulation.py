@@ -58,6 +58,14 @@ _SOURCE_KINDS = {
 _PROPERTY_SPACE_SCHEMA = "fs-property-space-3"
 
 
+def _length_units(ctx: Any) -> str:
+    """Return the simulation's default length, resolved like an export."""
+
+    from frequensolve.units import default_units
+
+    return _default_length_units(ctx) or default_units("length")
+
+
 def _validate_simulation(ctx: _ValidationContext) -> None:
     simulation = ctx.simulation
     _validate_simulation_identity(simulation, ctx.report)
@@ -592,7 +600,7 @@ def _validate_source_point(
         values,
         path=f"{path}.coordinates",
         ctx=ctx,
-        units=units or _default_length_units(ctx),
+        units=units or _length_units(ctx),
         system=system,
     )
     _validate_direction(
@@ -746,7 +754,7 @@ def _validate_hdf5_source_geometry(
                 units=(
                     unit_expression(geometry.units)
                     if getattr(geometry, "units", None) is not None
-                    else _default_length_units(ctx)
+                    else _length_units(ctx)
                 ),
                 system=getattr(geometry, "system", None),
                 code_prefix="acquisition.source_geometry",
@@ -1099,7 +1107,7 @@ def _validate_source_reference_coordinates(
         values,
         path=path,
         ctx=ctx,
-        units=units or _default_length_units(ctx),
+        units=units or _length_units(ctx),
         system=system,
     )
 
@@ -1428,7 +1436,7 @@ def _validate_receiver_coordinates(
             values,
             path=path,
             ctx=ctx,
-            units=units or _default_length_units(ctx),
+            units=units or _length_units(ctx),
             system=system,
             axes=axes,
         )
@@ -1453,7 +1461,7 @@ def _validate_receiver_coordinates(
             np.asarray(upper, dtype=float),
             path=path,
             ctx=ctx,
-            units=units or _default_length_units(ctx),
+            units=units or _length_units(ctx),
             system=system,
             axes=axes or None,
         )
@@ -1477,7 +1485,7 @@ def _validate_receiver_coordinates(
             np.asarray(upper, dtype=float),
             path=path,
             ctx=ctx,
-            units=units or _default_length_units(ctx),
+            units=units or _length_units(ctx),
             system=system,
             axes=coords.axes,
         )
@@ -1530,7 +1538,7 @@ def _validate_receiver_coordinates(
                         values,
                         path=path,
                         ctx=ctx,
-                        units=coords.units or _default_length_units(ctx),
+                        units=coords.units or _length_units(ctx),
                         system=coords.system,
                         code_prefix="acquisition.receiver_coordinates",
                     )
@@ -1550,7 +1558,7 @@ def _validate_receiver_coordinates(
             np.asarray(upper, dtype=float),
             path=path,
             ctx=ctx,
-            units=coords.units or _default_length_units(ctx),
+            units=coords.units or _length_units(ctx),
             system=coords.system,
             axes=axes,
         )

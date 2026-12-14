@@ -94,7 +94,7 @@ def transient_sources(
             raise ValueError(f"Unsupported {physics} transient moving source {kind!r}")
         motion = p.get("motion")
         if motion is None:
-            from frequensolve.units import ureg
+            from frequensolve.units import default_units, ureg
 
             coords = p["coordinates"]
             if isinstance(coords, dict):
@@ -104,14 +104,19 @@ def transient_sources(
                     )
                 x = (
                     ureg.Quantity(
-                        coords["value"], coords.get("units") or length_units or "km"
+                        coords["value"],
+                        coords.get("units") or length_units or default_units("length"),
                     )
                     .to("m")
                     .magnitude
                 )
             else:
-                x = ureg.Quantity(coords, length_units or "km").to("m").magnitude
-            motion = Motion([time.start, time.end], [x, x]).to_fs()
+                x = (
+                    ureg.Quantity(coords, length_units or default_units("length"))
+                    .to("m")
+                    .magnitude
+                )
+            motion = Motion([time.start, time.end], ureg.Quantity([x, x], "m")).to_fs()
         if motion is not None:
             m = Motion.from_fs(motion)
             if dimension is not None and m.positions.shape[1] != dimension:
@@ -149,6 +154,7 @@ def frequency_sources(
 ) -> Acquisition:
     """Combine independent physical waveforms into one coherent frequency RHS."""
     from frequensolve.seismic import Acquisition, SourceEncoding, SourceGeometry
+    from frequensolve.units import ureg
 
     source_geometry, rows = _source_rows(acquisition)
     motions = [Motion.from_fs(p["motion"]) for p in rows if "motion" in p]
@@ -198,7 +204,7 @@ def frequency_sources(
                 raise ValueError("Stationary frequency sources require quadrature_dt")
             m = Motion(
                 window,
-                np.zeros((2, dimension)),
+                np.zeros((2, dimension)) * ureg.m,
                 quadrature_dt=dt,
             )
         else:
@@ -254,7 +260,7 @@ def compile_receivers(
 ) -> Acquisition:
     """Expand only moving point groups into time-major path points and orientations."""
     from frequensolve.seismic.receivers import CoordsArray, ReceiverNode
-    from frequensolve.units import ureg
+    from frequensolve.units import default_units, ureg
     from frequensolve.util.mixins import ExportContext
 
     result = copy.deepcopy(acquisition)
@@ -310,7 +316,7 @@ def compile_receivers(
             raise ValueError(
                 "Moving receiver coordinates must be a nonempty finite Cartesian array"
             )
-        units = group.coordinates.units or length_units or "km"
+        units = group.coordinates.units or length_units or default_units("length")
         x = np.asarray(ureg.Quantity(x, units).to("m").magnitude)
         offset = x - x[0]
         anchor = np.column_stack([np.interp(t, m.times, v) for v in m.positions.T])

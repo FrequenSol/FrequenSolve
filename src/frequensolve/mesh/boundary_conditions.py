@@ -4,7 +4,16 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
-from frequensolve.units import _scalar_in_units
+from frequensolve.units import (
+    Q_,
+    UnitInputs,
+    _as_unit_defaults,
+    _is_unitless,
+    _scalar_in_units,
+    _with_units,
+    default_units,
+    is_quantity,
+)
 from frequensolve.util.mixins import ExtraFieldsMixin, merge_extra
 from frequensolve.util.named_list import NamedList
 
@@ -107,7 +116,7 @@ def _normalize_boundaries(
 
 
 @dataclass(init=False)
-class BoundaryCondition(ExtraFieldsMixin):
+class BoundaryCondition(UnitInputs, ExtraFieldsMixin):
     """One named boundary-condition assignment.
 
     A boundary condition applies solver condition names to mesh boundary
@@ -119,7 +128,9 @@ class BoundaryCondition(ExtraFieldsMixin):
         conditions: One or more condition names, such as ``"free"``,
             ``"pml:impedance"``, or ``"sponge"``.
         pml_advanced: Expert absorber overrides such as ``size_limit``,
-            ``max_volume_ratio``, ``multiaxial``, or ``cfs_frequency``.
+            ``max_volume_ratio``, ``multiaxial``, or ``cfs_frequency`` (Hz).
+            A bare ``size_limit`` is read in the simulation's default length
+            (metres unless the project or simulation sets another).
         extra: Additional solver-facing boundary fields. Legacy flat PML
             keywords are accepted and normalized to ``pml_advanced``.
     """
@@ -168,6 +179,14 @@ class BoundaryCondition(ExtraFieldsMixin):
         self._init_extra(extra_payload, **kwargs)
         self.pml_advanced = _pml_options(pml_advanced, self.extra)
         self.__post_init__()
+
+    def _unitless_inputs(self, defaults: Any) -> Any:
+        """Report a bare ``pml_advanced`` ``size_limit``."""
+
+        defaults = _as_unit_defaults(defaults)
+        value = (self.pml_advanced or {}).get("size_limit")
+        if _is_unitless(value):
+            yield "pml_advanced['size_limit']", defaults.unit_for("length"), value
 
     def __post_init__(self) -> None:
         if self.conditions is None:
@@ -270,6 +289,9 @@ class BoundaryCondition(ExtraFieldsMixin):
 
         extra = dict(self.extra)
         advanced = _pml_options(self.pml_advanced, extra)
+        if advanced.get("size_limit") is not None:
+            # Sauce reads {value, units}; a bare number has the default length.
+            advanced["size_limit"] = _with_units(advanced["size_limit"], "length")
         conditions = self.conditions or []
         bc_dict = {"conditions": list(conditions), "boundaries": self.boundaries}
         if advanced and any(
@@ -289,7 +311,8 @@ class PML(BoundaryCondition):
         preset: "balanced" for automatic sizing, "fast" for a smaller layer,
             or "low_reflection" for a wider absorption path.
         max_thickness: Optional maximum layer thickness. Accepts a length
-            quantity or a number in metres.
+            quantity, or a number in the simulation's default length (metres
+            unless the project or simulation sets another).
     """
 
     _OPTIONS = {
@@ -311,10 +334,22 @@ class PML(BoundaryCondition):
         self._max_thickness = None
         options: Dict[str, Any] = dict(self._OPTIONS[preset])
         if max_thickness is not None:
-            self._max_thickness = _scalar_in_units(max_thickness, "m", "max_thickness")
+            if isinstance(max_thickness, Mapping) and not max_thickness.get("units"):
+                max_thickness = max_thickness["value"]
+            if is_quantity(max_thickness) or isinstance(max_thickness, Mapping):
+                # Lengths with units are written in metres, as before.
+                metres = _scalar_in_units(max_thickness, "m", "max_thickness")
+                self._max_thickness = metres
+                # Keep the authored units so a saved preset is recognised again.
+                options["size_limit"] = _with_units(max_thickness, "length")
+            else:
+                # A bare cap keeps the default length of the exporting scope.
+                self._max_thickness = _scalar_in_units(
+                    max_thickness, "1", "max_thickness"
+                )
+                options["size_limit"] = self._max_thickness
             if self._max_thickness <= 0:
                 raise ValueError("max_thickness must be positive")
-            options["size_limit"] = {"value": self._max_thickness, "units": "m"}
             # An explicit length cap otherwise replaces the automatic volume budget.
             options.setdefault("max_volume_ratio", 2.0)
         super().__init__(boundaries=boundaries, conditions="pml", pml_advanced=options)
@@ -328,8 +363,17 @@ class PML(BoundaryCondition):
 
     @property
     def max_thickness(self) -> Optional[float]:
-        """Return the optional thickness cap in metres."""
-        return self._max_thickness
+        """Return the optional thickness cap in metres.
+
+        A bare cap is read in the default length in effect (metres outside a
+        simulation export).
+        """
+        size_limit = (self.pml_advanced or {}).get("size_limit")
+        if self._max_thickness is None or size_limit is None:
+            return None
+        if _is_unitless(size_limit):
+            size_limit = Q_(size_limit, default_units("length"))
+        return _scalar_in_units(size_limit, "m", "max_thickness")
 
     def to_fs(self, ctx=None) -> Dict:
         """Write the preset identity and its resolved solver options."""

@@ -43,7 +43,7 @@ from frequensolve.simulation.simulation import (
     _file_status,
 )
 from frequensolve.simulation.task_index import TASK_INDEX_VERSION
-from frequensolve.units import reading_solver_input
+from frequensolve.units import _units_or_default, reading_solver_input
 from frequensolve.util.atomic import atomic_write_json
 from frequensolve.util.class_registry import class_registry
 from frequensolve.util.mixins import ExportContext
@@ -490,8 +490,9 @@ class JobSerializationMixin:
             payload["k_list"] = list(self.k_list)
         if self.k_weights is not None:
             payload["k_weights"] = list(self.k_weights)
-        if self.k_units is not None:
-            payload["k_units"] = self.k_units
+        if self.k_list is not None or self.k_units is not None:
+            # Bare wavenumbers use the default wavenumber units (1/m unless set).
+            payload["k_units"] = _units_or_default(self.k_units, "wavenumber")
         return payload
 
     def _simulation_path(self, *, project_relative: bool = False) -> str:

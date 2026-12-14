@@ -7,6 +7,8 @@ from typing import Any, Dict, Generator, List, Mapping, Optional, Tuple, cast
 import numpy as np
 import xarray as xr
 
+from frequensolve.geometry.frame import _has_angular_axes
+from frequensolve.units import UnitInputs, default_units, is_quantity, unit_expression
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.mixins import TypeTaggedMixin
 
@@ -76,7 +78,7 @@ class Grid(TypeTaggedMixin, ABC):
 # ----------------------------------------------------------------------
 @register_class
 @dataclass
-class CartesianGrid(Grid):
+class CartesianGrid(UnitInputs, Grid):
     """Uniform Cartesian grid for receivers, wavefields, and inversion images.
 
     Args:
@@ -88,9 +90,14 @@ class CartesianGrid(Grid):
             ``x0``, ``x1``, and ``n``.
         dims: Optional xarray dimension names. Defaults to ``["x"]``,
             ``["x", "z"]``, or ``["x", "y", "z"]``.
-        units: Optional coordinate units.
+        units: Optional coordinate units. Without them the grid is written in
+            the simulation's default length (metres unless the project or
+            simulation sets another), except in cylindrical, spherical or
+            geographic systems, whose angular axes the solver reads unitless.
         system: Optional coordinate-system name.
     """
+
+    _unit_inputs = {"x0": "length", "x1": "length"}
 
     n: List[int] = field(default_factory=list)
     x0: List[float] = field(default_factory=list)
@@ -103,6 +110,7 @@ class CartesianGrid(Grid):
     def __post_init__(self) -> None:
         """Derive missing spacing, endpoint, count, and default dimension names."""
 
+        self._strip_quantities()
         if len(self.x1) == 0:
             self.x1 = [x0 + (n - 1) * dx for x0, n, dx in zip(self.x0, self.n, self.dx)]
         elif len(self.dx) == 0:
@@ -121,6 +129,39 @@ class CartesianGrid(Grid):
                 self.dims = ["x", "z"]
             elif len(self.n) == 3:
                 self.dims = ["x", "y", "z"]
+
+    def _strip_quantities(self) -> None:
+        """Store Pint bounds and spacings as magnitudes in ``units``."""
+
+        names = ("x0", "x1", "dx")
+        items = [
+            item
+            for name in names
+            for item in (
+                [getattr(self, name)]
+                if is_quantity(getattr(self, name))
+                else list(getattr(self, name))
+            )
+        ]
+        quantities = [item for item in items if is_quantity(item)]
+        if not quantities:
+            return
+        self.units = unit_expression(self.units or quantities[0].units)
+        for name in names:
+            value = getattr(self, name)
+            if is_quantity(value):
+                setattr(
+                    self, name, np.atleast_1d(value.to(self.units).magnitude).tolist()
+                )
+            else:
+                setattr(
+                    self,
+                    name,
+                    [
+                        float(v.to(self.units).magnitude) if is_quantity(v) else v
+                        for v in value
+                    ],
+                )
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, CartesianGrid):
@@ -299,9 +340,16 @@ class CartesianGrid(Grid):
             "x0": self.x0,
             "x1": self.x1,
             "dx": self.dx,
-            **({"units": self.units} if self.units is not None else {}),
+            **({"units": units} if (units := self._export_units()) else {}),
             **({"system": self.system} if self.system is not None else {}),
         }
+
+    def _export_units(self) -> Optional[str]:
+        if self.units is not None:
+            return unit_expression(self.units)
+        if _has_angular_axes(self.system):
+            return None
+        return default_units("length")
 
     @classmethod
     def from_fs(cls, data: Mapping[Any, Any]) -> "CartesianGrid":

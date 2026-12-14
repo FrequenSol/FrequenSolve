@@ -96,24 +96,35 @@ def test_set_adapt_keeps_gradings_in_any_call_order(order):
     mesh = MeshManager()
     steps = {
         "adapt": lambda: mesh.set_adapt(epw=3.0, order=4),
-        "source": lambda: mesh.set_source_grading(d1=0.05, factor=2.0),
-        "receiver": lambda: mesh.set_receiver_grading(d1=0.04, factor=1.5),
-        "surface": lambda: mesh.add_surface_grading("interface", d1=0.03, factor=2.0),
+        "source": lambda: mesh.set_source_grading(d1=0.05 * u.km, factor=2.0),
+        "receiver": lambda: mesh.set_receiver_grading(d1=0.04 * u.km, factor=1.5),
+        "surface": lambda: mesh.add_surface_grading(
+            "interface", d1=0.03 * u.km, factor=2.0
+        ),
     }
     for step in order:
         steps[step]()
 
+    zero = {"value": 0.0, "units": "m"}
     assert mesh.to_fs()["adapt"] == {
         "elems_per_wave": 3.0,
         "order": 4,
-        "src_grading": {"d0": 0.0, "d1": 0.05, "factor": 2.0},
-        "rcv_grading": {"d0": 0.0, "d1": 0.04, "factor": 1.5},
+        "src_grading": {
+            "d0": zero,
+            "d1": {"value": 0.05, "units": "km"},
+            "factor": 2.0,
+        },
+        "rcv_grading": {
+            "d0": zero,
+            "d1": {"value": 0.04, "units": "km"},
+            "factor": 1.5,
+        },
         "surface_gradings": [
             {
                 "surface": "interface",
                 "mode": "abs_band",
-                "d0": 0.0,
-                "d1": 0.03,
+                "d0": zero,
+                "d1": {"value": 0.03, "units": "km"},
                 "factor": 2.0,
             }
         ],
@@ -158,4 +169,3 @@ def test_set_adapt_hp_reaches_the_solver_hp_rules(tmp_path):
     sim.solver = fs.SolverConfig(hp={"order": 4})
     with pytest.raises(ValueError, match="set it in one place"):
         sim.to_fs()
-

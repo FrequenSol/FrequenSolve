@@ -37,8 +37,10 @@ from frequensolve.geometry.frame import (
 from frequensolve.seismic.convolution import ConvolutionFilters
 from frequensolve.units import (
     UnitInputs,
+    _as_unit_defaults,
     _is_unitless,
     _scalar_in_units,
+    default_units,
     is_quantity,
     unit_expression,
     ureg,
@@ -495,6 +497,36 @@ def _coordinate_array_with_metadata(
     return coordinates, units, system
 
 
+def _coordinates_with_units(value: Any) -> Any:
+    """Serialize point coordinates with units; bare values use the default length."""
+
+    payload = coordinate_value_to_fs(value)
+    if isinstance(payload, Mapping) and "value" in payload:
+        payload = dict(payload)
+        if not payload.get("units"):
+            payload["units"] = default_units("length")
+        return payload
+    return {"value": payload, "units": default_units("length")}
+
+
+def _hdf5_dataset_has_units(file: Any, dataset: Optional[str]) -> Optional[bool]:
+    """Return whether a local coordinate dataset has a units attribute.
+
+    ``None`` means the file cannot be read here.
+    """
+
+    try:
+        path = Path(file)
+        if not path.is_file() or not dataset:
+            return None
+        with h5py.File(path, "r") as h5:
+            if dataset not in h5:
+                return None
+            return "units" in h5[dataset].attrs
+    except (OSError, TypeError, ValueError):
+        return None
+
+
 def _source_coordinate_matrix(
     values: Sequence[Any],
 ) -> tuple[np.ndarray, Optional[Any], Optional[str]]:
@@ -635,9 +667,15 @@ class PointSource(UnitInputs, ExtraFieldsMixin):
     For stationary frequency emission, set ``emission_window=(start, end)``
     and ``quadrature_dt`` in seconds or as Pint quantities. Sampled waveforms
     can use their recording interval for quadrature.
+    Bare coordinates are read in the simulation's default length (metres
+    unless the project or simulation sets another).
     """
 
-    _unit_inputs = {"coordinates": "km", "emission_window": "s", "quadrature_dt": "s"}
+    _unit_inputs = {
+        "coordinates": "length",
+        "emission_window": "time",
+        "quadrature_dt": "time",
+    }
 
     coordinates: Any
     name: Optional[str] = None
@@ -821,7 +859,7 @@ class PointSource(UnitInputs, ExtraFieldsMixin):
                 if self.time_function is not None
                 else {}
             ),
-            "coordinates": coordinate_value_to_fs(self.coordinates),
+            "coordinates": _coordinates_with_units(self.coordinates),
             **_basis_to_fs(
                 kind=_source_kind(self.kind) if self.kind is not None else None,
                 direction=self.direction,
@@ -893,16 +931,15 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
     extra: Dict[str, Any]
     _storage: SourceGeometryStorage
 
-    def _unitless_inputs(
-        self, defaults: Mapping[str, Any]
-    ) -> Iterator[Tuple[str, str, Any]]:
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        defaults = _as_unit_defaults(defaults)
         storage = self._storage
         if (
             isinstance(storage, _BulkSourceGeometry)
             and storage.units is None
             and _is_unitless(storage.coordinates)
         ):
-            yield "coordinates", "km", storage.coordinates
+            yield "coordinates", defaults.unit_for("length"), storage.coordinates
 
     def _unit_children(self) -> Iterator[Tuple[str, Any]]:
         if isinstance(self._storage, _InlineSourceGeometry):
@@ -1338,14 +1375,18 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
                 payload["system"] = self.system
             if self.units is not None:
                 payload["units"] = unit_expression(self.units)
+            elif _hdf5_dataset_has_units(self.file, self.dataset) is False:
+                # Bare file coordinates are read in the default length.
+                payload["units"] = default_units("length")
             if self.count is not None:
                 payload["count"] = self.count
         else:
             payload["source_file"] = _path_to_fs(self.source_file, ctx)
             if self.system is not None:
                 payload["system"] = self.system
-            if self.units is not None:
-                payload["units"] = unit_expression(self.units)
+            payload["units"] = unit_expression(
+                self.units if self.units is not None else default_units("length")
+            )
             if self.count is not None:
                 payload["count"] = self.count
         return merge_extra(payload, self.extra, "SourceGeometry")
@@ -1402,6 +1443,8 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
                 else list(range(matrix.shape[1]))
             )
         )
+        if units is None:
+            units = default_units("length")
         attrs = {"fs_kind": "source_geometry_coordinates"}
         if units is not None:
             attrs["units"] = unit_expression(units)
@@ -1852,7 +1895,7 @@ class EncodedSource:
             "coefficients": coefficients,
         }
         if self.reference_coordinates is not None:
-            payload["reference_coordinates"] = coordinate_value_to_fs(
+            payload["reference_coordinates"] = _coordinates_with_units(
                 self.reference_coordinates
             )
         return payload

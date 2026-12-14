@@ -223,7 +223,7 @@ class FrequencyDomainJob(BaseJob):
                 acquisition=a.to_fs(),
                 physics=sim.physics,
                 dimension=sim.dimension,
-                length_units=sim.units.defaults.get("length"),
+                length_units=_simulation_length_units(sim),
                 receiver_times=(
                     None
                     if self.receiver_times is None
@@ -244,7 +244,7 @@ class FrequencyDomainJob(BaseJob):
                     self.receiver_times,
                     transient=False,
                     dimension=cast(int, sim.dimension),
-                    length_units=sim.units.defaults.get("length"),
+                    length_units=_simulation_length_units(sim),
                 )
             self._acquisition_motion_compilation = (
                 key,
@@ -824,3 +824,14 @@ class TimeDomainJob(BaseJob):
             raise TypeError("preserve_task_outputs must be a boolean")
         job._job_id = d.get("job_id")
         return job
+
+
+def _simulation_length_units(sim: Any) -> str:
+    """Return the length units bare coordinates of ``sim`` are read in."""
+
+    from frequensolve.units import default_units
+
+    defaults = getattr(sim, "unit_defaults", None)
+    return (
+        defaults().unit_for("length") if callable(defaults) else default_units("length")
+    )

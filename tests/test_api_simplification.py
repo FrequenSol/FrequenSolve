@@ -165,11 +165,14 @@ def test_subdomain_fields_are_independent_expression_data_and_roundtrip():
     assert payload["fields"]["vp_base"] == {
         "value": [1.5, 2.0],
         "dims": ["z"],
-        "coords": {"z": {"data": [0.0, 1.0]}},
+        # Bare coordinates are written in the default length.
+        "coords": {"z": {"data": [0.0, 1.0], "units": "m"}},
         "units": "km/s",
     }
     assert payload["properties"]["vp"]["expr"]["args"][0] == {"field": "vp_base"}
-    xr.testing.assert_identical(loaded.fields["vp_base"].get(), vp_base)
+    expected = vp_base.copy()
+    expected.z.attrs["units"] = "m"  # the coordinates come back with units
+    xr.testing.assert_identical(loaded.fields["vp_base"].get(), expected)
     assert loaded.to_fs() == payload
 
 
@@ -1106,8 +1109,10 @@ def test_surface_coordinate_system_helpers_export_acquisition_metadata():
         "units": "km",
         "system": "depth_surface",
     }
+    # Bare surface coordinates are written in the default length.
     assert surface.on([[0.0, 1.0], [2.0, 3.0]], offset=[0.0, 10.0]).to_fs() == {
         "value": [[0.0, 1.0, 0.0], [2.0, 3.0, 10.0]],
+        "units": "m",
         "system": "free_surface",
     }
 
@@ -1636,9 +1641,9 @@ def test_receiver_fiber_exports_preferred_das_spacing_contract():
     payload = das.to_fs()
 
     assert payload["_type"] == "ReceiverFiber"
-    assert payload["gauge_length"] == 0.01
-    assert payload["channel_spacing"] == 0.0125
-    assert payload["sample_spacing"] == 0.002
+    assert payload["gauge_length"] == {"value": 0.01, "units": "m"}
+    assert payload["channel_spacing"] == {"value": 0.0125, "units": "m"}
+    assert payload["sample_spacing"] == {"value": 0.002, "units": "m"}
     assert payload["components"][0]["field"] == "strain"
     assert "points_per_gauge" not in payload
 
@@ -1649,8 +1654,8 @@ def test_receiver_fiber_exports_points_per_gauge_when_sample_spacing_is_omitted(
     assert das.gauge_length == 0.01
     assert das.channel_spacing == 0.01
     assert das.points_per_gauge == 5
-    assert das.to_fs()["gauge_length"] == 0.01
-    assert das.to_fs()["channel_spacing"] == 0.01
+    assert das.to_fs()["gauge_length"] == {"value": 0.01, "units": "m"}
+    assert das.to_fs()["channel_spacing"] == {"value": 0.01, "units": "m"}
     assert das.to_fs()["points_per_gauge"] == 5
 
     loaded = ReceiverFiber.from_fs(
@@ -1728,8 +1733,8 @@ def test_receiver_fiber_exports_helical_angle_quantities_and_roundtrips():
     ).to_fs()
     assert mapped["angle"] == {"value": 1.0, "units": "radians"}
 
-    numeric = ReceiverFiber(gauge_length=10, radius=0.5, angle=45).to_fs()
-    assert numeric["angle"] == 45
+    numeric = ReceiverFiber(gauge_length=10, radius=0.5, angle=np.pi / 4).to_fs()
+    assert numeric["angle"] == {"value": pytest.approx(np.pi / 4), "units": "rad"}
 
 
 def test_receiver_fiber_rejects_invalid_helical_angle_configuration():
@@ -1764,8 +1769,8 @@ def test_receiver_device_name_is_optional_and_omitted_when_absent():
     assert das.name is None
     assert das_payload["_type"] == "ReceiverFiber"
     assert "name" not in das_payload
-    assert das_payload["gauge_length"] == 0.01
-    assert das_payload["channel_spacing"] == 0.01
+    assert das_payload["gauge_length"] == {"value": 0.01, "units": "m"}
+    assert das_payload["channel_spacing"] == {"value": 0.01, "units": "m"}
 
     loaded = ReceiverNode.from_fs({"components": [{"name": "p", "field": "pressure"}]})
 
@@ -2924,16 +2929,16 @@ def test_mesh_surface_gradings_export_to_fast_solver_contract():
         {
             "surface": "top",
             "mode": "abs_band",
-            "d0": 0.0,
-            "d1": 0.05,
+            "d0": {"value": 0.0, "units": "m"},
+            "d1": {"value": 0.05, "units": "m"},
             "factor": 2.5,
             "power": 2.0,
         },
         {
             "surface": "interface",
             "mode": "inside",
-            "d0": 0.02,
-            "d1": 0.1,
+            "d0": {"value": 0.02, "units": "m"},
+            "d1": {"value": 0.1, "units": "m"},
             "factor_max": 4.0,
             "factor_min": 1.25,
             "power": 0.5,
@@ -2960,14 +2965,14 @@ def test_mesh_source_receiver_gradings_export_to_fast_solver_contract():
     payload = mesh.to_fs()
 
     assert payload["adapt"]["src_grading"] == {
-        "d0": 0.01,
-        "d1": 0.08,
+        "d0": {"value": 0.01, "units": "m"},
+        "d1": {"value": 0.08, "units": "m"},
         "factor": 4.0,
         "power": 2.0,
     }
     assert payload["adapt"]["rcv_grading"] == {
-        "d0": 0.02,
-        "d1": 0.12,
+        "d0": {"value": 0.02, "units": "m"},
+        "d1": {"value": 0.12, "units": "m"},
         "factor": 3.0,
         "power": 0.5,
     }
@@ -3082,22 +3087,22 @@ def test_mesh_gradings_accept_axis_mapped_factor_and_power():
     assert payload["elems_per_wave"] == {"offset": 2.0, "depth": 3.0}
     assert payload["order"] == {"offset": 4, "depth": 3}
     assert payload["src_grading"] == {
-        "d0": 0.0,
-        "d1": 25.0,
+        "d0": {"value": 0.0, "units": "m"},
+        "d1": {"value": 25.0, "units": "m"},
         "factor": {"offset": 2.0, "depth": 1.5},
         "power": {"offset": 1.0, "depth": 2.0},
     }
     assert payload["rcv_grading"] == {
-        "d0": 0.02,
-        "d1": 0.12,
+        "d0": {"value": 0.02, "units": "m"},
+        "d1": {"value": 0.12, "units": "m"},
         "factor": {"offset": 3.0, "depth": 1.5},
         "power": {"offset": 1.25, "depth": 2.0},
     }
     assert payload["surface_gradings"][0] == {
         "surface": "interface",
         "mode": "abs_band",
-        "d0": 0.0,
-        "d1": 0.05,
+        "d0": {"value": 0.0, "units": "m"},
+        "d1": {"value": 0.05, "units": "m"},
         "factor_max": {"offset": 4.0, "depth": 2.0},
         "factor_min": {"offset": 1.0, "depth": 1.0},
         "power": {"offset": 2.0, "depth": 1.2},
@@ -3105,8 +3110,8 @@ def test_mesh_gradings_accept_axis_mapped_factor_and_power():
     assert payload["surface_gradings"][1] == {
         "surface": "free_surface",
         "mode": "abs_band",
-        "d0": 0.0,
-        "d1": 10.0,
+        "d0": {"value": 0.0, "units": "m"},
+        "d1": {"value": 10.0, "units": "m"},
         "factor": {"offset": 2.0, "depth": 1.25},
         "power": {"offset": 1.5, "depth": 2.0},
     }
@@ -3123,7 +3128,7 @@ def test_mesh_source_receiver_gradings_are_editable():
     payload = mesh.adapt.to_fs()
 
     assert payload["src_grading"]["factor"] == 2.5
-    assert payload["rcv_grading"]["d1"] == 45.0
+    assert payload["rcv_grading"]["d1"] == {"value": 45.0, "units": "m"}
 
 
 def test_mesh_adapt_uses_elems_per_wave_and_accepts_epw_alias():
@@ -3450,8 +3455,17 @@ def test_mesh_surface_gradings_roundtrip_and_preserve_extra():
     assert "min_epw" not in payload["adapt"]
     assert payload["adapt"]["adapt_sources"] == 1
     assert payload["adapt"]["surface_gradings"][0]["custom_solver_flag"] is True
-    assert payload["adapt"]["src_grading"] == {"d0": 0.01, "d1": 0.08, "factor": 4.0}
-    assert payload["adapt"]["rcv_grading"] == {"d0": 0.02, "d1": 0.12, "factor": 3.0}
+    # Bare saved distances are written back in the default length.
+    assert payload["adapt"]["src_grading"] == {
+        "d0": {"value": 0.01, "units": "m"},
+        "d1": {"value": 0.08, "units": "m"},
+        "factor": 4.0,
+    }
+    assert payload["adapt"]["rcv_grading"] == {
+        "d0": {"value": 0.02, "units": "m"},
+        "d1": {"value": 0.12, "units": "m"},
+        "factor": 3.0,
+    }
 
 
 def test_mesh_manager_allows_solver_default_mesh_without_generator_or_file():
@@ -6264,7 +6278,7 @@ def test_pml_preset_round_trip_as_boundary_condition(preset):
     assert isinstance(pml, BoundaryCondition)
     assert pml.has_condition("pml")
     payload = pml.to_fs()
-    assert payload["pml_advanced"]["size_limit"] == {"value": 5, "units": "m"}
+    assert payload["pml_advanced"]["size_limit"] == {"value": 0.005, "units": "km"}
     restored = BoundaryCondition.from_fs(payload)
     assert isinstance(restored, PML)
     assert restored.preset == preset

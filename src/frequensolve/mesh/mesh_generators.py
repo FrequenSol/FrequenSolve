@@ -10,10 +10,12 @@ from numpy.typing import NDArray
 
 from frequensolve.units import (
     UnitInputs,
+    _units_or_default,
+    _with_units,
+    default_units,
     is_quantity,
     unit_expression,
     ureg,
-    value_and_units_to_fs,
 )
 
 from ..util.class_registry import class_registry, register_class
@@ -69,10 +71,11 @@ def _mesh_bounds_and_units(
     units: Optional[Any],
 ) -> tuple[Any, Any, Optional[str]]:
     target_units = (
-        units or _first_quantity_units(l_bound) or _first_quantity_units(u_bound)
+        units
+        or _first_quantity_units(l_bound)
+        or _first_quantity_units(u_bound)
+        or default_units("length")
     )
-    if target_units is None:
-        return l_bound, u_bound, None
     units_expr = unit_expression(target_units)
     return (
         _strip_bound_quantities(l_bound, target_units),
@@ -105,8 +108,9 @@ class BaseMeshGenerator(UnitInputs, TypeTaggedMixin, ABC):
 class BlockMeshGenerator(BaseMeshGenerator):
     """Generate a 3D curved mesh from the named volumes in Model/regions.
 
-    The box limits are increasing pairs. Bare lengths use ``units`` (km by
-    default). ``spacing`` and ``far_spacing`` control the native surface
+    The box limits are increasing pairs. Bare lengths use ``units``, else
+    the simulation's default length (metres unless the project or simulation
+    sets another). ``spacing`` and ``far_spacing`` control the native surface
     discretization. Loopy Cuts keeps native hexes, prisms, tetrahedra and
     pyramids by default. Set ``mesher={"kind": "blocks", "all_hex": True}``
     to request hexahedral subdivision. The solver labels exposed faces with
@@ -114,11 +118,11 @@ class BlockMeshGenerator(BaseMeshGenerator):
     """
 
     _unit_inputs = {
-        "x_limits": "km",
-        "y_limits": "km",
-        "z_limits": "km",
-        "spacing": "km",
-        "far_spacing": "km",
+        "x_limits": "length",
+        "y_limits": "length",
+        "z_limits": "length",
+        "spacing": "length",
+        "far_spacing": "length",
     }
 
     x_limits: Any
@@ -145,15 +149,14 @@ class BlockMeshGenerator(BaseMeshGenerator):
             and model_dimension(ctx.dimension) != 3
         ):
             raise ValueError("BlockMeshGenerator requires a 3D simulation")
-        units = unit_expression(self.units or "km")
+        units = _units_or_default(self.units, "length")
         if not ureg.Quantity(1, units).check("[length]"):
             raise ValueError("BlockMeshGenerator units must be a length")
         payload: Dict[str, Any] = {
             "_type": type(self).__name__,
             "path": str(ctx.rel_path if ctx is not None else self.path or "."),
+            "units": units,
         }
-        if self.units is not None:
-            payload["units"] = units
 
         def length(value: Any) -> NDArray[np.float64]:
             if isinstance(value, Mapping):
@@ -192,7 +195,7 @@ class BlockMeshGenerator(BaseMeshGenerator):
 
 
 @dataclass
-class HorizontalSpacingControl:
+class HorizontalSpacingControl(UnitInputs):
     """Local horizontal mesh spacing control around a named borehole.
 
     Args:
@@ -202,6 +205,8 @@ class HorizontalSpacingControl:
         max_size: Optional maximum horizontal element size near the borehole.
         extra: Additional solver-facing control fields.
     """
+
+    _unit_inputs = {"padding": "length", "max_size": "length"}
 
     around_borehole: str
     padding: Optional[Any] = None
@@ -240,12 +245,12 @@ class HorizontalSpacingControl:
         payload = {
             "around_borehole": self.around_borehole,
             **(
-                {"padding": value_and_units_to_fs(self.padding)}
+                {"padding": _with_units(self.padding, "length")}
                 if self.padding is not None
                 else {}
             ),
             **(
-                {"max_size": value_and_units_to_fs(self.max_size)}
+                {"max_size": _with_units(self.max_size, "length")}
                 if self.max_size is not None
                 else {}
             ),
@@ -373,7 +378,7 @@ class HexMeshGenerator(BaseMeshGenerator):
         core_type: Borehole core cells, "prism" (default) or "hex" in 3D.
     """
 
-    _unit_inputs = {"l_bound": "km", "u_bound": "km"}
+    _unit_inputs = {"l_bound": "length", "u_bound": "length"}
 
     l_bound: Optional[List[float]] = None
     u_bound: Optional[List[float]] = None

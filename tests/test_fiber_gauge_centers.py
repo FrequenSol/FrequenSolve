@@ -24,7 +24,7 @@ def test_center_mode_roundtrip_and_units():
 def test_path_default_unchanged():
     payload = fs.ReceiverFiber(gauge_length=10, points_per_gauge=129).to_fs()
     assert "coordinate_mode" not in payload
-    assert payload["channel_spacing"] == 10
+    assert payload["channel_spacing"] == {"value": 10, "units": "m"}
     assert fs.ReceiverFiber.from_fs(payload).to_fs() == payload
 
 

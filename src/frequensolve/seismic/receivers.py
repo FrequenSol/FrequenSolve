@@ -37,7 +37,12 @@ from frequensolve.seismic.source_signature import ReceiverTransferFunction
 from frequensolve.seismic.sparse_survey import ReceiverSampling
 from frequensolve.units import (
     UnitInputs,
+    _as_unit_defaults,
+    _is_unitless,
     _scalar_in_units,
+    _units_or_default,
+    _with_units,
+    default_units,
     is_quantity,
     unit_expression,
     value_and_units_to_fs,
@@ -483,7 +488,9 @@ def _receiver_fiber_angle_degrees(angle: Any) -> float:
         elif units not in _RECEIVER_FIBER_DEGREE_UNITS:
             raise ValueError("ReceiverFiber angle units must be degrees or radians.")
     else:
+        # A bare angle is in radians, like every bare angle.
         value = angle
+        multiplier = 180.0 / np.pi
 
     if isinstance(value, (str, bytes, bool)):
         raise ValueError("ReceiverFiber angle must be a numeric scalar.")
@@ -506,8 +513,10 @@ def _receiver_fiber_angle_to_fs(angle: Any) -> Any:
     """Serialize a validated fiber winding angle for the solver."""
 
     degrees = _receiver_fiber_angle_degrees(angle)
-    if not is_quantity(angle):
+    if isinstance(angle, Mapping):
         return value_and_units_to_fs(angle)
+    if not is_quantity(angle):
+        return {"value": float(np.asarray(angle, dtype=float)), "units": "rad"}
 
     payload = value_and_units_to_fs(angle)
     units = str(payload["units"]).strip().lower()
@@ -533,7 +542,7 @@ class ReceiverDevice(UnitInputs, TypeTaggedMixin, ABC):
     components: List[ReceiverComponent] = field(default_factory=list)
     transfer: Optional[ReceiverTransferFunction] = None
     response: Optional[Any] = dataclasses.field(default=None, repr=False)
-    _unit_inputs = {"sampling_interval": "s"}
+    _unit_inputs = {"sampling_interval": "time"}
 
     sampling_interval: float | None = None
 
@@ -646,7 +655,8 @@ class ReceiverArray(ReceiverDevice):
 
     Args:
         offsets: Numeric matrix with shape ``(array_node, coordinate)``.
-        offset_units: Optional scalar or per-coordinate length units.
+        offset_units: Optional scalar or per-coordinate length units; bare
+            offsets otherwise use the simulation's default length.
         reduction: ``"mean"`` or ``"sum"`` combines the nodes around each
             coordinate; ``"none"`` retains every expanded node.
     """
@@ -692,6 +702,12 @@ class ReceiverArray(ReceiverDevice):
             raise ValueError("ReceiverArray reduction must be 'none', 'sum', or 'mean'")
         self.offsets = offsets
 
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        defaults = _as_unit_defaults(defaults)
+        yield from super()._unitless_inputs(defaults)
+        if self.offset_units is None and _is_unitless(self.offsets):
+            yield "offsets", defaults.unit_for("length"), self.offsets
+
     @property
     def node_count(self) -> int:
         """Return the number of physical receiver nodes around each coordinate."""
@@ -709,9 +725,11 @@ class ReceiverArray(ReceiverDevice):
 
         offset_units = self.offset_units
         if isinstance(offset_units, (list, tuple)):
-            offset_units = [unit_expression(units) for units in offset_units]
-        elif offset_units is not None:
-            offset_units = unit_expression(offset_units)
+            offset_units = [
+                _units_or_default(units, "length") for units in offset_units
+            ]
+        else:
+            offset_units = _units_or_default(offset_units, "length")
         return {
             "_type": "ReceiverArray",
             **ReceiverDevice.to_fs(self, ctx),
@@ -1254,8 +1272,9 @@ class ReceiverFiber(ReceiverDevice):
 
     The response is integrated over the gauge length using either a reusable
     sample spacing or a requested number of points per gauge. Lengths accept
-    Pint quantities; bare lengths are read in km and a bare ``angle`` in
-    degrees.
+    Pint quantities; bare lengths are read in the simulation's default length
+    (metres unless the project or simulation sets another) and a bare
+    ``angle`` in radians.
 
     Args:
         name: Optional device name.
@@ -1275,7 +1294,7 @@ class ReceiverFiber(ReceiverDevice):
             ``pitch``.
         pitch: Optional helical-fiber pitch, mutually exclusive with ``angle``.
         angle: Optional helical-fiber winding angle from the cable axis,
-            mutually exclusive with ``pitch``. Plain numbers are degrees;
+            mutually exclusive with ``pitch``. Plain numbers are radians;
             unit-aware angular quantities are also accepted.
         transfer: Optional dimensionless ReceiverTransferFunction (export via a group).
         response: Reserved for reciprocal surveys; not used for calibration.
@@ -1288,12 +1307,12 @@ class ReceiverFiber(ReceiverDevice):
 
     _unit_inputs = {
         **ReceiverDevice._unit_inputs,
-        "gauge_length": "km",
-        "channel_spacing": "km",
-        "sample_spacing": "km",
-        "radius": "km",
-        "pitch": "km",
-        "angle": "deg",
+        "gauge_length": "length",
+        "channel_spacing": "length",
+        "sample_spacing": "length",
+        "radius": "length",
+        "pitch": "length",
+        "angle": "angle",
     }
 
     gauge_length: Any = None
@@ -1362,9 +1381,7 @@ class ReceiverFiber(ReceiverDevice):
         self.angle = angle
         self._validate_helical_geometry()
 
-    def _unitless_inputs(
-        self, defaults: Mapping[str, Any]
-    ) -> Iterator[Tuple[str, str, Any]]:
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
         for name, units, value in super()._unitless_inputs(defaults):
             # The defaulted channel spacing is the gauge length the user gave.
             if name != "channel_spacing" or value is not self.gauge_length:
@@ -1377,20 +1394,20 @@ class ReceiverFiber(ReceiverDevice):
         data = {
             "_type": self.__class__.__name__,
             **super().to_fs(ctx),
-            "gauge_length": value_and_units_to_fs(self.gauge_length),
+            "gauge_length": _with_units(self.gauge_length, "length"),
         }
         if self.channel_spacing is not None:
-            data["channel_spacing"] = value_and_units_to_fs(self.channel_spacing)
+            data["channel_spacing"] = _with_units(self.channel_spacing, "length")
         if self.coordinate_mode != "path":
             data["coordinate_mode"] = self.coordinate_mode
         if self.sample_spacing is not None:
-            data["sample_spacing"] = value_and_units_to_fs(self.sample_spacing)
+            data["sample_spacing"] = _with_units(self.sample_spacing, "length")
         if self.points_per_gauge is not None:
             data["points_per_gauge"] = self.points_per_gauge
         if self.radius is not None:
-            data["radius"] = value_and_units_to_fs(self.radius)
+            data["radius"] = _with_units(self.radius, "length")
         if self.pitch is not None:
-            data["pitch"] = value_and_units_to_fs(self.pitch)
+            data["pitch"] = _with_units(self.pitch, "length")
         if self.angle is not None:
             data["angle"] = _receiver_fiber_angle_to_fs(self.angle)
         return data
@@ -1733,7 +1750,7 @@ class CoordsFromFile(ReceiverCoords):
                     str(dset.dtype),
                     self.units,
                     self.system,
-                    getattr(ctx, "default_length_units", None),
+                    _ctx_length_units(ctx),
                 )
                 if self._hash_cache is not None and self._hash_cache[0] == signature:
                     return self._hash_cache[1]
@@ -1747,11 +1764,7 @@ class CoordsFromFile(ReceiverCoords):
                 else:
                     coordinate = list(range(width))
                 file_units, file_system = self._hdf5_metadata(ctx)
-                units = (
-                    self.units
-                    or file_units
-                    or getattr(ctx, "default_length_units", None)
-                )
+                units = self.units or file_units or _ctx_length_units(ctx)
                 system = self.system or file_system
                 metadata = {
                     "dtype": str(dset.dtype),
@@ -1867,8 +1880,7 @@ class CoordsFromFile(ReceiverCoords):
         """Serialize file-backed receiver coordinates for solver input."""
 
         rel_path = self._relative_file(ctx)
-        default_units = getattr(ctx, "default_length_units", None)
-        units = self.units if self.units is not None else default_units
+        units = self.units if self.units is not None else _ctx_length_units(ctx)
         system = self.system
 
         if self.format == "HDF5":
@@ -1974,8 +1986,10 @@ class CoordsGrid(ReceiverCoords):
         """Serialize grid receiver coordinates for solver input."""
 
         payload = {"_type": self.__class__.__name__, "grid": self.grid.to_fs(ctx)}
-        if self.units is not None:
-            payload["units"] = unit_expression(self.units)
+        payload["units"] = _units_or_default(
+            self.units if self.units is not None else getattr(self.grid, "units", None),
+            "length",
+        )
         if self.system is not None:
             payload["system"] = self.system
         return payload
@@ -2007,10 +2021,17 @@ class CoordsSurfaceCarpet(ReceiverCoords):
         units: Optional[Any] = None,
         system: Optional[str] = None,
     ) -> None:
+        if units is None:
+            # Quantities set the carpet's units; bare axes stay in the default.
+            units = (
+                _first_quantity_units(x)
+                or _first_quantity_units(y)
+                or _first_quantity_units(offset)
+            )
         self.x = _surface_carpet_axis("x", x, units)
         self.y = None if y is None else _surface_carpet_axis("y", y, units)
-        self.offset = float(offset)
-        self.units = units
+        self.offset = _surface_carpet_scalar("offset", offset, units)
+        self.units = unit_expression(units) if units is not None else None
         self.system = system
 
     @classmethod
@@ -2181,11 +2202,7 @@ class CoordsSurfaceCarpet(ReceiverCoords):
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
         """Serialize inline when no HDF5 export context is available."""
 
-        units = (
-            self.units
-            if self.units is not None
-            else getattr(ctx, "default_length_units", None)
-        )
+        units = self.units if self.units is not None else _ctx_length_units(ctx)
         return CoordsArray(
             coordinates=self.get(),
             units=units,
@@ -2228,8 +2245,7 @@ class CoordsArray(UnitInputs, ReceiverCoords):
             or three coordinate columns.
     """
 
-    _unit_inputs = {"coordinates": "km"}
-    _honors_default_units = True
+    _unit_inputs = {"coordinates": "length"}
 
     coordinates: Union[xr.DataArray, np.ndarray]
     units: Optional[str] = None
@@ -2348,8 +2364,7 @@ class CoordsArray(UnitInputs, ReceiverCoords):
 
         values = np.asarray(self.coordinates, dtype=np.float64).tolist()
         payload = {"_type": self.__class__.__name__, "value": values}
-        if self.units is not None:
-            payload["units"] = unit_expression(self.units)
+        payload["units"] = _units_or_default(self.units, "length")
         if self.system is not None:
             payload["system"] = self.system
         return payload
@@ -2362,6 +2377,13 @@ class CoordsArray(UnitInputs, ReceiverCoords):
         return cls(
             coordinates=coords, units=data.get("units"), system=data.get("system")
         )
+
+
+def _ctx_length_units(ctx: Any) -> str:
+    """Return the export's default length units, else the active default."""
+
+    units = getattr(ctx, "default_length_units", None)
+    return unit_expression(units) if units else default_units("length")
 
 
 def _surface_carpet_axis(name: str, values: Any, units: Optional[Any]) -> np.ndarray:
@@ -2735,9 +2757,8 @@ class ReceiverGroup(ExtraFieldsMixin):
         if isinstance(self.device, EncodedReceiver):
             self.device.validate_size(self.size, ctx)
         if isinstance(coords, CoordsSurfaceCarpet):
-            default_units = getattr(ctx, "default_length_units", None)
             coordinate_units = (
-                coords.units if coords.units is not None else default_units
+                coords.units if coords.units is not None else _ctx_length_units(ctx)
             )
             if (
                 coords.size > 200
@@ -2797,9 +2818,8 @@ class ReceiverGroup(ExtraFieldsMixin):
                         coords_payload["value"] = coords_payload.pop("coords")
                     coords_payload["units"] = unit_expression(coordinate_units)
         elif isinstance(coords, CoordsArray):
-            default_units = getattr(ctx, "default_length_units", None)
             coordinate_units = (
-                coords.units if coords.units is not None else default_units
+                coords.units if coords.units is not None else _ctx_length_units(ctx)
             )
             if (
                 coords.size > 200

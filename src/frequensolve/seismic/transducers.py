@@ -41,6 +41,8 @@ class CircularTransducerArray:
 
     Pressure is a reference incident amplitude, not a piezoelectric calibration.
     A 2D aperture represents an infinitely extended axial strip.
+    ``start_angle`` is the first element's center angle; a bare number is in
+    radians, like every bare angle, and angular quantities are accepted.
     """
 
     radius: Any
@@ -48,7 +50,7 @@ class CircularTransducerArray:
     count: int
     sound_speed: Any
     center: Any = None
-    start_angle: float = -90.0
+    start_angle: Any = -np.pi / 2
     pressure: Any = None
     taper_fraction: float = 0.2
 
@@ -68,8 +70,8 @@ class CircularTransducerArray:
             raise ValueError(
                 "Aperture width must be below a semicircle and cannot exceed element pitch"
             )
-        if not np.isfinite(self.start_angle):
-            raise ValueError("start_angle must be finite (degrees)")
+        if not np.isfinite(self._start_angle_deg):
+            raise ValueError("start_angle must be finite")
         if not 0 < self.taper_fraction <= 1:
             raise ValueError("taper_fraction must lie in (0, 1]")
         center = Q_([0.0, 0.0], "m") if self.center is None else self.center
@@ -82,9 +84,16 @@ class CircularTransducerArray:
         object.__setattr__(self, "pressure", pressure)
 
     @property
+    def _start_angle_deg(self) -> float:
+        angle = self.start_angle
+        if hasattr(angle, "to"):
+            return float(angle.to("deg").magnitude)
+        return float(np.degrees(float(angle)))
+
+    @property
     def angles_deg(self) -> np.ndarray:
-        """Element-center angles measured from the first coordinate axis."""
-        return self.start_angle + np.arange(self.count) * 360.0 / self.count
+        """Element-center angles in degrees, measured from the first coordinate axis."""
+        return self._start_angle_deg + np.arange(self.count) * 360.0 / self.count
 
     @property
     def centers(self) -> Quantity:

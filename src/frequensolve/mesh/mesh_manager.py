@@ -9,9 +9,12 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
 from frequensolve.units import (
     UnitInputs,
+    _as_unit_defaults,
+    _is_unitless,
     _known,
     _reading_solver_input,
     _scalar_in_units,
+    _with_units,
     is_quantity,
     value_and_units_to_fs,
 )
@@ -149,7 +152,7 @@ def _serialize_adapt_extra(extra: Mapping[str, Any], ctx=None) -> Dict[str, Any]
         if key == "hp":
             payload[key] = _serialize_hp_payload(value, ctx)
         else:
-            payload[key] = _serialize_adapt_value(value, ctx)
+            payload[key] = _serialize_adapt_value(_guided_lower_bound(key, value), ctx)
     return payload
 
 
@@ -216,10 +219,24 @@ def _guided_wave_adapt(name: str, value: Any) -> Dict[str, Any]:
     if "enabled" in block and not isinstance(block["enabled"], bool):
         raise TypeError(f"set_adapt {name}['enabled'] must be a bool")
     if is_quantity(block.get("lower_bound")):
-        # Sauce reads {value, units}; a bare number is in km/s.
+        # Sauce reads {value, units}; a bare number takes the default velocity
+        # when the simulation is exported.
         _scalar_in_units(block["lower_bound"], "km/s", f"set_adapt {name} lower_bound")
         block["lower_bound"] = value_and_units_to_fs(block["lower_bound"])
     return block
+
+
+def _guided_lower_bound(key: str, value: Any) -> Any:
+    """Return a guided-wave block with its ``lower_bound`` speed given units."""
+
+    if (
+        key in _GUIDED_WAVE_ADAPT
+        and isinstance(value, Mapping)
+        and value.get("lower_bound") is not None
+    ):
+        value = dict(value)
+        value["lower_bound"] = _with_units(value["lower_bound"], "velocity")
+    return value
 
 
 def _with_guided_wave_adapt(extra: Mapping[str, Any], **options: Any) -> Dict[str, Any]:
@@ -454,7 +471,7 @@ def _length_magnitude(value: Any) -> Optional[float]:
 
 
 @dataclass
-class DistanceGrading(ExtraFieldsMixin):
+class DistanceGrading(UnitInputs, ExtraFieldsMixin):
     """Distance-based source/receiver mesh grading.
 
     This maps to the fast solver's ``kd_grade_t`` JSON contract. ``d0`` is the
@@ -470,7 +487,9 @@ class DistanceGrading(ExtraFieldsMixin):
 
     Args:
         d1: Outer distance where the grading factor returns to one. Must be
-            positive.
+            positive. Bare distances (``d0``, ``d1``) are read in the
+            simulation's default length (metres unless the project or
+            simulation sets another).
         factor: Grading factor at distances up to ``d0``, either scalar or keyed
             by axis. Required unless ``extra`` holds ``factor_max`` or
             ``factor_min``; it must exceed one on at least one axis.
@@ -483,6 +502,8 @@ class DistanceGrading(ExtraFieldsMixin):
         ValueError: If ``power`` is non-positive, ``d1`` is not positive, or no
             factor exceeds one, since the solver would leave the mesh unchanged.
     """
+
+    _unit_inputs = {"d0": "length", "d1": "length"}
 
     d1: float
     factor: Optional[GradingValue] = None
@@ -519,8 +540,8 @@ class DistanceGrading(ExtraFieldsMixin):
         """
 
         payload = {
-            "d0": value_and_units_to_fs(self.d0),
-            "d1": value_and_units_to_fs(self.d1),
+            "d0": _with_units(self.d0, "length"),
+            "d1": _with_units(self.d1, "length"),
             **({"factor": self.factor} if self.factor is not None else {}),
             **(
                 {"power": self.power}
@@ -564,7 +585,7 @@ def _coerce_distance_grading(
 
 
 @dataclass
-class SurfaceGrading(ExtraFieldsMixin):
+class SurfaceGrading(UnitInputs, ExtraFieldsMixin):
     """Geometric mesh grading around a named implicit surface.
 
     The exported JSON follows the fast solver's ``grading_fields_m`` contract.
@@ -580,7 +601,8 @@ class SurfaceGrading(ExtraFieldsMixin):
 
     Args:
         surface: Name of the implicit model surface to grade around.
-        d1: Outer distance where the grading returns to ``factor_min``.
+        d1: Outer distance where the grading returns to ``factor_min``. Bare
+            distances use the simulation's default length (metres unless set).
         factor: Grading factor near the surface; an alias of ``factor_max``.
         power: Transition power, either scalar or keyed by axis. Values must be
             positive.
@@ -597,6 +619,8 @@ class SurfaceGrading(ExtraFieldsMixin):
             ``power`` is non-positive, or no factor exceeds one, since the solver
             would leave the mesh unchanged.
     """
+
+    _unit_inputs = {"d0": "length", "d1": "length"}
 
     surface: str
     d1: float
@@ -646,8 +670,8 @@ class SurfaceGrading(ExtraFieldsMixin):
         payload = {
             "surface": self.surface,
             "mode": self.mode,
-            "d0": value_and_units_to_fs(self.d0),
-            "d1": value_and_units_to_fs(self.d1),
+            "d0": _with_units(self.d0, "length"),
+            "d1": _with_units(self.d1, "length"),
             **({"factor": self.factor} if self.factor is not None else {}),
             **({"factor_max": self.factor_max} if self.factor_max is not None else {}),
             **({"factor_min": self.factor_min} if self.factor_min is not None else {}),
@@ -764,7 +788,23 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
         ValueError: If multiple elements-per-wave aliases are supplied.
     """
 
-    _unit_inputs = {"f_low": "Hz", "f_high": "Hz", "f_adapt": "Hz"}
+    _unit_inputs = {
+        "f_low": "frequency",
+        "f_high": "frequency",
+        "f_adapt": "frequency",
+    }
+
+    def _unitless_inputs(self, defaults: Any) -> Any:
+        """Also report bare guided-wave ``lower_bound`` speeds in ``extra``."""
+
+        defaults = _as_unit_defaults(defaults)
+        yield from super()._unitless_inputs(defaults)
+        for key, block in self.extra.items():
+            if key in _GUIDED_WAVE_ADAPT and isinstance(block, Mapping):
+                value = block.get("lower_bound")
+                if _is_unitless(value):
+                    name = f"extra[{key!r}]['lower_bound']"
+                    yield name, defaults.unit_for("velocity"), value
 
     elems_per_wave: Union[float, Dict[str, float]]
     order: Any = 3
@@ -1196,7 +1236,8 @@ class MeshManager:
             scholte: Size fluid-solid interfaces for the Scholte wave, which is
                 slower than every bulk wave there (off by default). ``True``
                 enables it; a mapping sets ``enabled``, ``lower_bound`` (a
-                minimum sizing speed, Pint or km/s), ``normal`` (``h0``,
+                minimum sizing speed, Pint or the default velocity),
+                ``normal`` (``h0``,
                 ``thickness``, ``grading``, ``factor``) and ``tangential``
                 (``thickness``, ``grading``, ``factor``). Sent as
                 ``Mesh/adapt/scholte``; a surface's own ``adapt/scholte``

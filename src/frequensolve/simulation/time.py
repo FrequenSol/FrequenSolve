@@ -639,13 +639,13 @@ class TimeIntegration(UnitInputs):
     """
 
     _unit_inputs = {
-        "start": "s",
-        "end": "s",
-        "dt": "s",
-        "f_0": "Hz",
-        "fit_band": "Hz",
-        "f_max": "Hz",
-        "pml_frequency": "Hz",
+        "start": "time",
+        "end": "time",
+        "dt": "time",
+        "f_0": "frequency",
+        "fit_band": "frequency",
+        "f_max": "frequency",
+        "pml_frequency": "frequency",
     }
 
     start: float
@@ -1476,7 +1476,7 @@ class TimeFunction(UnitInputs):
     ``sampled`` tapers louder ends unless ``taper=False``.
     """
 
-    _unit_inputs = {"delay": "s", "frequency": "Hz", "width": "s"}
+    _unit_inputs = {"delay": "time", "frequency": "frequency", "width": "time"}
 
     kind: str
     amplitude: float = 1.0
@@ -1960,7 +1960,7 @@ class TimeOutput(UnitInputs, _LegacyTimeOutputAPI):
     ``align="exact"`` requires the requested physical cadence.
     """
 
-    _unit_inputs = {"interval": "s", "times": "s"}
+    _unit_inputs = {"interval": "time", "times": "time"}
 
     stride: int | None = None
     interval: float | None = None
