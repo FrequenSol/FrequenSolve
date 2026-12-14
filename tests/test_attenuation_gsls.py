@@ -213,8 +213,22 @@ def test_transient_job_rejects_gsls_without_band(tmp_path):
 
 
 def test_transient_job_rejects_kjartansson(tmp_path):
-    with pytest.raises(ValueError, match="needs model.attenuation_model='gsls'"):
+    # The remedy names the GSLS configuration the job accepts, band included.
+    with pytest.raises(ValueError, match=r"AttenuationConfig\('gsls'") as error:
         _transient_job(tmp_path, "kjartansson")
+    assert "frequency_min" in str(error.value)
+    assert "attenuation_model = 'none'" in str(error.value)
+
+
+def test_gsls_band_must_contain_the_default_reference_frequency():
+    with pytest.raises(ValueError, match="defaults to 10 Hz"):
+        AttenuationConfig("gsls", frequency_min=20.0, frequency_max=40.0)
+    config = AttenuationConfig("gsls", frequency_min=2.0, frequency_max=10.0)
+    assert config.to_fs()["frequency_max"] == 10.0
+    explicit = AttenuationConfig(
+        "gsls", reference_frequency=30.0, frequency_min=20.0, frequency_max=40.0
+    )
+    assert explicit.to_fs()["reference_frequency"] == 30.0
 
 
 def test_transient_job_defaults_unset_attenuation_to_lossless(tmp_path):

@@ -667,6 +667,13 @@ checkpoint directory before resuming. Keep the original interval, method,
 mesh, materials, acquisition and rank count; the backend validates integrator
 compatibility but cannot establish physical equivalence of changed inputs.
 
+Each checkpoint directory holds only the latest checkpoint: every new
+checkpoint replaces the previous one. Implicit jobs write rank-local
+``newmark_manifest_R*.h5`` manifests and one shared ``transient_state_S*.h5``
+container, removing the earlier container; explicit jobs replace a single
+``explicit_state.h5`` atomically. To keep an earlier state, copy the directory
+before the run writes the next checkpoint.
+
 Fixed-mesh explicit volume jobs also support checkpoints. Preserve the start
 time, timestep, mesh layout and rank partition. An explicit restart may extend
 the end time. Centered GSLS, reduced facets and FIR-filtered receiver histories

@@ -108,14 +108,32 @@ def test_moving_receivers_use_simulation_units_and_allow_endpoint_roundoff(
             "moving", sim, [0, 1], receiver_times=np.array([0, 300]) * fs.ureg.ms
         )
 
-    compiled = job.effective_simulation.acquisition.receiver_groups[0]
-    np.testing.assert_allclose(
-        compiled.coordinates.coordinates.values[-2:], [[20, 10], [21, 10]]
-    )
+    def compiled_tail(units):
+        compiled = job.effective_simulation.acquisition.receiver_groups[0]
+        values = compiled.coordinates.coordinates.values[-2:]
+        stored = compiled.coordinates.units or "m"
+        return fs.ureg.Quantity(values, stored).to(units).magnitude
+
+    np.testing.assert_allclose(compiled_tail("m"), [[20, 10], [21, 10]])
     sim.units.defaults["length"] = "cm"
-    compiled = job.effective_simulation.acquisition.receiver_groups[0]
+    # The anchor path and the array offset are both read in centimetres.
+    np.testing.assert_allclose(compiled_tail("cm"), [[20, 10], [21, 10]])
+
+
+def test_transient_motion_reads_bare_lengths_in_project_units(tmp_path):
+    project = fs.Project(name="motion", path=tmp_path, units={"length": "km"})
+    sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
+    sim.acquisition = acquisition()
+    job = fs.TransientJob("moving", sim, time=fs.TimeIntegration(0, 1, 0.01, f_max=20))
+
+    group = job._simulation_overrides_payload()["Acquisition"]["receiver_groups"][0]
+    coordinates = fs.ureg.Quantity(
+        np.asarray(group["coordinates"]["value"], dtype=float),
+        group["coordinates"]["units"],
+    )
+    # Anchor and array offsets are both kilometres: 700 km and 800 km east.
     np.testing.assert_allclose(
-        compiled.coordinates.coordinates.values[-2:], [[20, 10], [20.01, 10]]
+        coordinates[:2].to("km").magnitude, [[700, 500], [800, 500]]
     )
 
 

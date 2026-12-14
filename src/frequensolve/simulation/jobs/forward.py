@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 
-from frequensolve.simulation.jobs.base import BaseJob
+from frequensolve.simulation.jobs.base import BaseJob, _in_simulation_units
 from frequensolve.simulation.outputs import JobOutputs, Output
 from frequensolve.simulation.simulation import BaseSimulation
 from frequensolve.units import (
@@ -172,7 +172,10 @@ class FrequencyDomainJob(BaseJob):
         )
         self.phase_derivatives: int = phase_derivatives
 
+    @_in_simulation_units
     def _simulation_overrides_payload(self) -> dict:
+        # Bare motion paths and receiver coordinates are read in the
+        # simulation's default units (its own, its project's, else SI).
         from frequensolve.simulation._acquisition_motion import (
             compile_receivers,
             frequency_sources,

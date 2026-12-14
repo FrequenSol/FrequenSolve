@@ -1968,6 +1968,9 @@ class CheckpointSchedule:
 
     Relative paths resolve below the result directory. Preserve every rank's
     checkpoint and PML sidecar together when copying a restart directory.
+    The directory keeps only the latest checkpoint: each one replaces the
+    previous (implicit ``transient_state_S*.h5`` with its manifests, explicit
+    ``explicit_state.h5``). Copy the directory to keep an earlier state.
     """
 
     stride: int = 0

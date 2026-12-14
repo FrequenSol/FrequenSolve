@@ -479,19 +479,45 @@ def test_explicit_wave_job_roundtrip(tmp_path, scheme, physics, dimension):
     assert restored.simulation.physics == physics
 
 
+def test_transient_job_exposes_its_result_and_simulation_paths(tmp_path):
+    job = job_at(tmp_path)
+    job_dir = tmp_path / "p" / "jobs" / "wave" / "pulse"
+    assert job.result_path == (job_dir / "results").resolve()
+    assert job.simulation_file == (tmp_path / "p/simulations/wave/wave.json").resolve()
+
+
+def _explicit_state(directory, *, step, start=0.0, end=1.0, dt=0.1, dimension=2):
+    """Write the /layout and /scheme Sauce's explicit_state.h5 carries."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with h5py.File(directory / "explicit_state.h5", "w") as h5:
+        h5["layout"] = np.array([1, step, 1, dimension], dtype=np.int64)
+        h5["scheme"] = np.array([start, end, dt, 0.0, 0.5])
+
+
 def test_explicit_checkpoint_resume_job(tmp_path):
     job = job_at(tmp_path)
     job.time = fs.TimeIntegration.explicit(0, 1, dt=0.1, scheme="rk4")
     job.checkpoint = fs.CheckpointSchedule(stride=2)
     checkpoint = tmp_path / "explicit-checkpoint"
-    checkpoint.mkdir()
-    (checkpoint / "explicit_latest").write_text("FS_EXPLICIT_1 123 4 1\n")
-    (checkpoint / "explicit_123_R0.bin").write_bytes(b"wave state")
+    _explicit_state(checkpoint, step=4)
     resumed = job.with_restart(checkpoint, name="explicit-resumed")
     assert resumed.restart_step() == 4
     assert resumed.to_fs()["Time"]["checkpoint"]["stride"] == 2
-    (checkpoint / "explicit_latest").write_text("FS_EXPLICIT_1 123 11 1\n")
-    with pytest.raises(ValueError, match="Invalid explicit restart manifest"):
+
+    # A fixed-mesh run may extend the interval it was checkpointed in.
+    _explicit_state(checkpoint, step=4, end=0.6)
+    assert resumed.restart_step() == 4
+    _explicit_state(checkpoint, step=11)
+    with pytest.raises(ValueError, match="step 11 is outside"):
+        resumed.restart_step()
+    _explicit_state(checkpoint, step=4, dt=0.05)
+    with pytest.raises(ValueError, match="time step"):
+        resumed.restart_step()
+    _explicit_state(checkpoint, step=4, dimension=3)
+    with pytest.raises(ValueError, match="3D"):
+        resumed.restart_step()
+    (checkpoint / "explicit_state.h5").unlink()
+    with pytest.raises(FileNotFoundError, match="explicit_state.h5"):
         resumed.restart_step()
 
 
@@ -829,6 +855,34 @@ def test_native_reader_and_lifecycle(tmp_path, sparse, block):
     assert job.plan_tasks(force=True)["pending_indices"] == [0]
     assert job.plan_tasks(force=True, apply=True)["removed_stale_outputs"]
     assert not job.results_exist()
+
+
+def test_rebuilt_job_reopens_its_completed_result(tmp_path):
+    def build(sim, stride=1):
+        return fs.TransientJob(
+            "pulse",
+            sim,
+            time=fs.TimeIntegration(0, 1, 0.1),
+            source=fs.TimeFunction.ricker(10, delay=0.3),
+            outputs=fs.TraceOutput(schedule=fs.TimeOutput(stride=stride)),
+        )
+
+    job = job_at(tmp_path)
+    job = build(job.simulation)
+    job.save()
+    commit(job, block=4)
+
+    # A new session rebuilds the same job without saving it.
+    project = fs.Project.load(tmp_path / "p")
+    rebuilt = build(project.simulations["wave"])
+    assert rebuilt._file is None
+    assert rebuilt.results_exist()
+    assert rebuilt.operation_result().successful
+    np.testing.assert_array_equal(
+        rebuilt.traces.open().steps, np.arange(0, rebuilt.time.steps + 1)
+    )
+    # A changed job saves its own inputs and no longer matches the result.
+    assert not build(project.simulations["wave"], stride=2).results_exist()
 
 
 def test_reader_combines_block_shards_in_step_order(tmp_path):
