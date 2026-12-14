@@ -26,6 +26,33 @@ def test_strain_rate_export_and_roundtrip(prefix, suffix, spelling):
     assert restored.to_fs() == payload
 
 
+@pytest.mark.parametrize("power", [-2, -1, 1, 2])
+def test_receiver_time_derivative_survives_device_reload(power):
+    node = fs.ReceiverNode(name="hydrophone")
+    node.add_component(name="signal", field="pressure", time_derivative=power)
+    payload = node.to_fs()
+
+    restored = fs.ReceiverNode.from_fs(payload)
+
+    assert payload["components"][0]["time_derivative"] == power
+    assert restored.to_fs() == payload
+
+
+def test_typed_receiver_time_derivative_exports_measurement_units():
+    from frequensolve.physics import acoustic
+
+    pressure = acoustic(dimension=2).fields.pressure
+    component = fs.ReceiverComponent(
+        name="rate", field=pressure, units="Pa/s", time_derivative=1
+    )
+
+    payload = component.to_fs()
+
+    assert payload["units"] == "Pa/s"
+    assert payload["time_derivative"] == 1
+    assert fs.ReceiverComponent.from_fs(payload).to_fs() == payload
+
+
 def test_legacy_sdk_strain_rate_payload_migrates_without_double_derivative():
     restored = fs.ReceiverComponent.from_fs(
         {"name": "rate", "field": "strain", "time_derivative": 1, "units": "1/s"}

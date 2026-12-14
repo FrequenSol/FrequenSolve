@@ -771,6 +771,8 @@ def _validate_wri(value: Mapping[str, Any]) -> Dict[str, Any]:
         "data_scale",
         "objective_normalization",
         "normalization_only",
+        "correction_split",
+        "local_correction_weight",
         "formulation",
         "receiver_group",
         "receiver_groups",
@@ -810,6 +812,17 @@ def _validate_wri(value: Mapping[str, Any]) -> Dict[str, Any]:
         payload["normalization_only"] = value["normalization_only"]
         if value["normalization_only"] and "curvature" in value:
             raise ValueError("WRI normalization_only does not compute curvature")
+    if "local_correction_weight" in value:
+        weight = float(value["local_correction_weight"])
+        if not np.isfinite(weight) or weight < 1.0:
+            raise ValueError(
+                "wri local_correction_weight must be finite and at least one"
+            )
+        payload["local_correction_weight"] = weight
+    if "correction_split" in value:
+        if not isinstance(value["correction_split"], bool):
+            raise ValueError("wri correction_split must be boolean")
+        payload["correction_split"] = value["correction_split"]
     if "data_scale" in value:
         scale = value["data_scale"]
         if isinstance(scale, str):
@@ -1018,7 +1031,7 @@ def _validate_extension(
 ) -> Dict[str, Any]:
     if not isinstance(value, Mapping):
         raise TypeError("extension must be a mapping")
-    allowed = {"fields", "direction", "covector", "manifest", "solver"}
+    allowed = {"fields", "direction", "covector", "manifest", "image", "solver"}
     unknown = sorted(set(value).difference(allowed))
     if unknown:
         raise ValueError(f"unsupported extension option(s): {', '.join(unknown)}")
@@ -1034,13 +1047,15 @@ def _validate_extension(
         if control in seen:
             raise ValueError(f"duplicate extension control {control!r}")
         seen.add(control)
-        has_lags = "lags" in field
-        has_offsets = "offsets" in field
-        if has_lags == has_offsets:
-            raise ValueError("extension fields need exactly one of lags or offsets")
+        axes = [key for key in ("half_lags", "offsets", "lags") if key in field]
+        if len(axes) != 1:
+            raise ValueError(
+                "extension fields need exactly one of half_lags or offsets"
+            )
+        axis = axes[0]
         entry: Dict[str, Any] = {"control": control}
-        if has_lags:
-            lags = field["lags"]
+        if axis in ("half_lags", "lags"):
+            lags = field[axis]
             missing = sorted({"count", "origin", "spacing", "units"}.difference(lags))
             if missing:
                 raise ValueError(f"extension lags require {', '.join(missing)}")
@@ -1051,7 +1066,7 @@ def _validate_extension(
                 raise ValueError(
                     "extension lags need count >= 1, positive spacing, units"
                 )
-            entry["lags"] = {
+            entry[axis] = {
                 "count": count,
                 "origin": float(lags["origin"]),
                 "spacing": spacing,
@@ -1090,6 +1105,19 @@ def _validate_extension(
         payload["covector"] = _output_path(value["covector"], result_dir)
     if value.get("manifest") is not None:
         payload["manifest"] = _output_path(value["manifest"], result_dir)
+    if value.get("image") is not None:
+        image = value["image"]
+        if not isinstance(image, Mapping) or set(image).difference(
+            {"path", "paraview"}
+        ):
+            raise ValueError("extension.image accepts path and paraview")
+        path = image.get("path")
+        if not isinstance(path, (str, Path)) or Path(path).suffix != ".h5":
+            raise ValueError("extension.image.path must end in .h5")
+        para = image.get("paraview", False)
+        if not isinstance(para, bool):
+            raise ValueError("extension.image.paraview must be a boolean")
+        payload["image"] = {"path": _output_path(path, result_dir), "paraview": para}
     if value.get("solver") is not None:
         payload["solver"] = _validate_extension_solver(value["solver"], result_dir)
     return payload
@@ -1824,6 +1852,10 @@ class FWIOperatorJob(_ImagingJobBase):
                     "covector requires solve with model_gradient or reduced_normal"
                 )
         elif action == "jvp":
+            if self.extension is not None and self.extension.get("image") is not None:
+                raise ValueError(
+                    "extension.image requires linearize, vjp, normal or solve"
+                )
             if self.objective_vector is None:
                 raise ValueError("jvp requires an objective_vector output")
             if self.covector is not None:
@@ -1846,8 +1878,13 @@ class FWIOperatorJob(_ImagingJobBase):
             if self.direction is not None:
                 raise ValueError("vjp does not take a direction")
             if has_extension:
-                if self.extension.get("covector") is None:  # type: ignore[union-attr]
-                    raise ValueError("extension vjp requires extension.covector")
+                if (
+                    self.extension.get("covector") is None
+                    and self.extension.get("image") is None
+                ):
+                    raise ValueError(
+                        "extension vjp requires extension.covector or extension.image"
+                    )
                 if self.covector is not None:
                     raise ValueError(
                         "extension vjp writes extension.covector, not covector"
@@ -1861,7 +1898,8 @@ class FWIOperatorJob(_ImagingJobBase):
                 missing = [
                     key
                     for key in ("direction", "covector")
-                    if self.extension.get(key) is None  # type: ignore[union-attr]
+                    if self.extension.get(key) is None
+                    and (key != "covector" or self.extension.get("image") is None)
                 ]
                 if missing:
                     raise ValueError(
@@ -2633,6 +2671,9 @@ class FWIOperatorJob(_ImagingJobBase):
         for key in ("direction", "covector", "manifest"):
             if extension.get(key) is not None:
                 extension[key] = _job_path(extension[key], ctx, False)
+        image = extension.get("image")
+        if image:
+            image["path"] = _job_path(image["path"], ctx, False)
         solver = extension.get("solver")
         if solver:
             solver["solution"] = _job_path(solver["solution"], ctx, False)

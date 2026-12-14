@@ -69,6 +69,69 @@ def test_native_transient_misfit_roundtrip(tmp_path, comparison, objective):
     assert restored.to_fs()["control_sensitivities"]["misfit"] == payload
 
 
+def test_native_transient_focusing_roundtrip(tmp_path):
+    misfit = {
+        "comparison": "focusing",
+        "focus_half_width": 0.04,
+        "band_hz": [1.0, 4.0],
+    }
+    job = job_at(
+        tmp_path,
+        point_source="dirac",
+        control_sensitivities={"observed": "observed.h5", "misfit": misfit},
+    )
+    restored = fs.TransientJob.load(job.job_file)
+    assert restored.to_fs()["control_sensitivities"]["misfit"] == misfit
+
+
+@pytest.mark.parametrize("per_source", [False, True])
+def test_native_transient_receiver_window_roundtrip(tmp_path, per_source):
+    window = {
+        "receiver_ids": [2, 1],
+        "start": np.array([[0.2, 0.3], [0.4, 0.5]] if per_source else [0.2, 0.3]),
+        "end": np.array([[0.8, 0.9], [0.9, 1.0]] if per_source else [0.8, 0.9]),
+        "taper": 0.05,
+    }
+    job = job_at(
+        tmp_path,
+        point_source="dirac",
+        control_sensitivities={
+            "observed": "observed.h5",
+            "misfit": {"windows": [window]},
+        },
+    )
+    payload = job.to_fs()
+    expected = {
+        **window,
+        "start": window["start"].tolist(),
+        "end": window["end"].tolist(),
+    }
+    assert payload["control_sensitivities"]["misfit"]["windows"] == [expected]
+    restored = fs.TransientJob.load(job.job_file)
+    assert restored.to_fs()["control_sensitivities"]["misfit"]["windows"] == [expected]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"receiver_ids": [1, 1]},
+        {"start": [0.1]},
+        {"start": [[0.1, 0.2]]},
+        {"end": [0.13, 0.8]},
+        {"end": [0.8, float("nan")]},
+    ],
+)
+def test_native_transient_receiver_windows_reject_invalid_bounds(override):
+    window = {
+        "receiver_ids": [1, 2],
+        "start": [0.1, 0.2],
+        "end": [0.5, 0.8],
+        "taper": 0.03,
+    }
+    with pytest.raises(ValueError, match="[Tt]ime window"):
+        fs.TransientJob._control_misfit({"windows": [{**window, **override}]})
+
+
 def test_native_transient_misfit_rejects_an_overlapping_edge_taper(tmp_path):
     with pytest.raises(ValueError, match="contain both tapers"):
         job_at(
@@ -1630,7 +1693,9 @@ def test_higher_order_pml_checkpoint_requires_exact_method(
     job.simulation.model.attenuation_model = "gsls"
     job.simulation.model._attenuation_extra = {"frequency_min": 1, "frequency_max": 10}
     job.validate_outputs()
-    assert job.to_fs()["Time"]["method"] == ("radau" if order % 2 else "gauss") + str(order)
+    assert job.to_fs()["Time"]["method"] == ("radau" if order % 2 else "gauss") + str(
+        order
+    )
 
 
 @pytest.mark.parametrize("order,method_id", [(6, 8), (7, 6)])
@@ -1853,7 +1918,12 @@ def test_explicit_pml_frequency_units_roundtrip_and_replacement(tmp_path):
     assert expert.to_fs()["pml_advanced"] == {"sizing_frequency": 90}
     with pytest.raises(ValueError, match="Duplicate PML sizing frequency"):
         expert.replace(pml_frequency=80, pml_advanced={"sizing_frequency": 90})
-    assert restored.time.replace(pml_frequency=0).to_fs()["pml_advanced"]["sizing_frequency"] == 0
+    assert (
+        restored.time.replace(pml_frequency=0).to_fs()["pml_advanced"][
+            "sizing_frequency"
+        ]
+        == 0
+    )
     assert "pml_advanced" not in restored.time.replace(pml_frequency=None).to_fs()
     for frequency in (-1, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="pml_frequency|PML sizing frequency"):
