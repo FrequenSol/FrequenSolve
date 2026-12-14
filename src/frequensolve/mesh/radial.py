@@ -147,7 +147,7 @@ def build_sector_mesh(
     if fitted:
         raise ValueError(
             f"RadialModel.mesh does not fit inclusion surfaces ({', '.join(fitted)}); "
-            f"add them with fitted=False, or {attach}"
+            f"add them without fitted=True to make them material-only, or {attach}"
         )
     if core not in {"triangles", "ogrid"} or (core == "ogrid" and sectors != 4):
         raise ValueError("core must be triangles or ogrid (four sectors only)")

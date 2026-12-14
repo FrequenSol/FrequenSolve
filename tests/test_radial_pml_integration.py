@@ -183,6 +183,7 @@ def test_coupled_radial_small_grid_growth_keeps_mumps_on_its_grid(tmp_path, orde
                 "Vs": 1400 * u.m / u.s,
                 "Rho": 2200 * u.kg / u.m**3,
             },
+            fitted=True,
         )
     sim += model
     sim += _fixture_mesh(tmp_path, "cased_pipe_five_grains")
@@ -265,6 +266,7 @@ def test_coarse_particle_grading_closes_inherited_hanging_vertices(tmp_path):
             radius=0.05,
             physics="elastic",
             properties=solid,
+            fitted=True,
         )
     sim += model
     sim += _fixture_mesh(tmp_path, "cased_pipe_two_particles")

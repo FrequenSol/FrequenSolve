@@ -34,6 +34,7 @@ def test_units_and_round_trip(dimension):
         radius=Q_(1000, "um"),
         properties=STEEL,
         physics="elastic",
+        fitted=True,
     )
     payload = model.to_fs()
     assert model.layers[1]["radii"] == [10.5, 10.5]
@@ -74,7 +75,12 @@ def test_inclusions_respect_host(center, radius, host):
     model = pipe()
     with pytest.raises(ValueError):
         model.add_inclusion(
-            name="bad", center=center, radius=radius, host=host, properties=STEEL
+            name="bad",
+            center=center,
+            radius=radius,
+            host=host,
+            properties=STEEL,
+            fitted=True,
         )
     assert not model.inclusions
 
@@ -82,12 +88,22 @@ def test_inclusions_respect_host(center, radius, host):
 def test_inclusions_reject_overlap_and_end_contact():
     model = pipe(3)
     model.add_inclusion(
-        name="one", center=[0, 0, 0], radius=1, host="fluid", properties=STEEL
+        name="one",
+        center=[0, 0, 0],
+        radius=1,
+        host="fluid",
+        properties=STEEL,
+        fitted=True,
     )
     for c in ([2, 0, 0], [0, 0, 3]):
         with pytest.raises(ValueError):
             model.add_inclusion(
-                name="two", center=c, radius=1, host="fluid", properties=STEEL
+                name="two",
+                center=c,
+                radius=1,
+                host="fluid",
+                properties=STEEL,
+                fitted=True,
             )
     assert len(model.inclusions) == 1
 
@@ -148,6 +164,7 @@ def _pipe_with_fitted_grain():
         radius=1,
         properties=STEEL,
         physics="elastic",
+        fitted=True,
     )
     return model
 
@@ -240,6 +257,7 @@ def test_inclusion_exposes_unit_bearing_surface_for_grading(dimension):
         radius=Q_(50, "um"),
         properties=STEEL,
         physics="elastic",
+        fitted=True,
     )
     payload = model.to_fs()
     surface = next(s for s in payload["surfaces"] if s["name"] == "grain")
@@ -274,6 +292,7 @@ def test_inclusion_surface_name_collision_is_atomic():
             radius=1,
             properties=STEEL,
             physics="elastic",
+            fitted=True,
         )
     assert len(model.subdomains) == count
     assert not model.inclusions
@@ -347,6 +366,34 @@ def test_material_inclusion_rejects_physics_change_atomically():
             physics="elastic",
             fitted=False,
         )
+    assert model.to_fs() == before
+
+
+def test_inclusions_are_material_only_by_default(tmp_path):
+    model = RadialModel(units="mm")
+    fluid = model.add_layer(
+        name="fluid", radius=10, properties=WATER, physics="acoustic"
+    )
+    model.add_layer(name="bath", radius=15, properties=WATER, physics="acoustic")
+    count = len(model.subdomains)
+    added = model.add_inclusion(
+        name="grain",
+        host="fluid",
+        center=[3, 0],
+        radius=0.5,
+        properties={"Vp": Q_(1800, "m/s")},
+    )
+    assert added is fluid
+    assert len(model.subdomains) == count
+    assert model.inclusions[0]["fitted"] is False
+    model.mesh(tmp_path / "seed.gmp")
+
+    before = model.to_fs()
+    with pytest.raises(ValueError, match="fitted=True") as error:
+        model.add_inclusion(
+            name="steel", host="fluid", center=[-3, 0], radius=0.5, properties=STEEL
+        )
+    assert "physics='elastic'" in str(error.value)
     assert model.to_fs() == before
 
 
