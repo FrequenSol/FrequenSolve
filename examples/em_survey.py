@@ -87,10 +87,6 @@ def build(
     )
     model.add_surface(0.0, name="top")
     properties = {"conductivity": conductivity(coefficients, dimension)}
-    if fixed_grid and mode == "csem":
-        # Prescribe the same mesh sizing field for the background and target.
-        # This adaptation speed is not the physical EM phase velocity.
-        properties["vadapt"] = {"value": 8.01 * max(frequencies) / nx, "units": "km/s"}
     model.add_layer(
         name="earth",
         physics="em:geophysics",
@@ -102,20 +98,23 @@ def build(
     # hmax enforces depth resolution on the adapted grid.
     n = [nx // 2, 1] if dimension == 2 else [nx // 2, 3 * nx // 8, 1]
     sim += model.hex_mesh_generator(n)
+    hmax = 8.01 / nx
+    if fixed_grid and mode == "csem":
+        # Freeze the upper size limit across this known model family. Leave
+        # local attenuation, interfaces and dipole grading to the backend.
+        sigma_max = 0.01 * np.exp(TRUTH.max())
+        skin_m = 1 / np.sqrt(np.pi * max(frequencies) * em.MU0 * sigma_max)
+        hmax = min(hmax, 0.5 * skin_m / 1000)
     sim.mesh.set_adapt(
         order=order,
-        elems_per_wave=1.0,
+        elems_per_wave=2.0,
         adapt_order=False,
-        hmax=8.01 / nx,
+        hmax=hmax,
         f_low=min(frequencies),
         f_high=max(frequencies),
     )
-    if mode == "csem":
-        if fixed_grid:
-            sim.mesh.adapt.f_adapt = max(frequencies)
-            sim.mesh.adapt.extra["src_grading"] = {"d0": 0.04, "d1": 0.38, "factor": 8}
-        else:
-            sim.mesh.adapt.extra["adapt_sources"] = 3
+    if mode == "csem" and fixed_grid:
+        sim.mesh.adapt.f_adapt = max(frequencies)
     if ranks > 1:
         sim.mesh.set_parallel(distribute=True, ranks_per_part=ranks)
     sim += fs.BoundaryCondition(
@@ -385,6 +384,7 @@ def check_adjoint(
     threads=3,
     ranks=1,
     backend="direct",
+    whitening=None,
 ):
     """Compare a random observable covector against all six Born columns.
 
@@ -392,6 +392,9 @@ def check_adjoint(
     of this example's dense SI trace. Never modify the measured trace.
     """
     frequency = FREQUENCIES[1]
+    expected = jac.T @ real_vector(weights)
+    if whitening is not None:
+        weights = whitening.adjoint(weights)
     if mode == "mt":
         scale = mt_scale(frequency)
         dual = em.MTResponse(fields, frequency_hz=frequency, dimension=2).vjp(
@@ -450,7 +453,6 @@ def check_adjoint(
             .reshape((5, 4), order="F")[1:-1, 1:-1]
             .ravel(order="F")
         )
-    expected = jac.T @ real_vector(weights)
     return float(np.linalg.norm(gradient - expected) / np.linalg.norm(expected))
 
 
@@ -467,6 +469,7 @@ def recover(
     backend="direct",
     ranks=1,
     iterations=4,
+    uncertainty_weighted=False,
 ):
     """Small Gauss-Newton inverse problem using native Born fields at 4 Hz."""
     freq = FREQUENCIES[1]
@@ -474,9 +477,23 @@ def recover(
     anomaly_norm = np.linalg.norm(anomaly)
     rng = np.random.default_rng(91)
     noise = rng.normal(size=anomaly.shape) + 1j * rng.normal(size=anomaly.shape)
-    data = observable(
-        mode, truth[1], freq
-    ) + 0.01 * anomaly_norm * noise / np.linalg.norm(noise)
+    clean = observable(mode, truth[1], freq)
+    whitening = None
+    if uncertainty_weighted:
+        # Give every fifth station five times the per-quadrature noise.
+        # The expected squared noise norm is 1% squared of the anomaly power.
+        sigma = np.ones(clean.shape)
+        sigma[::5] = 5.0
+        sigma *= 0.01 * anomaly_norm / (np.sqrt(2) * np.linalg.norm(sigma))
+        data = clean + sigma * noise
+        whitening = em.DataWhitening(data, floor=sigma)
+    else:
+        data = clean + 0.01 * anomaly_norm * noise / np.linalg.norm(noise)
+
+    def weighted(values):
+        return values if whitening is None else whitening.apply(values)
+
+    scale = np.linalg.norm(weighted(anomaly))
     x = np.zeros_like(TRUTH)
     history = []
     for step in range(iterations + 1):
@@ -493,9 +510,14 @@ def recover(
             ranks=ranks,
             backend=backend,
         )
-        residual = real_vector(observable(mode, fields[0], freq) - data) / anomaly_norm
+        raw = observable(mode, fields[0], freq) - data
+        residual = real_vector(weighted(raw)) / scale
         cost = float(np.linalg.norm(residual))
         history.append(dict(relative_error=cost, log_contrast=x.tolist()))
+        if whitening is not None:
+            history[-1]["whitened_rms"] = float(
+                np.linalg.norm(weighted(raw)) / np.sqrt(2 * raw.size)
+            )
         print(mode, step, cost, x, flush=True)
         if step == iterations:
             break
@@ -503,7 +525,8 @@ def recover(
         for j in range(len(x)):
             tangent = born(solver, path, sim, j, freq, threads, ranks, backend)
             columns.append(
-                real_vector(observable(mode, fields[0], freq, tangent)) / anomaly_norm
+                real_vector(weighted(observable(mode, fields[0], freq, tangent)))
+                / scale
             )
         jac = np.column_stack(columns)
         if step == 0:
@@ -518,10 +541,11 @@ def recover(
                 mode,
                 fields[0],
                 weights,
-                jac * anomaly_norm,
+                jac * scale,
                 threads=threads,
                 ranks=ranks,
                 backend=backend,
+                whitening=whitening,
             )
             history[-1]["adjoint_relative_error"] = error
             if not np.isfinite(error) or (backend == "direct" and error > 1.0e-5):
@@ -556,6 +580,7 @@ def recover(
         "mode": mode,
         "history": history,
         "training_hz": freq,
+        "uncertainty_weighted": uncertainty_weighted,
         "unseen_hz": FREQUENCIES[-1],
         "held_out_secondary_error": float(error),
         "relative_model_error": float(
@@ -670,6 +695,11 @@ def main():
     parser.add_argument("--backend", choices=["direct", "mg", "sycl"], default="direct")
     parser.add_argument("--invert", action="store_true")
     parser.add_argument(
+        "--uncertainty-weighted",
+        action="store_true",
+        help="Invert synthetic data with known station-dependent standard errors",
+    )
+    parser.add_argument(
         "--fixed-grid",
         action="store_true",
         help="Use model-independent 3D CSEM source grading for secondary fields",
@@ -697,6 +727,8 @@ def main():
         )
     if args.invert and (args.dimension != 2 or args.collect or args.prepare):
         parser.error("Recovery runs a 2D solver on the current machine")
+    if args.uncertainty_weighted and not args.invert:
+        parser.error("--uncertainty-weighted requires --invert")
     if args.linearize and (args.dimension != 2 or not (args.prepare or args.collect)):
         parser.error("Use --linearize for a 2D --prepare or --collect run")
     if args.prepare and (not args.prepare.is_absolute() or args.backend != "sycl"):
@@ -766,6 +798,7 @@ def main():
                 order=args.order,
                 backend=args.backend,
                 ranks=args.ranks,
+                uncertainty_weighted=args.uncertainty_weighted,
             )
         np.savez_compressed(output / f"{mode}.npz", **summary)
 

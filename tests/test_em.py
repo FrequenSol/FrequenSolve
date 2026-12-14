@@ -8,6 +8,75 @@ from frequensolve import em
 from frequensolve.seismic import Acquisition
 
 
+def test_masked_heterogeneous_errors():
+    data = np.array([[0j, 3 + 4j], [np.nan, 1j]])
+    op = em.DataWhitening(data, floor=[2, 3], relative=0.8, mask=np.isfinite(data))
+    x = np.array([[1j, 1 + 2j], [np.nan, 3]])
+    np.testing.assert_allclose(
+        op.apply(x), [[0.5j, (1 + 2j) / 5], [0, 3 / np.hypot(3, 0.8)]]
+    )
+    np.testing.assert_allclose(op.adjoint(x), op.apply(x))
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+def test_correlated_mt_misfit_pullback(dim):
+    rng = np.random.default_rng(473)
+
+    def random(shape):
+        return rng.normal(size=shape) + 1j * rng.normal(size=shape)
+
+    fields = random((3, 6, 2))
+    fields[:, 3:] *= em.MU0
+    direction = random(fields.shape)
+    direction[:, 3:] *= em.MU0
+    response = em.MTResponse(fields, frequency_hz=3, dimension=dim)
+    data = random((3, 6))
+    a = rng.normal(size=(3, 12, 12))
+    covariance = a @ a.swapaxes(-1, -2) + np.eye(12)
+    mask = rng.random(data.shape) > 0.2
+    op = em.DataWhitening(data, covariance=covariance, mask=mask)
+    raw = response.transfer.reshape(3, 6) - data
+    residual = op.apply(raw)
+    expected = 0.0
+    for row, block, active in zip(raw, covariance, mask):
+        sel = np.repeat(active, 2)
+        vec = np.stack((row.real, row.imag), axis=-1).ravel()[sel]
+        expected += vec @ np.linalg.solve(block[np.ix_(sel, sel)], vec)
+    np.testing.assert_allclose(np.vdot(residual, residual).real, expected)
+    dual = op.adjoint(residual).reshape(response.transfer.shape)
+    gradient = response.vjp(dual)
+    tangent = op.apply(response.jvp(direction).reshape(data.shape))
+    value = np.vdot(gradient, direction).real
+    np.testing.assert_allclose(value, np.vdot(residual, tangent).real)
+
+    def objective(step):
+        pred = em.MTResponse(fields + step * direction, frequency_hz=3, dimension=dim)
+        return 0.5 * np.linalg.norm(op.apply(pred.transfer.reshape(3, 6) - data)) ** 2
+
+    np.testing.assert_allclose(
+        value, (objective(1.0e-6) - objective(-1.0e-6)) / 2.0e-6, rtol=1.0e-6
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"floor": 0},
+        {"floor": -1},
+        {"relative": float("nan")},
+        {"floor": 1, "mask": False},
+        {"floor": 1, "mask": 1},
+        {"covariance": np.eye(2)},
+        {"covariance": np.zeros((4, 4))},
+        {"covariance": np.eye(4), "floor": 1},
+        {"covariance": np.triu(np.ones((4, 4)))},
+    ],
+)
+def test_invalid_uncertainties(kwargs):
+    with pytest.raises(ValueError):
+        em.DataWhitening(np.ones(2), **kwargs)
+
+
 @pytest.mark.parametrize("dim", [2, 3])
 def test_layered_survey(dim):
     survey = em.magnetotelluric(

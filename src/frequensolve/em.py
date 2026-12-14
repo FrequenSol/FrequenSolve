@@ -195,6 +195,98 @@ def _divide(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.linalg.solve(b.swapaxes(-1, -2), a.swapaxes(-1, -2)).swapaxes(-1, -2)
 
 
+class DataWhitening:
+    """Fixed data-space weights for complex EM residuals and sensitivities.
+
+    Specify per-quadrature absolute and fractional standard errors, combined
+    in quadrature using observed amplitudes. Alternatively, supply a real
+    positive definite covariance for each block of n complex channels on the
+    last axis, ordered Re0, Im0, Re1, Im1, ... . Flatten a station's MT
+    transfer to six complex channels for a full 12 by 12 covariance.
+
+    True mask entries select observations. Missing samples are marginalized
+    before factorization. The output has the input shape with zeros in
+    unobserved positions. Use the real part of the complex inner product.
+    """
+
+    def __init__(
+        self,
+        observed: Any,
+        *,
+        floor: Any = None,
+        relative: Any = None,
+        covariance: Any = None,
+        mask: Any = True,
+    ):
+        data = np.asarray(observed, dtype=complex)
+        if not data.ndim or not data.size or np.asarray(mask).dtype.kind != "b":
+            raise ValueError("Expected a nonempty array and a boolean mask")
+        self._mask = np.broadcast_to(mask, data.shape).copy()
+        if not self._mask.any() or not np.isfinite(data[self._mask]).all():
+            raise ValueError("Select at least one datum and only finite observations")
+        self._factor = None
+        if covariance is None:
+
+            def errors(value: Any) -> np.ndarray:
+                if not np.isrealobj(value):
+                    raise ValueError("Standard errors must be real")
+                x = np.broadcast_to(
+                    np.asarray(0 if value is None else value, float), data.shape
+                )
+                if not np.all(np.isfinite(x[self._mask]) & (x[self._mask] >= 0)):
+                    raise ValueError("Standard errors must be finite and nonnegative")
+                return np.where(self._mask, x, 0.0)
+
+            sigma = np.hypot(
+                errors(floor), errors(relative) * np.abs(np.where(self._mask, data, 0))
+            )
+            if not np.all(np.isfinite(sigma[self._mask]) & (sigma[self._mask] > 0)):
+                raise ValueError(
+                    "Expected positive finite uncertainty on each selected sample"
+                )
+            self._sigma = np.where(self._mask, sigma, 1.0)
+            return
+        if floor is not None or relative is not None or not np.isrealobj(covariance):
+            raise ValueError("Supply either real covariance blocks or standard errors")
+        size = 2 * data.shape[-1]
+        cov = np.asarray(covariance, dtype=float)
+        if cov.shape[-2:] != (size, size):
+            raise ValueError(
+                "Covariance dimensions must match the interleaved real and imaginary channels"
+            )
+        cov = np.broadcast_to(cov, data.shape[:-1] + (size, size))
+        active = np.repeat(self._mask, 2, axis=-1)
+        cov = np.where(active[..., :, None] & active[..., None, :], cov, np.eye(size))
+        if not np.isfinite(cov).all() or not np.allclose(
+            cov, cov.swapaxes(-1, -2), rtol=1e-10, atol=0
+        ):
+            raise ValueError("Expected finite symmetric covariance blocks")
+        try:
+            self._factor = np.linalg.cholesky(cov)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError("Expected positive definite covariance blocks") from exc
+
+    def _apply(self, values: Any, transpose: bool) -> np.ndarray:
+        x = np.asarray(values, dtype=complex)
+        if x.shape != self._mask.shape or not np.isfinite(x[self._mask]).all():
+            raise ValueError("Expected matching arrays with finite selected samples")
+        x = np.where(self._mask, x, 0.0)
+        if self._factor is None:
+            return x / self._sigma
+        factor = self._factor.swapaxes(-1, -2) if transpose else self._factor
+        pairs = np.stack((x.real, x.imag), axis=-1).reshape(x.shape[:-1] + (-1, 1))
+        result = np.linalg.solve(factor, pairs)[..., 0]
+        return result[..., ::2] + 1j * result[..., 1::2]
+
+    def apply(self, values: Any) -> np.ndarray:
+        """Whiten a residual or a column of the observation Jacobian."""
+        return self._apply(values, False)
+
+    def adjoint(self, dual: Any) -> np.ndarray:
+        """Pull a whitened covector back to the original observation units."""
+        return self._apply(dual, True)
+
+
 class MTResponse:
     """Full complex impedance and downward tipper from two incident polarizations.
 
