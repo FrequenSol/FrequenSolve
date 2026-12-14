@@ -133,8 +133,13 @@ units, coordinates, source encoding, or instrument response from sample values.
 SEG-Y reads fixed-length traces without assuming a regular inline/crossline
 geometry. By default it uses ``FieldRecord`` for source IDs and ``TraceNumber``
 for receiver IDs. ``segy_headers`` accepts alternate byte positions for
-``source_id``, ``receiver_id``, ``dt``, and ``t0``; interval and delay fields use
-microseconds and milliseconds, respectively. ``endian="little"`` supports
+``source_id``, ``receiver_id``, ``dt``, ``t0``, and ``time_scalar``; interval and
+delay fields use microseconds and milliseconds, respectively, and the delay is
+multiplied by the SEG-Y time scalar (bytes 215-216; negative divides) so
+sub-millisecond first-sample times survive. ``t0=`` (seconds or a Pint time)
+overrides the header delay. ``write_segy`` writes several shots, or a whole
+``TraceDataset`` group, to one file with ``FieldRecord`` = source id and
+``TraceNumber`` = receiver id, which this reader maps back. ``endian="little"`` supports
 little-endian files. Differing per-trace intervals or delays are rejected;
 align those recordings explicitly before conversion. Coordinates and amplitudes
 are not rescaled. Verify that SEG-Y channel identifiers match the acquisition's

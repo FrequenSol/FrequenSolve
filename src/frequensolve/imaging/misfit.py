@@ -1496,8 +1496,42 @@ class Preprocess:
 
         ``scale`` and ``frequency_derivative`` hold one broadcast value or one
         value per encoded RHS; complex values become ``[real, imaginary]``.
+        The same ``q`` multiplies the modeled data at every frequency of the
+        job (the derivative only enters spectral-derivative objectives), so
+        this hook cannot carry a per-frequency source spectrum. Put a
+        frequency-dependent source estimate on the acquisition instead, as
+        ``Acquisition(source_signature=...)``: Sauce applies a
+        :class:`~frequensolve.seismic.SourceSignature` frequency by frequency
+        and differentiates it in frequency::
+
+            spectrum = fs.seismic.TabulatedSpectrum(frequencies, q_of_f)
+            signature = fs.seismic.SourceSignature(
+                spectrum, frequencies=frequencies
+            )  # or {source_id: spectrum, ...} per physical source
         """
 
+        for value, label in ((scale, "scale"), (frequency_derivative, "derivative")):
+            array = None if callable(value) else np.asarray(value)
+            per_frequency = (
+                callable(value)
+                or "frequency" in getattr(value, "dims", ())
+                or (
+                    array is not None
+                    and array.ndim >= 2
+                    and not (
+                        array.ndim == 2
+                        and array.shape[-1] == 2
+                        and not np.iscomplexobj(array)
+                    )
+                )
+            )
+            if per_frequency:
+                raise ValueError(
+                    f"source_spectrum_correction takes one {label} value or one per "
+                    "source RHS, applied at every frequency; for a per-frequency "
+                    "source spectrum use fs.seismic.SourceSignature on the "
+                    "acquisition"
+                )
         scale_pairs = _complex_pairs(scale, "scale")
         derivative_pairs = _complex_pairs(frequency_derivative, "frequency_derivative")
         if len(scale_pairs) != len(derivative_pairs):
