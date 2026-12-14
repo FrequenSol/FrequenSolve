@@ -5,6 +5,15 @@ prepared.
 
 ## Unreleased
 
+- **Model mesh bounds follow the simulation's default length.** Bounds from
+  `LayeredModel.hex_mesh_generator()` and `tet_mesh_generator()` are re-read
+  from the model's limits and depths when the simulation is exported or
+  validated. A model that mixed bare and unit-tagged limits and depths under
+  `Project(units={"length": "km"})` got a box with its bare values read in
+  metres; it now meshes the box it serializes. Bounds you assign or edit are
+  kept. A bare depth no longer takes the units of tagged depths, `z_limits`
+  no longer mixes units, and `sampling_grid` counts samples correctly when an
+  axis and the spacing use different units.
 - Removed the `examples/` directory (`mixed_parameterizations_2d.py`,
   `meshed_controls_2d.py`); the tutorials are the runnable examples.
 - **Default units are SI, set per project, and always written out.** A bare

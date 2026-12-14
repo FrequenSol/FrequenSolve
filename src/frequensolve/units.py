@@ -1116,6 +1116,8 @@ def _derived_inputs(obj: UnitInputs, *names: str) -> UnitInputs:
 
 
 def _same_numbers(value: Any, reference: Any) -> bool:
+    if is_quantity(value) or is_quantity(reference):
+        return False  # derived copies are bare; a quantity is the user's
     try:
         return bool(
             np.array_equal(

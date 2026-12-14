@@ -111,14 +111,6 @@ def _coerce_domain_limits(
     return out, units
 
 
-def _convert_surface_value(
-    value: float,
-    surface: Any,
-    target_units: Optional[str],
-) -> float:
-    return _convert_units(value, _surface_units(surface), target_units)
-
-
 def _convert_dataarray_units(
     data: xr.DataArray,
     source_units: Optional[str],

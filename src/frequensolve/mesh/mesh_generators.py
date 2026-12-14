@@ -3,13 +3,15 @@
 from abc import ABC
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, TypeVar, Union
 
 import numpy as np
 from numpy.typing import NDArray
 
 from frequensolve.units import (
     UnitInputs,
+    _derived_inputs,
+    _same_numbers,
     _units_or_default,
     _with_units,
     default_units,
@@ -82,6 +84,46 @@ def _mesh_bounds_and_units(
         _strip_bound_quantities(u_bound, target_units),
         units_expr,
     )
+
+
+_Length = Tuple[float, Optional[str]]
+
+
+@dataclass(frozen=True)
+class _ModelBox:
+    """A mesh box taken from a model's limits and depths.
+
+    Each axis bound is the least (lower) or greatest (upper) of its candidate
+    lengths ``(value, units)``. ``units`` is ``None`` for a bare length, which
+    is read in the default length in scope when the box is resolved, so a
+    simulation reads its model's bare lengths in its own default length.
+
+    Args:
+        lower: Candidate lengths of each axis's lower bound.
+        upper: Candidate lengths of each axis's upper bound.
+        units: The units of the model's lengths, ``None`` when any is bare.
+    """
+
+    lower: Tuple[Tuple[_Length, ...], ...]
+    upper: Tuple[Tuple[_Length, ...], ...]
+    units: Optional[str] = None
+
+    def resolve(self, units: Optional[str]) -> Tuple[List[float], List[float]]:
+        """Return the lower and upper bounds in ``units``, else the default length."""
+
+        default = default_units("length")
+        target = unit_expression(units) if units is not None else default
+
+        def value(length: _Length) -> float:
+            number, source = length
+            source = source or default
+            if source == target:
+                return float(number)
+            return float(ureg.Quantity(number, source).to(target).magnitude)
+
+        lower = [min(value(length) for length in axis) for axis in self.lower]
+        upper = [max(value(length) for length in axis) for axis in self.upper]
+        return lower, upper
 
 
 @register_class
@@ -360,10 +402,18 @@ class HorizontalSpacing:
         return merge_extra(payload, self.extra, "HorizontalSpacing")
 
 
+_HexT = TypeVar("_HexT", bound="HexMeshGenerator")
+
+
 @register_class
 @dataclass
 class HexMeshGenerator(BaseMeshGenerator):
     """Structured hexahedral mesh generator.
+
+    Bounds from ``LayeredModel.hex_mesh_generator`` are the model's limits
+    and depths. Until a bound is assigned or edited, it is re-read from them
+    when the simulation is exported or validated, so bare model lengths take
+    the simulation's default length.
 
     Args:
         l_bound: Lower coordinate bounds of the mesh box.
@@ -373,7 +423,8 @@ class HexMeshGenerator(BaseMeshGenerator):
             each layer gets the whole number of rows closest to that target
             (see ``LayeredModel.hex_mesh_generator``). When omitted, 8 elements
             per horizontal axis and one row per layer.
-        units: Coordinate units for the bounds.
+        units: Coordinate units for the bounds. Bare bounds without it are in
+            the simulation's default length.
         system: Coordinate-system name for the bounds.
         clip_to_envelope: Whether to clip the mesh to the model envelope.
         triangulate_strips: Whether to triangulate strip-like cells.
@@ -393,6 +444,35 @@ class HexMeshGenerator(BaseMeshGenerator):
     horizontal_spacing: Optional[Union[HorizontalSpacing, Dict[str, Any]]] = None
     core_type: Optional[str] = None
 
+    def _with_model_box(self: _HexT, box: _ModelBox) -> _HexT:
+        """Take the bounds and units from a model's box; see :meth:`_bounds`."""
+
+        self.units = box.units
+        self.l_bound, self.u_bound = box.resolve(self.units)
+        self.__dict__["_model_box"] = box
+        # check_units reports the bounds' bare lengths on the model only.
+        _derived_inputs(self, "l_bound", "u_bound")
+        return self
+
+    def _bounds(self) -> Tuple[Any, Any, Optional[str]]:
+        """Return ``(l_bound, u_bound, units)`` as exported.
+
+        A bound taken from a model and unchanged since is resolved from the
+        model's box in the default length in scope, the simulation's while it
+        exports or validates.
+        """
+
+        box = self.__dict__.get("_model_box")
+        if box is None:
+            return self.l_bound, self.u_bound, self.units
+        lower, upper = box.resolve(self.units)
+        derived = self.__dict__.get("_derived_unit_inputs", {})
+        if not _same_numbers(self.l_bound, derived.get("l_bound")):
+            lower = self.l_bound
+        if not _same_numbers(self.u_bound, derived.get("u_bound")):
+            upper = self.u_bound
+        return lower, upper, self.units
+
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict[str, Any]:
         """Serialize the mesh generator for solver input.
 
@@ -407,11 +487,7 @@ class HexMeshGenerator(BaseMeshGenerator):
         rel_path = ctx.rel_path if ctx is not None else Path()
         if self.l_bound is None or self.u_bound is None:
             raise ValueError("Mesh generator requires l_bound and u_bound")
-        l_bound, u_bound, units = _mesh_bounds_and_units(
-            self.l_bound,
-            self.u_bound,
-            self.units,
-        )
+        l_bound, u_bound, units = _mesh_bounds_and_units(*self._bounds())
 
         if self.n is None:
             self.n = [8] * (len(self.l_bound) - 1) + [1]

@@ -779,11 +779,11 @@ def _domain_from_mesh_generator(
     generator: BaseMeshGenerator,
     ctx: _ValidationContext,
 ) -> Optional[_DomainBounds]:
-    lower_value = getattr(generator, "l_bound", None)
-    upper_value = getattr(generator, "u_bound", None)
+    if not isinstance(generator, HexMeshGenerator):
+        return None
+    lower_value, upper_value, default_units = generator._bounds()
     if lower_value is None or upper_value is None:
         return None
-    default_units = getattr(generator, "units", None)
     try:
         lower, lower_units = _numeric_vector(lower_value, default_units)
         upper, upper_units = _numeric_vector(upper_value, default_units)

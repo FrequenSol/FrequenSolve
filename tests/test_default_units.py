@@ -225,3 +225,68 @@ def test_bare_lengths_follow_project_default_exactly_like_quantities(tmp_path):
     mesh = _plain(bare.to_fs()["Mesh"]["generator"])
     assert mesh == _plain(explicit.to_fs()["Mesh"]["generator"])
     assert (mesh["u_bound"], mesh["units"]) == ([2, 1], "km")
+
+
+def _source_codes(sim, coords):
+    acquisition = fs.Acquisition()
+    acquisition.add_sources(kind="scalar", coords=[coords])
+    sim += acquisition
+    return {issue.code for issue in sim.validate().issues}
+
+
+def test_mixed_bare_and_tagged_model_lengths_mesh_like_the_model(tmp_path):
+    project = fs.Project(name="p", path=tmp_path, units={"length": "km"})
+    sim = project.new_simulation(name="s", physics="acoustic", dimension=2)
+    model = fs.LayeredModel(dimension=2, x_limits=[0.0, 1.0])
+    model.add_surface(name="top", depth=0 * u.km)
+    model.add_layer(name="w", properties={"Vp": 1.5, "Rho": 1.0})
+    model.add_surface(name="bottom", depth=0.75)
+    sim += model
+    sim += model.hex_mesh_generator(n=[2, 2])
+
+    mesh = sim.mesh.mesh
+    assert (mesh.l_bound, mesh.u_bound, mesh.units) == ([0, 0], [1, 0.75], None)
+    payload = _plain(sim.to_fs()["Mesh"]["generator"])
+    assert (payload["u_bound"], payload["units"]) == ([1, 0.75], "km")
+    assert "coordinates.domain.outside" not in _source_codes(sim, [0.5, 0.7])
+    mesh.u_bound[0] = 2.0  # an edited bound is the user's
+    assert _plain(sim.to_fs()["Mesh"]["generator"])["u_bound"] == [2, 0.75]
+
+
+@pytest.mark.parametrize("tagged", ["none", "all", "top", "middle", "x"])
+@pytest.mark.parametrize("dimension", [2, 3])
+@pytest.mark.parametrize("units", [None, {"length": "km"}])
+def test_model_mesh_bounds_read_bare_lengths_in_the_simulation_units(
+    tmp_path, units, dimension, tagged
+):
+    project = fs.Project(name="p", path=tmp_path, units=units)
+    sim = project.new_simulation(name="s", physics="acoustic", dimension=dimension)
+    default = u.Unit(sim.unit_defaults().unit_for("length"))
+
+    def length(value, name):
+        # The same length, tagged in km or bare in the simulation's default.
+        tag = tagged == "all" or tagged == name
+        return (value * default).to(u.km) if tag else value
+
+    horizontal = {"x_limits": [length(0, "x"), length(2, "x")]}
+    if dimension == 3:
+        horizontal["y_limits"] = [length(0, "x"), length(1, "x")]
+    model = fs.LayeredModel(dimension=dimension, **horizontal)
+    for name, depth in (("top", 0.0), ("middle", 0.5), ("bottom", 1.5)):
+        if name != "top":
+            model.add_layer(name=f"above_{name}", properties={"vp": 1500, "rho": 1000})
+        model.add_surface(name=name, depth=length(depth, name))
+    sim += model
+    sim += model.hex_mesh_generator()
+
+    payload = _plain(sim.to_fs()["Mesh"]["generator"])
+    box = [
+        u.Quantity(payload[key], payload["units"]).to(default).magnitude
+        for key in ("l_bound", "u_bound")
+    ]
+    upper = [2, 1, 1.5] if dimension == 3 else [2, 1.5]
+    assert box[0] == pytest.approx([0] * dimension)
+    assert box[1] == pytest.approx(upper)
+    inside = [value - 0.1 for value in upper]
+    assert "coordinates.domain.outside" not in _source_codes(sim, inside)
+    assert "coordinates.domain.outside" in _source_codes(sim, [2.1, *inside[1:]])

@@ -118,6 +118,20 @@ def test_sampling_grid_covers_the_model_at_the_requested_spacing():
         model.sampling_grid(0 * u.m)
 
 
+@pytest.mark.parametrize("x_limits", [[0.0, 1000.0], [0.0, 1.0] * u.km])
+def test_sampling_grid_steps_tagged_depths_in_the_spacing_units(x_limits):
+    model = fs.LayeredModel(dimension=2, x_limits=x_limits)
+    model.add_surface(name="top", depth=0.0)  # zero needs no units
+    model.add_layer(name="sed", properties={"vp": 2.0 * u.km / u.s})
+    model.add_surface(name="bottom", depth=0.5 * u.km)
+
+    grid = model.sampling_grid(100 * u.m)
+
+    assert grid.shape == (11, 6)
+    assert grid.coords["z"].attrs["units"] == "km"
+    np.testing.assert_allclose(grid.z[[0, -1]], [0.0, 0.5])
+
+
 def test_constant_layer_perturbation_needs_a_grid():
     model = _perturbable_model()
     with pytest.raises(ValueError, match="sampling_grid"):

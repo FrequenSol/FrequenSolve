@@ -24,7 +24,13 @@ from frequensolve.model.property import (
     _interp_holding_edges,
     canonical_property_name,
 )
-from frequensolve.units import default_units, is_quantity, unit_expression, ureg
+from frequensolve.units import (
+    _is_unitless,
+    default_units,
+    is_quantity,
+    unit_expression,
+    ureg,
+)
 
 from ._utils import (
     _axis_units,
@@ -222,7 +228,7 @@ class LayeredSamplingMixin:
             )
             if not np.isfinite(step) or step <= 0:
                 raise ValueError("sampling_grid spacing must be positive and finite")
-            low, high = self._axis_limits(axis.direction, target)
+            low, high = self._axis_limits(axis.direction, spacing_units)
             # A tiny tolerance keeps an exact division from adding a sample.
             counts.append(max(2, int(np.ceil((high - low) / step - 1e-9)) + 1))
         samples = self._uniform_samples(counts, axes, axes_units)
@@ -608,11 +614,19 @@ class LayeredSamplingMixin:
         return self._default_z_units()
 
     def _default_z_units(self) -> Optional[str]:
+        """Return the surfaces' depth units, ``None`` if a nonzero depth is bare.
+
+        Bare depths are in the default length, so depths are then given in it.
+        A zero depth reads the same in every unit and does not count.
+        """
+
+        declared = None
         for surface in self.surfaces:
             units = _property_units(surface.depth)
-            if units is not None:
-                return units
-        return None
+            if units is None and _is_unitless(surface.depth.darr):
+                return None
+            declared = declared or units
+        return declared
 
     def _axis_limits(self, axis: str, units: Optional[str]) -> Tuple[float, float]:
         if axis == "x":
