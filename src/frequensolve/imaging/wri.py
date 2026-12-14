@@ -32,7 +32,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from ._artifacts import ControlVectorFile, unqualified_block_name
-from ._backend import fingerprint, reduce_covectors
+from ._backend import fingerprint
 from .controls import ControlState, ControlVector
 from .jobs import FWIOperatorJob
 from .misfit import Comparison, Loss, Normalization
@@ -206,10 +206,12 @@ class WRIBalance:
     """PDE/data split of the WRI objective for several penalties at one model.
 
     Index or iterate it for the :class:`WRIReport` of each penalty; the
-    array properties line up with :attr:`penalties`. A small penalty lets the
-    wavefields follow the wave equation and ignore the data (relative data
-    residual near one, little sensitivity to the data); a large one fits the
-    data at the cost of PDE residual and approaches ordinary FWI.
+    array properties line up with :attr:`penalties`. A small penalty keeps
+    the wavefields at the forward solution: the relative data residual is
+    the FWI residual and the objective tends to the normalized FWI misfit. A
+    large penalty fits the data at the cost of PDE residual: the data residual
+    falls towards zero and the objective falls as ``1 / penalty``. The useful
+    range lies around the transition and depends on the data scale.
     """
 
     reports: Tuple[WRIReport, ...]
@@ -469,9 +471,11 @@ class WRIProblem:
     Args:
         problem: The imaging problem (or a restricted view of it).
         penalty: Weight of the data term relative to the PDE term. Small values
-            keep the wavefields close to the wave equation (robust to a poor
-            starting model, weak data constraint); large values approach FWI.
-            :meth:`balance` reports the PDE/data split for candidate values.
+            keep the wavefields at the forward solution (the objective tends to
+            the FWI misfit); large values let them fit the data at the cost of
+            PDE residual, which makes the objective less prone to cycle
+            skipping. :meth:`balance` reports the PDE/data split for
+            candidate values.
         curvature: Gauss-Newton mode of :attr:`WRILinearization.normal`:
             ``"metric_frozen"`` (default, two extra solves per source and
             frequency) or ``"exact_gn"`` (four) for the centered formulation;
@@ -1164,8 +1168,30 @@ class WRIProblem:
             tasks=tuple(tasks),
         )
 
-    def _covector(self, job: FWIOperatorJob) -> ControlVectorFile:
-        return reduce_covectors(job, self._weights().tolist())
+    def _covector_parts(
+        self, job: FWIOperatorJob
+    ) -> List[Tuple[float, ControlVectorFile]]:
+        """Return ``(weight, file)`` per task.
+
+        Sauce writes WRI covectors in the native control layout
+        (``/controls/<block>``); tasks are combined with
+        :meth:`FWIOperatorJob.wri_reduction_weights`.
+        """
+
+        weights = job.wri_reduction_weights(self._weights())
+        return [
+            (float(weight), ControlVectorFile.read(job.covector_file(task)))
+            for task, weight in enumerate(weights.tolist(), start=1)
+        ]
+
+    @staticmethod
+    def _reduce(
+        parts: Sequence[Tuple[float, ControlVectorFile]], space: Any
+    ) -> ControlVector:
+        total = space.zeros()
+        for weight, part in parts:
+            total = total + weight * _vector_from_file(part, space)
+        return total
 
     # -- actions --------------------------------------------------------------
 
@@ -1196,21 +1222,22 @@ class WRIProblem:
             covector="gradient.h5",
         )
         self._run([job])
-        file = self._covector(job)
-        if file.support:
-            masks = {
-                name: np.asarray(file.support_mask(name), dtype=bool)
-                for name in self.space.blocks
-                if name in file.blocks
-            }
-        else:
+        parts = self._covector_parts(job)
+        masks: Dict[str, np.ndarray] = {}
+        for _, part in parts:
+            if not part.support:
+                continue
+            for name in self.space.blocks:
+                mask = np.asarray(part.support_mask(name), dtype=bool)
+                masks[name] = mask & masks.get(name, mask)
+        if not masks:
             masks = problem._fallback_masks(self.space)
         problem._adopt_masks(masks)
         space = self.space
         report = self._reports(job, self.penalty, divisor)
         result = WRILinearization(
             value=report.value,
-            gradient=_vector_from_file(file, space),
+            gradient=self._reduce(parts, space),
             point=state.vector(space),
             state=state,
             job=job,
@@ -1256,7 +1283,7 @@ class WRIProblem:
             )
         self._run(jobs)
         return [
-            _vector_from_file(self._covector(job), linearization.space).values
+            self._reduce(self._covector_parts(job), linearization.space).values
             for job in jobs
         ]
 
@@ -1289,8 +1316,8 @@ class WRIProblem:
 
         One objective-only job per penalty, submitted together; no gradient.
         Use it to choose ``penalty`` before an inversion: the relative data
-        residual falls from about one (data ignored) towards zero (data fitted)
-        as the penalty grows.
+        residual falls from the FWI residual (small penalties) towards zero
+        (data fitted) as the penalty grows.
         """
 
         values = [_positive(p, "balance penalty") for p in penalties]

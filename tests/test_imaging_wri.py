@@ -105,12 +105,10 @@ class FakeWRISite(FakeImagingSite):
                 product = mu * np.real(Ja.conj().T @ (Ja @ direction)) / divisor
             else:
                 product = mu * np.real(Ja.conj().T @ residual) / divisor
-            ControlVectorFile.from_packed(
-                product,
-                active_sizes,
-                state_fingerprint=f"sha256:{'0' * 64}",
-                control_registry_fingerprint=f"sha256:{'1' * 64}",
-            ).write(job.covector_file(task))
+            # Sauce writes WRI covectors in the native /controls/<block> layout
+            ControlVectorFile.from_packed(product, active_sizes, native=True).write(
+                job.covector_file(task)
+            )
             if "diagonal" in options:
                 ControlVectorFile.from_packed(
                     mu * np.sum(np.abs(Ja) ** 2, axis=0) / divisor,
