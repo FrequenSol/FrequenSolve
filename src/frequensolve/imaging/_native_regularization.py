@@ -53,10 +53,15 @@ class NativeRegularization(Regularization):
     their actual values to the energy. Without it, the model itself is regularized.
     ``fractional_scales={"ss": 0.8, "sp": 0.4, "rho": 2.0}`` optionally
     evaluates each named block's energy on its coefficients divided by that
-    fixed positive reference scale (in control-vector units). This overrides
-    amplitude normalization for named blocks and is frozen in the native
-    context. Unlisted blocks retain their existing scaling; log controls
-    already represent relative changes and normally need no extra scale.
+    fixed positive reference scale. A scale is in the block's control-vector
+    units, the units its property is written in: a property authored with
+    units keeps them (a ``kg/m**3`` density needs ``"rho": 2000.0``), and a
+    bare controlled property is written in the solver's registered units
+    (``km/s``, ``s/km``, ``g/cm**3``, ``GPa``; that density needs
+    ``"rho": 2.0``, as in the example). This overrides amplitude
+    normalization for named blocks and is frozen in the native context.
+    Unlisted blocks retain their existing scaling; log controls already
+    represent relative changes and normally need no extra scale.
     """
 
     smoothing: Any = None

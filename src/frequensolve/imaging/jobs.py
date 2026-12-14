@@ -1325,8 +1325,13 @@ class FWIOperatorJob(_ImagingJobBase):
             postprocess to the covector task parts.
         weights: Optional per-frequency weights for that postprocess.
         control_active: Unqualified names for ``control_sensitivities.active``.
-        sensitivity_quadrature: Defaults to ``"auto"``: unweighted tensor-node sensitivities for pullbacks.
-            Explicit ``"material_intersections"`` selects approximate continuous pullbacks.
+        sensitivity_quadrature: Defaults to ``"auto"``, which keeps native
+            quadrature for every ``fwi_operator`` action, so pullbacks are the
+            exact coefficient covectors of the discrete objective (the
+            transpose of the JVP). Explicit ``"tensor_points"`` samples
+            tensor-hat controls at their nodes without cell-volume weights;
+            explicit ``"material_intersections"`` selects approximate
+            continuous pullbacks.
         gram_derivative: Optional ``control_sensitivities.gram_derivative``.
         outputs: Optional output requests.
     """
@@ -2943,8 +2948,11 @@ class ControlGradientJob(_ImagingJobBase):
         objective_file: Scalar objective output
             (``control_sensitivities.objective``; ``rtm`` and
             ``lsrtm_gradient``, where it is the linearized objective).
-        sensitivity_quadrature: Defaults to ``"auto"`` for tensor-node RTM sensitivities,
-            including receiver-probe diagonals. Explicit ``"material_intersections"``
+        sensitivity_quadrature: Defaults to ``"auto"``: ``rtm`` images sample
+            tensor-hat controls at their nodes without cell-volume weights
+            (including receiver-probe diagonals); other kinds keep native
+            quadrature. Explicit ``"wavefield"`` keeps exact coefficient
+            derivatives for ``rtm``; explicit ``"material_intersections"``
             selects approximate continuous RTM pullbacks.
         gram_derivative: ``"frozen"`` or ``"total"`` DPG Gram dependence.
         current: Optional control-coefficient override file.
