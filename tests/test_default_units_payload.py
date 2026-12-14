@@ -432,3 +432,26 @@ def test_early_resolved_angles_read_bare_degrees():
         payload = bare.to_fs()
     assert payload["rotation_angles"]["units"] == "rad"
     np.testing.assert_allclose(payload["rotation_angles"]["value"], [0, np.pi / 2])
+
+
+def test_saved_tagged_output_request_matches_the_live_request(tmp_path):
+    payloads = {}
+    for tagged in (False, True):
+        project = fs.Project(name=f"p{int(tagged)}", path=tmp_path / str(tagged))
+        sim = project.new_simulation(name="sim", physics="acoustic", dimension=2)
+        sim.mesh.set_adapt(elems_per_wave=2.0, f_adapt=10.0)
+        job = fs.TransientJob(
+            "td",
+            sim,
+            time=fs.TimeIntegration(0.0, 0.4, dt=1e-3),
+            source=fs.TimeFunction.ricker(10.0, delay=0.12),
+            outputs=fs.TraceOutput(schedule=fs.TimeOutput(times=[0.1, 0.2])),
+        )
+        with writing_tagged_quantities(tagged):
+            job.save()
+        saved = json.loads(job.job_file.read_text())
+        payloads[tagged] = saved
+        digest = saved["artifact_contract"]["output_request"]["digest"]
+        assert job.effective_output_request_fingerprint() == digest
+    assert payloads[True]["Time"]["end"] == {"value": 0.4, "units": "s"}
+    assert payloads[False]["Time"]["end"] == 0.4

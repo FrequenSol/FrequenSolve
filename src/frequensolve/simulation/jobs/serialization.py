@@ -48,6 +48,8 @@ from frequensolve.units import (
     contract_quantity,
     contract_value,
     reading_solver_input,
+    tagged_quantities_enabled,
+    writing_tagged_quantities,
 )
 from frequensolve.util.atomic import atomic_write_json
 from frequensolve.util.class_registry import class_registry
@@ -655,9 +657,35 @@ class JobSerializationMixin:
         )
 
     def effective_output_request_fingerprint(self) -> str:
-        """Return the canonical SHA-256 of the live output request."""
+        """Return the canonical SHA-256 of the live output request.
 
-        return self._sha256_payload(self.effective_output_request_payload())
+        A job saved for a solver that reads contract-unit quantities holds
+        them as ``{value, units}``; the same request written either way is the
+        same request, so the form the saved digest was taken in is used.
+        """
+
+        digest = self._sha256_payload(self.effective_output_request_payload())
+        saved = self._saved_output_request_digest()
+        if saved is None or saved == digest:
+            return digest
+        with writing_tagged_quantities(not tagged_quantities_enabled()):
+            other = self._sha256_payload(self.effective_output_request_payload())
+        return other if other == saved else digest
+
+    def _saved_output_request_digest(self) -> Optional[str]:
+        """Return the output-request digest stored in the saved job file."""
+
+        job_file = getattr(self, "_file", None)
+        if job_file is None or not Path(job_file).is_file():
+            return None
+        try:
+            saved = json.loads(Path(job_file).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        digest = (
+            saved.get("artifact_contract", {}).get("output_request", {}).get("digest")
+        )
+        return digest if isinstance(digest, str) else None
 
     def _set_output_request_fingerprint(
         self,
