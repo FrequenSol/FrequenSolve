@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Mapping, cast
 import h5py
 import numpy as np
 
+from frequensolve.model.attenuation import _normalize_model
 from frequensolve.simulation._transient_compat import _LegacyTransientJobAPI
 from frequensolve.simulation.artifact_contract import (
     TaskResult,
@@ -2249,28 +2250,23 @@ def _validate_paraview(
         )
 
 
-def _transient_attenuation_model(model: Any) -> str | None:
-    """Return the transient attenuation model, rejecting frequency-domain laws."""
-    if model is None:
-        return None
+def _transient_attenuation_model(model: Any) -> str:
+    """Return the attenuation law a transient run applies: ``"gsls"`` or ``"none"``.
+
+    Kjartansson, including the solver default an unset law resolves to, is a
+    frequency-domain law; transient runs ignore it and propagate without
+    attenuation. Validation reports that as a notice
+    (``model.attenuation.ignored``), so a model file stays usable in both job
+    types. Unknown law names are rejected.
+    """
     name = getattr(model, "attenuation_model", None)
-    normalized = name.strip().casefold() if isinstance(name, str) else name
-    if normalized not in {"none", "gsls"}:
-        shown = "kjartansson (solver default)" if name is None else repr(name)
-        raise ValueError(
-            f"TransientJob does not support model attenuation {shown}. For "
-            "attenuation, set model.attenuation = fs.AttenuationConfig('gsls', "
-            "frequency_min=..., frequency_max=...) with a fitting band that "
-            "contains the reference frequency (10 Hz unless reference_frequency "
-            "is set); for lossless propagation, set "
-            "model.attenuation_model = 'none'"
-        )
-    if normalized == "gsls":
-        build = getattr(model, "_attenuation_config", None)
-        config = build() if callable(build) else None
-        if config is not None:
-            config.validate()
-    return normalized
+    if name is None or _normalize_model(name) != "gsls":
+        return "none"
+    build = getattr(model, "_attenuation_config", None)
+    config = build() if callable(build) else None
+    if config is not None:
+        config.validate()
+    return "gsls"
 
 
 def _transient_projection(simulation: Any) -> Any:

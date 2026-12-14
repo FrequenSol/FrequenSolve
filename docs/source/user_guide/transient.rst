@@ -64,6 +64,9 @@ Assign a complete transient attenuation law with its physical fitting band:
 Layer properties supply ``Qp`` and ``Qs``. GSLS applies to Cartesian 2D/3D and axisymmetric 2D acoustic,
 elastic and coupled transients; axisymmetric elastic and coupled models relax the
 hoop strain of azimuthal mode 0 only, and axisymmetric PML layers stay lossless.
+Kjartansson is a frequency-domain law: a transient job with a Kjartansson model runs
+without attenuation and validation reports a ``model.attenuation.ignored`` notice, so
+one model file serves frequency-domain and transient jobs.
 
 Waiting for a transient job on a local or SLURM site displays completed/total
 time steps and an estimated finish time once a measured step rate is available.

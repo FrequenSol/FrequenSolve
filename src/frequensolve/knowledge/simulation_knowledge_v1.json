@@ -1406,6 +1406,13 @@
       "remediation": "Use attenuation model 'kjartansson' (or 'none') for frequency-domain workflows; 'gsls' is for TransientJob only."
     },
     {
+      "code": "model.attenuation.ignored",
+      "severity": "warning",
+      "path": "model.attenuation_model",
+      "explanation": "Kjartansson constant-Q attenuation, also the solver default an unset law with attenuation settings resolves to, is a frequency-domain law. A transient job ignores it and propagates without attenuation, so the same model file serves both job types.",
+      "remediation": "Set model.attenuation = fs.AttenuationConfig('gsls', frequency_min=..., frequency_max=...) for transient attenuation, or attenuation_model='none' to state lossless propagation."
+    },
+    {
       "code": "model.missing",
       "severity": "warning",
       "path": "model",

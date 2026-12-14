@@ -214,6 +214,29 @@ def _validate_model(model: Any, ctx: _ValidationContext) -> None:
             path="model.attenuation_model",
             hint="Use TransientJob for gsls, or set attenuation_model='kjartansson'.",
         )
+    law = attenuation.strip().casefold() if isinstance(attenuation, str) else None
+    if ctx.workflow == "transient" and (
+        law == "kjartansson"
+        or (
+            # An unset law with attenuation settings selects the solver default.
+            law is None
+            and (
+                getattr(model, "reference_frequency", None) is not None
+                or getattr(model, "_attenuation_extra", None)
+            )
+        )
+    ):
+        ctx.report.warning(
+            "model.attenuation.ignored",
+            "Kjartansson attenuation applies to frequency-domain jobs; this "
+            "transient job runs without attenuation.",
+            path="model.attenuation_model",
+            hint="For transient attenuation, set model.attenuation = "
+            "fs.AttenuationConfig('gsls', frequency_min=..., frequency_max=...) "
+            "with a band containing the reference frequency (10 Hz unless "
+            "reference_frequency is set); set attenuation_model='none' to "
+            "silence this notice.",
+        )
 
     seen_ids: set[int] = set()
     for index, subdomain in enumerate(getattr(model, "subdomains", []) or []):
