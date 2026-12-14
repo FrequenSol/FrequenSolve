@@ -36,7 +36,9 @@ def test_stage_em_survey(tmp_path, mode, dim):
         assert document["project_path"] == str(remote)
         assert str(tmp_path) not in path.read_text()
     sim = upload / "simulations" / mode
-    solver = json.loads((sim / f"{mode}.json").read_text())["Solver"]
+    simulation = json.loads((sim / f"{mode}.json").read_text())
+    assert simulation["Mesh"]["generator"]["n"] == ([4, 1] if dim == 2 else [2, 2, 1])
+    solver = simulation["Solver"]
     assert solver["gpu_backend"] == "sycl:fp32"
     assert solver["forms_backend"] == "sycl"
     assert solver["coarse_solver"] == "pcg"
