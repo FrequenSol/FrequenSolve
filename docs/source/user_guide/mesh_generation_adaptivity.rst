@@ -26,6 +26,12 @@ Generated meshes use a ``BaseMeshGenerator`` subclass wrapped by
    sim += model.hex_mesh_generator([8, 4])
    sim.mesh.set_adapt(elems_per_wave=2.0, order=4)
 
+``[8, 4]`` asks for 8 elements across and a target vertical edge of a quarter
+of the model height. Layer surfaces stay element boundaries: each layer gets
+the whole number of rows closest to that target, at least one, so thin layers
+stay one element thick and ``[8, 1]`` keeps one row per layer. 3D models and
+models with boreholes currently keep one row per layer.
+
 The current external mesh path supports FrequenSolve's :term:`GMP` mesh format. Public
 support for other mesh formats can be added as needed.
 

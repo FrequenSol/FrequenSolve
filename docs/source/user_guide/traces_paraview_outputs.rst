@@ -393,14 +393,20 @@ dimension-independent ``"volume"`` target internally:
        parts=["real", "imag", "abs"],
    )
 
-Configured requests are available as ``job.outputs.vtk`` and their resolved
-local paths as ``job.vtk_outputs``. Sites use the same vocabulary when results
-need to be transferred explicitly:
+Configured requests are available as ``job.outputs.vtk``. ``job.vtk_outputs``
+maps each request name to the folder it writes into. Requests share the default
+``ParaView`` folder unless they set ``path=``, and the solver names every file
+after its request: ``<name>_<index>.vtu`` (or ``.vtr``) for each frequency or
+snapshot, plus ``<name>.pvd`` listing the snapshots of a transient job. Use
+``output_files(base=name)`` on the run result to list one request's files.
+Sites use the same vocabulary when results need to be transferred explicitly:
 
 .. code-block:: python
 
+   result = site.submit(job).wait()
    site.fetch_vtk(job)
-   job.vtk_outputs
+   folder = job.vtk_outputs["pv"]          # shared ParaView/ folder by default
+   files = result.output_files(base="pv", existing=True)
 
 Besides material properties, two element labels can be requested:
 ``Domain`` is the model domain (layer or material region) id of each element,

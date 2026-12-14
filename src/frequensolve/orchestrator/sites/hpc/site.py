@@ -2803,6 +2803,10 @@ class SlurmSite(BaseSite):
 
         Args:
             job: A BaseJob object.
+
+        Returns:
+            ``job.vtk_outputs``: each request name mapped to its local output
+            folder. Requests can share a folder; their files start with the name.
         """
 
         fetched = self.fetch_artifacts(

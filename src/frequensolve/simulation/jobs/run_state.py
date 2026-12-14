@@ -312,6 +312,11 @@ class JobRunStateMixin:
         ``dofs`` (unknowns) and ``elements``, or ``None`` before the task has
         committed a result.
 
+        ``duration_seconds`` is the task's wall-clock time from launch to exit,
+        including any time the machine slept: the solver's own ``elapsed``
+        timing when its task result is committed, otherwise the launcher's
+        measurement.
+
         Returns:
             List of rows containing task number, frequency, status, trace path,
             current-output flag, duration, problem size, and raw metadata.
@@ -354,7 +359,7 @@ class JobRunStateMixin:
                         "timings": dict(result.timings),
                         "resources": dict(result.resources),
                         "timestamps": dict(result.timestamps),
-                        "duration_seconds": sum(result.timings.values()),
+                        "duration_seconds": result.elapsed_seconds,
                     }
                 ),
             }
@@ -1960,7 +1965,7 @@ class JobRunStateMixin:
                     "phases": dict(result.timings),
                     "resources": dict(result.resources),
                     "timestamps": dict(result.timestamps),
-                    "duration_seconds": sum(result.timings.values()),
+                    "duration_seconds": result.elapsed_seconds,
                 }
             )
         return records
