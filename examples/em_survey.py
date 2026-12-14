@@ -72,6 +72,7 @@ def build(
     backend="direct",
     frequencies=FREQUENCIES,
     fixed_grid=False,
+    tolerance=1e-4,
 ):
     project = fs.Project(name="em", path=root, load_if_exists=False)
     sim = project.new_simulation(
@@ -143,7 +144,7 @@ def build(
             mode="fast",
             grids=3,
             coarse_solver="pcg",
-            tolerance=1e-4,
+            tolerance=tolerance,
             max_iter=500,
             gpu_backend="sycl:fp32" if device else "none",
             **(
@@ -470,6 +471,7 @@ def recover(
     ranks=1,
     iterations=4,
     uncertainty_weighted=False,
+    tolerance=1e-4,
 ):
     """Small Gauss-Newton inverse problem using native Born fields at 4 Hz."""
     freq = FREQUENCIES[1]
@@ -509,6 +511,7 @@ def recover(
             threads=threads,
             ranks=ranks,
             backend=backend,
+            tolerance=tolerance,
         )
         raw = observable(mode, fields[0], freq) - data
         residual = real_vector(weighted(raw)) / scale
@@ -568,6 +571,7 @@ def recover(
         threads=threads,
         ranks=ranks,
         backend=backend,
+        tolerance=tolerance,
     )
 
     def held(y):
@@ -693,6 +697,9 @@ def main():
     parser.add_argument("--order", type=int, default=3)
     parser.add_argument("--nx", type=int, default=24, help="Target cells across 8 km")
     parser.add_argument("--backend", choices=["direct", "mg", "sycl"], default="direct")
+    parser.add_argument(
+        "--tolerance", type=float, help="Relative FS_MG solve tolerance (default 1e-4)"
+    )
     parser.add_argument("--invert", action="store_true")
     parser.add_argument(
         "--uncertainty-weighted",
@@ -702,7 +709,7 @@ def main():
     parser.add_argument(
         "--fixed-grid",
         action="store_true",
-        help="Use model-independent 3D CSEM source grading for secondary fields",
+        help="Use a common adaptation frequency and skin-depth cap for 3D CSEM",
     )
     parser.add_argument(
         "--linearize",
@@ -715,6 +722,13 @@ def main():
         "--collect", action="store_true", help="Check retrieved SYCL results"
     )
     args = parser.parse_args()
+    if args.tolerance is not None:
+        if args.backend == "direct" or args.collect:
+            parser.error("--tolerance requires an MG or SYCL solve or preparation")
+        if not 0 < args.tolerance < 1:
+            parser.error("Use a relative tolerance between zero and one")
+        if args.backend == "sycl" and args.tolerance <= 1e-7:
+            parser.error("Single-precision SYCL requires tolerance above 1e-7")
     if (
         args.threads < 1
         or args.ranks < 1
@@ -744,6 +758,7 @@ def main():
         dimension=args.dimension,
         ranks=args.ranks,
         backend=args.backend,
+        tolerance=args.tolerance or 1e-4,
     )
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=args.collect)
@@ -799,6 +814,7 @@ def main():
                 backend=args.backend,
                 ranks=args.ranks,
                 uncertainty_weighted=args.uncertainty_weighted,
+                tolerance=args.tolerance or 1e-4,
             )
         np.savez_compressed(output / f"{mode}.npz", **summary)
 
