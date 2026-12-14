@@ -163,3 +163,37 @@ def test_problem_observed_vector_and_residual_read_a_trace_store(tmp_path):
     assert isinstance(observed, DataVector) and observed.space == space
     expected = values[:, :, [1, 0]].transpose(2, 0, 1)
     np.testing.assert_allclose(observed.values, expected.reshape(-1), rtol=1e-6)
+
+
+def test_observed_data_of_a_forward_job_reads_its_packed_traces(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import h5py
+
+    from frequensolve.imaging import ObservedData
+
+    packed = tmp_path / "traces" / "generations" / "run" / "segment.h5"
+    packed.parent.mkdir(parents=True)
+    h5py.File(packed, "w").close()
+    job = SimpleNamespace(
+        trace_path=tmp_path / "traces",
+        f_list=list(DAMPED),
+        trace_outputs=SimpleNamespace(groups=("line",)),
+        trace_manifest=SimpleNamespace(packed_file=packed),
+    )
+    opened = []
+
+    def open_traces(path):
+        opened.append(path)
+        traces = _Traces(DAMPED)
+        traces.close = lambda: None
+        return traces
+
+    monkeypatch.setattr(TraceDataset, "open", staticmethod(open_traces))
+    space = _space([DAMPED[2], DAMPED[0]])
+
+    values = observed_vector_values(space, list(ObservedData(job).groups.values()))
+
+    assert opened == [packed]
+    expected = np.asarray([DAMPED[2], DAMPED[0]])[:, None] * (1.0 + np.arange(3))
+    np.testing.assert_allclose(values, expected.reshape(-1))
