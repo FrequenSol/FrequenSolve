@@ -297,7 +297,11 @@ def test_moving_receiver_doppler_synthesis():
 def test_moving_receiver_trace_reads_each_frequency_once(tmp_path, monkeypatch):
     pytest.importorskip("dask.array")
     from frequensolve.seismic.traces import TraceDataset
-    from frequensolve.simulation.jobs.artifacts import TraceManifest, TraceOutputHandle
+    from frequensolve.simulation.jobs.artifacts import (
+        TraceManifest,
+        TraceOutputHandle,
+        _moving_receiver_catalog,
+    )
 
     project = fs.Project(name="moving", path=tmp_path / "project")
     simulation = project.new_simulation(name="wave", physics="acoustic", dimension=2)
@@ -326,6 +330,7 @@ def test_moving_receiver_trace_reads_each_frequency_once(tmp_path, monkeypatch):
             result_path=tmp_path,
             output_path=tmp_path,
             project_path=project.path,
+            moving_receivers=_moving_receiver_catalog(job, job.f_list),
         )
     )
     traces.store._consolidated = path

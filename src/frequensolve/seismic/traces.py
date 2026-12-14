@@ -237,6 +237,7 @@ class TraceDataset:
                 artifact_contract=manifest.artifact_contract,
                 pack=manifest.pack,
                 wavefield_packs=manifest.wavefield_packs,
+                moving_receivers=dict(manifest.moving_receivers),
             ),
             upscale=upscale,
         )
@@ -607,6 +608,10 @@ class TraceDataset:
     ):
         """Read one reconstructed time-domain gather.
 
+        A moving receiver group of a ``FrequencyDomainJob`` is synthesized at
+        the job's ``receiver_times`` by :meth:`moving_receiver_trace`; it
+        accepts only ``T_max`` and ``weights``.
+
         Args:
             group: Receiver group name.
             component: Component name.
@@ -625,6 +630,35 @@ class TraceDataset:
             **kwargs: Additional ``TraceStore.read_TD`` options.
         """
 
+        if group in self.manifest.moving_receivers:
+            weights = kwargs.pop("weights", None)
+            unsupported = [
+                name
+                for name, value in (
+                    ("wavelet", wavelet),
+                    ("reconstruction", reconstruction),
+                    ("target_df", target_df),
+                    ("high_frequency_taper", high_frequency_taper),
+                    ("interpolation_time_shift", interpolation_time_shift),
+                )
+                if value is not None
+            ]
+            if upscale != 1:
+                unsupported.append("upscale")
+            if laplace_compensation not in ("auto", "on", True):
+                unsupported.append("laplace_compensation")
+            unsupported.extend(kwargs)
+            if unsupported:
+                raise ValueError(
+                    f"Moving receiver group {group!r} is synthesized at the job's "
+                    "receiver_times with its source time functions already "
+                    f"applied; unsupported options: {', '.join(unsupported)}"
+                )
+            trace = self.moving_receiver_trace(
+                group, component, source=source, weights=weights
+            )
+            return trace if T_max is None else trace.sel(time=slice(None, T_max))
+
         return self.store.read_TD(
             group,
             component,
@@ -640,6 +674,85 @@ class TraceDataset:
             **kwargs,
         )
 
+    def moving_receiver_trace(
+        self,
+        group: str,
+        component: str,
+        source: int = 1,
+        *,
+        weights: Any = None,
+    ):
+        """Synthesize the trace of a moving receiver group of a frequency-domain job.
+
+        Frequency slices of the stored time-major path catalog are streamed
+        into a real trace at the job's ``receiver_times``, with the Laplace
+        damping compensated. The stored spectra already contain the source time
+        functions. Default weights need a uniform grid of spacing ``df``
+        starting at ``df`` (the zero-frequency term is treated as zero) or at
+        zero, with one shared Laplace damping; a damped grid may start at the
+        regular zero-frequency sample ``-1j*sigma``, which keeps the mean of
+        the damped trace.
+
+        Args:
+            group: Moving receiver group name.
+            component: Component name.
+            source: One-based source id.
+            weights: Optional real synthesis weights in the job's frequency
+                order.
+
+        Returns:
+            ``DataArray`` with ``time`` and physical ``receiver`` dimensions and
+            time-dependent receiver coordinates in metres.
+        """
+
+        import xarray as xr
+
+        from frequensolve.simulation._acquisition_motion import synthesize_samples
+
+        catalog = self.manifest.moving_receivers.get(group)
+        if catalog is None:
+            raise ValueError(
+                f"Receiver group {group!r} is not a moving frequency-domain group"
+            )
+        times = np.asarray(catalog["times"], dtype=float)
+        count = int(catalog["receiver_count"])
+        expected = np.asarray(catalog["frequencies"], dtype=complex)
+        fd = self.store.read_FD(
+            group, component, source, fill_missing=False, frequency_chunk_size=1
+        )
+        frequencies = np.asarray(fd.frequency) + 1j * np.asarray(fd.coords["laplace"])
+        stored_order = np.argsort(frequencies, kind="stable")
+        expected_order = np.argsort(expected, kind="stable")
+        if len(frequencies) != len(expected) or not np.allclose(
+            frequencies[stored_order], expected[expected_order]
+        ):
+            raise ValueError(
+                "Moving receiver synthesis requires every requested frequency"
+            )
+        if weights is not None:
+            weights = np.asarray(weights, dtype=float)
+            if weights.shape != expected.shape:
+                raise ValueError("Synthesis weights must match the job frequencies")
+            ordered_weights = np.empty_like(weights)
+            ordered_weights[stored_order] = weights[expected_order]
+            weights = ordered_weights
+
+        def samples():
+            for k in range(len(frequencies)):
+                yield np.asarray(fd.isel(frequency=k)).reshape(len(times), count)
+
+        values = synthesize_samples(frequencies, times, samples(), weights=weights)
+        return xr.DataArray(
+            values,
+            dims=("time", "receiver"),
+            coords={
+                "time": times,
+                "receiver": np.arange(1, count + 1),
+                **catalog.get("coordinates", {}),
+            },
+            attrs={"receiver_group": group, "component": component},
+        )
+
     def laplace_domain(
         self,
         group: str,
@@ -652,6 +765,11 @@ class TraceDataset:
     ):
         """Read one Laplace-domain gather."""
 
+        if group in self.manifest.moving_receivers:
+            raise ValueError(
+                f"Moving receiver group {group!r} has no Laplace-domain gather; "
+                "read it with time_domain or moving_receiver_trace"
+            )
         return self.store.read_LD(
             group,
             component,

@@ -968,7 +968,8 @@ A moving receiver requires evaluation at its position at each recording time:
 
    d(t_n) = \operatorname{Re}\int U(X_r(t_n),f)\,e^{2\pi i f t_n}\,df.
 
-Supply ``receiver_times`` on ``FrequencyDomainJob`` and call
+Supply ``receiver_times`` on ``FrequencyDomainJob`` and read the group with
+``result.traces().time_domain(group, component, 1)`` or
 ``job.moving_receiver_trace(group, component, source=1)`` after solving. The return
 value is an xarray array with ``time`` and physical ``receiver`` axes, plus
 ``x``, ``z`` (and 3D ``y``) coordinates indexed by time and receiver in metres.

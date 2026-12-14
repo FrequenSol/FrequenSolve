@@ -14,7 +14,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Iterable,
-    Iterator,
     List,
     Literal,
     Mapping,
@@ -81,7 +80,9 @@ class FrequencyDomainJob(BaseJob):
         receiver_times: Recording times, in seconds or as a Pint quantity, at
             which moving receiver groups are sampled. Required when a receiver
             group has ``motion``; read the traces with
-            :meth:`moving_receiver_trace`, starting ``f_list`` at ``df``.
+            ``result.traces().time_domain(group, component, source)`` or
+            :meth:`moving_receiver_trace`. Start an undamped ``f_list`` at
+            ``df``; a damped one may start at ``-1j*sigma``.
 
         phase_derivatives: Highest physical-frequency derivative to compute,
             from zero (the default) through four. A positive value selects the
@@ -258,72 +259,23 @@ class FrequencyDomainJob(BaseJob):
         """Stream frequency slices into a trace. Weights follow the job's frequency order.
 
         Default weights need a uniform grid of spacing ``df`` starting at
-        ``df`` (the DC term is treated as zero, as in ``TimeDomainJob``) or at
-        zero, with one shared Laplace damping. A source with a static part
-        loses its trace mean on a grid that starts at ``df``.
+        ``df`` (the zero-frequency term is treated as zero) or at zero, with
+        one shared Laplace damping. A damped grid may start at the regular
+        zero-frequency sample ``-1j*sigma``, which keeps the mean of the
+        damped trace; undamped grids start at ``df``.
         """
-        import xarray as xr
-
-        from frequensolve.simulation._acquisition_motion import synthesize_samples
-
-        receiver_times = self.receiver_times
-        if receiver_times is None:
+        if self.receiver_times is None:
             raise ValueError("This job has no receiver recording times")
         sim = cast(
             "SeismicSimulation",
             self._simulation_with_overrides(super()._simulation_overrides_payload()),
         )
-        authored = sim.acquisition.receiver_groups[group]
-        if authored.motion is None:
+        if sim.acquisition.receiver_groups[group].motion is None:
             raise ValueError("The requested receiver group is stationary")
         with self.traces.open() as traces:
-            fd = traces.frequency_domain(
-                group, component, source, fill_missing=False, frequency_chunk_size=1
+            return traces.moving_receiver_trace(
+                group, component, source=source, weights=weights
             )
-            frequencies = np.asarray(fd.frequency) + 1j * np.asarray(
-                fd.coords["laplace"]
-            )
-
-            expected = np.asarray(self.f_list, dtype=complex)
-            stored_order = np.argsort(frequencies, kind="stable")
-            expected_order = np.argsort(expected, kind="stable")
-            if len(frequencies) != len(expected) or not np.allclose(
-                frequencies[stored_order], expected[expected_order]
-            ):
-                raise ValueError(
-                    "Moving receiver synthesis requires every requested frequency"
-                )
-            if weights is not None:
-                weights = np.asarray(weights, dtype=float)
-                if weights.shape != expected.shape:
-                    raise ValueError("Synthesis weights must match the job frequencies")
-                ordered_weights = np.empty_like(weights)
-                ordered_weights[stored_order] = weights[expected_order]
-                weights = ordered_weights
-
-            def samples() -> Iterator[np.ndarray]:
-                for k in range(len(frequencies)):
-                    yield np.asarray(fd.isel(frequency=k)).reshape(
-                        len(receiver_times), authored.size
-                    )
-
-            values = synthesize_samples(
-                frequencies, receiver_times, samples(), weights=weights
-            )
-        from frequensolve.simulation._acquisition_motion import (
-            receiver_trace_coordinates,
-        )
-
-        return xr.DataArray(
-            values,
-            dims=("time", "receiver"),
-            coords={
-                "time": receiver_times,
-                "receiver": np.arange(1, authored.size + 1),
-                **receiver_trace_coordinates(self, group, receiver_times),
-            },
-            attrs={"receiver_group": group, "component": component},
-        )
 
     def _legacy_motion_overrides_payload(self) -> dict:
         """Compile job-owned source loads without modifying the shared simulation."""

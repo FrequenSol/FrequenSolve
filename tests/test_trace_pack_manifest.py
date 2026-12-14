@@ -11,7 +11,11 @@ from frequensolve.simulation.artifact_contract import (
     ArtifactContractError,
     ArtifactRequest,
 )
-from frequensolve.simulation.jobs.artifacts import RunMetadata, TraceManifest
+from frequensolve.simulation.jobs.artifacts import (
+    RunMetadata,
+    TraceManifest,
+    _moving_receiver_catalog,
+)
 
 
 def _write_segment(path, *, value, frequency, dataset_number, laplace=0.0):
@@ -121,6 +125,7 @@ def test_moving_receiver_synthesis_aligns_packed_damping_and_job_weights(
         result_path=tmp_path,
         output_path=tmp_path,
         project_path=project.path,
+        moving_receivers=_moving_receiver_catalog(job, job.f_list),
     )
     traces = TraceDataset(manifest)
     traces._store = TraceStore(
@@ -129,6 +134,14 @@ def test_moving_receiver_synthesis_aligns_packed_damping_and_job_weights(
     monkeypatch.setattr(TraceOutputHandle, "open", lambda self: traces)
     trace = job.moving_receiver_trace("surface", "p", weights=[1, 0])
     np.testing.assert_allclose(trace.values[:, 0], [2, 2 * np.exp(0.2 * np.pi)])
+    # The dataset reads the same moving trace through time_domain.
+    dataset_trace = traces.time_domain("surface", "p", 1, weights=[1, 0])
+    np.testing.assert_allclose(dataset_trace.values, trace.values)
+    np.testing.assert_allclose(dataset_trace["x"].values, trace["x"].values)
+    with pytest.raises(ValueError, match="unsupported options: upscale"):
+        traces.time_domain("surface", "p", 1, upscale=2)
+    with pytest.raises(ValueError, match="no Laplace-domain gather"):
+        traces.laplace_domain("surface", "p", 1)
 
 
 def _pack_catalog(tmp_path, *, dataset_numbers=(1, 2)):
