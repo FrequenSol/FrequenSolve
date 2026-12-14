@@ -21,6 +21,11 @@ prepared.
   poroelastic jobs accept `strain`, and transient `anisotropic_acoustic` jobs
   accept `normal_stress`, `pressure_horizontal`, `pressure_axial` and
   `pressure` receivers.
+- **Transient control sensitivities: focusing misfit and per-receiver
+  windows.** `control_sensitivities["misfit"]` accepts
+  `comparison="focusing"` with `focus_half_width` (seconds around zero lag),
+  and time windows may name one-based `receiver_ids` with start and end
+  vectors shared by all shots, or source-by-receiver matrices.
 - **Receiver components take `time_derivative`.** `ReceiverComponent` and
   `add_component` accept an integer power of the time derivative from -2 to
   2, which the solver already reads; the component's `units` then describe the
