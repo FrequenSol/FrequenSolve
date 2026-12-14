@@ -74,24 +74,6 @@ prepared.
   the reference's own units or, for a bare reference, the solver's registered
   units (km/s, g/cm^3, GPa). Limits given in different units than the
   reference were compared as raw numbers before.
-- **Explicit regularization weights on finely-authored blocks change
-  meaning.** The solver now keeps material control vectors in the units their
-  property is authored in, not always in its registered km/s, g/cm^3 or GPa.
-  For a block authored in finer units (m/s, kg/m^3, Pa), whose values are
-  larger by a factor `r` (1000 for m/s against km/s), an explicit Tikhonov
-  `alpha` therefore acts `r**2` more strongly and an explicit TV or TGV
-  weight `r` more strongly. Divide explicit weights by `r**2` (Tikhonov) or
-  `r` (TV/TGV) to keep a tuned regularization.
-  `NativeRegularization(fractional_scales=...)` and `ReceiverBlockDiagonal`
-  `scales` are likewise in the block's units: a kg/m^3 density block needs
-  `{"rho": 2000.0}`, a bare-authored one (written in g/cm^3) `{"rho": 2.0}`.
-- `FWIOperatorJob` documentation: under `sensitivity_quadrature="auto"` the
-  solver keeps native quadrature for every `fwi_operator` action, so FWI
-  gradients are exact covectors of the discrete objective; unweighted nodal
-  tensor sampling is for RTM images, or explicit `"tensor_points"`.
-- `diff_gathers(..., stack="vertical")` labels the shared receiver axis once
-  under the bottom panel and the time axis on every panel, and defaults to a
-  tall figure.
 - **Solver inputs carry their units for every dimensional value.** When the
   solver's capability catalog lists `units.tagged_quantities`, the SDK writes
   the values Sauce used to read in fixed units as `{"value", "units"}`: mesh
@@ -105,6 +87,17 @@ prepared.
   angles and attenuation frequencies. Bare numbers in an angular coordinate
   system are written with one unit per axis. Older solvers get the same values
   as bare numbers in the units they read.
+- **Explicit regularization weights on finely-authored blocks change
+  meaning.** The solver now keeps material control vectors in the units their
+  property is authored in, not always in its registered km/s, g/cm^3 or GPa.
+  For a block authored in finer units (m/s, kg/m^3, Pa), whose values are
+  larger by a factor `r` (1000 for m/s against km/s), an explicit Tikhonov
+  `alpha` therefore acts `r**2` more strongly and an explicit TV or TGV
+  weight `r` more strongly. Divide explicit weights by `r**2` (Tikhonov) or
+  `r` (TV/TGV) to keep a tuned regularization.
+  `NativeRegularization(fractional_scales=...)` and `ReceiverBlockDiagonal`
+  `scales` are likewise in the block's units: a kg/m^3 density block needs
+  `{"rho": 2000.0}`, a bare-authored one (written in g/cm^3) `{"rho": 2.0}`.
 - Plain 2D simulations have one out-of-plane line length L for every source
   kind: `project.new_simulation(..., dimension=2, line_length=100 * u.m)`,
   default 1 km. A 2D point source of strength A loads the line density A/L,
@@ -138,6 +131,25 @@ prepared.
   `wri.balance([0.1, 1, 10])` reports the PDE/data split per penalty at the
   current model. Unsupported misfits, controls, preprocessing and receivers
   are rejected before any job runs.
+- `FWIOperatorJob` (and with it every `ImagingProblem` gradient, JVP, VJP and
+  normal action) requests `sensitivity_quadrature="wavefield"` by default, so
+  `J.H` is the exact transpose of `J` for every control basis. Under `"auto"`
+  the solver also keeps native quadrature for every `fwi_operator` action;
+  unweighted nodal tensor sampling is for RTM images, or explicit
+  `"tensor_points"`.
+- `diff_gathers(..., stack="vertical")` labels the shared receiver axis once
+  under the bottom panel and the time axis on every panel, and defaults to a
+  (10, 9) figure, so each panel is as wide as side by side. `plot_gather` and
+  `diff_gathers` take `receiver_coord=` and `time_units=`.
+- `plot_vtu` frames part of a model with `bounds=` (in the file's coordinate
+  units, metres, or as Pint quantities; cells reaching into the window are
+  kept whole) and stretches depth with `vertical_exaggeration=`; it overlays
+  labelled `points=` and a panel `title=`, sets `clim_percentile=` colour
+  limits by area (`fs.vtu_clim` shares them across panels), keeps field
+  keyword arguments off the `show_edges` overlay (`edge_kwargs=`), and never
+  closes a `plotter=` passed in. `read_vtu`/`plot_vtu` read `.pvtu`, `.vtr`
+  and `.pvtr` files; 2D grids are shown in the x-depth view whichever plane
+  the file uses.
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks

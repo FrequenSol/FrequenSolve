@@ -1420,7 +1420,8 @@ def plot_vtu(
         ``None`` after showing the plot. When ``return_mesh=True``, returns
         ``(plotter, mesh)`` so callers can continue customizing or inspecting
         the plot. ``show=False`` without ``return_mesh`` or ``screenshot``
-        returns the open plotter to add to and show later.
+        returns the open plotter it made, to add to and show later; a
+        ``plotter=`` passed in is left open and ``None`` is returned.
     """
 
     pv = _pyvista()
@@ -1534,7 +1535,7 @@ def plot_vtu(
         plotter.screenshot(str(screenshot))
     if show:
         plotter.show()
-    elif screenshot is None and not return_mesh:
+    elif owns_plotter and screenshot is None and not return_mesh:
         return plotter  # the caller adds to it and shows it
     if return_mesh:
         return plotter, display_mesh

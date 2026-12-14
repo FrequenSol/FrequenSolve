@@ -4,6 +4,7 @@ import json
 import shutil
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
 import h5py
 import numpy as np
@@ -2190,6 +2191,7 @@ def test_trace_dataset_long_domain_methods_match_short_aliases():
 
     traces = TraceDataset.__new__(TraceDataset)
     traces._store = DummyStore()
+    traces.manifest = SimpleNamespace(moving_receivers={})
     wavelet = object()
 
     assert traces.frequency_domain("surface", "p", source=7) == traces.fd(

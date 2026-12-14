@@ -516,7 +516,11 @@ def test_status_is_plain_in_notebooks_and_with_no_color(monkeypatch):
     terminal = _TerminalStdout()
     monkeypatch.setattr(sys, "stdout", terminal)
     monkeypatch.setattr(base, "_check_if_notebook", lambda: True)
+    # A notebook shows a skipped run in the run table at wait(), not at submit.
     RunHandle.skipped(DummyBaseSite(verbose=False), DummyJob())
+    assert terminal.getvalue() == ""
+    skipped = JobStatus(state="skipped", return_code=0, message="Run is current")
+    DummyBaseSite(verbose=False)._emit_status(skipped)
     monkeypatch.setattr(base, "_check_if_notebook", lambda: False)
     monkeypatch.setenv("NO_COLOR", "1")
     RunHandle.skipped(DummyBaseSite(verbose=False), DummyJob())

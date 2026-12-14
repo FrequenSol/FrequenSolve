@@ -294,11 +294,15 @@ def test_illumination_smooths_bspline_lattices_on_their_breakpoints(
 
     monkeypatch.setattr(NativeCurvature, "rickett", recording)
     lattice = im.GridParameters("vp", "sediment", shape=[5, 4], degree=degree)
-    problem = _problem(tmp_path, StatisticalSite(), controls=im.ControlSpace(vp=lattice))
+    problem = _problem(
+        tmp_path, StatisticalSite(), controls=im.ControlSpace(vp=lattice)
+    )
     lin = problem.linearize()
     block = lin.space.block("vp")
     if degree == 3:
-        assert not np.allclose(np.diff(block.coords["z"]), np.diff(block.coords["z"])[0])
+        assert not np.allclose(
+            np.diff(block.coords["z"]), np.diff(block.coords["z"])[0]
+        )
     # Breakpoints 1000 m (x: 4000 m / 4 spans) and 433 m (z: 1300 m / 3 spans) apart.
     smoothing = {"x": 1500.0, "z": 400.0}
     reference = im.ControlVector(np.linspace(1.0, 2.0, lin.space.size), lin.space)
@@ -309,7 +313,9 @@ def test_illumination_smooths_bspline_lattices_on_their_breakpoints(
     assert np.isfinite(calibration.weights.values).all()
 
     uneven = im.GridParameters(
-        "vp", "sediment", nodes={"x": [0.0, 1000.0, 4000.0], "z": [200.0, 1500.0]},
+        "vp",
+        "sediment",
+        nodes={"x": [0.0, 1000.0, 4000.0], "z": [200.0, 1500.0]},
         degree=degree,
     )
     problem = _problem(
@@ -317,9 +323,7 @@ def test_illumination_smooths_bspline_lattices_on_their_breakpoints(
     )
     lin = problem.linearize()
     with pytest.raises(ValueError, match="regularly spaced"):
-        lin.illumination(
-            im.ReferenceIllumination(reference=lin.space.zeros() + 1.0)
-        )
+        lin.illumination(im.ReferenceIllumination(reference=lin.space.zeros() + 1.0))
 
 
 def native_solver():

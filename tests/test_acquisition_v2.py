@@ -725,7 +725,7 @@ def test_duplicate_receiver_names_are_rejected_without_mutation():
 
 def test_encoded_receivers_share_geometry_and_support_complex_time_reversal(tmp_path):
     device = EncodedReceiver(
-        name="focused_arrays",
+        name="encoded_arrays",
         components=[ReceiverComponent(name="pressure", field="pressure")],
     )
     device.add_encoding(
