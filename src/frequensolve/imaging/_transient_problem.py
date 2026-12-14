@@ -83,10 +83,11 @@ _REGULARIZATION_SOLVER = (
     f"{REGULARIZATION_CAPABILITY} (Sauce 0.9.0 from branch transient-regularization "
     "c752f4f28 or later); update Sauce or remove regularization=/smoothing="
 )
-_NONSMOOTH = (
-    "transient FWI supports Tikhonov model regularization (im.Tikhonov, or "
-    "smoothing with kind='tikhonov'); TV/TGV need a proximal step that "
-    "transient FWI does not run yet"
+PROXIMAL_CAPABILITY = "imaging.transient.proximal_regularization"
+_PROXIMAL_SOLVER = (
+    f"transient TV/TGV regularization needs a Sauce build that lists "
+    f"{PROXIMAL_CAPABILITY} (branch transient-regularization); update Sauce or "
+    "use im.Tikhonov"
 )
 _FIRST_ORDER = (
     "transient FWI provides objective values and gradients (no Jacobian, normal "
@@ -198,6 +199,7 @@ class TransientLinearization:
         route: ``"native"`` (value-only trials) or ``"full"`` (every
             evaluation computes the gradient); see the module notes.
         regularization_value: The model regularization part of ``value``.
+        state: Complete control state of the evaluated model.
     """
 
     job: TransientJob
@@ -206,6 +208,7 @@ class TransientLinearization:
     gradient: Optional[ControlVector]
     route: str = "full"
     regularization_value: float = 0.0
+    state: Optional[ControlState] = None
 
     @property
     def data_value(self) -> float:
@@ -522,6 +525,19 @@ class TransientImagingProblem(ImagingProblem):
 
         return self._overrides.get("transient_regularization")
 
+    @property
+    def proximal_regularization(self) -> Any:
+        """Return this view's TV/TGV term (an ``im.NativeRegularization``).
+
+        Transient jobs do not evaluate it: FWI binds it like the frequency
+        route (``NativeRegularization.bind`` with a transient linearization)
+        and takes proximal gradient steps whose values and constrained
+        proximal maps Sauce solves in ``--smooth`` regularization jobs on the
+        stage's transient job.
+        """
+
+        return self._overrides.get("transient_proximal")
+
     def regularized(
         self, regularization: Any = _UNSET, *, model: Any = None
     ) -> "TransientImagingProblem":
@@ -531,9 +547,12 @@ class TransientImagingProblem(ImagingProblem):
         callback of the frequency route's regularization jobs: the objective
         becomes misfit plus regularization (value-only trials included) and
         the covector holds the regularization gradient. ``regularization`` is
-        an ``im.Tikhonov``, an ``im.NativeRegularization`` or a smoothing
-        configuration of kind ``"tikhonov"`` (default: this view's
-        ``smoothing``); ``None`` or ``False`` removes it. Weights and amplitude
+        an ``im.Tikhonov``, ``im.TV``, ``im.TGV``, an
+        ``im.NativeRegularization`` or a smoothing configuration (default:
+        this view's ``smoothing``); ``None`` or ``False`` removes it. TV and
+        TGV are not differentiable: the view records them as
+        :attr:`proximal_regularization` for FWI's proximal gradient steps
+        instead, and its jobs evaluate the data misfit only. Weights and amplitude
         scales are prepared at ``model`` (default: this view's state) by the
         first job, whose context every later job reuses, and wavelength
         weights use that model's sizing wavespeed and the top of the trace
@@ -546,12 +565,18 @@ class TransientImagingProblem(ImagingProblem):
             regularization = self.smoothing
         view = cast(TransientImagingProblem, super().restrict())
         native = _native_specification(regularization)
+        view._overrides.pop("transient_regularization", None)
+        view._overrides.pop("transient_proximal", None)
         if native is None:
-            view._overrides.pop("transient_regularization", None)
             return view
         report = self._solver_catalog()
-        if report is not None and not report.supports(REGULARIZATION_CAPABILITY):
-            raise ValueError(_REGULARIZATION_SOLVER)
+        if report is not None:
+            capability, message = _required_capability(native)
+            if not report.supports(capability):
+                raise ValueError(message)
+        if native.smoothing.kind != "tikhonov":
+            view._overrides["transient_proximal"] = native
+            return view
         state = self._linearization_point(model)
         if state is None:
             # Sauce owns the layout: discover it before writing the stage model.
@@ -671,8 +696,19 @@ class TransientImagingProblem(ImagingProblem):
                 errors.append(str(error))
         if report is not None:
             route = "native" if report.supports(NATIVE_CAPABILITY) else "full"
-            if regularized and not report.supports(REGULARIZATION_CAPABILITY):
-                errors.append(_REGULARIZATION_SOLVER)
+            if regularized:
+                try:
+                    capability, message = _required_capability(
+                        _native_specification(
+                            self.smoothing
+                            if self.regularization is None
+                            else self.regularization.regularization
+                        )
+                    )
+                    if not report.supports(capability):
+                        errors.append(message)
+                except (TypeError, ValueError):
+                    pass
             if (
                 route == "native"
                 and _loss_and_comparison(misfit)[1] == "wasserstein"
@@ -823,6 +859,7 @@ class TransientImagingProblem(ImagingProblem):
             covector,
             route,
             regularization_value=float(part),
+            state=state,
         )
         context.cache[key] = linearization
         context.cache.move_to_end(key)
@@ -1023,11 +1060,12 @@ class TransientImagingProblem(ImagingProblem):
 
 
 def _native_specification(regularization: Any) -> Any:
-    """Return the native Tikhonov specification of a transient stage, or ``None``.
+    """Return the native specification of a transient stage, or ``None``.
 
-    Accepts ``im.Tikhonov``, ``im.NativeRegularization`` and smoothing
-    configurations (``SmoothingConfig`` or a mapping) of kind ``"tikhonov"``;
-    zero strength and ``kind="none"`` mean no regularization.
+    Accepts ``im.Tikhonov``, ``im.TV``, ``im.TGV``, ``im.NativeRegularization``
+    and smoothing configurations (``SmoothingConfig`` or a mapping); zero
+    strength and ``kind="none"`` mean no regularization. Sums and scaled
+    terms are not supported.
     """
 
     from ._native_regularization import NativeRegularization
@@ -1037,39 +1075,50 @@ def _native_specification(regularization: Any) -> Any:
         return None
     if isinstance(regularization, TransientRegularization):
         return regularization.regularization
-    if isinstance(regularization, (TV, TGV)):
-        raise ValueError(_NONSMOOTH)
-    if isinstance(regularization, Tikhonov):
-        if regularization.alpha == 0:
+    if isinstance(regularization, (Tikhonov, TV, TGV)):
+        if isinstance(regularization, (Tikhonov, TV)) and regularization.alpha == 0:
             return None
-        reference = regularization.reference
+        reference = getattr(regularization, "reference", None)
         if reference is not None and not isinstance(reference, ControlState):
             raise TypeError(
-                "transient Tikhonov needs a complete ControlState reference "
+                "transient Tikhonov/TV needs a complete ControlState reference "
                 "(e.g. problem.state.with_update(vector))"
             )
-        regularization = NativeRegularization(
+        config = (
             SmoothingConfig(
-                kind="tikhonov",
+                kind="tgv",
+                alpha1=regularization.alpha1,
+                alpha2=regularization.alpha2,
+                epsilon=regularization.epsilon,
+            )
+            if isinstance(regularization, TGV)
+            else SmoothingConfig(
+                kind="tv" if isinstance(regularization, TV) else "tikhonov",
                 alpha=regularization.alpha,
                 derivative_order=regularization.order,
-            ),
-            reference=reference,
+                epsilon=getattr(regularization, "epsilon", 1e-3),
+            )
         )
+        regularization = NativeRegularization(config, reference=reference)
     elif isinstance(regularization, (SmoothingConfig, Mapping)):
         regularization = NativeRegularization(regularization)
     if not isinstance(regularization, NativeRegularization):
         raise TypeError(
-            "transient FWI regularizes with native Tikhonov only (im.Tikhonov, "
-            "im.NativeRegularization or a smoothing configuration); got "
+            "transient FWI regularizes with one native term (im.Tikhonov, im.TV, "
+            "im.TGV, im.NativeRegularization or a smoothing configuration); got "
             f"{type(regularization).__name__}"
         )
-    kind = regularization.smoothing.kind
-    if kind == "none":
+    if regularization.smoothing.kind == "none":
         return None
-    if kind != "tikhonov":
-        raise ValueError(_NONSMOOTH)
     return regularization
+
+
+def _required_capability(native: Any) -> Tuple[str, str]:
+    """Return the Sauce capability (and its error) a native term needs."""
+
+    if native.smoothing.kind == "tikhonov":
+        return REGULARIZATION_CAPABILITY, _REGULARIZATION_SOLVER
+    return PROXIMAL_CAPABILITY, _PROXIMAL_SOLVER
 
 
 class TransientRegularization:
@@ -1579,13 +1628,15 @@ def check_transient_fwi(
     """Reject FWI options a transient problem cannot honor (before any job)."""
 
     errors: List[str] = []
-    regularized = False
+    needed: set = set()
     for value in (regularization, smoothing, getattr(fwi.problem, "smoothing", None)):
         try:
-            if _native_specification(value) is not None:
-                regularized = True
+            native = _native_specification(value)
         except (TypeError, ValueError) as error:
             errors.append(str(error))
+            continue
+        if native is not None:
+            needed.add(_required_capability(native))
     for index, stage in enumerate(fwi.stages):
         optimizer = fwi.optimizer if stage.optimizer is None else stage.optimizer
         if getattr(optimizer, "kind", None) != "lbfgs":
@@ -1601,10 +1652,12 @@ def check_transient_fwi(
             )
         for value in (stage.regularization, stage.smoothing):
             try:
-                if _native_specification(value) is not None:
-                    regularized = True
+                native = _native_specification(value)
             except (TypeError, ValueError) as error:
                 errors.append(f"stage {stage.label(index)!r}: {error}")
+                continue
+            if native is not None:
+                needed.add(_required_capability(native))
         if stage.controls is not None:
             errors.append(
                 f"stage {stage.label(index)!r} changes controls; transient FWI keeps "
@@ -1612,11 +1665,15 @@ def check_transient_fwi(
             )
         if stage.weights is not None or stage.patches is not None:
             errors.append(f"stage {stage.label(index)!r} sets weights or patches")
-    if regularized:
+    if needed:
         catalog = getattr(fwi.problem, "_solver_catalog", None)
         report = catalog() if callable(catalog) else None
-        if report is not None and not report.supports(REGULARIZATION_CAPABILITY):
-            errors.append(_REGULARIZATION_SOLVER)
+        if report is not None:
+            errors.extend(
+                message
+                for capability, message in sorted(needed)
+                if not report.supports(capability)
+            )
     if isinstance(scaling, str) and scaling == "curvature":
         errors.append("scaling='curvature' needs Jacobian products; " + _FIRST_ORDER)
     if patch_updates is not None:

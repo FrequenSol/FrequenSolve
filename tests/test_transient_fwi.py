@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 import frequensolve as fs
 from frequensolve import imaging as im
 from frequensolve.imaging._artifacts import ControlVectorFile
+from frequensolve.imaging.jobs import RegularizationJob, SmoothJob
 from frequensolve.inversion.continuation import ContinuationStage
 from frequensolve.orchestrator.sites.base import (
     BaseSite,
@@ -22,6 +24,7 @@ from frequensolve.orchestrator.sites.base import (
     RunHandle,
     RunResult,
 )
+from frequensolve.simulation.jobs import BaseJob
 from frequensolve.solver import SolverCapabilities
 from tests.imaging_fakes import layered_simulation
 
@@ -35,7 +38,9 @@ class TransientFWISite(BaseSite):
     """Runs transient FWI jobs as ``0.5 |m - target|^2`` at the installed point.
 
     A ``Regularization`` request adds ``0.5 * alpha * |m|^2`` (its gradient
-    too) and prepares a context file when it names none.
+    too) and prepares a context file when it names none. A ``--smooth``
+    regularization job on a transient source evaluates ``alpha * |u|_1`` (a
+    stand-in for TV) and its metric-weighted, box-constrained proximal map.
     """
 
     def __init__(self, operations=None):
@@ -56,6 +61,9 @@ class TransientFWISite(BaseSite):
     def submit(self, job: Any, *, check: bool = False, **options: Any) -> RunHandle:
         self.jobs.append(job)
         self.options.append(options)
+        if isinstance(job, RegularizationJob):
+            self._regularize(job)
+            return self._handle(job)
         request = job.control_sensitivities
         space = self.problem._shared.space
         residual = self.current - self.target
@@ -89,6 +97,40 @@ class TransientFWISite(BaseSite):
             ControlVectorFile(blocks, native=True).write(path)
             gradient = path
         self.results[job.name] = (value, gradient, terms)
+        return self._handle(job)
+
+    def _regularize(self, job: Any) -> None:
+        payload = job.to_fs()
+        assert payload["workflow"] == "transient" and "f_list" not in payload
+        request = payload["control_sensitivities"]["Regularization"]
+        alpha = float(request["alpha"])
+        u = ControlVectorFile.read(job.input_vector, native=True)
+        blocks = {name: np.asarray(u[name], dtype=float) for name in u.blocks}
+        if job.operation == "proximal":
+            metric, lower, upper = (
+                ControlVectorFile.read(job.regularization_inputs[k], native=True)
+                for k in ("metric", "lower", "upper")
+            )
+            for name, target in blocks.items():
+                shrink = job.tau * alpha / metric[name]
+                soft = np.sign(target) * np.maximum(np.abs(target) - shrink, 0.0)
+                blocks[name] = np.clip(soft, lower[name], upper[name])
+        value = alpha * sum(float(np.abs(b).sum()) for b in blocks.values())
+        job.gradient_file().parent.mkdir(parents=True, exist_ok=True)
+        ControlVectorFile(blocks, native=True).write(job.gradient_file())
+        job.result.write_text(
+            json.dumps(
+                {
+                    "schema": "fs-control-regularization-result-1",
+                    "converged": True,
+                    "value": value,
+                }
+            )
+        )
+        if job.operation == "prepare":
+            job.context.write_text('{"vp": {"identity": "fake"}}')
+
+    def _handle(self, job: Any) -> RunHandle:
         job._job_id = f"fake:{job.name}"
         now = datetime.now()
         status = JobStatus(
@@ -285,10 +327,6 @@ def test_unsupported_stage_settings_fail_before_any_job(
     "options, match",
     [
         (dict(frequencies=[4.0]), "omit frequencies="),
-        (
-            dict(smoothing={"kind": "tv", "alpha": 0.5}),
-            "Tikhonov model regularization",
-        ),
         (dict(submit_options={"procs_per_job": 4}), "one CPU rank"),
         (dict(point_source="gaussian"), "point_source='dirac'"),
     ],
@@ -357,7 +395,10 @@ def test_fwi_runs_passband_stages_and_switches_misfit(tmp_path, fake_results):
     "fwi, match",
     [
         (dict(optimizer=im.GaussNewton()), "im.LBFGS"),
-        (dict(regularization=im.TV(1.0)), "TV/TGV need a proximal step"),
+        (
+            dict(regularization=im.TV(1.0)),
+            "imaging.transient.proximal_regularization",
+        ),
         (
             dict(regularization=im.Tikhonov(1.0)),
             "imaging.transient.regularization",
@@ -710,11 +751,92 @@ def test_fwi_minimizes_misfit_plus_regularization(tmp_path, fake_results, fwi, s
     assert len(models) == 2
 
 
-def test_tv_and_scaled_terms_are_rejected(tmp_path, fake_results):
+def test_scaled_terms_and_old_solvers_are_rejected(tmp_path, fake_results):
     problem, site = _problem(tmp_path, fake_results, operations=REGULARIZED)
-    with pytest.raises(ValueError, match="TV/TGV"):
+    with pytest.raises(ValueError, match="imaging.transient.proximal_regularization"):
         problem.regularized(im.TV(0.5))
-    with pytest.raises(TypeError, match="native Tikhonov only"):
+    with pytest.raises(TypeError, match="one native term"):
         problem.regularized(2.0 * im.Tikhonov(0.5))
     assert problem.regularized(im.Tikhonov(0.0)).regularization is None
+    assert problem.regularized(im.TV(0.0)).proximal_regularization is None
     assert site.jobs == []
+
+
+PROXIMAL = REGULARIZED | {"imaging.transient.proximal_regularization"}
+
+
+@pytest.mark.parametrize(
+    "fwi, stage",
+    [
+        (dict(regularization=im.TV(5.0)), {}),
+        ({}, dict(smoothing={"kind": "tv", "alpha": 5.0})),
+    ],
+)
+def test_fwi_takes_native_proximal_steps_for_tv(tmp_path, fake_results, fwi, stage):
+    problem, site = _problem(tmp_path, fake_results, operations=PROXIMAL)
+    view = problem.regularized(im.TV(5.0))
+    assert view.regularization is None
+    assert view.proximal_regularization.smoothing.kind == "tv"
+    stages = [
+        im.Stage(band=(2, 5), iterations=15, **stage),
+        im.Stage(band=(2, 8), iterations=15, **stage),
+    ]
+    result = im.FWI(problem, stages, optimizer=im.LBFGS(memory=5), **fwi).run()
+    # Minimizer of 0.5 |m - t|^2 + 5 |m|_1: soft thresholding of the target.
+    t = site.target
+    expected = np.sign(t) * np.maximum(np.abs(t) - 5.0, 0.0)
+    np.testing.assert_allclose(result.problem.state.values, expected, rtol=1e-6)
+    final = result.history.iterations[-1].loss
+    m = result.problem.state.values
+    assert final.regularization == pytest.approx(5.0 * float(np.abs(m).sum()))
+    assert result.stages[-1].metrics["optimizer"] == "proximal_gradient"
+    # Transient jobs carry no in-job term; one prepared context per stage.
+    transient = [job for job in site.jobs if isinstance(job, fs.TransientJob)]
+    assert all("Regularization" not in job.control_sensitivities for job in transient)
+    callbacks = [job for job in site.jobs if isinstance(job, RegularizationJob)]
+    operations = [job.operation for job in callbacks]
+    assert operations.count("prepare") == 2 and "proximal" in operations
+    assert all(
+        options.get("postprocess_only")
+        for job, options in zip(site.jobs, site.options)
+        if isinstance(job, RegularizationJob)
+    )
+
+
+def test_regularization_jobs_take_a_transient_source(tmp_path, fake_results):
+    problem, site = _problem(tmp_path, fake_results, operations=PROXIMAL)
+    source = problem.restrict(band=(2, 8) * u.Hz).linearize(gradient=True).job
+    vector = ControlVectorFile({"vp": np.zeros(4)}, native=True)
+    with pytest.raises(TypeError, match="RegularizationJob"):
+        SmoothJob(source, smoothing={"type": "tv"}, input_vector=vector)
+    with pytest.raises(ValueError, match="input_vector"):
+        RegularizationJob(source, smoothing={"type": "tv"}, input_vector=None)
+    job = RegularizationJob(
+        source,
+        smoothing={"type": "tv", "alpha": 0.1},
+        input_vector=vector,
+        operation="prepare",
+    )
+    assert job.frequency_independent and job.f_list == []
+    payload = job.to_fs()
+    assert payload["workflow"] == "transient" and "Time" in payload
+    assert "f_list" not in payload
+    controls = payload["control_sensitivities"]
+    assert controls["misfit"]["band_hz"] == [2.0, 8.0]
+    assert controls["Regularization"]["operation"] == "prepare"
+    assert "Smoothing" not in controls
+    loaded = BaseJob.load(job.save())
+    assert type(loaded) is RegularizationJob and loaded.frequency_independent
+    before, after = job.to_fs(), loaded.to_fs()
+    for data in (before, after):
+        data.pop("artifact_contract", None)
+    assert json.loads(json.dumps(after, default=str)) == json.loads(
+        json.dumps(before, default=str)
+    )
+
+
+def test_progress_skips_clockless_transient_postprocess_jobs():
+    from frequensolve.orchestrator.utils.transient_progress import update_progress
+
+    run = SimpleNamespace(job=SimpleNamespace(workflow="transient"), backend={})
+    assert update_progress(run, SimpleNamespace(is_queued=False)) is None

@@ -22,8 +22,12 @@ prepared.
   context of the frequency route, and the history records data and
   regularization separately. `problem.regularized(...)` returns the
   regularized view; `TransientJob.control_objective_terms` reads the parts.
-  Older solvers raise naming the needed build. TV/TGV remain unsupported in
-  transient FWI.
+  Older solvers raise naming the needed build. On solvers that also advertise
+  `imaging.transient.proximal_regularization`, TV/TGV take proximal gradient
+  steps whose energy and constrained proximal maps Sauce solves in `--smooth`
+  regularization jobs on the transient job, as in the frequency domain;
+  `RegularizationJob` accepts a `TransientJob` source with an explicit input
+  vector.
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks

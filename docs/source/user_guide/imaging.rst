@@ -1443,8 +1443,10 @@ naming the object and the fix. The current scope is:
 - Tikhonov model regularization (``regularization=im.Tikhonov(...)`` on
   ``FWI`` or ``Stage``, or ``smoothing=`` of kind ``"tikhonov"`` on the
   problem or a stage) needs a solver that advertises
-  ``imaging.transient.regularization``. TV and TGV need a proximal step that
-  transient FWI does not run yet.
+  ``imaging.transient.regularization``. TV and TGV (``im.TV``, ``im.TGV`` or
+  ``smoothing=`` of kind ``"tv"``/``"tgv"``) need a solver that advertises
+  ``imaging.transient.proximal_regularization``. One native term per stage;
+  sums and scaled terms are not supported.
 - One CPU rank: the problem sets ``procs_per_job=1`` and logs it; an explicit
   ``procs_per_job`` above one raises.
 - Every receiver group uses the same misfit, without weights, normalization,
@@ -1477,6 +1479,15 @@ gradient checks or custom loops:
    ]
    result = im.FWI(problem, stages, optimizer=im.LBFGS(memory=5)).run()
    problem.restrict(band=(2, 5) * u.Hz).regularized(im.Tikhonov(1e-2)).check()
+
+TV and TGV are not differentiable, so transient jobs evaluate the data misfit
+only and FWI takes proximal gradient steps, as in the frequency domain: Sauce
+evaluates the energy and solves each constrained proximal step in
+``--smooth`` regularization jobs on the stage's transient job, with one
+stage context prepared at the stage's first model. Their wavelength-relative
+weights use the top of the stage passband, else the simulation's fixed
+``Mesh/adapt/f_adapt``; without either, use explicit weights (``alpha``).
+``problem.regularized(im.TV(...)).proximal_regularization`` returns the term.
 
 The adjoint sweep reads the forward states back from a checkpoint history.
 By default the problem keeps every state in memory when the history fits in

@@ -3113,18 +3113,22 @@ class FWI:
                 preconditioner_refresh=None,
             )
 
-        # Transient jobs evaluate the native model regularization themselves:
-        # bind it to the stage view (at the stage's first model) before the
-        # first job, which then prepares the stage context.
+        # Transient jobs evaluate native Tikhonov themselves: bind it to the
+        # stage view (at the stage's first model) before the first job, which
+        # then prepares the stage context. TV/TGV stay a proximal term bound
+        # below from the first linearization, as in the frequency domain.
         in_job = None
-        if getattr(view, "propagation_domain", "frequency") == "time":
+        proximal = None
+        transient = getattr(view, "propagation_domain", "frequency") == "time"
+        if transient:
             view = view.regularized(
                 view.smoothing if regularization is None else regularization
             )
             in_job = view.regularization
+            proximal = view.proximal_regularization
             resumed = getattr(self, "_resume_regularization", None)
             if resumed is not None and resumed[0] == index:
-                if (resumed[1] is None) != (in_job is None):
+                if (resumed[1] is None) != (in_job is None and proximal is None):
                     raise ValueError(
                         "checkpoint native regularization configuration changed"
                     )
@@ -3164,7 +3168,11 @@ class FWI:
         # Explicit stage/workflow regularization overrides the inherited native
         # smoothing configuration; it is never silently counted twice.
         regularization = view.smoothing if regularization is None else regularization
-        if in_job is not None or getattr(view, "propagation_domain", "") == "time":
+        if proximal is not None:
+            bound_regularization, native_regularization = bind_workflow_regularization(
+                proximal, space, view, first
+            )
+        elif transient:
             # Already in every job's objective and covector (see above).
             bound_regularization, native_regularization = None, None
         else:
