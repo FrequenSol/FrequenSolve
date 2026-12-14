@@ -356,9 +356,15 @@ prepared.
   (`sectors`, `core`, `core_radius`; four sectors by default) and leaves the
   resolution to adaptive refinement; `element_size` and `curvature_points` are
   gone. The seed covers 2D models with concentric circular layers and
-  material-only inclusions (`fitted=False`). For a 3D pipe, elliptical layers
-  or fitted inclusions, attach a mesh made elsewhere with
-  `MeshManager(file=...)`; `RadialModel.mesh` raises with that advice.
+  material-only inclusions. For a 3D pipe, elliptical layers or fitted
+  inclusions, attach a mesh made elsewhere with `MeshManager(file=...)`;
+  `RadialModel.mesh` raises with that advice.
+- `RadialModel.add_inclusion` now makes material-only inclusions by default
+  (`fitted=False`): the inclusion changes the host's properties inside the
+  disk or sphere and keeps the host physics. Pass `fitted=True` for a separate
+  material region with its own physics, such as an elastic grain in a fluid;
+  such an inclusion needs a mesh that fits it. Inclusions saved in existing
+  models keep the kind they were created with.
 
 ## 0.0.1
 
