@@ -476,7 +476,8 @@ class Extension:
         field_scales: Optional physical amplitude per field (Krylov
             coordinates ``z`` with ``taps = scale * z``).
         tolerance, absolute_tolerance, max_iterations: Inner CG controls
-            (relative tolerance 1e-3 by default).
+            (relative tolerance 1e-3 and 200 iterations by default; with auto
+            damping the condition number is about 1/relative_damping).
         require_convergence: Fail an unconverged inner solve.
         gradient_checkpoints: Optional output prefix for a fixed-tap model
             gradient at selected L2 CG iterations. This adds three propagation
@@ -506,7 +507,7 @@ class Extension:
     field_scales: Optional[Sequence[float]] = None
     tolerance: float = 1.0e-3
     absolute_tolerance: float = 0.0
-    max_iterations: int = 100
+    max_iterations: int = 200
     require_convergence: bool = True
     gradient_checkpoints: Optional[str] = None
     gradient_checkpoint_interval: int = 1

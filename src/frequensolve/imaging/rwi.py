@@ -42,7 +42,7 @@ def _solver_options(value: Mapping[str, Any]) -> dict[str, Any]:
         relative_damping=None,
         relative_tolerance=1e-3,
         absolute_tolerance=0.0,
-        max_iterations=50,
+        max_iterations=200,
         cache_mb=512.0,
         require_convergence=True,
         solution="reflectivity.h5",

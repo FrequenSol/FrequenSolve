@@ -272,7 +272,7 @@ def test_extension_validates_and_serializes():
         "damping": 0.3,
         "relative_tolerance": 1e-8,
         "absolute_tolerance": 0.0,
-        "max_iterations": 100,
+        "max_iterations": 200,
         "require_convergence": True,
         "lag_penalty": 1.0,
         "lag_scale": {"value": 20.0, "units": "ms"},

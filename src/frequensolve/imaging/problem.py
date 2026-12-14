@@ -2535,7 +2535,7 @@ class ImagingProblem:
         penalty to ``relative_damping`` (1e-3) times the largest eigenvalue of
         the reflectivity normal, frozen per stage; a number is the absolute
         weight ``lambda`` in ``(BᴴB + lambda I) r = Bᴴd``),
-        ``relative_tolerance`` (1e-3), ``max_iterations``, ``absolute_tolerance``
+        ``relative_tolerance`` (1e-3), ``max_iterations`` (200), ``absolute_tolerance``
         and ``require_convergence``. SDK coordination is the
         default; ``execution="native"`` retains acoustic native grouped fitting, where
         ``cache_mb`` controls incident-field storage. Reduced normal actions

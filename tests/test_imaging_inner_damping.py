@@ -52,6 +52,7 @@ def test_auto_default_tolerances_and_one_damping_convention():
     options = _solver_options({})
     assert options["damping"] == "auto" and options["relative_damping"] == 1e-3
     assert options["relative_tolerance"] == 1e-3
+    assert options["max_iterations"] == 200
     assert _wire_solver(options)["relative_damping"] == 1e-3
     assert "damping" not in _wire_solver(options)
     explicit = _wire_solver(_solver_options({"damping": 0.2}))
@@ -64,6 +65,7 @@ def test_auto_default_tolerances_and_one_damping_convention():
     extension = Extension(FIELDS)
     assert extension.damping == "auto" and extension.relative_damping == 1e-3
     assert extension.tolerance == 1e-3
+    assert extension.max_iterations == 200
     solver = extension.solver_fs()
     assert solver["relative_damping"] == 1e-3 and "damping" not in solver
     # An explicit number is lambda in (B^H B + lambda I); Sauce takes sqrt(lambda).
@@ -217,7 +219,8 @@ def test_extension_explicit_damping_reaches_sauce_as_an_amplitude(tmp_path):
     _, problem = extension_tests._problem(tmp_path, fake)
     xp = problem.extend(extension_tests._extension(damping=0.04))
     _, report = xp.restrict(frequencies=[4.0]).solve()
-    assert report.damping == pytest.approx(0.2)
+    assert report.damping == pytest.approx(0.04)
+    assert report.raw["damping"] == pytest.approx(0.2)
     assert report.raw["damping_weight"] == pytest.approx(0.04)
     assert fake.extension_scale_estimates == 0
     assert xp.inner_damping == {"lambda": 0.04, "source": "explicit"}

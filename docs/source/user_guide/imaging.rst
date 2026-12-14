@@ -2604,8 +2604,9 @@ eigenvalue ``rho`` of ``B^H W B`` (frequency weights and data weighting
 included) with a short Lanczos iteration and sets
 ``lambda = relative_damping * rho`` (default ``relative_damping=1e-3``). This
 bounds the condition number of the fit by about ``1 / relative_damping``,
-whatever the data amplitude, so the default ``tolerance=1e-3`` is reached in
-tens to a few hundred CG iterations. ``lambda`` is then frozen for the stage:
+whatever the data amplitude, so the default ``tolerance=1e-3`` is reached
+within the default 200 CG iterations (about 70 on small 2D lag and RWI
+examples). ``lambda`` is then frozen for the stage:
 every trial background of a stage minimizes the same objective, so line searches
 and reduced gradients stay consistent. A new stage (other frequencies, weights,
 active blocks of the inner fit or extension axes) estimates its own value.
@@ -2720,7 +2721,7 @@ reflectivity normal; summing separately reduced frequency operators would give
 a different result.
 
 ``relative_tolerance`` (default ``1e-3``), ``absolute_tolerance`` (default zero),
-and ``max_iterations`` (default 50) control both inner fits and curvature
+and ``max_iterations`` (default 200) control both inner fits and curvature
 responses. Fit tolerances use the zero-reflectivity right-hand side as their
 reference, independent of the warm start; response tolerances use the response
 right-hand side. Fits require independently recomputed stationarity; responses require
