@@ -13,8 +13,33 @@ from typing import Any, Mapping
 import numpy as np
 import xarray as xr
 
+from frequensolve.model.parameterization import TensorBSplineControl
+
 from .controls import ControlVector
 from .statistics import _linear_materials
+
+
+def _lattice_spacing(block: Any, dim: str) -> float:
+    """Return the uniform coefficient spacing of a lattice axis.
+
+    Box smoothing runs over coefficient indices. Hat coefficients sit on their
+    nodes. A B-spline axis with open knots on uniform breakpoints has
+    coefficients one breakpoint spacing apart, except for the ``degree - 1``
+    Greville abscissae crowded towards each end, so its spacing is that of
+    the breakpoints.
+    """
+
+    control = block.control
+    if isinstance(control, TensorBSplineControl) and dim in control.axes:
+        nodes = np.unique(np.asarray(control.knots[control.axes.index(dim)], float))
+        label = "breakpoints"
+    else:
+        nodes = np.asarray(block.coords[dim], dtype=float)
+        label = "control coordinates"
+    increments = np.diff(nodes)
+    if not np.allclose(increments, increments[0]) or increments[0] == 0:
+        raise ValueError(f"Reference illumination requires regularly spaced {label}")
+    return abs(float(increments[0]))
 
 
 @dataclass(frozen=True)
@@ -23,8 +48,11 @@ class ReferenceIllumination:
 
     ``reference`` is a ControlVector, a same-space array, or a DataArray for a
     single block. ``smoothing`` maps physical axis names to box half-widths
-    (quantities or values in model length units). Relative damping is a fraction
-    of the maximum smoothed remigrated envelope, independently per block.
+    (quantities or values in model length units), applied over coefficient
+    indices with the lattice's node or breakpoint spacing; tensor B-spline
+    lattices need uniform breakpoints (Greville abscissae of open knots are
+    closer near the ends). Relative damping is a fraction of the maximum
+    smoothed remigrated envelope, independently per block.
     """
 
     reference: Any
@@ -113,12 +141,7 @@ class IlluminationCalibration:
                 if not np.isfinite(distance) or distance < 0:
                     raise ValueError("Smoothing half-widths must be nonnegative finite")
                 if length > 1:
-                    increments = np.diff(coordinate)
-                    if not np.allclose(increments, increments[0]) or increments[0] == 0:
-                        raise ValueError(
-                            "Reference illumination requires regularly spaced control coordinates"
-                        )
-                    radius = int(np.ceil(distance / abs(increments[0])))
+                    radius = int(np.ceil(distance / _lattice_spacing(block, dim)))
                 else:
                     radius = 0
                 radii.append(min(radius, length))

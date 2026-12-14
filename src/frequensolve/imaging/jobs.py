@@ -1325,10 +1325,12 @@ class FWIOperatorJob(_ImagingJobBase):
             postprocess to the covector task parts.
         weights: Optional per-frequency weights for that postprocess.
         control_active: Unqualified names for ``control_sensitivities.active``.
-        sensitivity_quadrature: Defaults to ``"auto"``, which keeps native
-            quadrature for every ``fwi_operator`` action, so pullbacks are the
-            exact coefficient covectors of the discrete objective (the
-            transpose of the JVP). Explicit ``"tensor_points"`` samples
+        sensitivity_quadrature: Defaults to ``"wavefield"``: gradients, VJPs
+            and receiver VJPs integrate with the quadrature of the JVP and
+            normal actions, so pullbacks are the exact coefficient covectors of
+            the discrete objective (``vjp`` is the transpose of ``jvp``).
+            ``"auto"`` is equivalent: it keeps native quadrature for every
+            ``fwi_operator`` action. Explicit ``"tensor_points"`` samples
             tensor-hat controls at their nodes without cell-volume weights;
             explicit ``"material_intersections"`` selects approximate
             continuous pullbacks.
@@ -1591,9 +1593,12 @@ class FWIOperatorJob(_ImagingJobBase):
         if gram_derivative is not None and gram_derivative not in {"frozen", "total"}:
             raise ValueError("gram_derivative must be 'frozen' or 'total'")
         self.gram_derivative = gram_derivative
-        self._sensitivity_quadrature_explicit = sensitivity_quadrature is not None
+        # Sauce's own default ("auto") samples degree-one tensor lattices at
+        # their nodes for pullbacks only, which is not the transpose of the JVP;
+        # operator jobs request the shared discrete rule explicitly.
+        self._sensitivity_quadrature_explicit = True
         if sensitivity_quadrature is None:
-            sensitivity_quadrature = "auto"
+            sensitivity_quadrature = "wavefield"
         if sensitivity_quadrature not in {
             "auto",
             "wavefield",
@@ -2166,9 +2171,13 @@ class FWIOperatorJob(_ImagingJobBase):
         return _task_path(self.receiver_vector, task)
 
     def _uses_control_sensitivities(self) -> bool:
+        pullbacks = {"linearize", "vjp", "receiver_vjp"}
+        if self.sensitivity_quadrature != "wavefield":
+            # WRI gradients follow an explicitly selected approximate rule too.
+            pullbacks.add("wri")
         return (
             self._sensitivity_quadrature_explicit
-            and self.action in {"linearize", "vjp", "receiver_vjp", "wri"}
+            and self.action in pullbacks
             and self.extension is None
         ) or any(
             value is not None
@@ -2920,6 +2929,10 @@ class FWIOperatorJob(_ImagingJobBase):
             k_weights=data.get("k_weights"),
             k_units=data.get("k_units"),
         )
+        if "quadrature" not in sensitivities and job._uses_control_sensitivities():
+            # A pullback saved without a rule ran Sauce's default; keep it implicit.
+            job.sensitivity_quadrature = "auto"
+            job._sensitivity_quadrature_explicit = False
         cls._finish_load(job, data)
         return job
 
@@ -3865,9 +3878,25 @@ class ImageKernelJob(_ImagingJobBase):
             shape=self.grid.shape,
             artifact_files=files,
             frequencies=tuple(self.f_list),
+            length_units=self._image_length_units(),
         )
         images.require_aggregate()
         return images
+
+    def _image_length_units(self) -> Optional[str]:
+        """Return the coordinate units images are returned in.
+
+        Those of the requested grid, else the simulation's default length
+        (bare grid coordinates are read in it), as for
+        :meth:`ControlVector.to_grid`, so images and control renderings on the
+        same grid overlay without conversion.
+        """
+
+        if self.grid.units:
+            return str(self.grid.units)
+        from frequensolve.units import simulation_default_units
+
+        return simulation_default_units(self.simulation, "length")
 
     @property
     def trace_outputs(self) -> TraceOutputSpec:

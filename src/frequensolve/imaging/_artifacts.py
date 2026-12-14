@@ -1853,6 +1853,9 @@ class ImageSet:
         artifact_files: Optional explicit ``{None: aggregate, task: part}``
             file mapping resolved from the artifact catalog.
         frequencies: Optional per-part frequencies.
+        length_units: Optional units of the returned image coordinates.
+            Sauce writes image axes in metres; axes in other length units
+            are converted. ``None`` keeps the units written in the file.
     """
 
     path: Path
@@ -1860,6 +1863,7 @@ class ImageSet:
     shape: Tuple[int, ...] = ()
     artifact_files: Optional[Dict[Optional[int], Path]] = None
     frequencies: Optional[Tuple[Any, ...]] = None
+    length_units: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.path = Path(self.path)
@@ -1983,6 +1987,12 @@ class ImageSet:
                 coords = {
                     dim: np.linspace(x0[i], x1[i], n[i]) for i, dim in enumerate(dims)
                 }
+                if self.length_units:
+                    for i, dim in enumerate(dims):
+                        factor = _length_factor(axis_units[i], self.length_units)
+                        if factor is not None:
+                            coords[dim] = coords[dim] * factor
+                            axis_units[i] = self.length_units
                 values = h5data[:]
                 channel = None
                 if values.size != int(np.prod(n)):
@@ -2028,6 +2038,23 @@ class ImageSet:
         if isinstance(units, str):
             return [units] * len(dims)
         return list(units)[::-1]
+
+
+def _length_factor(units: Optional[str], target: str) -> Optional[float]:
+    """Return the factor converting lengths in ``units`` to ``target``.
+
+    ``None`` when ``units`` is unknown or not a length (the axis is left as
+    written, e.g. an angle or an offset index).
+    """
+
+    if not units:
+        return None
+    from frequensolve.units import ureg
+
+    try:
+        return float((1.0 * ureg(str(units))).to(str(target)).magnitude)
+    except Exception:
+        return None
 
 
 def _decode_attr(value: Any) -> Any:

@@ -3859,6 +3859,46 @@ def test_loaded_receiver_coordinate_file_uses_json_location_not_cwd(
     np.testing.assert_allclose(loaded_coords.get(), copied_values)
 
 
+def test_loaded_and_copied_gridded_properties_sample_from_project_files(
+    tmp_path, monkeypatch
+):
+    x = np.linspace(0.0, 1.0, 5)
+    z = np.linspace(0.25, 0.6, 4)
+    vp = xr.DataArray(
+        2.0 + np.outer(z, 1.0 + x),
+        dims=("z", "x"),
+        coords={"z": ("z", z, {"units": "km"}), "x": ("x", x, {"units": "km"})},
+        attrs={"units": "km/s"},
+    )
+    model = LayeredModel(name="model", dimension=2, x_limits=[0.0, 1.0] * u.km)
+    model.add_surface(name="top", depth=0.0 * u.km)
+    model.add_layer(name="water", properties={"vp": 1.5 * u.km / u.s})
+    model.add_surface(name="seabed", depth=0.25 * u.km)
+    model.add_layer(name="sediment", properties={"vp": vp})
+    model.add_surface(name="bottom", depth=0.6 * u.km)
+    sim = SeismicSimulation(
+        name="start",
+        physics="acoustic",
+        dimension=2,
+        project_path=tmp_path / "project",
+        model=model,
+    )
+    sim.mesh = MeshManager(HexMeshGenerator(l_bound=[0, 0], u_bound=[1, 1], n=[1, 1]))
+    path = sim.save()
+    expected = sim.model.sample_uniform([5, 8], properties="vp")["vp"]
+    monkeypatch.chdir(tmp_path)
+
+    # Loading keeps the gridded values as project-relative file references;
+    # sampling (and so ``model.plot``) reads them relative to the project.
+    for copy_ in (SeismicSimulation.load(path), sim.copy("start_copy")):
+        prop = copy_.model.subdomains[1].properties["vp"]
+        assert prop.darr is None and prop.file_path is not None
+        sampled = copy_.model.sample_uniform([5, 8], properties="vp")["vp"]
+        np.testing.assert_allclose(sampled.values, expected.values)
+        # The values stay a file reference: saving does not inline them.
+        assert prop.darr is None and "file" in prop.to_fs()
+
+
 def test_simulation_relocate_remaps_project_local_receiver_file(tmp_path):
     source_project = tmp_path / "source_project"
     target_project = tmp_path / "target_project"

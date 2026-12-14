@@ -97,6 +97,7 @@ from frequensolve.imaging.operators import (
     ExtensionJacobian,
     ExtensionNormal,
     ReducedNormal,
+    adjoint_test_tolerance,
 )
 from frequensolve.inversion.validation import gradient_taylor_test, real_adjoint_test
 from frequensolve.solver import EXTENSION_HALF_LAGS
@@ -2331,7 +2332,7 @@ class ExtendedProblem:
         *,
         seed: int = 0,
         steps: Sequence[float] = (1.0e-1, 3.0e-2, 1.0e-2, 3.0e-3),
-        tolerance: float = 1.0e-8,
+        tolerance: Optional[float] = None,
         taylor: bool = True,
     ) -> Dict[str, Any]:
         """Run adjoint, normal and reduced-normal symmetry tests at ``v``.
@@ -2339,9 +2340,13 @@ class ExtendedProblem:
         Returns ``adjoint`` (``<B t, r>_Re`` versus ``<t, B^H r>``), ``normal``
         (``tap_normal @ t`` versus ``B^H W B t``), ``reduced_normal``
         (symmetry ``<H a, b>`` versus ``<a, H b>``), optionally ``taylor``
-        on ``value`` / ``gradient``, and ``passed``.
+        on ``value`` / ``gradient``, ``passed`` and the ``tolerance`` used.
+        ``tolerance`` (relative) defaults to :func:`~frequensolve.imaging.operators.adjoint_test_tolerance`
+        of the simulation's solver.
         """
 
+        if tolerance is None:
+            tolerance = adjoint_test_tolerance(self._problem.simulation)
         lin = self.linearize(v, gradient=taylor)
         B = lin.jacobian
         t = lin.extension_space.random(seed)
@@ -2371,6 +2376,7 @@ class ExtendedProblem:
         }
         report: Dict[str, Any] = {
             "fingerprint": lin.fingerprint,
+            "tolerance": tolerance,
             "adjoint": adjoint,
             "normal": normal,
             "reduced_normal": reduced,

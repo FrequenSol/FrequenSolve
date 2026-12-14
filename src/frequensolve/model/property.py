@@ -2339,6 +2339,45 @@ class Property:
 
         return self.darr
 
+    def _loaded_data(self) -> Optional[xr.DataArray]:
+        """Return the values for sampling, reading a local file reference once.
+
+        A loaded simulation keeps gridded properties as lazy file references,
+        usually relative to its project (``_project_root``, set when the
+        simulation is bound to a project). Their values are read on first use
+        and cached privately: ``darr`` stays ``None``, so the property keeps
+        serializing as the same file reference. Remote references, unknown
+        roots and missing files return ``None``.
+        """
+
+        if self.darr is not None:
+            return self.darr
+        if self.expression is not None or self.is_remote or self.file_path is None:
+            return None
+        cached = self.__dict__.get("_file_data")
+        if cached is not None:
+            return cached
+        locator = str(self.file_path)
+        dataset = self.extra.get("dataset")
+        if _is_hdf5_locator(locator):
+            locator, dataset = locator.split(":", 1)
+        path = Path(locator).expanduser()
+        if not path.is_absolute():
+            root = self.__dict__.get("_project_root")
+            if root is None:
+                return None
+            path = Path(root) / path
+        if not path.exists():
+            return None
+        grid = self.file_grid
+        if grid is not None and not isinstance(grid, xr.DataArray):
+            grid = self.grid.as_xarray()
+        data = Property.read(f"{path}:{dataset}" if dataset else path, grid=grid)
+        if self.scale != 1.0:
+            data = data * self.scale
+        self._file_data = data
+        return data
+
     @property
     def is_constant(self) -> bool:
         """Return whether the property is a materialized scalar constant.
@@ -2423,33 +2462,35 @@ class Property:
 
         if self.expression is not None:
             raise ValueError("Cannot access data from a derived property expression")
-        if self.is_remote or self.darr is None:
+        data = self._loaded_data()
+        if self.is_remote or data is None:
             raise ValueError(f"Cannot access data from file property: {self.file_path}")
+        constant = len(data.coords) == 0
 
         if grid is None:
-            if self.is_constant:
-                return self.darr.values
-            coords = self.darr.coords
+            if constant:
+                return data.values
+            coords = data.coords
         else:
             coords = grid.coords
 
-        if _coords_compatible(coords, self.darr.coords):
-            result = self.darr
+        if _coords_compatible(coords, data.coords):
+            result = data
         else:
-            if self.is_constant:
+            if constant:
                 dims = grid.dims
                 shape = tuple(len(coords[dim]) for dim in dims)
                 result = xr.DataArray(
-                    data=np.full(shape, self.darr.values), dims=dims, coords=coords
+                    data=np.full(shape, data.values), dims=dims, coords=coords
                 )
-            elif _dims_compatible(self.darr.dims, coords):
+            elif _dims_compatible(data.dims, coords):
                 coords2 = _coords_in_data_units(
                     coords,
-                    self.darr.coords,
-                    self.darr.dims,
+                    data.coords,
+                    data.dims,
                     coordinate_units,
                 )
-                out = _interp_holding_edges(self.darr, coords2)
+                out = _interp_holding_edges(data, coords2)
                 if len(coords.keys()) != len(out.coords.keys()):
                     out = out.broadcast_like(grid)
                 result = out

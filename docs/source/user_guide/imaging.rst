@@ -1327,7 +1327,12 @@ Derivative validation
 = \langle dv, J^{\mathsf H} r\rangle` on random vectors, the normal consistency
 test :math:`H\,dv = J^{\mathsf H} W J\,dv`, and a Taylor test of
 ``value``/``gradient`` (:func:`~frequensolve.inversion.validation.gradient_taylor_test`)
-that reports the first- and second-order remainders. A fully reassembled
+that reports the first- and second-order remainders. The adjoint and normal
+tests pass at a relative ``tolerance`` that defaults to
+:func:`~frequensolve.imaging.operators.adjoint_test_tolerance`: ``1e-2`` for
+the default single-precision solver (FP32 solves to ``1e-4`` agree to a few
+``1e-4``; a wrong transpose misses by order one), ``max(1e-8, 10 tol)`` in
+double precision. Pass ``tolerance=`` to tighten it. A fully reassembled
 Taylor curve reaches a quadratic regime before flattening at the frozen
 test-map discretization error; refining the mesh lowers that floor. For
 finite-difference checks keep the mesh, element orders and quadrature fixed,
@@ -1335,11 +1340,14 @@ use a tight solver tolerance and the raw ``gradient``. Configured smoothing
 and optimizer preconditioning do not alter this derivative. PML elements are excluded from sensitivities; the PML
 uses the outward extension of the boundary model, which is held fixed.
 
-For meshed materials, low-level ``FWIOperatorJob`` and ``ControlGradientJob``
-default to ``sensitivity_quadrature="auto"``, which retains wavefield quadrature
-for meshed materials and consistent discrete Jacobian actions. Every
-``FWIOperatorJob`` action keeps native quadrature under ``auto``; only RTM
-images default to nodal tensor sensitivities (see below). Explicit
+``FWIOperatorJob``, and with it every ``ImagingProblem`` gradient, JVP, VJP and
+normal action, defaults to ``sensitivity_quadrature="wavefield"``: pullbacks
+integrate with the quadrature of the JVP, so ``J.H`` is the exact transpose of
+``J`` for every control basis, including degree-one ``GridParameters``
+lattices. ``"auto"`` is equivalent for every ``FWIOperatorJob`` action, which
+keeps native quadrature. ``ControlGradientJob`` defaults to ``"auto"``, which
+retains wavefield quadrature for meshed materials; only RTM images default to
+nodal tensor sensitivities (see below). Explicit
 ``"material_intersections"`` evaluates volume pullbacks on wavefield/material-cell
 intersections. This experimental option leaves forward
 assembly, JVPs, face quadrature and wavefield DOFs unchanged, so its covector is
@@ -2389,7 +2397,17 @@ state) or by conjugate gradients on the Gauss-Newton normal equations
 typically run over :class:`~frequensolve.imaging.GridParameters` or
 reflectivity blocks. Older saved states without an objective residual must
 be regenerated before LSQR; CG can still use them. Quadratic regularization terms keep
-their reference model in both solvers.
+their reference model in both solvers. Both solvers call ``callback`` with the
+image after every iteration and record ``info["relative_residual_history"]``,
+the normal-equation residual relative to its right-hand side; LSQR also records
+``info["relative_misfit_history"]``, the damped data residual relative to its
+initial value, which decreases monotonically.
+
+Kernel and RTM images come back with coordinates in the units of the requested
+grid (the model length units for a unitless grid), as
+:meth:`~frequensolve.imaging.ControlVector.to_grid` renders controls, so the two
+overlay directly. Image values keep the units Sauce writes
+(``attrs["units"]``).
 
 Every solver iteration costs one Sauce ``normal`` job (or a JVP/VJP pair for
 LSQR), so LSRTM avoids products that do not advance the solve:
@@ -2914,9 +2932,9 @@ are automatically discarded and are separate from persistent checkpoints.
 Tensor-point sensitivities
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The default ``sensitivity_quadrature="auto"`` samples tensor-hat volume
-sensitivities at control nodes without cell-volume weights for RTM images
-only. Every ``FWIOperatorJob`` action keeps native quadrature under ``auto``,
+``ControlGradientJob``'s default ``sensitivity_quadrature="auto"`` samples
+tensor-hat volume sensitivities at control nodes without cell-volume weights
+for RTM images only. Every ``FWIOperatorJob`` action keeps native quadrature under ``auto``,
 so FWI gradients are exact coefficient covectors of the discrete objective (the
 transpose of the JVP, as optimizers, Taylor tests and regularization weights
 require); pass ``sensitivity_quadrature="tensor_points"`` to sample FWI
@@ -2927,8 +2945,9 @@ Tensor controls must be full-dimensional Cartesian grids sharing one
 layout per material layer. Depth-only layers keep native quadrature; mixed
 tensor/depth controls within a layer are rejected pending strip integration.
 
-Use explicit ``"wavefield"`` for discrete coefficient derivatives of RTM
-images. Forward
+Their Euclidean dot product with a direction is not the JVP, so they fail a
+transpose test against it; use explicit ``"wavefield"`` for discrete
+coefficient derivatives of RTM images. Forward
 assembly and face terms are unchanged. Smoothing generated tensor sensitivities
 uses nodal input; explicit input vectors retain their configured input role.
 

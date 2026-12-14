@@ -62,7 +62,6 @@ from typing import (
 
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
-from scipy.sparse.linalg import lsqr as scipy_lsqr
 
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.imaging._artifacts import (
@@ -103,7 +102,7 @@ from frequensolve.imaging.misfit import Loss, Misfit, Normalization
 from frequensolve.imaging.problem import ImagingProblem, Linearization, _MisfitPayload
 from frequensolve.imaging.results import FWIResult, StageResult
 from frequensolve.imaging.transfer import Transfer, resolve_transfer
-from frequensolve.inversion._krylov import _preconditioned_cg, _real_vector
+from frequensolve.inversion._krylov import _lsqr, _preconditioned_cg, _real_vector
 from frequensolve.inversion.continuation import (
     ContinuationSchedule,
     ContinuationStage,
@@ -4239,10 +4238,10 @@ class LSRTM:
       ``lin.gradient`` only. Each native Tikhonov Hessian product is one
       native regularization job unless the normal job applies it
       (``info["fused_regularization"]``). ``info["method"]`` is ``"cg"``.
-    - ``method="lsqr"`` otherwise: SciPy's LSQR on the real-stacked Jacobian
-      with the data-space residual from ``problem.residual(v0)``; a
-      regularization must expose ``operator()`` and is appended as extra rows
-      ``||R dm||^2``.
+    - ``method="lsqr"`` otherwise: LSQR (Paige and Saunders, SciPy's
+      stopping tests) on the real-stacked Jacobian with the data-space
+      residual from ``problem.residual(v0)``; a regularization must expose
+      ``operator()`` and is appended as extra rows ``||R dm||^2``.
     - Nonsmooth TV/TGV: composite proximal-gradient iterations with Sauce
       solving each constrained proximal problem (``"proximal_gradient"``).
       The first step is ``1/lambda_max`` of the frozen normal (two power
@@ -4253,7 +4252,11 @@ class LSRTM:
 
     ``tolerance`` is relative for every method: the CG recurrence residual
     against its right-hand side, LSQR's ``atol``/``btol`` and the
-    proximal-gradient mapping against its initial value.
+    proximal-gradient mapping against its initial value. CG and LSQR record
+    ``info["relative_residual_history"]``, the normal-equation residual
+    relative to its right-hand side after every iteration (LSQR from its
+    recurrences, without extra jobs); LSQR also records the damped data
+    residual relative to ``||r||_W`` as ``info["relative_misfit_history"]``.
 
     CG stops on nonpositive curvature ``p^T A p <= 0`` with
     ``info["status"] == -1`` (an FP32 normal at loose solver tolerance is
@@ -4752,27 +4755,24 @@ class LSRTM:
                 ),
             ]
         )
-        solution, istop, itn, r1norm, r2norm, *_ = scipy_lsqr(
-            operator,
+
+        def on_iteration(x: np.ndarray) -> None:
+            if self.callback is not None:
+                self.callback(ControlVector(np.array(x, copy=True), space))
+
+        solution, info = _lsqr(
+            operator.matvec,
+            operator.rmatvec,
             b,
+            operator.shape[1],
             damp=math.sqrt(self.damping),
             atol=self.tolerance,
             btol=self.tolerance,
-            iter_lim=self.iterations,
+            iterations=self.iterations,
+            callback=on_iteration,
         )
-        image = ControlVector(np.asarray(solution, dtype=np.float64), space)
-        self.info = {
-            "method": "lsqr",
-            "iterations": int(itn),
-            "status": int(istop),
-            "converged": int(istop) in {1, 2},
-            "residual_norm": float(r1norm),
-            "damped_residual_norm": float(r2norm),
-            "rhs_norm": float(np.linalg.norm(b)),
-        }
-        if self.callback is not None:
-            self.callback(image)
-        return image
+        self.info = {"method": "lsqr", **info}
+        return ControlVector(solution, space)
 
 
 # ---------------------------------------------------------------------------

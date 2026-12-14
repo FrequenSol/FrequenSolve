@@ -131,7 +131,7 @@ from frequensolve.imaging.jobs import (
     _kernel_window_fingerprint,
 )
 from frequensolve.imaging.misfit import Loss, Misfit
-from frequensolve.imaging.operators import Jacobian, Normal
+from frequensolve.imaging.operators import Jacobian, Normal, adjoint_test_tolerance
 from frequensolve.imaging.transfer import Transfer, resolve_transfer
 from frequensolve.inversion.validation import gradient_taylor_test, real_adjoint_test
 from frequensolve.orchestrator.sites.base import BaseSite
@@ -2632,7 +2632,7 @@ class ImagingProblem:
         *,
         seed: int = 0,
         steps: Sequence[float] = (1.0e-1, 3.0e-2, 1.0e-2, 3.0e-3),
-        tolerance: float = 1.0e-8,
+        tolerance: Optional[float] = None,
         taylor: bool = True,
     ) -> Dict[str, Any]:
         """Run adjoint, normal-consistency and Taylor tests at ``v``.
@@ -2640,9 +2640,14 @@ class ImagingProblem:
         Returns a mapping with ``adjoint`` (``<J dv, r>_Re`` versus
         ``<dv, J^H r>``), ``normal`` (``H dv`` versus ``J^H W J dv``), optionally
         ``taylor`` (:func:`~frequensolve.inversion.validation.gradient_taylor_test`
-        on ``value``/``gradient``), and ``passed``.
+        on ``value``/``gradient``), and ``passed``. ``tolerance`` (relative, for
+        the adjoint and normal tests) defaults to
+        :func:`~frequensolve.imaging.operators.adjoint_test_tolerance` of the
+        simulation's solver.
         """
 
+        if tolerance is None:
+            tolerance = adjoint_test_tolerance(self.simulation)
         lin = self.linearize(v, gradient=taylor)
         J = lin.jacobian
         dv = lin.space.random(seed)

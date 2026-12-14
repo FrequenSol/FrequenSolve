@@ -1353,6 +1353,8 @@ def test_to_xarray_exposes_block_coordinates(simulation):
     np.testing.assert_array_equal(profile.values, vector["vp"])
     assert profile.attrs["coordinate_system"] == "seabed_depth"
     assert profile.attrs["transform"] == "log"
+    # Log coefficients are dimensionless whatever the coordinate units.
+    assert profile.attrs["units"] == "dimensionless"
 
     spline = vector.to_xarray("rho")
     control = bound.block("rho").control
@@ -1371,6 +1373,10 @@ def test_to_xarray_exposes_block_coordinates(simulation):
         lattice.values, control.with_coefficients(vector["grid.vp"]).grid
     )
 
+    # Identity coefficients of a bare controlled property are in the solver's
+    # registered units, in which it is written.
+    assert lattice.attrs["units"] == "km/s"
+
     salt = vector.to_xarray("salt")
     assert salt.dims == ("center",)
     np.testing.assert_allclose(salt.coords["x"], [1000.0, 2000.0, 3000.0])
@@ -1383,11 +1389,64 @@ def test_to_xarray_exposes_block_coordinates(simulation):
         "grid.rho",
         "salt",
         "refl.ip",
+        "src.position",
+        "src.signature",
     }
-    with pytest.raises(ValueError, match="per_source"):
-        vector.to_xarray("src.1.signature")
+    # Source quantities stack their per-source blocks; signatures stay complex.
+    per_source = vector.per_source()
+    signature = vector.to_xarray("src.signature")
+    assert signature.dims == ("source", "signature_component")
+    np.testing.assert_array_equal(signature.coords["source"], [1, 2])
+    np.testing.assert_array_equal(
+        signature.values, [per_source[1]["signature"], per_source[2]["signature"]]
+    )
+    position = vector.to_xarray("src.2.position")
+    assert position.dims == ("source", "position_component")
+    np.testing.assert_array_equal(position.coords["position_component"], ["x", "z"])
+    np.testing.assert_array_equal(position.values[0], per_source[2]["position"])
+    xr.testing.assert_identical(dataset["src.signature"], signature)
+    # A key holding several blocks returns them all; unknown keys list the blocks.
+    assert set(vector.to_xarray("src").data_vars) == {"src.position", "src.signature"}
+    assert set(vector.to_xarray("grid").data_vars) == {"grid.vp", "grid.rho"}
+    with pytest.raises(KeyError, match="blocks: vp, rho, grid.vp"):
+        vector.to_xarray("signature")
     state = im.ControlState.from_simulation(bound)
     assert set(state.to_xarray().data_vars) == set(dataset.data_vars)
+
+
+@pytest.mark.parametrize(
+    "transform, units",
+    [("identity", "km/s"), ("inverse", "s/km"), ("log", "dimensionless")],
+)
+def test_to_xarray_units_are_the_coefficient_units(tmp_path, transform, units):
+    model = LayeredModel(name="units", dimension=2, x_limits=[0.0, 4.0] * u.km)
+    model.add_surface(0.0 * u.km, name="top")
+    model.add_layer(
+        name="sediment",
+        physics="acoustic",
+        properties={"vp": 1.9 * u.km / u.s, "rho": 2.0 * u.g / u.cm**3},
+    )
+    model.add_surface(1.5 * u.km, name="bottom")
+    simulation = SeismicSimulation(
+        name="units",
+        physics="acoustic",
+        dimension=2,
+        project_path=tmp_path,
+        model=model,
+    )
+    space = im.ControlSpace(
+        vp=im.GridParameters(
+            "vp", "sediment", spacing=[2.0 * u.km, 1.5 * u.km], transform=transform
+        ),
+        rho=im.DepthProfile("rho", "sediment", count=3, transform=transform),
+    ).bind(simulation)
+    vector = space.zeros()
+    lattice = vector.to_xarray("vp")
+    assert lattice.attrs["units"] == units
+    assert {lattice.coords[d].attrs["units"] for d in lattice.dims} == {"km"}
+    profile = vector.to_xarray("rho")
+    expected = {"identity": "g/cm^3", "inverse": "cm^3/g", "log": "dimensionless"}
+    assert profile.attrs["units"] == expected[transform]
 
 
 def test_transfer_to_between_profile_resolutions_preserves_affine_fields(simulation):

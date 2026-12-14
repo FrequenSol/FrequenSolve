@@ -23,6 +23,7 @@ import pytest
 from frequensolve.imaging import (
     ControlSpace,
     DepthProfile,
+    GridParameters,
     ImagingProblem,
     ObservedData,
     SourceParameters,
@@ -172,6 +173,38 @@ def test_imaging_problem_linearizes_against_sauce(tmp_path):
     assert problem.value() == lin.value
     moved = problem.value(problem.vector() + 0.01)
     assert np.isfinite(moved) and moved != lin.value
+
+
+def test_degree_one_grid_pullbacks_are_the_transpose_of_the_jvp(tmp_path):
+    # Degree-one lattices finer than the wave mesh: the gradient and VJP must
+    # integrate on the JVP's quadrature (Sauce's nodal "auto" pullback misses
+    # the dot test by O(1) here).
+    from frequensolve.orchestrator.sites.local import LocalSite
+
+    site = LocalSite(solver=_executable(), n_workers=1)
+    project = Project(name="lattice", path=tmp_path / "project", load_if_exists=False)
+    truth = _simulation(project, "truth", TRUTH_VP)
+    initial = _simulation(project, "initial", START_VP)
+    observed_job = FrequencyDomainJob("observed", truth, [FREQUENCY])
+    site.run(observed_job, check=True)
+    problem = ImagingProblem(
+        initial,
+        controls=GridParameters("vp", "layer_2", spacing=0.1, degree=1),
+        observed=ObservedData(observed_job),
+        site=site,
+        name="lattice",
+    )
+
+    lin = problem.linearize()
+    report = lin.jacobian.dot_test(seed=1)
+    assert report["passed"], report
+    assert report["relative_error"] < 1.0e-3
+    np.testing.assert_allclose(
+        lin.vjp(lin.objective_residual()).values,
+        lin.gradient.values,
+        rtol=0,
+        atol=2e-3 * np.abs(lin.gradient.values).max(),
+    )
 
 
 def _multi_frequency_source_problem(
