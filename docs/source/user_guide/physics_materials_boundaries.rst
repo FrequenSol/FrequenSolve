@@ -106,7 +106,10 @@ Maxwell sizing. It can produce more cells than the nominal target count
 suggests. Verify mesh consistency before
 interpreting small differences near a source. A conductivity-dependent
 mesh can produce a large spurious secondary signal there.
-Use ``--backend mg`` for CPU multigrid. For SYCL select ``--backend sycl``
+Use ``--backend mg`` for CPU multigrid. For a small secondary field,
+repeat both solves with ``--tolerance 1e-5`` and compare the difference
+against the measurement uncertainty. A small residual for the total
+field can still dominate a subtraction. For SYCL select ``--backend sycl``
 and a single precision build with resident solve diagnostics. Use
 ``--ranks`` and ``--threads`` to set MPI and OpenMP parallelism. Local MPI
 runs use ``mpirun`` and require device binding through the environment or

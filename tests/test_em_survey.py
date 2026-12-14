@@ -27,6 +27,7 @@ def test_stage_em_survey(tmp_path, mode, dim):
         nx=32,
         ranks=2,
         backend="sycl",
+        tolerance=1e-5,
         linearize=dim == 2,
     )
     upload = root / "upload"
@@ -39,6 +40,7 @@ def test_stage_em_survey(tmp_path, mode, dim):
     assert solver["gpu_backend"] == "sycl:fp32"
     assert solver["forms_backend"] == "sycl"
     assert solver["coarse_solver"] == "pcg"
+    assert solver["tolerance"] == 1e-5
     if dim == 3:
         assert (sim / f"{mode}.h5").is_file()
     else:
