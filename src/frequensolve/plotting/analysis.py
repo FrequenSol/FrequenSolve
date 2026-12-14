@@ -437,7 +437,20 @@ def phase_velocity_transform(
     units: str = "",
     smooth: float | None = None,
 ) -> xr.DataArray:
-    """Compute a quick frequency/phase-velocity diagnostic transform."""
+    """Compute a quick frequency/phase-velocity diagnostic transform.
+
+    Offsets come from the gather's receiver positions (see
+    :func:`frequensolve.seismic.trace_geometry.receiver_offsets`); traces on
+    the negative-offset side of the source are left out. Velocities are in
+    ``units`` per second, kilometres by default.
+
+    Example:
+        >>> fd = traces.fd("line", "v_z", source=1)
+        >>> pv = fs.phase_velocity_transform(fd, c_min=100, c_max=700, units="m")
+
+    Raises:
+        ValueError: If the gather has no receiver positions.
+    """
 
     trace = as_trace_array(trace)
     require_dims(trace, "frequency", "receiver")
@@ -481,6 +494,5 @@ def phase_velocity_transform(
     if "frequency" in trace.coords:
         out.coords["frequency"].attrs.update(trace.coords["frequency"].attrs)
     out.coords["frequency"].attrs.setdefault("units", "Hz")
-    if units:
-        out.coords["phase_velocity"].attrs["units"] = f"{units}/s"
+    out.coords["phase_velocity"].attrs["units"] = f"{units or 'km'}/s"
     return out

@@ -502,6 +502,73 @@ def _source_coordinate_in(
         return None
 
 
+def _group_definition_axis(
+    trace: xr.DataArray, *, units: str, scale: float
+) -> tuple[AxisInfo | None, str]:
+    """Return a receiver axis from the receiver-group definition.
+
+    Returns ``(axis, reason)``; ``axis`` is ``None`` when the definition is
+    unavailable or does not match the gather, and ``reason`` says why.
+    """
+
+    from frequensolve.units import Q_, unit_expression
+
+    if not {"simulation", "receiver_group"} <= set(trace.attrs):
+        return None, (
+            "it has no 'simulation'/'receiver_group' attributes locating its "
+            "receiver-group definition"
+        )
+    try:
+        group = trace.fs.receiver_group
+        coordinates = group.coordinates
+        values = np.asarray(coordinates.get(None), dtype=float)
+    except (KeyError, ValueError, TypeError, AttributeError, OSError) as exc:
+        return None, f"its receiver-group definition could not be read ({exc})"
+    if values.ndim != 2 or values.shape[1] not in (2, 3):
+        return None, "its receiver-group definition has no coordinate rows"
+    count = trace.sizes["receiver"]
+    ids = (
+        np.asarray(to_numpy(trace.coords["receiver"].data))
+        if ("receiver" in trace.coords)
+        else np.arange(1, count + 1)
+    )
+    if (
+        np.issubdtype(ids.dtype, np.integer)
+        and ids.size
+        and (ids.min() >= 1 and ids.max() <= len(values))
+    ):
+        values = values[ids - 1]
+    elif len(values) != count:
+        return None, (
+            f"its receiver-group definition has {len(values)} receivers, "
+            f"the gather {count}"
+        )
+    stored = getattr(coordinates, "units", None)
+    stored_units = unit_expression(stored) if stored is not None else "km"
+    if units:
+        try:
+            values = np.asarray(Q_(values, stored_units).to(units).magnitude)
+        except Exception as exc:
+            raise ValueError(
+                f"Receiver coordinates in {stored_units} cannot be shown in {units}"
+            ) from exc
+    label_units = units or stored_units
+    span = np.nanmax(values, axis=0) - np.nanmin(values, axis=0)
+    axis = int(np.nanargmax(span))
+    if not span[axis] > 0:
+        return None, "its receivers share one position"
+    names = ["X", "Z"] if values.shape[1] == 2 else ["X", "Y", "Z"]
+    return (
+        AxisInfo(
+            values=values[:, axis] * scale,
+            label=f"{names[axis]} [{label_units}]",
+            coordinate_index=axis,
+            units=label_units if scale == 1.0 else "",
+        ),
+        "",
+    )
+
+
 def receiver_axis(
     trace: xr.DataArray,
     *,
@@ -514,7 +581,7 @@ def receiver_axis(
     Gathers read from trace stores carry receiver positions (``x``, ``z`` and
     ``y`` in 3D) along ``receiver``. Without ``coord``, the position that
     varies most along the gather is used; otherwise the receiver-group
-    definition, and finally the receiver numbers.
+    definition's coordinates, and finally the receiver numbers.
 
     Args:
         trace: Trace data array with a receiver dimension.
@@ -530,34 +597,25 @@ def receiver_axis(
         Axis values, label, and optional physical coordinate index.
     """
 
+    return _receiver_axis(trace, units=units, scale=scale, coord=coord)[0]
+
+
+def _receiver_axis(
+    trace: xr.DataArray, *, units: str, scale: float, coord: str | None
+) -> tuple[AxisInfo, str]:
+    """Return the receiver axis and, for receiver numbers, why no positions."""
+
     require_dims(trace, "receiver")
     from_trace = _trace_coordinate_axis(trace, coord=coord, units=units, scale=scale)
     if from_trace is not None:
-        return from_trace
-    try:
-        coords = np.asarray(trace.fs.receiver_group.coordinates, dtype=float)
-    except Exception:
-        coords = None
-
-    if (
-        coords is not None
-        and coords.ndim == 2
-        and coords.shape[0] == trace.sizes["receiver"]
-    ):
-        span = np.nanmax(coords, axis=0) - np.nanmin(coords, axis=0)
-        axis = int(np.nanargmax(span))
-        if span[axis] > 0:
-            names = ["X", "Y", "Z"]
-            unit_label = f" [{units}]" if units else ""
-            return AxisInfo(
-                values=coords[:, axis] * scale,
-                label=f"{names[axis]}{unit_label}",
-                coordinate_index=axis,
-            )
-
+        return from_trace, ""
+    from_group, reason = _group_definition_axis(trace, units=units, scale=scale)
+    if from_group is not None:
+        return from_group, ""
     values = coordinate_values(trace, "receiver", scale=scale)
-    return AxisInfo(
-        values=values, label=coordinate_label(trace, "receiver", "Receiver")
+    return (
+        AxisInfo(values=values, label=coordinate_label(trace, "receiver", "Receiver")),
+        reason,
     )
 
 
@@ -575,15 +633,65 @@ def source_coordinate(trace: xr.DataArray, axis: int | None) -> float | None:
     return float(coords[axis])
 
 
+def _receiver_coordinate_is_position(trace: xr.DataArray) -> bool:
+    """Return whether the ``receiver`` coordinate holds positions, not ids.
+
+    Trace stores label receivers with integer ids. A ``receiver`` coordinate
+    with length units, or with floating-point values, is a position.
+    """
+
+    from frequensolve.units import Q_
+
+    if "receiver" not in trace.coords:
+        return False
+    coordinate = trace.coords["receiver"]
+    units = coordinate.attrs.get("units")
+    if units:
+        try:
+            return bool(Q_(1.0, str(units)).check("[length]"))
+        except Exception:
+            return False
+    return np.issubdtype(coordinate.dtype, np.floating)
+
+
 def receiver_offsets(
     trace: xr.DataArray,
     *,
     units: str = "",
     scale: float = 1.0,
 ) -> tuple[np.ndarray, AxisInfo]:
-    """Return receiver offsets relative to the source when possible."""
+    """Return receiver offsets along the receiver line.
 
-    axis = receiver_axis(trace, units=units, scale=scale)
+    Offsets are positions along the coordinate that varies most, from the
+    gather's ``x``/``y``/``z`` coordinates, else its receiver-group
+    definition, else a ``receiver`` coordinate holding positions (length
+    units or floating-point values), converted to ``units`` when given. They are measured from
+    the source position when the trace metadata locates the source, and from
+    the first receiver otherwise.
+
+    Example:
+        >>> offsets, axis = receiver_offsets(fd_gather, units="m")
+
+    Raises:
+        ValueError: If the gather has no receiver positions (only receiver
+            numbers); offsets in receiver numbers are not distances.
+    """
+
+    axis, reason = _receiver_axis(trace, units=units, scale=scale, coord=None)
+    positions_known = axis.coordinate_index is not None or bool(axis.units)
+    if not positions_known and _receiver_coordinate_is_position(trace):
+        axis = _axis_from_coordinate(
+            trace, "receiver", units=units, scale=scale, coordinate_index=None
+        )
+        positions_known = True
+    if not positions_known:
+        raise ValueError(
+            "Receiver offsets need receiver positions, but this gather has "
+            "only receiver numbers: it carries no x/y/z coordinates along "
+            f"'receiver' and {reason or 'has no receiver-group definition'}. "
+            "Read gathers from the trace store (traces.fd / traces.td), or "
+            "assign positions with gather.assign_coords(x=('receiver', x))."
+        )
     source = (
         _source_coordinate_in(trace, axis.coordinate_index, axis.units)
         if axis.units
