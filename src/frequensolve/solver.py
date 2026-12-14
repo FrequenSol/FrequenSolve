@@ -66,6 +66,9 @@ KERNEL_DERIVATIVE_NORMAL_DIRECTIONS = "imaging.normal.kernel_derivative_directio
 #: Catalog operation of a backend whose extension time axes are symmetric
 #: ``half_lags``; older builds read full-delay ``lags`` (``lag = 2 * tau``).
 EXTENSION_HALF_LAGS = "imaging.extension.half_lags"
+#: Catalog operation of a backend whose extension and native RWI inner fits
+#: accept ``relative_damping`` (Lanczos-scaled) and per-task extension damping.
+INNER_FIT_RELATIVE_DAMPING = "imaging.inner_fit.relative_damping"
 _CONTROL_MAP_KINDS = (None, "hat", "bspline", "tensor_hat", "tensor_bspline")
 
 CompatibilityPolicy = Literal["warn", "strict", "off"]
@@ -82,6 +85,7 @@ __all__ = [
     "EXTENSION_HALF_LAGS",
     "IDENTITY_QUERY_TIMEOUT_SECONDS",
     "IDENTITY_SCHEMA",
+    "INNER_FIT_RELATIVE_DAMPING",
     "KERNEL_DERIVATIVE_NORMAL_DIRECTIONS",
     "POLICY_ENV_VAR",
     "SolverCapabilities",
