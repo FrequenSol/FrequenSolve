@@ -2269,36 +2269,20 @@ operators, and each optimization stage starts with fresh optimizer state.
 The initial problem's authored mesh declaration keeps its existing sizing
 behavior; use ``Stage(controls=...)`` at stage zero to request averaged sizing there.
 
-Mixed-parameterization plotting example
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Plotting mixed parameterizations
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The runnable :download:`mixed_parameterizations_2d.py
-<../../../examples/mixed_parameterizations_2d.py>` defines initial and truth
-2D acoustic models with a hat velocity profile, B-spline density profile,
-tensor-hat velocity lattice, and a controlled RBF salt boundary. The salt-host
-velocity is a ``BlendProperty(surface, width=..., inside=..., outside=...)``;
-negative level-set values select the inside provider. A numeric width is in
-model length units; a Pint length carries explicit units. Branch properties
-must use the same value units.
-
-.. code-block:: bash
-
-   python examples/mixed_parameterizations_2d.py \
-       --solver /path/to/fs2d_s --output /path/to/new-output-directory
-
-This requires the visual dependencies and a local Sauce imaging build. It
-runs forward models and joint adjoint jobs, plots physical material from
-Sauce's volume VTK output and coefficients/covectors through ``state.plot``
-and ``gradient.plot``, checks each block's adjoint pairing, and verifies
-profile and tensor-grid refinement. Results include figures, HDF5 states/gradients and
-``checks.json``. It uses no synthetic gradient substitute.
+A property can blend two providers across a controlled surface, for example a
+salt-host velocity ``BlendProperty(surface, width=..., inside=..., outside=...)``
+over an RBF salt boundary; negative level-set values select the inside
+provider. A numeric width is in model length units; a Pint length carries
+explicit units. Branch properties must use the same value units.
 
 Physical material plots and coefficient plots have different meanings:
 B-spline coefficients are not point samples, and material transforms and
 references are applied only in the physical model. For blended material,
 use solver property output; Python ``sample_uniform`` does not evaluate the
-implicit geometry. The example uses volume output because some Sauce builds
-do not implement material properties in the rectangular-grid VTK writer.
+implicit geometry.
 
 To view a depth profile or tensor-hat lattice as an evaluated 2D field, supply
 a Cartesian display grid. This evaluates the actual basis, resolves depth
@@ -2419,13 +2403,7 @@ mesh. Property arrays such as ``vp`` are the same in both; take the first file
 for the forward state. Property-mesh requests are exported with the
 gradient instead, not after each solve.
 
-The runnable :download:`meshed_controls_2d.py
-<../../../examples/meshed_controls_2d.py>` computes a real adjoint gradient
-with ``gram_derivative="total"`` (including the DPG test-map dependence),
-compares Python with native property output and grid sampling, and plots the
-independently adapted solution and property meshes.
-
-These paths require a Sauce build with property-mesh output and optional
+Property-mesh plotting requires a Sauce build with property-mesh output and optional
 ``visualization_kind``/``visualization_points_m`` artifact datasets. Older
 artifacts must be regenerated for Python geometry reading. The artifact
 contains geometry frozen at creation; native VTU uses the live geometry.

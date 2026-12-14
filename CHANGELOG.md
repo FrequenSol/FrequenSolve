@@ -5,6 +5,8 @@ prepared.
 
 ## Unreleased
 
+- Removed the `examples/` directory (`mixed_parameterizations_2d.py`,
+  `meshed_controls_2d.py`); the tutorials are the runnable examples.
 - **Default units are SI, set per project, and always written out.** A bare
   number for a dimensional input is read in the default unit for its
   dimension, from one table: `simulation.units.defaults`, else the new
