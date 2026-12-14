@@ -150,10 +150,10 @@ are read as given in every row.
      - velocity, density, pressure, viscosity, area, slowness
      - km/s, g/cm^3, GPa, cP, darcy, s/km
      - default for the dimension
-   * - Properties with a material control (``ParameterizedProperty``, imaging controls)
+   * - Properties with a material control (``ParameterizedProperty``, imaging controls): reference; control coefficients
      - property's
      - solver units
-     - solver units, written explicitly (until the solver optimizes in authored units)
+     - reference: default for the dimension, written converted to the solver units; coefficients: solver units (until the solver optimizes in authored units)
    * - Property ``valid_range``; DataArray x/y/z coordinates without units
      - property's; length
      - property units; km

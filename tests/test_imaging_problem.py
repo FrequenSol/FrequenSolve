@@ -1266,9 +1266,24 @@ def test_simulation_at_installs_mechanisms_from_reference_coordinates(tmp_path):
     assert point.amplitude["value"] == pytest.approx(3.0 * s_ref)
 
 
-def test_source_positions_convert_between_metres_and_authored_km(tmp_path):
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "imaging.controls.source_metres_per_unit still reads bare source "
+        "coordinates in km (_DEFAULT_LENGTH_UNITS) instead of the simulation's "
+        "default length (SI unless Project/simulation units say otherwise)"
+    ),
+)
+def test_source_metres_per_unit_reads_bare_points_in_the_default_length(tmp_path):
+    from frequensolve.imaging.controls import source_metres_per_unit
+
+    sim = layered_simulation(tmp_path / "bare", source_units=None, save=False)
+    np.testing.assert_array_equal(source_metres_per_unit(sim), [1.0, 1.0])
+
+
+def test_source_positions_convert_between_metres_and_bare_default_lengths(tmp_path):
     fake = FakeImagingSite(seed=7)
-    sim = layered_simulation(tmp_path / "km", source_units=None)  # Sauce: km
+    sim = layered_simulation(tmp_path / "km", source_units=None)  # default: m
     problem = ImagingProblem(
         sim,
         controls=ControlSpace(
@@ -1285,23 +1300,23 @@ def test_source_positions_convert_between_metres_and_authored_km(tmp_path):
 
     # Sauce's export (and so the state) is in metres
     state = problem.state
-    np.testing.assert_allclose(state["source.2.position"], [2.0e6, 1.0e4])
+    np.testing.assert_allclose(state["source.2.position"], [2000.0, 10.0])
     assert problem.simulation_at().acquisition.to_fs() == sim.acquisition.to_fs()
 
-    # move source 2 by (+100 m, +5 m): the authored km coordinate follows
+    # move source 2 by (+100 m, +5 m): the bare (metre) coordinate follows
     values = problem.vector().values.copy()
     sl = problem.space.full_slices["source.2.position"]
     values[sl] += [100.0, 5.0]
     moved = problem.simulation_at(values)
     np.testing.assert_allclose(
-        _source_coordinates(moved), [[1000.0, 10.0], [2000.1, 10.005]]
+        _source_coordinates(moved), [[1000.0, 10.0], [2100.0, 15.0]]
     )
-    assert moved.acquisition.source_geometry.units is None  # still km by default
+    assert moved.acquisition.source_geometry.units is None  # still the default
 
     # the staged controls.state carries metres
     lin = problem.linearize(values, gradient=False)
     staged = ControlStateFile.read(lin.job.control_state)
-    np.testing.assert_allclose(staged["source.2.position"], [2.0001e6, 1.0005e4])
+    np.testing.assert_allclose(staged["source.2.position"], [2100.0, 15.0])
 
     # explicitly authored units are honoured as well
     metres = layered_simulation(tmp_path / "m", source_units="m")

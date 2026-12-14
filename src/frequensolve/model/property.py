@@ -162,30 +162,6 @@ def _write_default_units(payload: Dict[str, Any], units: str) -> None:
                 valid_range[key] = {"value": bound, "units": payload["units"]}
 
 
-CONTROLLED_PROPERTIES_USE_SOLVER_UNITS = True
-"""Bare values of controlled properties are read in the solver's units.
-
-Sauce keeps material-control coefficients, states and covectors in its
-registered property units (km/s, g/cm^3, GPa) and scales coefficients
-authored in other units at read, which makes gradients of, e.g., m/s-authored
-velocity controls 1000 times too large. Until the solver works in authored
-units, a property with a material control whose values are bare numbers keeps
-the registered units (written explicitly), so its reference, coefficients and
-limits stay in the units Sauce optimizes in. Give such properties units to
-avoid relying on this.
-"""
-
-
-def _property_units_for(key: str, prop: Any, defaults: Any = None) -> Optional[str]:
-    """Units a bare value of property ``key`` is read and written in."""
-
-    if CONTROLLED_PROPERTIES_USE_SOLVER_UNITS and _is_controlled(prop):
-        registered = PROPERTY_UNITS.get(_canonical_property_name(key))
-        if registered is not None:
-            return registered
-    return property_default_units(key, defaults)
-
-
 def _is_controlled(prop: Any) -> bool:
     """Return whether a property, or a blend branch of it, has a material control."""
 
@@ -197,6 +173,38 @@ def _is_controlled(prop: Any) -> bool:
             getattr(prop, "outside", None),
         )
     )
+
+
+def _scale_bare_references(node: Any, factor: float, key: str) -> None:
+    """Multiply the bare values of a property payload by ``factor`` in place.
+
+    Parameterized payloads scale their reference only; control coefficients
+    are solver state and stay as they are.
+    """
+
+    if factor == 1.0 or not isinstance(node, dict):
+        return
+    if "parameterized" in node:
+        _scale_bare_references(node["parameterized"].get("reference"), factor, key)
+        return
+    if "blend" in node:
+        for branch in ("inside", "outside"):
+            _scale_bare_references(node["blend"].get(branch), factor, key)
+        return
+    if node.get("units") or "expr" in node:
+        return
+    for name in ("value", "data"):
+        if name in node:
+            node[name] = _plain_scaled(node[name], factor)
+            return
+    raise ValueError(
+        f"Property {key!r} has a material control and a file-backed reference "
+        "without units; give the reference units (e.g. attrs['units'])"
+    )
+
+
+def _plain_scaled(value: Any, factor: float) -> Any:
+    return (np.asarray(value, dtype=float) * factor).tolist()
 
 
 def _range_bound_units(value: Any) -> Optional[str]:
@@ -1753,7 +1761,7 @@ class PropertyMap(UnitInputs, MutableMapping):
                 )
             if not self.canonicalize_keys:
                 continue
-            units = _property_units_for(name, prop, defaults)
+            units = property_default_units(name, defaults)
             if not units or prop.units is not None:
                 continue
             for path, branch in (
@@ -1863,7 +1871,21 @@ class PropertyMap(UnitInputs, MutableMapping):
                 dataset=dataset,
                 preserve_inline_coordinates=preserve_inline_coordinates,
             )
-            units = _property_units_for(key, prop) if self.canonicalize_keys else None
+            units = property_default_units(key) if self.canonicalize_keys else None
+            if (
+                units is not None
+                and _is_controlled(prop)
+                and "units" not in payload[key]
+            ):
+                # Sauce keeps control coefficients, states and covectors in the
+                # property's registered units; until it reads controls in
+                # authored units, a bare controlled property is written in
+                # those: its reference is converted from the default units and
+                # its control coefficients are taken as registered-unit values.
+                registered = PROPERTY_UNITS[_canonical_property_name(key)]
+                factor = float(ureg.Quantity(1.0, units).to(registered).magnitude)
+                _scale_bare_references(payload[key], factor, key)
+                units = registered
             if units is not None:
                 _write_default_units(payload[key], units)
         return payload

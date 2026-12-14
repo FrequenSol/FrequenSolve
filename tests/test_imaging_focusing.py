@@ -435,7 +435,7 @@ def test_aperture_normalizes_inline_coordinate_metadata(tmp_path):
         sources=[
             PointSource("a", np.array([1000.0, 10.0]) * ureg.m),
             PointSource("b", CoordinateValue([2.0, 0.01], units="km")),
-            PointSource("c", [3.0, 0.01]),  # implicit simulation units: km
+            PointSource("c", [3000.0, 10.0]),  # bare: the default length, m
         ],
     )
     simulation.acquisition.set_sources(geometry)

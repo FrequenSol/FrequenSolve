@@ -61,12 +61,6 @@ class Values:
     def P(self, value):
         return self._make("pressure", value)
 
-    def solver_velocity(self, km_per_s):
-        """Bare controlled values stay in solver units (km/s) for now."""
-
-        pint = not isinstance(self.scale["velocity"], float)
-        return km_per_s * u.km / u.s if pint else km_per_s
-
 
 def _acoustic(tmp_path, name, scale, units=None):
     v = Values(scale)
@@ -86,7 +80,7 @@ def _acoustic(tmp_path, name, scale, units=None):
         bias=v.L(20.0),
     )
     controlled = ParameterizedProperty(
-        v.solver_velocity(2.5),
+        v.V(2500.0),
         id="background",
         transform="identity",
         control=HatControl(
@@ -94,7 +88,7 @@ def _acoustic(tmp_path, name, scale, units=None):
         ),
     )
     blend = fs.BlendProperty(
-        "salt", width=v.L(20.0), inside=v.solver_velocity(4.5), outside=controlled
+        "salt", width=v.L(20.0), inside=v.V(4500.0), outside=controlled
     )
     model.add_layer(name="rock", properties={"vp": blend, "rho": v.D(2200.0)})
     model.add_surface(name="bottom", depth=v.L(1000.0))

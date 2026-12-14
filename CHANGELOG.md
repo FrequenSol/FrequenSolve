@@ -28,9 +28,11 @@ prepared.
   Pint units. Inputs given as quantities are unchanged. Simulations saved before this change hold bare numbers in
   the solver's old fallback units; reopen such a project with
   `fs.Project(name=..., path=..., load_if_exists=True, units={...km table...})`
-  so they keep their meaning. Bare values of
-  properties with material controls keep the solver's property units (written
-  explicitly) until the solver optimizes in authored units.
+  so they keep their meaning. A property with a material control is written
+  in the solver's property units (km/s, g/cm^3, GPa): its bare reference is
+  read in the default units and converted, and its control coefficients are
+  read in those solver units, until the solver optimizes controls in authored
+  units.
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks

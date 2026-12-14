@@ -903,9 +903,7 @@ class MissingUnit:
         value: The bare value.
         source: Where ``assumed`` comes from: ``"simulation"``
             (``simulation.units.defaults``), ``"project"``
-            (``Project(units=)``), ``"built-in"`` (SI), or ``"solver units"``
-            for inputs that keep the solver's units (bare values of properties
-            with material controls).
+            (``Project(units=)``) or ``"built-in"`` (SI).
     """
 
     path: str
@@ -1041,11 +1039,7 @@ def _walk_unitless(
         children = _child_nodes(obj)
         if isinstance(obj, UnitInputs):
             for name, units, value in obj._unitless_inputs(defaults):
-                source = (
-                    defaults.source_for(units)
-                    if defaults.unit_for(units) == units
-                    else "solver units"
-                )
+                source = defaults.source_for(units)
                 yield MissingUnit(_join_path(path, name), units, value, source)
             children = chain(children, obj._unit_children())
         for name, child in list(children):
