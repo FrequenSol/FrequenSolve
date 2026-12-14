@@ -413,8 +413,11 @@ case. Material arrays take the lowercase property name, so a request for
 are named ``<field>_<source>``, such as ``pressure_1``.
 
 VTU point coordinates are always in metres, whatever length unit the model was
-authored in. 2D meshes (``.vtu``) and grids (``.vtr``) both lie in the x-y
-plane, with the model's vertical axis along y, so they overlay in ParaView.
+authored in, and the files record that unit (``fs_units``). 2D meshes
+(``.vtu``) and grids (``.vtr``) both lie in the x-y plane, with the model's
+vertical axis along y, so they overlay in ParaView. Grids written by older
+solvers lie in the x-z plane instead; ``plot_vtu`` shows either layout in the
+same x-depth view.
 
 ``execute_on`` chooses when a domain output is written: ``"solve"`` (the
 default, also ``"final"``) after each solve, or ``"adapt"`` once per mesh
@@ -438,7 +441,7 @@ VTK/PyVista Helpers
 -------------------
 
 ``read_vtu`` and ``plot_vtu`` provide quick Python inspection of solver :term:`VTU`
-files:
+files and of the ``.vtr`` rectilinear grids written by ``VtkOutput.grid``:
 
 .. code-block:: python
 
@@ -446,6 +449,25 @@ files:
    mesh = fs.read_vtu(files[0])
    fs.vtu_fields(mesh)
    fs.plot_vtu(mesh, field="pressure", part="real", scalar_bar=True)
+
+A strong source can wash out the rest of a wavefield picture. Pass
+``clim_percentile=98`` to set the colour limits so that about 2 % of the
+picture is drawn in the end colours; values count by the area they cover, so
+the small cells around sources and receivers do not decide the scale. To show
+part of the model, pass ``bounds=(xmin, xmax, zmin, zmax)`` in the file's
+coordinate units (metres) or as Pint quantities, and ``vertical_exaggeration``
+to stretch depth. ``points=`` overlays sources and receivers (a mapping from
+label to coordinates, in the same units) and ``title=`` labels a panel; pass a
+``pyvista.Plotter`` with subplots as ``plotter=`` for multi-panel figures. To
+put several panels on one colour scale, compute the limits once with
+``fs.vtu_clim``:
+
+.. code-block:: python
+
+   fs.plot_vtu(mesh, "pressure", clim_percentile=98, bounds=(2000, 6000, 0, 1500))
+   clim = fs.vtu_clim(files[0], "pressure", percentile=98)
+   for path in files:
+       fs.plot_vtu(path, "pressure", clim=clim)
 
 :term:`ParaView` remains the recommended application for large meshes, multiple
 datasets, and interactive analysis. :term:`PyVista` is best for lightweight notebook
