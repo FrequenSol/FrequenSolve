@@ -1406,6 +1406,13 @@
       "remediation": "Use attenuation model 'kjartansson' (or 'none') for frequency-domain workflows; 'gsls' is for TransientJob only."
     },
     {
+      "code": "model.attenuation.ignored",
+      "severity": "warning",
+      "path": "model.attenuation_model",
+      "explanation": "Kjartansson constant-Q attenuation, also the solver default an unset law with attenuation settings resolves to, is a frequency-domain law. A transient job ignores it and propagates without attenuation, so the same model file serves both job types.",
+      "remediation": "Set model.attenuation = fs.AttenuationConfig('gsls', frequency_min=..., frequency_max=...) for transient attenuation, or attenuation_model='none' to state lossless propagation."
+    },
+    {
       "code": "model.missing",
       "severity": "warning",
       "path": "model",
@@ -2097,6 +2104,27 @@
       "path": "mesh",
       "explanation": "The attached mesh is neither a supported MeshManager nor a supported mesh generator.",
       "remediation": "Attach a MeshManager, a supported mesh generator, or a valid file-backed mesh configuration."
+    },
+    {
+      "code": "model.anisotropy.ignored",
+      "severity": "warning",
+      "path": "model.subdomains[*].properties",
+      "explanation": "An elastic layer gives Thomsen or tilt keys the solver ignores: the layer has no epsilon, so it matches the isotropic set, or the physics is axisymmetric, which registers no anisotropic set. The layer runs isotropic.",
+      "remediation": "Add epsilon to make the layer VTI, TTI or HTI, or use a 2D or 3D elastic simulation; acoustic runs ignore these keys silently."
+    },
+    {
+      "code": "model.anisotropy.incomplete",
+      "severity": "error",
+      "path": "model.subdomains[*].properties.*",
+      "explanation": "An anisotropic acoustic layer gives epsilon or delta alone; the solver's VTI and TTI sets require both.",
+      "remediation": "Give epsilon and delta together, or omit both for an isotropic layer."
+    },
+    {
+      "code": "model.anisotropy.invalid",
+      "severity": "error",
+      "path": "model.subdomains[*].properties",
+      "explanation": "Constant epsilon and delta of an anisotropic acoustic layer admit no transversely isotropic compliance; the solver requires epsilon > delta >= -0.5 (epsilon = delta is elliptic).",
+      "remediation": "Use epsilon > delta >= -0.5, or set both to 0 (or omit both) for an isotropic layer."
     },
     {
       "code": "model.dimension.mismatch",

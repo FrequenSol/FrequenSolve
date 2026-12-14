@@ -214,6 +214,29 @@ def _validate_model(model: Any, ctx: _ValidationContext) -> None:
             path="model.attenuation_model",
             hint="Use TransientJob for gsls, or set attenuation_model='kjartansson'.",
         )
+    law = attenuation.strip().casefold() if isinstance(attenuation, str) else None
+    if ctx.workflow == "transient" and (
+        law == "kjartansson"
+        or (
+            # An unset law with attenuation settings selects the solver default.
+            law is None
+            and (
+                getattr(model, "reference_frequency", None) is not None
+                or getattr(model, "_attenuation_extra", None)
+            )
+        )
+    ):
+        ctx.report.warning(
+            "model.attenuation.ignored",
+            "Kjartansson attenuation applies to frequency-domain jobs; this "
+            "transient job runs without attenuation.",
+            path="model.attenuation_model",
+            hint="For transient attenuation, set model.attenuation = "
+            "fs.AttenuationConfig('gsls', frequency_min=..., frequency_max=...) "
+            "with a band containing the reference frequency (10 Hz unless "
+            "reference_frequency is set); set attenuation_model='none' to "
+            "silence this notice.",
+        )
 
     seen_ids: set[int] = set()
     for index, subdomain in enumerate(getattr(model, "subdomains", []) or []):
@@ -229,6 +252,7 @@ def _validate_model(model: Any, ctx: _ValidationContext) -> None:
             seen_ids.add(mesh_block_id)
         _validate_property_map(getattr(subdomain, "properties", {}), sub_path, ctx)
         _validate_parameter_space(subdomain, sub_path, ctx)
+        _validate_anisotropy_set(subdomain, sub_path, ctx)
     _validate_property_space_artifacts(model, ctx)
 
 
@@ -283,6 +307,110 @@ def _validate_parameter_space(
             path=f"{path}.properties",
             hint="Give the material in a single parameterization, for example "
             "vp, vs and rho.",
+        )
+
+
+# Sauce's transversely isotropic material sets. Elastic VTI/TTI/HTI require
+# epsilon (gamma, delta optional; phi with TTI/HTI, theta with TTI); a layer
+# without epsilon matches elastic:iso, which drops the other keys, and the
+# axisymmetric elastic families register no anisotropic set at all
+# (problems/Physics/Elastic/physics.f90). Anisotropic acoustics requires
+# epsilon and delta together with epsilon > delta >= -0.5; both zero is an
+# isotropic layer (problems/Physics/Acoustic/Transient/ti_physics.f90).
+_ELASTIC_ANISOTROPY_KEYS = ("epsilon", "gamma", "delta", "phi", "theta")
+
+
+def _scalar_property(value: Any) -> Optional[float]:
+    """Return a constant property's value, or None for fields and expressions."""
+
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return float(value)
+    if getattr(value, "expression", None) is not None:
+        return None
+    if getattr(value, "file_path", None) is not None:
+        return None
+    data = getattr(value, "darr", None)
+    if data is None or getattr(data, "ndim", None) != 0:
+        return None
+    try:
+        return float(data) * float(getattr(value, "scale", 1.0))
+    except (TypeError, ValueError):
+        return None
+
+
+def _validate_anisotropy_set(
+    subdomain: Any, path: str, ctx: _ValidationContext
+) -> None:
+    """Check Thomsen and tilt keys against the anisotropic sets the solver accepts.
+
+    Keys the selected physics merely ignores stay valid, so one model file
+    serves acoustic and elastic runs; a notice names keys that would make an
+    elastic layer look anisotropic while it runs isotropic.
+    """
+
+    simulation_physics = str(getattr(ctx.simulation, "physics", None) or "")
+    physics = str(getattr(subdomain, "physics", None) or simulation_physics).casefold()
+    properties = {
+        canonical_property_name(name): value
+        for name, value in (getattr(subdomain, "properties", None) or {}).items()
+    }
+    prop_path = f"{path}.properties"
+    if physics == "anisotropic_acoustic":
+        _validate_ti_acoustic_set(properties, prop_path, ctx)
+        return
+    if _parameter_family(physics) != "elastic":
+        return
+    given = [name for name in _ELASTIC_ANISOTROPY_KEYS if name in properties]
+    if not given:
+        return
+    if "axisym" in physics or "axisym" in simulation_physics.casefold():
+        ctx.report.warning(
+            "model.anisotropy.ignored",
+            f"Axisymmetric elastic physics is isotropic; {given} are ignored.",
+            path=prop_path,
+            hint="Use a 2D or 3D elastic simulation for anisotropic layers.",
+        )
+    elif "epsilon" not in properties:
+        ctx.report.warning(
+            "model.anisotropy.ignored",
+            f"Elastic layer gives {given} without epsilon, so it runs isotropic "
+            "and ignores them; VTI, TTI and HTI layers require epsilon.",
+            path=prop_path,
+            hint="Add epsilon (0 for no P anisotropy) to make the layer "
+            "transversely isotropic.",
+        )
+
+
+def _validate_ti_acoustic_set(
+    properties: Mapping[str, Any], path: str, ctx: _ValidationContext
+) -> None:
+    has_epsilon, has_delta = "epsilon" in properties, "delta" in properties
+    if has_epsilon != has_delta:
+        given, missing = ("epsilon", "delta") if has_epsilon else ("delta", "epsilon")
+        ctx.report.error(
+            "model.anisotropy.incomplete",
+            f"Anisotropic acoustic layer gives {given} without {missing}; the "
+            "solver requires both.",
+            path=f"{path}.{missing}",
+            hint="Give epsilon and delta together (epsilon > delta), or omit "
+            "both for an isotropic layer.",
+        )
+        return
+    if not has_epsilon:
+        return
+    epsilon = _scalar_property(properties["epsilon"])
+    delta = _scalar_property(properties["delta"])
+    if epsilon is None or delta is None or epsilon == delta == 0.0:
+        return
+    if not epsilon > delta >= -0.5:
+        kind = "elliptic" if epsilon == delta else "not transversely isotropic"
+        ctx.report.error(
+            "model.anisotropy.invalid",
+            f"Anisotropic acoustic layer with epsilon = {epsilon:g} and delta = "
+            f"{delta:g} is {kind}; the solver requires epsilon > delta >= -0.5.",
+            path=path,
+            hint="Use epsilon > delta, or set both to 0 (or omit both) for an "
+            "isotropic layer.",
         )
 
 

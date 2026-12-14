@@ -15,6 +15,7 @@ whether submitting a job with such inputs raises, warns, or accepts them.
 
 from __future__ import annotations
 
+import copy
 import re
 import sys
 import warnings
@@ -22,7 +23,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, is_dataclass
 from itertools import chain
-from numbers import Complex, Real
+from numbers import Complex, Integral, Real
 from os import PathLike
 from types import FrameType, MappingProxyType
 from typing import (
@@ -774,6 +775,13 @@ def contract_quantity(value: Any, units: str) -> Any:
     return {"value": plain, "units": units}
 
 
+def _same_unit(left: Any, right: Any) -> bool:
+    try:
+        return bool(ureg.Unit(str(left)) == ureg.Unit(str(right)))
+    except Exception:
+        return False
+
+
 def contract_value(value: Any, units: str, name: str = "value") -> Any:
     """Read a contract-unit payload value, bare or ``{"value", "units"}``.
 
@@ -792,6 +800,10 @@ def contract_value(value: Any, units: str, name: str = "value") -> Any:
         if extra:
             raise ValueError(f"{name} has unexpected keys {sorted(extra)}")
         if not value.get("units"):
+            return _plain_value(value["value"])
+        if _same_unit(value["units"], units):
+            # Already in the contract unit: keep the stored number as written,
+            # so a saved, reloaded and resaved document is byte-identical.
             return _plain_value(value["value"])
         value = Q_(np.asarray(value["value"], dtype=float), value["units"])
     if is_quantity(value):
@@ -975,6 +987,11 @@ class _Known:
     __slots__ = ()
 
 
+class _KnownInt(_Known, int):
+    # Keeps an integer an integer, so a reloaded input is written as saved.
+    __slots__ = ()
+
+
 class _KnownReal(_Known, float):
     __slots__ = ()
 
@@ -1021,6 +1038,8 @@ def _known(value: Any) -> Any:
 
     if isinstance(value, _Known) or isinstance(value, (bool, np.bool_)):
         return value
+    if isinstance(value, Integral):
+        return _KnownInt(value)
     if isinstance(value, Real):
         return _KnownReal(value)
     if isinstance(value, Complex):
@@ -1053,6 +1072,9 @@ class UnitInputs:
     def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
         """Yield ``(attribute, assumed units, value)`` for bare-number inputs.
 
+        Inputs recorded with :func:`_derived_inputs` are copies of inputs
+        reported where they were authored, and are skipped while unchanged.
+
         Args:
             defaults: The enclosing simulation's :class:`UnitDefaults` (or a
                 mapping of simulation defaults).
@@ -1061,8 +1083,11 @@ class UnitInputs:
         defaults = _as_unit_defaults(defaults)
         if getattr(self, "units", None) is not None:
             return
+        derived = self.__dict__.get("_derived_unit_inputs", {})
         for name, dimension in self._unit_inputs.items():
             value = getattr(self, name, None)
+            if name in derived and _same_numbers(value, derived[name]):
+                continue
             if _is_unitless(value):
                 yield name, defaults.unit_for(dimension), value
         for name, dimension, value in self._assumed_units:
@@ -1072,6 +1097,33 @@ class UnitInputs:
         """Yield ``(attribute, object)`` for inputs held outside public fields."""
 
         return iter(())
+
+
+def _derived_inputs(obj: UnitInputs, *names: str) -> UnitInputs:
+    """Mark ``obj``'s current ``names`` values as copies of reported inputs.
+
+    A mesh generator built from a model's limits copies them; while the copy
+    is unchanged, :func:`check_units` reports the limits on the model only.
+
+    Returns:
+        ``obj``, for chaining.
+    """
+
+    obj.__dict__["_derived_unit_inputs"] = {
+        name: copy.deepcopy(getattr(obj, name, None)) for name in names
+    }
+    return obj
+
+
+def _same_numbers(value: Any, reference: Any) -> bool:
+    try:
+        return bool(
+            np.array_equal(
+                np.asarray(value, dtype=float), np.asarray(reference, dtype=float)
+            )
+        )
+    except (TypeError, ValueError):
+        return False
 
 
 def _assumed_inputs(*inputs: Tuple[str, str, Any]) -> Tuple[Tuple[str, str, Any], ...]:

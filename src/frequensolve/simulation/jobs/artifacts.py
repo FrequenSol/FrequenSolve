@@ -57,16 +57,19 @@ __all__ = [
 
 # Solver counters that are positive only when a solve or time step ran on a GPU:
 # the resident FS_MG solve, the implicit transient device state and the
-# explicit device volume.
+# explicit device volume. Solvers that record their execution choice (misc
+# ``execution_<solve>``) are read from that record instead.
 _GPU_COUNTERS = (
     "gpu_solve_start_ranks",
     "transient_device_state_rank0",
     "transient_gpu_volume",
 )
+_EXECUTION_PREFIX = "execution_"
+_EXECUTION_REASON_SUFFIX = "_reason"
 
 
-def _result_device(path: Path) -> Optional[str]:
-    """Return the device one committed task or operation result ran on."""
+def _result_misc(path: Path) -> Optional[Mapping[str, Any]]:
+    """Return one committed result's ``misc`` record, ``{}`` without one."""
 
     try:
         result = json.loads(path.read_text())
@@ -75,8 +78,35 @@ def _result_device(path: Path) -> Optional[str]:
     if not isinstance(result, Mapping):
         return None
     misc = result.get("misc")
-    if not isinstance(misc, Mapping):
-        return "cpu"
+    return misc if isinstance(misc, Mapping) else {}
+
+
+def _executions(misc: Mapping[str, Any]) -> Dict[str, str]:
+    """Return the solver's recorded device per solve (``gpu`` or ``cpu``)."""
+
+    return {
+        key[len(_EXECUTION_PREFIX) :]: value
+        for key, value in misc.items()
+        if key.startswith(_EXECUTION_PREFIX)
+        and not key.endswith(_EXECUTION_REASON_SUFFIX)
+        and value in {"gpu", "cpu"}
+    }
+
+
+def _result_device(path: Path) -> Optional[str]:
+    """Return the device one committed task or operation result ran on.
+
+    The solver records the device it chose for each solve or stepper as misc
+    ``execution_<solve>``; results from solvers without that record fall back
+    to the GPU activity counters.
+    """
+
+    misc = _result_misc(path)
+    if misc is None:
+        return None
+    executions = _executions(misc)
+    if executions:
+        return "gpu" if "gpu" in executions.values() else "cpu"
     gpu = any(
         isinstance(misc.get(key), (int, float)) and misc[key] > 0
         for key in _GPU_COUNTERS
@@ -182,15 +212,48 @@ class RunMetadata:
 
         if self.result_path is None:
             return None
+        devices = {
+            device
+            for device in map(_result_device, self._committed_result_paths())
+            if device
+        }
+        if not devices:
+            return None
+        return "gpu" if "gpu" in devices else "cpu"
+
+    @property
+    def device_reasons(self) -> Dict[str, str]:
+        """Return why the solver kept each automatic solve on the CPU.
+
+        Keys are the solver's solve names (for example ``transient``), values
+        the first missing GPU capability it recorded as misc
+        ``execution_<solve>_reason``. Empty when every solve ran where it was
+        asked to, or for solvers that do not record execution choices.
+        """
+
+        reasons: Dict[str, str] = {}
+        for path in self._committed_result_paths():
+            misc = _result_misc(path) or {}
+            for key, value in misc.items():
+                if (
+                    key.startswith(_EXECUTION_PREFIX)
+                    and key.endswith(_EXECUTION_REASON_SUFFIX)
+                    and isinstance(value, str)
+                    and value
+                ):
+                    solve = key[len(_EXECUTION_PREFIX) : -len(_EXECUTION_REASON_SUFFIX)]
+                    reasons.setdefault(solve, value)
+        return reasons
+
+    def _committed_result_paths(self) -> list[Path]:
+        if self.result_path is None:
+            return []
         paths = [task_result_path(self.result_path, task) for task in self.task_status]
         paths += [
             operation_result_path(self.result_path, operation)
             for operation in self.operation_status
         ]
-        devices = {device for device in map(_result_device, paths) if device}
-        if not devices:
-            return None
-        return "gpu" if "gpu" in devices else "cpu"
+        return paths
 
     def output_files(
         self,

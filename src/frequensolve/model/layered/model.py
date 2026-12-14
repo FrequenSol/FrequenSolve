@@ -38,6 +38,7 @@ from frequensolve.model.property import (
 )
 from frequensolve.units import (
     _as_unit_defaults,
+    _derived_inputs,
     _is_unitless,
     default_units,
     unit_expression,
@@ -444,13 +445,15 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
 
         self._validate_bounds_for_meshing()
         l_bound, u_bound, units = self._mesh_bounds()
-        return HexMeshGenerator(
+        generator = HexMeshGenerator(
             l_bound=l_bound,
             u_bound=u_bound,
             n=self._layered_mesh_counts(n),
             units=units,
             core_type=core_type,
         )
+        # Bare bounds copy the model's limits, which check_units reports.
+        return _derived_inputs(generator, "l_bound", "u_bound")
 
     def tet_mesh_generator(self, n: Optional[List[int]] = None) -> TetMeshGenerator:
         """Create a tetrahedral mesh generator covering the model bounds.
@@ -469,12 +472,13 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
 
         self._validate_bounds_for_meshing()
         l_bound, u_bound, units = self._mesh_bounds()
-        return TetMeshGenerator(
+        generator = TetMeshGenerator(
             l_bound=l_bound,
             u_bound=u_bound,
             n=self._layered_mesh_counts(n),
             units=units,
         )
+        return _derived_inputs(generator, "l_bound", "u_bound")
 
     def _layered_mesh_counts(self, n: Optional[List[int]]) -> Optional[List[int]]:
         """Check that ``n`` has one positive count per axis, vertical last."""

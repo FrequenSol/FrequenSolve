@@ -108,6 +108,25 @@ def test_default_length_units_cover_every_bare_length(tmp_path):
     }
 
 
+def test_model_derived_mesh_bounds_are_reported_once_at_the_model(tmp_path):
+    project = fs.Project(name="project", path=tmp_path / "project")
+    sim = project.new_simulation(name="sim", physics="acoustic", dimension=2)
+    model = fs.LayeredModel(name="model", dimension=2, x_limits=[0, 1000])
+    model.add_surface(name="top", depth=0)
+    model.add_layer(name="sed", properties={"vp": 1800 * u.m / u.s, "rho": 2000})
+    model.add_surface(name="bottom", depth=500)
+    sim += model
+    sim += model.hex_mesh_generator([2, 1])
+
+    paths = {m.path for m in sim.check_units()}
+    # The bounds copy the model's limits: the user gave them once, there.
+    assert not any(path.startswith("mesh.") for path in paths)
+    assert "model.x_limits" in paths
+
+    sim.mesh.mesh.u_bound = [2000, 500]  # an edited bound is the user's input
+    assert "mesh.mesh.u_bound" in {m.path for m in sim.check_units()}
+
+
 def test_converted_inputs_keep_their_units_through_copies(tmp_path):
     _, sim = _simulation(tmp_path, rho=2.0 * u.g / u.cm**3)
     job = fs.FrequencyDomainJob("freq", sim, [10 * u.Hz, (20 - 1j) * u.Hz])

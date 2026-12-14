@@ -1246,3 +1246,65 @@ def test_mixed_material_parameterizations_are_rejected(
     sim += model
     codes = {issue.code for issue in sim.validate().issues}
     assert ("model.property_set.mixed" in codes) is rejected
+
+
+def _layered_simulation(tmp_path, physics, properties):
+    import frequensolve as fs
+
+    project = fs.Project(name="p", path=tmp_path / "p")
+    sim = project.new_simulation(name="w", physics=physics, dimension=2)
+    model = LayeredModel(name="model", dimension=2, x_limits=[0.0, 1.0])
+    model.add_surface(name="top", depth=0.0)
+    model.add_layer(name="rock", properties=properties)
+    model.add_surface(name="bottom", depth=0.5)
+    sim += model
+    return sim
+
+
+@pytest.mark.parametrize(
+    "properties, code",
+    [
+        ({"epsilon": 0.2}, "model.anisotropy.incomplete"),
+        ({"delta": 0.1}, "model.anisotropy.incomplete"),
+        ({"epsilon": 0.1, "delta": 0.1}, "model.anisotropy.invalid"),
+        ({"epsilon": 0.1, "delta": 0.2}, "model.anisotropy.invalid"),
+        ({"epsilon": 0.2, "delta": -0.6}, "model.anisotropy.invalid"),
+        ({"epsilon": 0.2, "delta": 0.1}, None),
+        ({"epsilon": 0.0, "delta": 0.0}, None),
+        ({"epsilon": 0.2, "delta": 0.1, "theta": 30.0}, None),
+        ({}, None),
+    ],
+)
+def test_anisotropic_acoustic_layers_need_a_complete_ti_set(tmp_path, properties, code):
+    sim = _layered_simulation(
+        tmp_path, "anisotropic_acoustic", {"vp": 1500.0, "rho": 1000.0, **properties}
+    )
+    errors = {issue.code for issue in sim.validate().errors}
+    expected = set() if code is None else {code}
+    assert errors & {"model.anisotropy.incomplete", "model.anisotropy.invalid"} == (
+        expected
+    )
+
+
+@pytest.mark.parametrize(
+    "physics, properties, notice",
+    [
+        ("elastic", {"gamma": 0.1, "delta": 0.05}, True),
+        ("elastic", {"phi": 30.0}, True),
+        ("elastic", {"epsilon": 0.2, "gamma": 0.1, "delta": 0.05}, False),
+        ("elastic", {"epsilon": 0.2, "phi": 30.0, "theta": 10.0}, False),
+        ("elastic_axisym", {"epsilon": 0.2}, True),
+        # Acoustic runs ignore Thomsen keys: the same model file stays valid.
+        ("acoustic", {"epsilon": 0.2, "gamma": 0.1}, False),
+    ],
+)
+def test_ignored_elastic_anisotropy_is_a_notice_not_an_error(
+    tmp_path, physics, properties, notice
+):
+    base = {"vp": 3000.0, "rho": 2400.0}
+    if physics != "acoustic":
+        base["vs"] = 1500.0
+    report = _layered_simulation(tmp_path, physics, {**base, **properties}).validate()
+    assert not any(issue.code.startswith("model.anisotropy") for issue in report.errors)
+    warned = any(issue.code == "model.anisotropy.ignored" for issue in report.warnings)
+    assert warned is notice

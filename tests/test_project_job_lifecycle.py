@@ -585,6 +585,25 @@ def test_run_device_reports_whether_any_committed_solve_ran_on_a_gpu(tmp_path):
     assert device(operations=("transient",)) == "gpu"
     assert RunResult(job=object(), status=JobStatus(state="completed")).device is None
 
+    # Solvers that record their execution choice are read from that record,
+    # even when a GPU counter of another solve kind is nonzero.
+    commit(
+        operation,
+        {
+            "transient_gpu_volume": 1,
+            "execution_transient": "cpu",
+            "execution_transient_reason": "PML histories are host-resident",
+        },
+    )
+    metadata = RunMetadata(result_path=tmp_path, operation_status={"transient": "ok"})
+    result = RunResult(
+        job=object(), status=JobStatus(state="completed"), run_metadata=metadata
+    )
+    assert result.device == "cpu"
+    assert result.device_reasons == {"transient": "PML histories are host-resident"}
+    commit(operation, {"execution_transient": "gpu", "execution_mg": "cpu"})
+    assert result.device == "gpu" and result.device_reasons == {}
+
 
 def test_trace_manifest_prefers_producer_reported_task_artifact(tmp_path):
     _, sim = _project_with_trace_simulation(tmp_path)
@@ -705,6 +724,60 @@ def test_job_save_load_persists_required_simulation_inputs(tmp_path):
     assert loaded.simulation.name == "simple"
     assert loaded.f_list == [1.0, 2.0]
     assert loaded._file == job_file
+
+
+def test_saved_job_names_its_simulation_file_and_reloads_with_its_project(tmp_path):
+    project, sim = _project_with_trace_simulation(tmp_path)
+    job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[1.0])
+    expected = (tmp_path / "project/simulations/simple/simple.json").resolve()
+    assert job.simulation_file == expected and not expected.exists()
+
+    job.save()
+
+    assert job.simulation_file == sim._file == expected
+    # A saved job is reloadable before any submission: the project JSON exists.
+    reloaded = Project.load(tmp_path / "project")
+    assert reloaded.load_job("freq").simulation_file == expected
+
+
+def test_reloaded_simulation_resaves_byte_identically(tmp_path):
+    # Integer inputs stay integers through a reload, so a job rebuilt on a
+    # loaded project has the digest of the result it produced before.
+    project, sim = _project_with_trace_simulation(tmp_path)
+    sim.mesh.set_adapt(elems_per_wave=2, order=3, f_adapt=20, f_low=5)
+    project.save()
+    saved = sim._file.read_bytes()
+    reloaded = Project.load(tmp_path / "project").simulations["simple"]
+    assert reloaded.save().read_bytes() == saved
+
+
+def test_local_retry_requires_an_earlier_run(tmp_path, monkeypatch):
+    _, sim = _project_with_trace_simulation(tmp_path)
+    job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[1.0])
+    monkeypatch.setattr(LocalSite, "_get_solver_path", lambda self: "/bin/echo")
+    site = LocalSite(solver_policy="off")
+    with pytest.raises(ValueError, match="no earlier run"):
+        site.submit(job, retry=True, validate=False)
+    with pytest.raises(ValueError, match="reuse=False"):
+        site.submit(job, retry=True, reuse=False, validate=False)
+
+
+def test_model_properties_can_be_removed_per_layer_or_model_wide(tmp_path):
+    model = fs.LayeredModel(name="m", dimension=2, x_limits=[0.0, 1.0])
+    model.add_surface(name="top", depth=0.0)
+    model.add_layer(name="water", properties={"vp": 1500.0, "rho": 1000.0})
+    model.add_surface(name="seabed", depth=0.5)
+    model.add_layer(name="rock", properties={"vp": 3000.0, "vs": 1500.0, "rho": 2400.0})
+    model.add_surface(name="bottom", depth=1.0)
+
+    removed = model.layers["rock"].remove_property("Vs")
+    assert removed.get() == 1500.0 and "vs" not in model.layers["rock"].properties
+    with pytest.raises(KeyError, match="has no property 'vs'"):
+        model.layers["rock"].remove_property("vs")
+    assert model.remove_property("vp") == ["water", "rock"]
+    assert all("vp" not in layer.properties for layer in model.layers)
+    with pytest.raises(KeyError, match="No subdomain"):
+        model.remove_property("vp")
 
 
 def test_job_loading_accepts_job_object_and_job_directory(tmp_path):

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Mapping, cast
 import h5py
 import numpy as np
 
+from frequensolve.model.attenuation import _normalize_model
 from frequensolve.simulation._transient_compat import _LegacyTransientJobAPI
 from frequensolve.simulation.artifact_contract import (
     TaskResult,
@@ -20,7 +21,8 @@ from frequensolve.simulation.artifact_contract import (
     task_result_path,
 )
 from frequensolve.simulation.jobs.artifacts import RunMetadata
-from frequensolve.simulation.jobs.base import BaseJob
+from frequensolve.simulation.jobs.base import BaseJob, _in_simulation_units
+from frequensolve.simulation.jobs.forward import _simulation_length_units
 from frequensolve.simulation.jobs.run_state import SkipPolicy, TaskRunPlan
 from frequensolve.simulation.outputs import JobOutputs, Output
 from frequensolve.simulation.overrides import reference_overrides
@@ -48,6 +50,10 @@ if TYPE_CHECKING:
     from frequensolve.simulation.simulation import SeismicSimulation
 
 __all__ = ["TransientJob"]
+# Sauce's explicit checkpoint container (Drivers/Time/explicit.f90) and the
+# TransientStateContainer format version recorded in its /layout.
+_EXPLICIT_STATE_FILE = "explicit_state.h5"
+_EXPLICIT_STATE_VERSION = 1
 _DEFAULT_OUTPUTS = object()
 
 
@@ -329,8 +335,14 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         if "footprint" in rows[0] or "footprint" in defaults:
             raise ValueError("Source motion does not support surface footprints")
 
+    @_in_simulation_units
     def _simulation_overrides_payload(self) -> dict:
-        """Resolve transient defaults per job, preserving explicit simulation choices."""
+        """Resolve transient defaults per job, preserving explicit simulation choices.
+
+        Bare lengths, such as acquisition motion paths, are read in the
+        simulation's default units (its own, its project's, else SI), also
+        when this runs outside ``to_fs``.
+        """
         from frequensolve.simulation.overrides import merge_simulation_overrides
 
         explicit = super()._simulation_overrides_payload()
@@ -407,7 +419,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 acquisition=a.to_fs(),
                 physics=simulation.physics,
                 dimension=simulation.dimension,
-                length_units=simulation.units.defaults.get("length"),
+                length_units=_simulation_length_units(simulation),
                 time=self._resolved_time_for(a).to_fs(),
                 source=self.source.to_fs(),
                 receiver_moves=receiver_moves,
@@ -439,7 +451,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 self.source,
                 simulation.physics,
                 simulation.dimension,
-                length_units=simulation.units.defaults.get("length"),
+                length_units=_simulation_length_units(simulation),
             )
             # One coherent physical experiment; ordinary stationary catalogs retain identity batching.
             a.source_encoding = SourceEncoding.dense(
@@ -465,7 +477,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 transient=True,
                 dimension=simulation.dimension,
                 steps=steps,
-                length_units=simulation.units.defaults.get("length"),
+                length_units=_simulation_length_units(simulation),
             )
         from frequensolve.util.mixins import ExportContext
 
@@ -744,7 +756,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 self.source,
                 sim.physics,
                 cast(int, sim.dimension),
-                length_units=sim.units.defaults.get("length"),
+                length_units=_simulation_length_units(sim),
             )
         return payload
 
@@ -1486,25 +1498,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         if path is None:
             return 0
         if self.time.method_name in _EXPLICIT_SCHEMES:
-            try:
-                magic, *fields = (path / "explicit_latest").read_text().split()
-                generation, step, ranks = map(int, fields)
-            except ValueError as exc:
-                raise ValueError("Invalid explicit restart manifest") from exc
-            time = self.resolved_time
-            if (
-                magic != "FS_EXPLICIT_1"
-                or generation <= 0
-                or ranks < 1
-                or step < 0
-                or (time.dt is not None and step > time.steps)
-            ):
-                raise ValueError("Invalid explicit restart manifest")
-            for rank in range(ranks):
-                payload = path / f"explicit_{generation}_R{rank}.bin"
-                if not payload.is_file():
-                    raise FileNotFoundError(payload)
-            return step
+            return self._explicit_restart_step(path, task)
         mode = self.mode_for_task(task)
         if self.n_modes is not None:
             path = path / "modes" / f"mode_{mode:06d}"
@@ -1555,6 +1549,77 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         ):
             raise ValueError(
                 "Restart interval, step or integration method differs from this job"
+            )
+        return step
+
+    def _explicit_restart_step(self, path: Path, task: Any) -> int:
+        """Read the step of an explicit ``explicit_state.h5`` checkpoint.
+
+        Sauce publishes one container per checkpoint directory (per azimuthal
+        mode under ``modes/mode_XXXXXX``), replaced atomically at every
+        checkpoint, so it always holds the latest accepted state. Its
+        ``/layout`` is ``[version, step, ranks, dimension]`` and its
+        ``/scheme`` is ``[start, end, dt, beta, gamma]``. A fixed-mesh run may
+        extend the end time; Sauce checks the integrator coefficients and the
+        partition when it opens the container.
+        """
+        if self.n_modes is not None:
+            path = path / "modes" / f"mode_{self.mode_for_task(task):06d}"
+        container = path / _EXPLICIT_STATE_FILE
+        if not container.is_file():
+            raise FileNotFoundError(
+                f"Explicit restart requires {container}, the checkpoint a "
+                "TransientJob with a checkpoint stride writes"
+            )
+        try:
+            with h5py.File(container, "r") as h5:
+                layout = np.asarray(h5["layout"][()]).reshape(-1)
+                scheme = np.asarray(h5["scheme"][()], dtype=float).reshape(-1)
+        except (OSError, KeyError) as exc:
+            raise ValueError(
+                f"Invalid explicit restart container {container}: {exc}"
+            ) from exc
+        if layout.shape != (4,) or scheme.shape != (5,):
+            raise ValueError(f"Invalid explicit restart container {container}")
+        version, step, ranks, dimension = (int(value) for value in layout)
+        if version != _EXPLICIT_STATE_VERSION:
+            raise ValueError(
+                f"Explicit restart container {container} has format version "
+                f"{version}; this SDK reads version {_EXPLICIT_STATE_VERSION}"
+            )
+        simulation = self.effective_simulation
+        if dimension != simulation.dimension:
+            raise ValueError(
+                f"Explicit restart container {container} is {dimension}D; "
+                f"this job is {simulation.dimension}D"
+            )
+        if ranks < 1:
+            raise ValueError(f"Invalid explicit restart container {container}")
+        time = self.resolved_time
+        tolerance = float(64 * np.finfo(float).eps)
+        saved_start, saved_end, saved_dt = (float(value) for value in scheme[:3])
+        if not np.isclose(saved_start, time.start, rtol=tolerance, atol=0):
+            raise ValueError(
+                f"Explicit restart starts at {saved_start:g} s; this job starts "
+                f"at {time.start:g} s"
+            )
+        if time.dt is not None and not np.isclose(
+            saved_dt, time.dt, rtol=tolerance, atol=0
+        ):
+            raise ValueError(
+                f"Explicit restart time step {saved_dt:g} s differs from this "
+                f"job's {time.dt:g} s"
+            )
+        # A CFL-chosen step is known only after the solver's mesh setup.
+        end = time.actual_end if time.dt is not None else time.end
+        if saved_end > end * (1 + tolerance):
+            raise ValueError(
+                f"Explicit restart interval ends at {saved_end:g} s, after this "
+                f"job's end {end:g} s"
+            )
+        if step < 0 or (time.dt is not None and step > time.steps):
+            raise ValueError(
+                f"Explicit restart step {step} is outside this job's interval"
             )
         return step
 
@@ -1689,7 +1754,13 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         return files
 
     def operation_result(self, *, result_path: Any = None, task: Any = 1) -> Any:
-        """Read a committed result and require the current saved input digests."""
+        """Read a committed result and require the current saved input digests.
+
+        A rebuilt job that was never saved in this session is saved first, as
+        submitting it would, so its identity is that of the job JSON it
+        writes: an unchanged job reopens its completed result, a changed one
+        no longer matches it.
+        """
         # Bind (and if needed write) the saved documents before reading them.
         expected = self._artifact_contract_fingerprints()
         saved_inputs = (
@@ -2197,25 +2268,23 @@ def _validate_paraview(
         )
 
 
-def _transient_attenuation_model(model: Any) -> str | None:
-    """Return the transient attenuation model, rejecting frequency-domain laws."""
-    if model is None:
-        return None
+def _transient_attenuation_model(model: Any) -> str:
+    """Return the attenuation law a transient run applies: ``"gsls"`` or ``"none"``.
+
+    Kjartansson, including the solver default an unset law resolves to, is a
+    frequency-domain law; transient runs ignore it and propagate without
+    attenuation. Validation reports that as a notice
+    (``model.attenuation.ignored``), so a model file stays usable in both job
+    types. Unknown law names are rejected.
+    """
     name = getattr(model, "attenuation_model", None)
-    normalized = name.strip().casefold() if isinstance(name, str) else name
-    if normalized not in {"none", "gsls"}:
-        shown = "kjartansson (solver default)" if name is None else repr(name)
-        raise ValueError(
-            f"TransientJob does not support model attenuation {shown}; "
-            "transient attenuation needs model.attenuation_model='gsls' "
-            "(or 'none' for lossless)"
-        )
-    if normalized == "gsls":
-        build = getattr(model, "_attenuation_config", None)
-        config = build() if callable(build) else None
-        if config is not None:
-            config.validate()
-    return normalized
+    if name is None or _normalize_model(name) != "gsls":
+        return "none"
+    build = getattr(model, "_attenuation_config", None)
+    config = build() if callable(build) else None
+    if config is not None:
+        config.validate()
+    return "gsls"
 
 
 def _transient_projection(simulation: Any) -> Any:

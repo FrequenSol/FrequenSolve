@@ -2944,9 +2944,18 @@ class TraceStore:
                 max_bytes=max_bytes,
             )
         except (KeyError, ValueError) as exc:
+            option, fallback = (
+                ("high_frequency_taper", "without high_frequency_taper")
+                if reconstruction == "standard"
+                else ("Hermite", "with reconstruction='standard'")
+            )
             raise ValueError(
-                "Derivative-assisted time reconstruction requires the packed "
-                f"frequency-derivative trace group {derivative_group!r}"
+                f"{option} time reconstruction requires the packed "
+                f"frequency-derivative trace group {derivative_group!r}, which "
+                "this run did not write. Request the derivatives when creating "
+                "the job, with TimeDomainJob(..., high_frequency_taper=True), "
+                "reconstruction='hermite' or phase_derivatives>=1, and rerun it; "
+                f"or read the traces {fallback}."
             ) from exc
 
         base_frequency = np.asarray(base.coords["frequency"].values, dtype=float)

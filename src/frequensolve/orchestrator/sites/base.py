@@ -642,6 +642,15 @@ class RunResult:
 
         return getattr(self.run_metadata, "device", None)
 
+    @property
+    def device_reasons(self) -> Dict[str, str]:
+        """Return why the solver kept automatic solves on the CPU, by solve.
+
+        See ``RunMetadata.device_reasons``; empty without local run metadata.
+        """
+
+        return dict(getattr(self.run_metadata, "device_reasons", None) or {})
+
     def raise_for_status(self) -> None:
         """Raise ``RunFailedError`` if the run did not succeed."""
 
@@ -1438,10 +1447,9 @@ class BaseSite:
             )
         if hasattr(job, "save"):
             with writing_tagged_quantities(self._reads_tagged_quantities(job)):
+                # Saves the project JSON too, so the job can be reloaded.
                 job.save()
                 self._require_solver_features(job)
-                if hasattr(project, "_save_for_submission"):
-                    project._save_for_submission()
         if sync_project and project is not None and hasattr(self, "sync"):
             self.sync(project)
         return job

@@ -1264,8 +1264,11 @@ rates and run minimum, and the original charge remains unchanged. Older runs
 without verified retry receipts require a full rerun. To explicitly recompute
 all frequencies, use ``site.submit(job, force=True)``.
 Changed scientific inputs or solver versions also require a full rerun.
-Local and Slurm sites also accept ``retry=True``; they already reuse completed
-task outputs by default, so the flag makes that intent explicit there.
+Local and Slurm sites also accept ``retry=True``. They already reuse completed
+task outputs by default, so the flag mainly makes that intent explicit; a local
+site also requires an earlier run of the job (its run record in the result
+directory) and raises ``ValueError`` when there is none or when ``reuse=False``
+is passed with it.
 
 Saved frequency plans (experimental)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -30,6 +30,7 @@ from frequensolve.imaging.workflows import (
     Stage,
     block_curvatures,
     curvature_scaling,
+    relative_step_limit,
     rms_step_limit,
     rtm,
     sensitivity_kernel,
@@ -335,6 +336,41 @@ def test_optimizer_configs_forward_absolute_relative_tolerances(config):
     result = optimizer.solve(quadratic, [2.0], initial_objective=12.0)
     # The restored threshold is 2.06, not 0.36 from the current F=2.
     assert result.success and result.iterations == 0
+
+
+@pytest.mark.parametrize("config", [LBFGS, NewtonCG])
+def test_first_trial_is_relative_to_the_model_without_a_step_limit(config):
+    # Wave speeds near 2 (km/s) with a misfit of order 1e8: the unit gradient
+    # step would move vp by about -4e8 and make the model unphysical.
+    A = 1.0e8 * np.diag([1.0, 2.0, 3.0, 4.0])
+    target = np.array([2.2, 2.1, 2.3, 2.05])
+    quadratic = _Quadratic(A, A @ target)
+    x0 = np.array([2.0, 2.0, 2.5, 2.0])
+    slices = (slice(0, 2), slice(2, 4))
+    trials = []
+    value = quadratic.value
+    quadratic.value = lambda x: trials.append(np.array(x)) or value(x)
+
+    result = config().solve(quadratic, x0, block_slices=slices, max_iterations=6)
+
+    first = trials[1] - x0  # trials[0] is the starting model
+    for block in slices:
+        assert np.max(np.abs(first[block])) <= 0.05 * np.max(np.abs(x0[block])) + 1e-12
+    assert np.all(np.isfinite(result.model)) and result.objective < value(x0)
+
+    # The explicit RMS cap replaces the default, and None restores the unit step.
+    trials.clear()
+    config(step_limit=1.0e-3).solve(
+        quadratic, x0, block_slices=slices, max_iterations=1
+    )
+    assert np.linalg.norm(trials[1][:2] - x0[:2]) / np.sqrt(2) <= 1.0e-3 + 1e-15
+    if config is LBFGS:
+        trials.clear()
+        config(initial_step_fraction=None).solve(quadratic, x0, max_iterations=1)
+        assert np.max(np.abs(trials[1] - x0)) > 1.0e6
+    with pytest.raises(ValueError, match="initial_step_fraction"):
+        config(initial_step_fraction=0.0)
+    assert relative_step_limit([0.0, 2.0], [1.0, 1.0], [slice(0, 2)], 0.1) == 0.2
 
 
 def test_optimizer_configs_wrap_the_generic_minimizers_with_scaling_and_step_limit():

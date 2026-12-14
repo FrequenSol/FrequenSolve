@@ -83,7 +83,7 @@ def test_generic_overrides_roundtrip_and_invalidate_fingerprints(tmp_path):
     assert loaded.simulation_overrides == job.simulation_overrides
     assert loaded.effective_simulation.solver.tolerance == 0.001
     assert loaded.to_fs() == job.to_fs()
-    job.override_simulation(Solver={"tolerance": 0.002})
+    job.override_simulation(Solver={"tolerance": 0.0005})
     job.save()
     assert job.fingerprint() != whole and job.task_fingerprint(1) != task
     assert sim._file.read_bytes() == source
@@ -220,7 +220,7 @@ def test_solver_overrides_respect_compatible_skip_policy(tmp_path):
     job.save()
     compatible = job.task_policy_fingerprint(1, "compatible")
     strict = job.task_fingerprint(1)
-    job.override_simulation(Solver={"tolerance": 0.002})
+    job.override_simulation(Solver={"tolerance": 0.0005})
     job.save()
     assert compatible == job.task_policy_fingerprint(1, "compatible")
     assert strict != job.task_fingerprint(1)

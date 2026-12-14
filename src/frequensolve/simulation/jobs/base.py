@@ -858,6 +858,23 @@ class BaseJob(
         return (self._local_path / f"{self.name}.json").resolve()
 
     @property
+    def simulation_file(self) -> Path:
+        """Return the simulation JSON path the job references.
+
+        :meth:`save` writes the simulation there and the job JSON names it.
+        Before the simulation is saved this is the path it will use under the
+        project layout (``simulations/<name>/<name>.json``).
+
+        Raises:
+            ValueError: If the simulation is not attached to a project.
+        """
+
+        file = getattr(self.simulation, "_file", None)
+        if file is not None:
+            return Path(file).resolve()
+        return self.simulation._save_path()
+
+    @property
     def result_path(self) -> Path:
         """Return the directory that holds this job's solver results.
 
