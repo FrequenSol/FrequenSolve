@@ -439,13 +439,13 @@ def test_extended_problem_solves_against_sauce(tmp_path):
     xp = problem.extend(
         Extension(
             [HalfLags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
-            damping=0.1,
             lag_penalty=1.0,
             lag_scale=20 * u.ms,
             tolerance=1.0e-5,
-            max_iterations=200,
-            # The Schur correction nearly cancels the direct model action.
-            reduced_normal={"relative_tolerance": 1.0e-6},
+            # The Schur correction nearly cancels the direct model action; 1e-5
+            # keeps the action well inside the symmetry check below and above
+            # the single-precision floor of the response solve.
+            reduced_normal={"relative_tolerance": 1.0e-5},
         )
     )
     report = xp.capabilities()
@@ -489,7 +489,7 @@ def test_extended_problem_solves_against_sauce(tmp_path):
     unfinished = problem.extend(
         Extension(
             [HalfLags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
-            damping=0.1,
+            damping=0.01,  # lambda (the former amplitude 0.1)
             lag_penalty=1.0,
             lag_scale=20 * u.ms,
             tolerance=1.0e-5,

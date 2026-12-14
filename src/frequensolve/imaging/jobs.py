@@ -948,6 +948,7 @@ def _validate_extension_solver(
         raise TypeError("extension solver must be a mapping")
     allowed = {
         "damping",
+        "relative_damping",
         "lag_penalty",
         "lag_scale",
         "field_scales",
@@ -974,14 +975,22 @@ def _validate_extension_solver(
         raise ValueError(
             f"unsupported extension solver option(s): {', '.join(unknown)}"
         )
-    missing = sorted({"damping", "solution", "report"}.difference(value))
+    missing = sorted({"solution", "report"}.difference(value))
     if missing:
         raise ValueError(f"extension solver requires {', '.join(missing)}")
+    if ("damping" in value) == ("relative_damping" in value):
+        raise ValueError("extension solver requires damping or relative_damping")
     payload: Dict[str, Any] = {}
-    damping = float(value["damping"])
-    if not np.isfinite(damping) or damping <= 0.0:
-        raise ValueError("extension solver damping must be finite and positive")
-    payload["damping"] = damping
+    key = "damping" if "damping" in value else "relative_damping"
+    damping = np.asarray(value[key], dtype=float)
+    if (
+        damping.ndim > (1 if key == "damping" else 0)
+        or not damping.size
+        or not np.all(np.isfinite(damping))
+        or np.any(damping <= 0.0)
+    ):
+        raise ValueError(f"extension solver {key} must be finite and positive")
+    payload[key] = damping.tolist()
     if "frequency_weights" in value:
         weights = np.asarray(value["frequency_weights"], dtype=float)
         if (
@@ -1209,9 +1218,9 @@ def _validate_reflectivity(
     if "workspace_mb" in value:
         warnings.warn(WORKSPACE_DEPRECATION, DeprecationWarning, stacklevel=3)
     if "solver" in value:
-        from .rwi import _solver_options
+        from .rwi import _solver_options, _wire_solver
 
-        payload["solver"] = _solver_options(value["solver"])
+        payload["solver"] = _wire_solver(_solver_options(value["solver"]))
         for key, suffix in (("solution", ".h5"), ("report", ".json")):
             output = _output_path(payload["solver"][key], result_dir)
             if output is None or output.suffix != suffix:

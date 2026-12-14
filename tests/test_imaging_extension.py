@@ -55,7 +55,7 @@ def _space():
 
 def _extension(**kwargs):
     options = dict(
-        damping=0.3,
+        damping=0.09,  # lambda; Sauce receives the amplitude 0.3
         lag_penalty=1.0,
         lag_scale=20 * u.ms,
         tolerance=1e-8,
@@ -278,7 +278,7 @@ def test_extension_validates_and_serializes():
         "damping": 0.3,
         "relative_tolerance": 1e-8,
         "absolute_tolerance": 0.0,
-        "max_iterations": 100,
+        "max_iterations": 200,
         "require_convergence": True,
         "lag_penalty": 1.0,
         "lag_scale": {"value": 20.0, "units": "ms"},
@@ -753,9 +753,10 @@ def test_unconverged_inner_solve_is_reported(tmp_path, fake):
     with pytest.raises(RuntimeError, match="did not converge") as failure:
         xp.value()
     assert "relative residual" in str(failure.value)
-    assert "raise damping" in str(failure.value)
+    assert "raise relative_damping, damping" in str(failure.value)
     lenient = problem.extend(_extension(max_iterations=0, require_convergence=False))
-    assert np.isfinite(lenient.value())
+    with pytest.warns(RuntimeWarning, match="require_convergence=False"):
+        assert np.isfinite(lenient.value())
     assert not lenient.linearize().converged
 
 

@@ -2573,8 +2573,7 @@ full-delay request.
 
    ext = Extension(
        fields=[HalfLags("vp", count=5, origin=-10 * u.ms, spacing=5 * u.ms)],
-       damping=0.1, lag_penalty=1.0, lag_scale=10 * u.ms,
-       tolerance=1e-6, max_iterations=100, require_convergence=True,
+       lag_penalty=1.0, lag_scale=10 * u.ms,   # damping="auto", tolerance=1e-3 by default
    )
    xp = problem.restrict(active=["vp"]).extend(ext)   # material blocks only; shares state, site and cache
    xp.capabilities()                         # real or complex frequencies; waveform terms, no source blocks
@@ -2586,6 +2585,38 @@ full-delay request.
    taps, report = xp.solve(v)                # one shared fit over the whole band
    taps.to_xarray()["vp"].sel(tau=0).plot()
    result = im.FWI(xp, stages=stages).run()  # FWIME
+
+.. _imaging-inner-damping:
+
+The extension's inner fit solves the Tikhonov system
+``(B^H W B + lambda I + P) x = B^H W d`` for its taps (``P`` is the lag or
+offset axis penalty). ``damping`` sets ``lambda``: the objective gains
+``lambda / 2 * ||x||^2``. The default ``damping="auto"`` scales
+it to the problem. At the start of each stage the solver estimates the largest
+eigenvalue ``rho`` of ``B^H W B`` (frequency weights and data weighting
+included) with a short Lanczos iteration and sets
+``lambda = relative_damping * rho`` (default ``relative_damping=1e-3``). This
+bounds the condition number of the fit by about ``1 / relative_damping``,
+whatever the data amplitude, so the default ``tolerance=1e-3`` is reached
+within the default 200 CG iterations (about 70 on a small 2D lag
+example). ``lambda`` is then frozen for the stage:
+every trial background of a stage minimizes the same objective, so line searches
+and reduced gradients stay consistent. A new stage (other frequencies, weights,
+active blocks of the inner fit or extension axes) estimates its own value.
+
+The estimate costs at most 20 normal products, usually 5-10, and runs inside
+the first solve job, so it adds no job. ``xp.inner_damping`` returns ``rho``,
+``relative_damping`` and ``lambda`` (one value per frequency for independent
+fits). The values are stored in ``<workdir>/extension/damping.json``, keyed by
+stage and starting model, and in each ``FWI`` checkpoint, so restarts and reruns
+reuse the frozen ``lambda``.
+
+A number is an absolute ``lambda`` and skips the estimate; use it to reproduce a
+known setting. Raise ``relative_damping`` (for example to ``1e-2``) when the fit
+needs too many iterations; lower it for a closer fit. Combining a number with
+``relative_damping`` raises. Axis penalties (``lag_penalty``,
+``offset_penalty``) remain absolute weights, so with automatic damping, size
+them against the reported ``lambda``.
 
 ``Extension`` defaults to ``frequency_coupling="shared"``. One tap vector is
 fit to all frequencies: weighted data normals and right-hand sides are summed

@@ -491,6 +491,8 @@ class FakeImagingSite(BaseSite):
             for name, size in dict(block_sizes or {}).items()
         }
         self.seed = int(seed)
+        # Extension solves that resolved relative_damping (Lanczos estimates).
+        self.extension_scale_estimates = 0
         self.n_ranks = int(n_ranks)
         if state_schema not in _VECTOR_SCHEMAS:
             raise ValueError(f"unsupported fake state schema {state_schema!r}")
@@ -941,8 +943,24 @@ class FakeImagingSite(BaseSite):
         ext: FakeExtension,
     ) -> None:
         assert job.extension is not None
-        solver = job.extension["solver"]
+        solver = dict(job.extension["solver"])
         rows = lin.rows(frequency)
+        scale_report: Dict[str, Any] = {}
+        if "relative_damping" in solver:
+            # Sauce's Lanczos estimate, here exact: the largest eigenvalue of B_S^H B_S.
+            Bs = ext.B[rows] * ext.field_scales(solver)[None, :]
+            rho = float(np.linalg.eigvalsh(np.real(Bs.conj().T @ Bs))[-1])
+            epsilon = float(solver.pop("relative_damping"))
+            solver["damping"] = float(np.sqrt(epsilon * rho))
+            scale_report = {
+                "relative_damping": epsilon,
+                "normal_scale": rho,
+                "normal_scale_steps": 4,
+                "normal_scale_actions": 4,
+            }
+            self.extension_scale_estimates += 1
+        elif np.ndim(solver["damping"]):
+            solver["damping"] = float(solver["damping"][task - 1])
         G = lin.J[rows]
         residual = G @ lin.m - lin.d[rows]
         target: Optional[np.ndarray] = None
@@ -967,6 +985,8 @@ class FakeImagingSite(BaseSite):
             "baseline": ext.baseline,
             "fingerprint": ext.fingerprint,
             "damping": float(solver["damping"]),
+            "damping_weight": float(solver["damping"]) ** 2,
+            **scale_report,
             "lag_penalty": float(solver.get("lag_penalty", 0.0)),
             "lag_scale_seconds": (
                 0.0

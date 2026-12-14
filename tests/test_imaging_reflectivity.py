@@ -770,5 +770,10 @@ def test_rwi_reduces_shared_fit_outputs_and_rejects_nonstationarity(setup, monke
     point = fit.point + rwi.space.pack({"vp": np.full(VP_COUNT, 0.01)})
     assert rwi.state_from(point)["refl"][0] == 0.25
     stationary = False
-    with pytest.raises(RuntimeError, match="not stationary"):
+    # require_convergence=False returns the fixed-reflectivity gradient with a warning.
+    with pytest.warns(RuntimeWarning, match="fixed-reflectivity gradient"):
         rwi.linearize(point * 1.01)
+    strict = problem.restrict(weights=[0.5, 2.0]).rwi(damping=0.01, execution="native")
+    monkeypatch.setattr(strict._problem, "_run_job", run)
+    with pytest.raises(RuntimeError, match="not stationary"):
+        strict.linearize(point * 1.02)

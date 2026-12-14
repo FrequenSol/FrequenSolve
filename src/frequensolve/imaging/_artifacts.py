@@ -1718,6 +1718,8 @@ class ExtensionSolveReport:
 
     The CG (``method == "cg"``) and robust IRLS (``method == "irls_gn_armijo"``)
     solvers write different diagnostic fields; absent fields are ``None``.
+    ``damping`` is ``lambda`` of the fit, ``(B^H W B + lambda I) x = B^H W d``
+    (the solver's ``damping_weight``; ``raw["damping"]`` is its square root).
     """
 
     baseline: str
@@ -1764,7 +1766,8 @@ class ExtensionSolveReport:
         return cls(
             baseline=str(data["baseline"]),
             fingerprint=str(data["fingerprint"]),
-            damping=float(data["damping"]),
+            # Sauce reports the amplitude; the SDK convention is lambda in B^H B + lambda I.
+            damping=float(data.get("damping_weight", float(data["damping"]) ** 2)),
             method=str(data.get("method", "cg")),
             iterations=int(data.get("iterations", 0)),
             converged=bool(data.get("converged", False)),

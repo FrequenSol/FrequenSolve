@@ -176,7 +176,9 @@ def test_elastic_rwi_recovery_and_reduced_actions(
         problem, inner, expected = _case(
             tmp_path, site, anisotropy, chart, precision="double", wave_tolerance=1e-8
         )
-        rwi = problem.rwi(reflectivity=f"refl.{inner}", damping=1e-8)
+        rwi = problem.rwi(
+            reflectivity=f"refl.{inner}", damping=1e-8, relative_tolerance=1e-4
+        )
         baseline = problem.linearize()
         fit = rwi.linearize()
         metrics = dict(

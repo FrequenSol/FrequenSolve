@@ -150,6 +150,23 @@ prepared.
   closes a `plotter=` passed in. `read_vtu`/`plot_vtu` read `.pvtu`, `.vtr`
   and `.pvtr` files; 2D grids are shown in the x-depth view whichever plane
   the file uses.
+- Extension (FWIME) inner fits scale their damping automatically.
+  `Extension(...)` defaults to `damping="auto"`: at the start of each stage the
+  solver estimates the largest eigenvalue `rho` of the inner normal `B^H W B`
+  (a Lanczos iteration of at most 20 normal products) and sets
+  `lambda = relative_damping * rho` with `relative_damping=1e-3`. `lambda` is
+  frozen for the stage, stored under `<workdir>/extension/` and in FWI
+  checkpoints, and reported by `.inner_damping`. Default tolerances are now
+  `1e-3` relative (extension fits and Schur responses) with at most 200 CG
+  iterations (was 100); `require_convergence=False` warns and returns the
+  fixed-coefficient gradient instead of raising. Auto damping needs the solver
+  capability `imaging.inner_fit.relative_damping`; pass a number for older
+  solvers.
+- **Breaking:** a numeric `Extension(damping=...)` is now `lambda` in
+  `B^H B + lambda I` (objective `+ lambda/2 ||x||^2`). It used to be an
+  amplitude that entered squared; pass the old value squared (`damping=0.1`
+  becomes `damping=0.01`). `ExtensionSolveReport.damping` reports `lambda` as
+  well.
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks

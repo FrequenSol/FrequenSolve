@@ -79,6 +79,14 @@ from frequensolve.imaging._backend import (
     task_inputs,
     total_value,
 )
+from frequensolve.imaging._inner_damping import (
+    AUTO,
+    OUTER_IDENTITY,
+    DampingStore,
+    checkpoint_record,
+    resolve_damping,
+    restore_record,
+)
 from frequensolve.imaging._objective import (
     ObjectiveState,
     objective_residual,
@@ -100,7 +108,7 @@ from frequensolve.imaging.operators import (
     adjoint_test_tolerance,
 )
 from frequensolve.inversion.validation import gradient_taylor_test, real_adjoint_test
-from frequensolve.solver import EXTENSION_HALF_LAGS
+from frequensolve.solver import EXTENSION_HALF_LAGS, INNER_FIT_RELATIVE_DAMPING
 from frequensolve.units import (
     default_units,
     is_quantity,
@@ -464,10 +472,11 @@ def _unconverged_detail(report: Any, extension: "Extension") -> str:
     relative = report.residual_norm / report.rhs_norm
     target = max(extension.tolerance, extension.absolute_tolerance / report.rhs_norm)
     return (
-        f": relative residual {relative:.3g} > {target:.3g}. A damping**2 far below "
-        "the normal's scale makes the fit ill conditioned; raise damping or "
-        "max_iterations. The single-precision normal is consistent to only about "
-        "1e-4 relative, so tolerances near or below that may not be met"
+        f": relative residual {relative:.3g} > {target:.3g}. A damping far below "
+        "the normal's scale makes the fit ill conditioned; use damping='auto' or "
+        "raise relative_damping, damping or max_iterations. The single-precision "
+        "normal is consistent to only about 1e-4 relative, so tolerances near or "
+        "below that may not be met"
     )
 
 
@@ -480,9 +489,20 @@ def _unconverged_detail(report: Any, extension: "Extension") -> str:
 class Extension:
     """Auxiliary model extension: fields plus the inner-solve settings.
 
+    The inner fit solves ``(BᴴWB + lambda I + P) t = BᴴW r`` for the taps
+    ``t`` (``P``: the lag/offset penalties), i.e. it adds ``lambda / 2 *
+    ||t||²`` to the objective.
+
     Args:
         fields: One :class:`HalfLags` or :class:`HalfOffsets` per material control.
-        damping: Positive damping amplitude (``damping**2`` enters the normal).
+        damping: ``"auto"`` (default) sets ``lambda = relative_damping * rho``,
+            with ``rho`` the largest eigenvalue of the inner normal ``BᴴWB``
+            (frequency weights included), estimated by a short Lanczos run in
+            the first solve of each stage and then frozen for the stage
+            (:attr:`ExtendedProblem.inner_damping`). A positive number is
+            ``lambda`` itself. Before 2026-12 a number was an amplitude whose
+            square entered the normal; pass ``old**2`` for the same fit.
+        relative_damping: ``epsilon`` of ``damping="auto"`` (default 1e-3).
         lag_penalty, lag_scale: Squared lag penalty ``lag_penalty * tau /
             lag_scale`` with half lag ``tau``; a nonzero penalty needs a positive time scale
             (quantity, ``(value, units)`` or seconds).
@@ -491,7 +511,9 @@ class Extension:
             ``(value, units)`` or a number in the simulation's default length).
         field_scales: Optional physical amplitude per field (Krylov
             coordinates ``z`` with ``taps = scale * z``).
-        tolerance, absolute_tolerance, max_iterations: Inner CG controls.
+        tolerance, absolute_tolerance, max_iterations: Inner CG controls
+            (relative tolerance 1e-3 and 200 iterations by default; with auto
+            damping the condition number is about 1/relative_damping).
         require_convergence: Fail an unconverged inner solve.
         gradient_checkpoints: Optional output prefix for a fixed-tap model
             gradient at selected L2 CG iterations. This adds three propagation
@@ -513,15 +535,15 @@ class Extension:
     """
 
     fields: Sequence[ExtensionField]
-    damping: float
+    damping: Any = AUTO
     lag_penalty: float = 0.0
     lag_scale: Any = None
     offset_penalty: float = 0.0
     offset_scale: Any = None
     field_scales: Optional[Sequence[float]] = None
-    tolerance: float = 1.0e-6
+    tolerance: float = 1.0e-3
     absolute_tolerance: float = 0.0
-    max_iterations: int = 100
+    max_iterations: int = 200
     require_convergence: bool = True
     gradient_checkpoints: Optional[str] = None
     gradient_checkpoint_interval: int = 1
@@ -533,6 +555,7 @@ class Extension:
     gradient_absolute_tolerance: Optional[float] = None
     reduced_normal: Optional[Mapping[str, Any]] = None
     frequency_coupling: str = "shared"
+    relative_damping: Optional[float] = None
 
     def __post_init__(self) -> None:
         interval = self.gradient_checkpoint_interval
@@ -567,10 +590,11 @@ class Extension:
             seen.add(field_.control)
         object.__setattr__(self, "fields", tuple(fields))
 
-        damping = float(self.damping)
-        if not math.isfinite(damping) or damping <= 0.0:
-            raise ValueError("damping must be finite and positive")
+        damping, epsilon = resolve_damping(
+            self.damping, self.relative_damping, label="Extension"
+        )
         object.__setattr__(self, "damping", damping)
+        object.__setattr__(self, "relative_damping", epsilon)
 
         for key in ("lag_penalty", "offset_penalty"):
             penalty = float(getattr(self, key))
@@ -668,20 +692,34 @@ class Extension:
 
         return tuple(field_.control for field_ in self.fields)
 
-    def solver_fs(self, *, legacy_lags: bool = False) -> Dict[str, Any]:
+    def solver_fs(
+        self, *, legacy_lags: bool = False, damping: Any = None
+    ) -> Dict[str, Any]:
         """Return ``extension.solver`` without the ``solution``/``report`` paths.
 
         ``legacy_lags`` doubles ``lag_scale`` for solvers that penalize the full
-        source delay ``2 * tau`` (see :meth:`HalfLags.to_fs`).
+        source delay ``2 * tau`` (see :meth:`HalfLags.to_fs`). ``damping`` is a
+        resolved weight ``lambda`` (or one per frequency task) for an auto
+        extension; without it an auto extension requests ``relative_damping``.
+        Sauce's ``damping`` is the amplitude ``sqrt(lambda)``.
         """
 
-        solver: Dict[str, Any] = {
-            "damping": self.damping,
-            "relative_tolerance": self.tolerance,
-            "absolute_tolerance": self.absolute_tolerance,
-            "max_iterations": self.max_iterations,
-            "require_convergence": self.require_convergence,
-        }
+        weight = self.damping if damping is None else damping
+        solver: Dict[str, Any] = {}
+        if isinstance(weight, str):
+            solver["relative_damping"] = self.relative_damping
+        elif np.ndim(weight) == 0:
+            solver["damping"] = math.sqrt(float(weight))
+        else:
+            solver["damping"] = [math.sqrt(float(w)) for w in weight]
+        solver.update(
+            {
+                "relative_tolerance": self.tolerance,
+                "absolute_tolerance": self.absolute_tolerance,
+                "max_iterations": self.max_iterations,
+                "require_convergence": self.require_convergence,
+            }
+        )
         if self.lag_penalty > 0.0 or self.lag_scale is not None:
             solver["lag_penalty"] = self.lag_penalty
         if self.lag_scale is not None:
@@ -774,7 +812,7 @@ class Extension:
 
         ``(lag_penalty * tau / lag_scale)**2`` for lag fields and
         ``(offset_penalty * |h| / offset_scale)**2`` for offset fields, zero
-        when the penalty is off; ``damping**2`` is not included.
+        when the penalty is off; the damping weight is not included.
         """
 
         out = np.zeros(space.size, dtype=np.float64)
@@ -1420,13 +1458,21 @@ class ExtensionLinearization:
     def _solve(self, *, model_gradient: bool = False, **options: Any) -> FWIOperatorJob:
         """Run the shared-band fit, or explicitly requested independent fits."""
 
+        record = self.problem._damping_record(self.state)
+        if self.extension.damping == AUTO and record is None:
+            if not self.view._solver_supports(INNER_FIT_RELATIVE_DAMPING):
+                raise ValueError(
+                    "Extension(damping='auto') needs a solver with "
+                    f"{INNER_FIT_RELATIVE_DAMPING!r}; pass an explicit damping"
+                )
         extension: dict[str, Any] = {
             "fields": self.extension_space.fields_fs(
                 legacy_lags=self.problem._uses_legacy_lags()
             ),
             "solver": {
                 **self.extension.solver_fs(
-                    legacy_lags=self.problem._uses_legacy_lags()
+                    legacy_lags=self.problem._uses_legacy_lags(),
+                    damping=None if record is None else record["lambda"],
                 ),
                 "solution": "taps.h5",
                 "report": "inner_solve.json",
@@ -1438,7 +1484,32 @@ class ExtensionLinearization:
             "solve", extension=extension, model_gradient=model_gradient, **options
         )
         self.view._run_job(job)
+        if self.extension.damping == AUTO and record is None:
+            self._freeze_damping(job)
         return job
+
+    def _freeze_damping(self, job: FWIOperatorJob) -> None:
+        """Freeze the stage's auto damping from the first solve's reports."""
+
+        raw = [
+            json.loads(job.extension_report_file(task).read_text())
+            for task in range(1, job.n_tasks + 1)
+        ]
+        weights = [float(r["damping_weight"]) for r in raw]
+        scales = [float(r["normal_scale"]) for r in raw]
+        actions = [int(r.get("normal_scale_actions", 0)) for r in raw]
+        common = self.shared_frequency_fit or len(raw) == 1
+        self.problem._damping_store.freeze(
+            self.problem._stage_key(),
+            self.state,
+            {
+                "lambda": weights[0] if common else weights,
+                "relative_damping": self.extension.relative_damping,
+                "normal_scale": scales[0] if common else scales,
+                "normal_actions": actions[0] if common else sum(actions),
+                "source": "estimated",
+            },
+        )
 
     def _read_solutions(
         self, job: FWIOperatorJob
@@ -1456,12 +1527,20 @@ class ExtensionLinearization:
             taps = ExtensionVector.from_file(
                 job.extension_solution_file(task), self.extension_space
             )
-            if self.extension.require_convergence and not report.converged:
-                raise RuntimeError(
+            if not report.converged:
+                message = (
                     f"extension inner solve of task {task} "
                     f"({self.frequencies[task - 1]} Hz) did not converge after "
                     f"{report.iterations} iterations"
                     + _unconverged_detail(report, self.extension)
+                )
+                if self.extension.require_convergence:
+                    raise RuntimeError(message)
+                warnings.warn(
+                    message + "; continuing because require_convergence=False "
+                    "(a background gradient is then the fixed-tap gradient)",
+                    RuntimeWarning,
+                    stacklevel=4,
                 )
             out.append((taps, report))
         return out
@@ -1853,6 +1932,7 @@ class ExtendedProblem:
         extension: Extension,
         *,
         _cache: Optional[Dict[str, ExtensionLinearization]] = None,
+        _damping_store: Optional[DampingStore] = None,
     ) -> None:
         if not isinstance(extension, Extension):
             raise TypeError("extension must be an Extension")
@@ -1860,6 +1940,11 @@ class ExtendedProblem:
         # Bare extension lengths are in the simulation's default length.
         self.extension = extension.with_default_length(
             simulation_default_units(problem.simulation, "length")
+        )
+        self._damping_store = (
+            DampingStore(Path(problem.workdir) / "extension")
+            if _damping_store is None
+            else _damping_store
         )
         self._extension_space: Optional[ExtensionSpace] = None
         self._cache: Dict[str, ExtensionLinearization] = (
@@ -1993,8 +2078,74 @@ class ExtendedProblem:
         """Return a stage view (see :meth:`ImagingProblem.restrict`) with the extension."""
 
         return ExtendedProblem(
-            self._problem.restrict(*args, **kwargs), self.extension, _cache=self._cache
+            self._problem.restrict(*args, **kwargs),
+            self.extension,
+            _cache=self._cache,
+            _damping_store=self._damping_store,
         )
+
+    # -- damping ----------------------------------------------------------------
+
+    def _stage_key(self) -> str:
+        """Identity of the inner normal: data, frequencies, weights and taps."""
+
+        identity = {
+            key: value
+            for key, value in self._problem.identity().items()
+            if key not in OUTER_IDENTITY
+        }
+        extension = self.extension
+        return fingerprint(
+            **identity,
+            fields=extension.fields_fs(),
+            field_scales=extension.field_scales,
+            frequency_coupling=extension.frequency_coupling,
+            relative_damping=extension.relative_damping,
+            rule="extension_lanczos_largest",
+        )
+
+    def _damping_record(self, state: Optional[ControlState]) -> Any:
+        """Return this stage's frozen auto record (``None`` before its first solve)."""
+
+        if self.extension.damping != AUTO:
+            return None
+        return self._damping_store.lookup(self._stage_key(), state)
+
+    @property
+    def inner_damping(self) -> Optional[Dict[str, Any]]:
+        """Return the inner fit's damping weight ``lambda`` and how it was obtained.
+
+        ``{"lambda", "source": "explicit"}`` for a number. For ``damping="auto"``:
+        ``lambda`` (one value, or one per frequency for independent fits),
+        ``relative_damping``, ``normal_scale`` (Sauce's Lanczos estimate of the
+        largest eigenvalue of the inner normal), the estimate's
+        ``normal_actions`` and ``source`` ``"estimated"``, ``"stored"`` (reused
+        from ``<workdir>/extension/damping.json``) or ``"checkpoint"``; ``None``
+        until the stage's first solve.
+        """
+
+        if self.extension.damping != AUTO:
+            return {"lambda": self.extension.damping, "source": "explicit"}
+        record = self._damping_store.frozen.get(self._stage_key())
+        return None if record is None else dict(record)
+
+    def _checkpoint_record(self) -> Dict[str, Any]:
+        """Return the stage's frozen damping, recorded in FWI checkpoints."""
+
+        return checkpoint_record(
+            "extension",
+            self.extension.damping,
+            self.extension.relative_damping,
+            self._damping_store.frozen.get(self._stage_key()),
+        )
+
+    def _restore_checkpoint_record(self, recorded: Any) -> None:
+        """Reuse the checkpoint's frozen damping instead of estimating it again."""
+
+        record = restore_record("extension", self.extension.relative_damping, recorded)
+        if record is not None:
+            self._damping_store.pin(self._stage_key(), record)
+            self._cache.clear()
 
     def with_misfit(self, misfit: Any = None, *, loss: Any = None) -> "ExtendedProblem":
         return self.restrict(misfit=misfit, loss=loss)
