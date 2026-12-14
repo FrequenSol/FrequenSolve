@@ -26,6 +26,16 @@ class _AirgunVolumeRate(TransferFunction):
     signature: SampledWavelet
     density: float
 
+    @property
+    def continuous_scale(self) -> float | None:
+        # The volume rate is the signature divided by i*omega*rho/(4*pi):
+        # it keeps the signature's sample clock.
+        return self.signature.continuous_scale
+
+    @property
+    def nyquist(self) -> float:
+        return self.signature.nyquist
+
     def describe(self) -> dict[str, Any]:
         return {
             "type": "AirgunVolumeRate",

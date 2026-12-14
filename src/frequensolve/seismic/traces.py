@@ -124,16 +124,29 @@ class TraceDataset:
     ) -> "TraceDataset":
         """Build a trace dataset from a job's trace manifest.
 
+        A ``TransientJob`` writes native time samples rather than frequency
+        traces; for one, this returns ``job.traces.open(...)`` (a
+        ``TransientDataset`` with the same ``time_domain(group, component,
+        source)`` reader), so ``result.traces()`` opens the traces of every
+        run kind.
+
         Args:
             job: Job object with trace artifact metadata.
-            upscale: Default upscaling factor for time-domain reads.
+            upscale: Default upscaling factor for time-domain reads. Transient
+                traces are native samples and accept only ``1``.
             project_path: Optional project path used to resolve relative
                 artifacts.
 
         Returns:
-            ``TraceDataset`` for the job's requested frequencies.
+            ``TraceDataset`` for the job's requested frequencies, or the
+            transient trace dataset of a ``TransientJob``.
         """
 
+        from frequensolve.seismic.transient import TransientOutputHandle
+
+        handle = getattr(job, "traces", None)
+        if isinstance(handle, TransientOutputHandle):
+            return handle.open(upscale=upscale, project_path=project_path)
         return cls.from_manifest(
             TraceManifest.from_job(
                 job,
@@ -572,7 +585,22 @@ class TraceDataset:
         self.store.print_summary(colorize=colorize, file=file)
 
     def open_frequency_domain(self, group: str):
-        """Open a raw frequency-domain xarray object for ``group``."""
+        """Open a raw frequency-domain xarray object for ``group``.
+
+        Receiver groups have the dimensions ``("frequency", "source",
+        "component", "receiver", "complex")``: the receiver dimension is always
+        ``"receiver"``, labelled by one-based receiver ids, and ``complex``
+        holds the ``"real"`` and ``"imag"`` parts. Receiver positions are the
+        non-index coordinates ``x`` and ``z`` (``y`` in 3D) with ``units``
+        attributes; DAS fibers also carry ``distance`` along the fiber.
+        Sparse receiver groups have ``("frequency", "trace", "complex")``.
+
+        Example:
+            >>> data = traces.open_frequency_domain("streamer").load()
+            >>> noisy = data.sel(receiver=[21, 22, 51])
+            >>> data["x"].attrs["units"]
+            'm'
+        """
 
         return self.store.read_h5(group)
 

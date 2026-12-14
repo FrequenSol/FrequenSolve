@@ -290,7 +290,7 @@ def test_diff_gathers_labels_each_panel_once(stack):
             assert xlabels == ["", "", receiver]
             assert ylabels == [time] * 3
             width, height = fig.get_size_inches()
-            assert height > width
+            assert height > 2 * 4  # three panels, each as tall as side by side
         else:
             assert xlabels == [receiver] * 3
             assert ylabels == [time, "", ""]
