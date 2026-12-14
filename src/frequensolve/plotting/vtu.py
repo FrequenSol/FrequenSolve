@@ -1417,8 +1417,10 @@ def plot_vtu(
             ``edge_color``, ``edge_width`` and ``edge_kwargs`` instead.
 
     Returns:
-        ``None`` by default. When ``return_mesh=True``, returns ``(plotter,
-        mesh)`` so callers can continue customizing or inspecting the plot.
+        ``None`` after showing the plot. When ``return_mesh=True``, returns
+        ``(plotter, mesh)`` so callers can continue customizing or inspecting
+        the plot. ``show=False`` without ``return_mesh`` or ``screenshot``
+        returns the open plotter to add to and show later.
     """
 
     pv = _pyvista()
@@ -1532,6 +1534,8 @@ def plot_vtu(
         plotter.screenshot(str(screenshot))
     if show:
         plotter.show()
+    elif screenshot is None and not return_mesh:
+        return plotter  # the caller adds to it and shows it
     if return_mesh:
         return plotter, display_mesh
     if owns_plotter:

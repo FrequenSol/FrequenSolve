@@ -1,0 +1,199 @@
+"""Observed data read in Python at complex frequencies and from trace stores."""
+
+import numpy as np
+import pytest
+import xarray as xr
+
+import frequensolve as fs
+from frequensolve.imaging import DataVector, DepthProfile, ImagingProblem, TraceStoreRef
+from frequensolve.imaging._observed_store import observed_vector_values
+from frequensolve.imaging.data import DataSpace, ObservedGroup, _DataSegment
+from frequensolve.seismic.traces import TraceDataset
+from tests.imaging_fakes import FakeImagingSite, layered_simulation
+
+pytestmark = pytest.mark.unit
+
+DAMPED = [4.0 - 0.2j, 8.0 - 0.2j, 12.0 - 0.2j]
+
+
+class _Traces(TraceDataset):
+    """A TraceDataset whose one-source gathers are ``frequency * (1 + receiver)``."""
+
+    def __init__(self, frequencies):
+        self.values = np.asarray(frequencies, dtype=complex)
+
+    def fd(self, group, component, source=1, **kwargs):
+        data = self.values[:, None] * (1.0 + np.arange(3))[None, :]
+        return xr.DataArray(
+            data,
+            dims=("frequency", "receiver"),
+            coords={
+                "frequency": self.values.real,
+                "laplace": ("frequency", self.values.imag),
+                "receiver": [1, 2, 3],
+            },
+        )
+
+
+def _space(frequencies):
+    segment = _DataSegment(
+        group="line", components=("p",), sources=(1,), receivers=(1, 2, 3)
+    )
+    return DataSpace(frequencies, [segment])
+
+
+@pytest.mark.parametrize("order", [[0, 1, 2], [2, 0], [1]])
+def test_trace_datasets_pack_at_damped_frequencies_in_problem_order(order):
+    frequencies = [DAMPED[i] for i in order]
+    packed = _space(frequencies).pack(_Traces(DAMPED))
+
+    expected = np.asarray(frequencies)[:, None] * (1.0 + np.arange(3))[None, :]
+    np.testing.assert_allclose(packed, expected.reshape(-1))
+
+
+def test_damped_frequencies_absent_from_the_traces_are_reported():
+    with pytest.raises(ValueError, match="no samples at frequencies"):
+        _space([4.0 - 0.5j]).pack(_Traces(DAMPED))
+    # Real frequencies of undamped data keep the interpolation.
+    packed = _space([6.0]).pack(_Traces([4.0, 8.0]))
+    np.testing.assert_allclose(packed, 6.0 * (1.0 + np.arange(3)))
+
+
+def _frequency_store(path, frequencies, values):
+    """A convert_traces store of (source, receiver, frequency) samples."""
+
+    data = xr.DataArray(
+        values,
+        dims=("source", "receiver", "frequency"),
+        coords={
+            "source": [1, 2],
+            "receiver": [1, 2, 3],
+            "frequency": np.real(frequencies),
+            "laplace": ("frequency", np.imag(frequencies)),
+        },
+    )
+    return fs.convert_traces(data, path, component="p")
+
+
+def test_frequency_store_reads_by_source_receiver_and_complex_frequency(tmp_path):
+    rng = np.random.default_rng(3)
+    values = rng.standard_normal((2, 3, 3)) + 1j * rng.standard_normal((2, 3, 3))
+    store = _frequency_store(tmp_path / "observed.h5", DAMPED, values)
+    segment = _DataSegment(
+        group="line", components=("p",), sources=(1, 2), receivers=(1, 2, 3)
+    )
+    space = DataSpace([DAMPED[2], DAMPED[0]], [segment])
+
+    vector = observed_vector_values(
+        space, [ObservedGroup("line", TraceStoreRef(store))]
+    )
+
+    expected = values[:, :, [2, 0]].transpose(2, 0, 1)  # (frequency, source, receiver)
+    np.testing.assert_allclose(vector, expected.reshape(-1), rtol=1e-6)
+
+
+def test_time_store_is_transformed_like_sauce(tmp_path):
+    dt, t0 = 0.004, 0.0021
+    rng = np.random.default_rng(4)
+    samples = rng.standard_normal((3, 250))  # (receiver, time)
+    store = fs.convert_traces(
+        samples,
+        tmp_path / "time.h5",
+        dt=dt,
+        t0=t0,
+        source_ids=1,
+        component="p",
+    )
+    space = _space([7.0 - 0.3j, 3.0])
+
+    vector = observed_vector_values(
+        space, [ObservedGroup("line", TraceStoreRef(store))]
+    )
+
+    times = t0 + dt * np.arange(250)
+    kernel = np.exp(-2j * np.pi * np.outer([7.0 - 0.3j, 3.0], times))
+    expected = kernel @ samples.astype(np.float32).astype(float).T
+    np.testing.assert_allclose(vector, expected.reshape(-1), rtol=1e-10)
+
+
+def test_missing_store_traces_follow_the_missing_policy(tmp_path):
+    store = fs.convert_traces(
+        np.ones((2, 10)), tmp_path / "partial.h5", dt=0.01, source_ids=1, component="p"
+    )
+    space = _space([5.0])
+    with pytest.raises(ValueError, match="lacks 1 of 3 traces"):
+        observed_vector_values(space, [ObservedGroup("line", TraceStoreRef(store))])
+    vector = observed_vector_values(
+        space, [ObservedGroup("line", TraceStoreRef(store, missing="zero"))]
+    )
+    assert vector[2] == 0 and vector[0] != 0
+
+
+def test_problem_observed_vector_and_residual_read_a_trace_store(tmp_path):
+    fake = FakeImagingSite(seed=7)
+    sim = layered_simulation(tmp_path / "project")
+    problem = ImagingProblem(
+        sim,
+        controls=DepthProfile("vp", "sediment", count=5),
+        observed=TraceStoreRef(tmp_path / "observed.h5"),
+        frequencies=[DAMPED[1], DAMPED[0]],
+        site=fake,
+        name="fwi",
+    )
+    space = problem.data_space
+    (segment,) = space.segments
+    n_src, _, n_rcv = segment.shape
+    rng = np.random.default_rng(5)
+    values = rng.standard_normal((n_src, n_rcv, 3)) + 0j
+    data = xr.DataArray(
+        values,
+        dims=("source", "receiver", "frequency"),
+        coords={
+            "source": np.arange(1, n_src + 1),
+            "receiver": np.arange(1, n_rcv + 1),
+            "frequency": np.real(DAMPED),
+            "laplace": ("frequency", np.imag(DAMPED)),
+        },
+    )
+    fs.convert_traces(data, tmp_path / "observed.h5", component=segment.components[0])
+    fake.observed = None  # no test hook: read the store like a real site
+
+    observed = problem.observed_vector()
+
+    assert isinstance(observed, DataVector) and observed.space == space
+    expected = values[:, :, [1, 0]].transpose(2, 0, 1)
+    np.testing.assert_allclose(observed.values, expected.reshape(-1), rtol=1e-6)
+
+
+def test_observed_data_of_a_forward_job_reads_its_packed_traces(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import h5py
+
+    from frequensolve.imaging import ObservedData
+
+    packed = tmp_path / "traces" / "generations" / "run" / "segment.h5"
+    packed.parent.mkdir(parents=True)
+    h5py.File(packed, "w").close()
+    job = SimpleNamespace(
+        trace_path=tmp_path / "traces",
+        f_list=list(DAMPED),
+        trace_outputs=SimpleNamespace(groups=("line",)),
+        trace_manifest=SimpleNamespace(packed_file=packed),
+    )
+    opened = []
+
+    def open_traces(path):
+        opened.append(path)
+        traces = _Traces(DAMPED)
+        traces.close = lambda: None
+        return traces
+
+    monkeypatch.setattr(TraceDataset, "open", staticmethod(open_traces))
+    space = _space([DAMPED[2], DAMPED[0]])
+
+    values = observed_vector_values(space, list(ObservedData(job).groups.values()))
+
+    assert opened == [packed]
+    expected = np.asarray([DAMPED[2], DAMPED[0]])[:, None] * (1.0 + np.arange(3))
+    np.testing.assert_allclose(values, expected.reshape(-1))

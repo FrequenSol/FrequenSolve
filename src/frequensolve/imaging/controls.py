@@ -187,6 +187,108 @@ def _hdf5_safe_id(value: Any, label: str) -> str:
     return text
 
 
+def _gap_interpolation(shape: Sequence[int], mask: np.ndarray) -> csr_matrix:
+    """Map supported coefficients to all coefficients of a lattice block.
+
+    Supported coefficients map to themselves. A frozen coefficient between
+    supported ones (see :func:`interior_frozen_coefficients`) is the mean,
+    over the axes where it lies in such a gap, of the linear interpolation
+    between the nearest supported coefficients of that lattice line. Other
+    frozen coefficients get an empty row.
+    """
+
+    mask = np.asarray(mask, dtype=bool).reshape(-1)
+    n = mask.size
+    column = np.full(n, -1)
+    column[mask] = np.arange(int(mask.sum()))
+    index = np.arange(n).reshape(tuple(shape), order="F")
+    supported = mask.reshape(tuple(shape), order="F")
+    rows, cols, vals = [np.flatnonzero(mask)], [column[mask]], [np.ones(mask.sum())]
+    weights: Dict[Tuple[int, int], float] = {}
+    hits = np.zeros(n)
+    for axis in range(supported.ndim):
+        lines = np.moveaxis(index, axis, -1).reshape(-1, supported.shape[axis])
+        for line in lines:
+            known = np.flatnonzero(mask[line])
+            if known.size < 2:
+                continue
+            for k in range(known[0] + 1, known[-1]):
+                if mask[line[k]]:
+                    continue
+                right = known[np.searchsorted(known, k)]
+                left = known[np.searchsorted(known, k) - 1]
+                t = (k - left) / (right - left)
+                target = int(line[k])
+                hits[target] += 1
+                for source, w in ((line[left], 1.0 - t), (line[right], t)):
+                    key = (target, int(column[source]))
+                    weights[key] = weights.get(key, 0.0) + w
+    if weights:
+        keys = np.array(list(weights))
+        rows.append(keys[:, 0])
+        cols.append(keys[:, 1])
+        vals.append(np.array(list(weights.values())) / hits[keys[:, 0]])
+    return csr_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(n, int(mask.sum())),
+    )
+
+
+def _supported_sampling(
+    sampling: Any, mask: np.ndarray, shape: Optional[Sequence[int]] = None
+) -> Tuple[csr_matrix, np.ndarray]:
+    """Return ``(map from supported coefficients to samples, valid samples)``.
+
+    On a lattice (``shape``) frozen coefficients between supported ones are
+    interpolated (:func:`_gap_interpolation`); samples touched by any other
+    frozen coefficient are invalid.
+    """
+
+    sampling = csr_matrix(sampling)
+    mask = np.asarray(mask, dtype=bool).reshape(-1)
+    if shape is not None and int(np.prod(shape)) == mask.size:
+        fill = _gap_interpolation(shape, mask)
+    else:
+        fill = csr_matrix(
+            (np.ones(mask.sum()), (np.flatnonzero(mask), np.arange(mask.sum()))),
+            shape=(mask.size, int(mask.sum())),
+        )
+    unfilled = np.asarray(fill.sum(axis=1)).reshape(-1) == 0
+    valid = np.asarray(abs(sampling[:, unfilled]).sum(axis=1)).reshape(-1) == 0
+    return csr_matrix(sampling @ fill), valid
+
+
+def interior_frozen_coefficients(
+    shape: Sequence[int], mask: np.ndarray
+) -> Tuple[int, Tuple[int, ...]]:
+    """Count frozen coefficients lying between supported ones of a lattice.
+
+    ``mask`` is in the block's storage order (first axis fastest). A frozen
+    coefficient counts when some axis has supported coefficients on both of
+    its sides; such gaps come from basis functions finer than the solver's
+    quadrature, not from the edge of the material. Also returns, per axis,
+    the longest run of those frozen coefficients.
+    """
+
+    supported = np.asarray(mask, dtype=bool).reshape(tuple(shape), order="F")
+    interior = np.zeros_like(supported)
+    runs = []
+    for axis in range(supported.ndim):
+        moved = np.moveaxis(supported, axis, -1)
+        before = np.maximum.accumulate(moved, axis=-1)
+        after = np.flip(np.maximum.accumulate(np.flip(moved, -1), axis=-1), -1)
+        gap = ~moved & before & after
+        interior |= np.moveaxis(gap, -1, axis)
+        longest = 0
+        for line in gap.reshape(-1, gap.shape[-1]):
+            run = 0
+            for flag in line:
+                run = run + 1 if flag else 0
+                longest = max(longest, run)
+        runs.append(longest)
+    return int(interior.sum()), tuple(runs)
+
+
 def _validate_transform(transform: str) -> str:
     text = str(transform).strip().lower()
     if text not in CONTROL_TRANSFORMS:
@@ -4771,8 +4873,11 @@ class ControlVector:
         to convert an independently loaded mesh covector explicitly.
 
         Coordinates, units and material masks follow the bound simulation.
-        Values precede the material reference/transform. Samples outside the
-        block or influenced by frozen coefficients receive ``frozen``.
+        Values precede the material reference/transform. A frozen coefficient
+        between supported ones of a lattice is interpolated from them (no
+        stripes where the control is finer than the solver's quadrature);
+        samples outside the block or touched by other frozen coefficients
+        receive ``frozen``.
         """
 
         if self._field_factory is not None and self.space.block(key).kind == "mesh":
@@ -4782,11 +4887,11 @@ class ControlVector:
         result, operator, valid = self._grid_sampling(grid, key, context=context)
         block = self.space.block(key)
         mask = self.space._mask_of(block)
-        if not mask.all():
-            valid &= (
-                np.asarray(abs(operator[:, ~mask]).sum(axis=1)).reshape(grid.shape) == 0
-            )
         values = self.space.to_sauce_vector(self)[self.space.full_slices[block.name]]
+        if not mask.all():
+            operator, supported = _supported_sampling(operator, mask, block.shape)
+            valid &= supported.reshape(grid.shape)
+            values = values[mask]
         sampled = np.asarray(operator @ values).reshape(grid.shape)
         result.data = np.where(valid, sampled, frozen)
         result.attrs.update(
@@ -5147,6 +5252,17 @@ class ControlState:
 
     def _scales(self) -> Dict[str, Any]:
         return {"scaling": self.scaling, "scaling_units": self.scaling_units}
+
+    def copy(self) -> "ControlState":
+        """Return an independent copy, for example of ``problem.state`` before
+        :meth:`FWI.run <frequensolve.imaging.FWI.run>` advances it::
+
+            start = problem.state.copy()
+            result = fwi.run()
+            problem.state = start  # back to the starting model
+        """
+
+        return ControlState(self.space, self._values.copy(), **self._scales())
 
     @property
     def values(self) -> np.ndarray:

@@ -1833,7 +1833,11 @@ def test_tensor_to_grid_interpolates_between_control_nodes(simulation, plt):
         {"g": [True, True, True, True, False, True, True, True, True]}
     )
     masked = frozen.ones().to_grid(grid, "g")
-    assert np.isnan(masked.values[2, 2]) and np.isfinite(masked.values[0, 0])
+    # A frozen coefficient between supported ones is interpolated; samples
+    # touched by a frozen coefficient at the lattice edge are NaN.
+    np.testing.assert_allclose(masked.values, 1.0)
+    edge = space.with_support({"g": [False] + [True] * 8}).ones().to_grid(grid, "g")
+    assert np.isnan(edge.values[0, 0]) and edge.values[4, 4] == 1.0
 
 
 def test_profile_to_grid_follows_sloping_surface_and_converts_units(simulation):

@@ -718,6 +718,27 @@ _PHYSICAL_VECTORS = {
 }
 
 
+def _trial_value(value_fn: Callable[[np.ndarray], Any], x: np.ndarray) -> float:
+    """Evaluate a trial model; a failed solve makes it an infeasible trial.
+
+    A step that makes the model unphysical (a negative wave speed, a material
+    the mesher or solver rejects) fails its solve. Optimizers backtrack from
+    an :class:`~frequensolve.inversion.optimization.InfeasibleTrial`; at the
+    starting model it propagates with the solver's message.
+    """
+
+    from frequensolve.inversion.optimization import InfeasibleTrial
+
+    try:
+        return float(value_fn(x))
+    except InfeasibleTrial:
+        raise
+    except RuntimeError as error:
+        raise InfeasibleTrial(
+            f"the solver could not evaluate this model: {error}"
+        ) from error
+
+
 class _PhysicalIteration(InexactNewtonIteration):
     """A scaled optimizer record presented in physical coordinates.
 
@@ -876,8 +897,9 @@ class _OptimizerConfig:
                 check the transformed step against the raw gradient.
             history: Optional history receiving one iteration record per
                 accepted iterate (``objective.loss`` required).
-            callback: Called with every accepted
-                :class:`InexactNewtonIteration` (physical coordinates).
+            callback: Called with the starting model (iteration 0) and every
+                accepted :class:`InexactNewtonIteration` (physical
+                coordinates).
             max_iterations: Iteration budget overriding the configuration.
             initial_objective: Original stage objective on restart; relative
                 stopping tolerances retain this fixed reference.
@@ -924,7 +946,7 @@ class _OptimizerConfig:
             return x if scale is None else x / scale
 
         def f(y: np.ndarray) -> float:
-            return float(value_fn(to_physical(y)))
+            return _trial_value(value_fn, to_physical(y))
 
         def g(y: np.ndarray) -> np.ndarray:
             grad = _real_vector(gradient_fn(to_physical(y)), size=size, name="gradient")
@@ -1331,7 +1353,8 @@ class GaussNewton:
             gauss_newton_matrix, hessian_action: Override the objective's.
             history: Optional history receiving one iteration record per
                 accepted iterate, with the trust-region metrics.
-            callback: Called with every accepted
+            callback: Called with the starting model (iteration 0) and every
+                accepted
                 :class:`~frequensolve.inversion.trust_region.GaussNewtonIteration`
                 (physical coordinates).
             max_iterations: Iteration budget overriding the configuration.
@@ -1403,7 +1426,7 @@ class GaussNewton:
             return x if scale is None else x / scale
 
         def f(y: np.ndarray) -> float:
-            return float(value_fn(to_physical(y)))
+            return _trial_value(value_fn, to_physical(y))
 
         def g(y: np.ndarray) -> np.ndarray:
             grad = _real_vector(gradient_fn(to_physical(y)), size=size, name="gradient")
@@ -1798,7 +1821,12 @@ def _constant_hessian(term: Any) -> bool:
 
 @dataclass(frozen=True)
 class FWIIteration:
-    """Event passed to the :class:`FWI` callback after every accepted iteration."""
+    """Event passed to the :class:`FWI` callback.
+
+    The callback sees each stage's starting model (``iteration == 0``, no step
+    taken; resume and interrupt logic keys on it) and then every accepted
+    iteration.
+    """
 
     stage_index: int
     stage: Stage
@@ -1892,7 +1920,8 @@ class FWI:
             ``problem.workdir``.  ``None`` disables checkpointing.
         history: History path, an :class:`OptimizationHistory`, or ``None``
             for an in-memory history.
-        callback: Called with an :class:`FWIIteration` after every accepted
+        callback: Called with an :class:`FWIIteration` at each stage's
+            starting model (``iteration == 0``) and after every accepted
             iteration.
     """
 
@@ -3808,6 +3837,11 @@ class FWI:
 
     def run(self, resume: bool = True, *, execution: Any = None) -> FWIResult:
         """Run staged inversion, optionally inside one persistent allocation.
+
+        The run advances ``problem.state``: every accepted iterate is written
+        to it, and it holds the final model on return (also
+        :attr:`FWIResult.state`). Keep ``problem.state.copy()`` first to return
+        to the starting model.
 
         ``execution=PersistentAllocation(...)`` owns an allocation for the
         entire workflow and releases it on success, failure or interruption,

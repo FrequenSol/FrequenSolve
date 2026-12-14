@@ -1130,23 +1130,65 @@ class DataSpace:
     def _dataset_from_trace_dataset(self, traces: Any) -> xr.Dataset:
         data_vars = {}
         for segment in self.segments:
-            values = np.zeros((len(self.frequencies), *segment.shape), dtype=self.dtype)
-            for isource, source in enumerate(segment.sources):
-                for icomp, component in enumerate(segment.components):
-                    fd = traces.fd(segment.group, component, source=source)
-                    if "frequency" in fd.dims:
-                        fd = fd.interp(
-                            frequency=list(self.frequencies),
-                            kwargs={"fill_value": 0},
-                        )
-                    fd_values = (
-                        fd.data.compute() if hasattr(fd.data, "compute") else fd.data
-                    )
-                    values[:, isource, icomp, :] = np.asarray(fd_values).reshape(
-                        len(self.frequencies), len(segment.receivers)
-                    )
+            values = self._segment_from_trace_dataset(traces, segment, segment.group)
             data_vars[segment.group] = self._group_array(values, segment)
         return xr.Dataset(data_vars)
+
+    def _segment_from_trace_dataset(
+        self, traces: Any, segment: _DataSegment, group: str
+    ) -> np.ndarray:
+        """Read ``segment``'s block from the trace group ``group``."""
+
+        values = np.zeros((len(self.frequencies), *segment.shape), dtype=self.dtype)
+        for isource, source in enumerate(segment.sources):
+            for icomp, component in enumerate(segment.components):
+                fd = traces.fd(group, component, source=source)
+                if "frequency" in fd.dims:
+                    fd = self._at_frequencies(fd)
+                fd_values = (
+                    fd.data.compute() if hasattr(fd.data, "compute") else fd.data
+                )
+                values[:, isource, icomp, :] = np.asarray(fd_values).reshape(
+                    len(self.frequencies), len(segment.receivers)
+                )
+        return values
+
+    def _at_frequencies(self, fd: xr.DataArray) -> xr.DataArray:
+        """Return ``fd`` at this space's frequencies, in this space's order.
+
+        A store's complex frequency is its ``frequency`` coordinate plus ``1j``
+        times its ``laplace`` coordinate.  Damped (complex) frequencies are
+        selected exactly; real frequencies of an undamped store keep the
+        linear interpolation (zero outside the recorded band).
+        """
+
+        targets = np.asarray(self.frequencies, dtype=complex)
+        real = np.asarray(fd["frequency"].values, dtype=float)
+        laplace = (
+            np.asarray(fd["laplace"].values, dtype=float)
+            if "laplace" in fd.coords and fd["laplace"].dims == ("frequency",)
+            else np.zeros_like(real)
+        )
+        if not np.any(targets.imag) and not np.any(laplace):
+            return fd.interp(frequency=targets.real.tolist(), kwargs={"fill_value": 0})
+        available = real + 1j * laplace
+        scale = max(float(np.max(np.abs(available), initial=0.0)), 1.0)
+        indices = []
+        missing = []
+        for target in targets:
+            matches = np.flatnonzero(
+                np.isclose(available, target, rtol=0.0, atol=1.0e-9 * scale)
+            )
+            if matches.size:
+                indices.append(int(matches[0]))
+            else:
+                missing.append(complex(target))
+        if missing:
+            raise ValueError(
+                f"trace data have no samples at frequencies {missing}; "
+                f"available: {[complex(value) for value in available]}"
+            )
+        return fd.isel(frequency=indices)
 
     def _group_array(self, values: np.ndarray, segment: _DataSegment) -> xr.DataArray:
         return xr.DataArray(

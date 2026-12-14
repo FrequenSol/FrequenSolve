@@ -27,7 +27,13 @@ import numpy as np
 import xarray as xr
 from scipy.sparse import csr_matrix, hstack
 
-from .controls import ControlSpace, ControlState, ControlVector, _BindContext
+from .controls import (
+    ControlSpace,
+    ControlState,
+    ControlVector,
+    _BindContext,
+    _supported_sampling,
+)
 from .curvature import CurvatureResult, _finite, _integer
 from .regularization import BoundRegularization, Regularization, _SymmetricModelOperator
 
@@ -575,13 +581,16 @@ class UncertaintyResult:
                     block,
                     getattr(self.space, "simulation", None),
                 )
+                valid &= (
+                    np.asarray(abs(sampling[:, ~mask]).sum(axis=1)).reshape(field.shape)
+                    == 0
+                )
+                active = sampling[:, mask]
             else:
+                # Frozen lattice gaps are interpolated from supported coefficients.
                 field, sampling, valid = self.point._grid_sampling(grid, key)
-            valid &= (
-                np.asarray(abs(sampling[:, ~mask]).sum(axis=1)).reshape(field.shape)
-                == 0
-            )
-            active = sampling[:, mask]
+                active, supported = _supported_sampling(sampling, mask, block.shape)
+                valid &= supported.reshape(field.shape)
             projection = hstack(
                 (
                     csr_matrix((active.shape[0], section.start)),

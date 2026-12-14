@@ -1850,6 +1850,8 @@ class ImagingProblem:
             if not np.all(mask)
         }
         self._masks_adopted = True
+        for name, mask in self._masks.items():
+            _warn_unsupported_interior(self._shared.space, name, mask, self.min_support)
 
     def _linearize_state(
         self,
@@ -2043,7 +2045,10 @@ class ImagingProblem:
                 linearization of the same point is reused either way.
             receiver_diagonal: Request shared receiver probes in the same run.
                 ``{}`` uses min(16, source RHS); ``{"probes": 32, "seed": 0}``
-                overrides it. Matching cached probe products are reused.
+                overrides it. Matching cached probe products are reused. A
+                preconditioner such as ``Diagonal(probes="receiver",
+                probe_count=12)`` supplies its own request, so a later
+                workflow using it finds this linearization in the cache.
             receiver_blocks: Retain collocated cross-parameter products from
                 those same probes, e.g. ``{"controls": ["ss", "sp", "rho"],
                 "probes": 4, "source_samples": 16}``. Also provides the
@@ -2074,6 +2079,14 @@ class ImagingProblem:
 
         from ._synthetic_comparison import selected as synthetic_selected
 
+        if callable(getattr(receiver_diagonal, "receiver_probe_request", None)):
+            request = receiver_diagonal.receiver_probe_request()  # type: ignore[union-attr]
+            if request is None:
+                raise ValueError(
+                    f"{type(receiver_diagonal).__name__} does not use receiver "
+                    "probes; use probes='receiver'"
+                )
+            receiver_diagonal = request
         if receiver_blocks is not None:
             if receiver_diagonal is not None:
                 raise ValueError(
@@ -2178,10 +2191,10 @@ class ImagingProblem:
     def observed_vector(self) -> DataVector:
         """Return the observed data as a :class:`DataVector`.
 
-        Available when the site exposes an ``observed`` hook (the test fake),
-        or when the observed data came from a forward job or a
-        ``TraceDataset``; packed trace stores need a reader that arrives with
-        the workflow layer.
+        Reads the site's ``observed`` hook (the test fake), a forward job, a
+        ``TraceDataset``, a trace store (:class:`TraceStoreRef`, frequency or
+        time samples transformed like Sauce) or a packed trace root, at this
+        view's frequencies in order.
         """
 
         if self.patches is not None:
@@ -2211,10 +2224,10 @@ class ImagingProblem:
             TraceDataset = None  # type: ignore[assignment,misc]
         if TraceDataset is not None and isinstance(source, TraceDataset):
             return DataVector(self.data_space.pack(source), self.data_space)
-        raise NotImplementedError(
-            "observed_vector needs the observed data as a forward job or a "
-            "TraceDataset; packed observed trace stores are read by Sauce only"
-        )
+        from ._observed_store import observed_vector_values
+
+        values = observed_vector_values(self.data_space, self._shared.groups)
+        return DataVector(values, self.data_space)
 
     def residual(self, v: Any = None) -> DataVector:
         """Return ``forward(v) - observed``."""
@@ -2831,7 +2844,63 @@ def _install_source_position(
         ) from exc
 
 
-_MECHANISM_PHASE_TOLERANCE = 1.0e-9
+# Relative imaginary residual left after projecting a recovered mechanism onto
+# one common phase. Single-precision solves and their adjoint gradients carry
+# relative errors around 1e-5..1e-4, so a recovered mechanism is "one phase"
+# well inside 1e-3; a larger residual is a genuinely complex mechanism.
+_MECHANISM_PHASE_TOLERANCE = 1.0e-3
+
+
+def _warn_unsupported_interior(
+    space: Any, name: str, mask: np.ndarray, min_support: Optional[float]
+) -> None:
+    """Warn when Sauce froze lattice coefficients between supported ones.
+
+    Such a coefficient's basis function holds (almost) no solver quadrature
+    points: the control lattice is finer than the quadrature of the adapted
+    mesh. The suggested spacing spans the longest frozen run.
+    """
+
+    import warnings
+
+    from frequensolve.imaging.controls import interior_frozen_coefficients
+
+    try:
+        block = space.block(name)
+    except (KeyError, ValueError):
+        return
+    # Tensor grids: a profile's basis integrates over the whole lateral extent.
+    if block.kind != "grid" or block.complex or not block.dims or block.coords is None:
+        return
+    count, runs = interior_frozen_coefficients(block.shape, mask)
+    if count == 0:
+        return
+    spacing = [
+        (
+            float(np.max(np.diff(np.asarray(block.coords[dim], dtype=float))))
+            if len(block.coords[dim]) > 1
+            else 0.0
+        )
+        for dim in block.dims
+    ]
+    suggested = ", ".join(
+        f"{dim} >= {step * (run + 1):g}"
+        for dim, step, run in zip(block.dims, spacing, runs)
+        if run
+    )
+    units = f" {block.units}" if block.units else ""
+    threshold = "" if min_support is None else f" (min_support={min_support:g})"
+    warnings.warn(
+        f"{count} of {mask.size} coefficients of control block {name!r} are "
+        f"frozen between supported ones{threshold}. Unless they lie in another "
+        "material, their basis functions hold too few solver quadrature "
+        "points: the control spacing "
+        f"({', '.join(f'{d} {h:g}' for d, h in zip(block.dims, spacing))}{units}) "
+        "is finer than the adapted mesh's quadrature, and a spacing of about "
+        f"{suggested}{units} avoids it. to_grid interpolates across them.",
+        RuntimeWarning,
+        stacklevel=4,
+    )
 
 
 def _inline_point(simulation: Any, block: ResolvedBlock) -> Tuple[Any, Any, int]:
@@ -2855,34 +2924,40 @@ def _inline_point(simulation: Any, block: ResolvedBlock) -> Tuple[Any, Any, int]
 
 
 def _real_components(values: np.ndarray, name: str) -> Tuple[np.ndarray, complex]:
-    """Split complex coordinates ``c`` into real ``r`` and a phase with ``c = r * phase``.
+    """Split complex coordinates ``c`` into real ``r`` and a phase with ``c ~ r * phase``.
 
-    The phase is that of the largest component folded into the half-plane
-    ``Re(phase) > 0`` (or ``phase = i``), so real coordinates keep their signs
-    and get ``phase = 1``.  Components with different phases have no real
-    representation.
+    Real coordinates (to the relative tolerance ``_MECHANISM_PHASE_TOLERANCE``)
+    keep phase 1 and their signs. Otherwise the phase is the least-squares common
+    phase ``exp(i arg(sum c^2) / 2)`` (``Re(phase) >= 0``). The imaginary residual
+    ``|Im(c / phase)| / |c|`` left by the projection must be within the tolerance:
+    components with different phases have no real representation.
     """
 
     coords = np.asarray(values[0::2], dtype=np.float64) + 1j * np.asarray(
         values[1::2], dtype=np.float64
     )
-    magnitude = np.abs(coords)
-    peak = float(magnitude.max()) if magnitude.size else 0.0
-    if peak == 0.0:
+    norm = float(np.linalg.norm(coords))
+    if norm == 0.0:
         return np.zeros(coords.size), 1.0 + 0.0j
-    phase = complex(coords[int(np.argmax(magnitude))] / peak)
-    if phase.real < 0.0 or (phase.real == 0.0 and phase.imag < 0.0):
-        phase = -phase
-    if abs(phase - 1.0) <= _MECHANISM_PHASE_TOLERANCE:
-        phase = 1.0 + 0.0j
-    real = coords / phase
-    if float(np.max(np.abs(real.imag))) > _MECHANISM_PHASE_TOLERANCE * peak:
-        raise NotImplementedError(
-            f"source block {name!r} has complex mechanism components with "
-            "different phases; only a real mechanism times one common phase can "
-            "be authored (the phase is installed like a signature)"
-        )
-    return np.asarray(real.real, dtype=np.float64), phase
+
+    def residual(phase: complex) -> float:
+        return float(np.linalg.norm((coords / phase).imag)) / norm
+
+    phase = 1.0 + 0.0j
+    if residual(phase) > _MECHANISM_PHASE_TOLERANCE:
+        phase = complex(np.exp(0.5j * np.angle(np.sum(coords * coords))))
+        if phase.real < 0.0 or (phase.real == 0.0 and phase.imag < 0.0):
+            phase = -phase
+        left = residual(phase)
+        if left > _MECHANISM_PHASE_TOLERANCE:
+            raise NotImplementedError(
+                f"source block {name!r} has complex mechanism components with "
+                f"different phases (relative residual {left:.2e} after projecting "
+                f"onto one phase, above {_MECHANISM_PHASE_TOLERANCE:g}); only a "
+                "real mechanism times one common phase can be authored (the "
+                "phase is installed like a signature)"
+            )
+    return np.asarray((coords / phase).real, dtype=np.float64), phase
 
 
 def _install_source_mechanism(

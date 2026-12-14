@@ -1342,6 +1342,12 @@ class LayeredSamplingMixin:
                     "mesh controls require solver-backed materialization"
                 )
             reference = self._property_values_on_samples(prop.reference, samples)
+            # Gridded references keep their own axis order (e.g. ``(z, x)``);
+            # the control composes positionally on the sample order.
+            if isinstance(reference, xr.DataArray) and set(reference.dims) == set(
+                samples.dims
+            ):
+                reference = reference.transpose(*samples.dims)
             system_name = prop.control.coordinate_system
             coordinates = samples
             if system_name != "global":
