@@ -9,8 +9,10 @@ prepared.
   number for a dimensional input is read in the default unit for its
   dimension, from one table: `simulation.units.defaults`, else the new
   `fs.Project(units={"length": "km", "velocity": "km/s", ...})`, else SI
-  (`fs.units.BUILTIN_DEFAULT_UNITS`: m, m/s, kg/m^3, Pa, ...; time, frequency
-  and angle are fixed at s, Hz and rad). The project setting is saved with
+  (`fs.units.BUILTIN_DEFAULT_UNITS`: m, m/s, kg/m^3, Pa, ...; time and
+  frequency are fixed at s and Hz). Angles are the one exception to SI: bare
+  angles are degrees, and `Project(units={"angle": "rad"})` or
+  `sim.units.defaults["angle"]` changes that. The project setting is saved with
   the project and reaches loaded and copied simulations;
   `sim.unit_defaults().table()` shows what is in effect. The SDK writes every
   resolved value into the solver input with its units, so the solver's own
@@ -21,9 +23,16 @@ prepared.
   coordinates, fiber lengths, receiver-array offsets, borehole radii, RBF
   surfaces, coordinate-system origins, output planes and grids), in the
   solver's property units (`vp` km/s, `rho` g/cm^3, moduli GPa, viscosity cP,
-  `kappa` darcy, `sp` s/km) or in degrees (dips, strikes, fiber `angle`,
-  borehole sector and crack angles, transducer `start_angle`) now read them in
-  SI. Pass `Project(units={"length": "km", "velocity": "km/s", "density":
+  `kappa` darcy, `sp` s/km) now read them in SI. Bare angles keep their old
+  meaning, degrees (dips, strikes, fiber `angle`, borehole sector and crack
+  angles, transducer `start_angle`); bare anisotropy angles `phi` and `theta`
+  and `Motion(rotation_angles=...)`, which were radians, are now degrees too.
+  Angles that are resolved when they are made (`dipping_plane_2d`/`_3d` dip
+  and strike, borehole `add_sector`/`add_radial_crack`, `Motion`
+  `rotation_angles`, `CircularTransducerArray.acquisition()`) use the built-in
+  degrees unless given units; the project or simulation angle default applies
+  to angles written at export (anisotropy angles, fiber `angle`, angular
+  coordinate values and grids). Pass `Project(units={"length": "km", "velocity": "km/s", "density":
   "g/cm^3", "pressure": "GPa"})` to keep km-based scripts, or give the values
   Pint units. Inputs given as quantities are unchanged. Simulations saved before this change hold bare numbers in
   the solver's old fallback units; reopen such a project with
@@ -33,6 +42,19 @@ prepared.
   read in the default units and converted, and its control coefficients are
   read in those solver units, until the solver optimizes controls in authored
   units.
+- **Solver inputs carry their units for every dimensional value.** When the
+  solver's capability catalog lists `units.tagged_quantities`, the SDK writes
+  the values Sauce used to read in fixed units as `{"value", "units"}`: mesh
+  adaptation frequencies, PML `cfs_frequency`, job `f_list`, transient start,
+  end, time step, alignment, mass damping, PML sizing frequency, `f_0`,
+  `fit_band`, output intervals and times, time-function delay, frequency,
+  width, `dt` and `t0`, point-source `f_max`, source and receiver motion
+  times, positions and rotation angles, surface-pressure frequencies, time
+  origin and step, convolution-filter `dt`, fracture and borehole fluid
+  constitutive values, linear-slip stiffnesses, borehole sector and crack
+  angles and attenuation frequencies. Bare numbers in an angular coordinate
+  system are written with one unit per axis. Older solvers get the same values
+  as bare numbers in the units they read.
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks

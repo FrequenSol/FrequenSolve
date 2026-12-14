@@ -5,6 +5,11 @@ and no defaults, with bare numbers in km, km/s, g/cm^3 and GPa under
 ``Project(units=...)``, and with Pint quantities. Every number that differs
 between the two bare payloads must sit under a ``units`` entry that differs
 too; a number written bare would be read in the solver's own fallback unit.
+
+For a solver that lists ``units.tagged_quantities`` every dimensional number is
+written with its units, so no bare number may remain apart from dimensionless
+ones. Bare angles are degrees unless ``Project(units={"angle": ...})`` says
+otherwise.
 """
 
 import json
@@ -13,6 +18,8 @@ import numpy as np
 import pytest
 
 import frequensolve as fs
+from frequensolve.geometry.frame import CoordinateSystem, CoordinateValue
+from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.model.implicit_geometry import RBFSurface
 from frequensolve.model.parameterization import HatControl, ParameterizedProperty
 from frequensolve.simulation.jobs.eikonal import (
@@ -20,6 +27,7 @@ from frequensolve.simulation.jobs.eikonal import (
     EikonalReceivers,
     EikonalSources,
 )
+from frequensolve.units import using_unit_defaults, writing_tagged_quantities
 from frequensolve.util.encoders import CustomJSONEncoder
 
 u = fs.ureg
@@ -99,13 +107,19 @@ def _acoustic(tmp_path, name, scale, units=None):
             l_bound=v.L([0.0, 0.0]), u_bound=v.L([2000.0, 1000.0]), n=[4, 2]
         )
     )
-    sim.mesh.set_adapt(order=3, elems_per_wave=2.0, f_adapt=10 * u.Hz)
+    sim.mesh.set_adapt(order=3, elems_per_wave=2.0, f_adapt=10.0, f_low=5.0)
     sim.mesh.set_source_grading(d1=v.L(50.0), factor=4.0)
     sim.mesh.add_surface_grading("dome", d1=v.L(30.0), factor=2.0)
     sim += fs.BoundaryCondition(
         name="surface", boundaries=["z_min"], conditions=["free"]
     )
     sim += fs.PML(boundaries=["x_min", "x_max", "z_max"], max_thickness=v.L(200.0))
+    sim += fs.BoundaryCondition(
+        name="absorbing",
+        boundaries=["z_max"],
+        conditions=["pml"],
+        pml_advanced={"cfs_frequency": 2.0},
+    )
 
     acquisition = fs.Acquisition()
     acquisition.add_sources(
@@ -143,7 +157,7 @@ def _acoustic(tmp_path, name, scale, units=None):
             fields=["pressure"],
         ),
     ]
-    frequency = fs.FrequencyDomainJob("freq", sim, [10 * u.Hz], outputs=outputs)
+    frequency = fs.FrequencyDomainJob("freq", sim, [10.0], outputs=outputs)
 
     moving = sim.copy("moving")
     moving.acquisition.source_geometry.sources[0].motion = fs.Motion(
@@ -152,8 +166,9 @@ def _acoustic(tmp_path, name, scale, units=None):
     transient = fs.TransientJob(
         "transient",
         moving,
-        time=fs.TimeIntegration(0 * u.s, 0.5 * u.s, dt=1 * u.ms),
-        source=fs.TimeFunction.ricker(10 * u.Hz, delay=0.15 * u.s),
+        time=fs.TimeIntegration(0, 0.5, dt=1e-3),
+        source=fs.TimeFunction.ricker(10, delay=0.15),
+        outputs=fs.TraceOutput(schedule=fs.TimeOutput(times=[0.1, 0.2])),
     )
     eikonal = EikonalJob(
         "eikonal",
@@ -278,3 +293,142 @@ def test_bare_si_numbers_serialize_like_quantities(tmp_path, builder):
     pint = builder(tmp_path / "pint", "p", PINT)
     for name in bare:
         assert untagged_differences(_plain(bare[name]), _plain(pint[name])) == [], name
+
+
+# Bare numbers that carry no units in the solver contract.
+DIMENSIONLESS_KEYS = {
+    "adapt_sources",
+    "amplitude",
+    "amplitude_ratio",
+    "coefficients",
+    "dimension",
+    "elems_per_wave",
+    "factor",
+    "incidence_slot",
+    "max_volume_ratio",
+    "order",
+    "source_id",
+    "stride",
+}
+
+
+def bare_dimensional_numbers(node, path="", tagged=False):
+    """Paths of numbers with no ``units`` entry above them."""
+
+    if isinstance(node, dict):
+        tagged = tagged or any("units" in str(key).lower() for key in node)
+        out = []
+        for key, value in node.items():
+            if str(key) in DIMENSIONLESS_KEYS:
+                continue
+            out += bare_dimensional_numbers(value, f"{path}/{key}", tagged)
+        return out
+    if isinstance(node, list):
+        return sorted(
+            {
+                item
+                for value in node
+                for item in bare_dimensional_numbers(value, f"{path}[]", tagged)
+            }
+        )
+    if isinstance(node, (int, float)) and not isinstance(node, bool) and not tagged:
+        return [path]
+    return []
+
+
+@pytest.mark.parametrize("builder", [_acoustic, _elastic], ids=["acoustic", "elastic"])
+def test_tagged_payloads_hold_no_bare_dimensional_number(tmp_path, builder):
+    with writing_tagged_quantities(True):
+        payloads = builder(tmp_path, "p", SI)
+    bare = {
+        name: bare_dimensional_numbers(_plain(payload), name)
+        for name, payload in payloads.items()
+    }
+    assert {name: paths for name, paths in bare.items() if paths} == {}
+
+
+@pytest.mark.parametrize("builder", [_acoustic, _elastic], ids=["acoustic", "elastic"])
+def test_tagged_and_bare_contract_values_match(tmp_path, builder):
+    with writing_tagged_quantities(True):
+        tagged = builder(tmp_path / "tagged", "p", SI)
+    bare = builder(tmp_path / "bare", "p", SI)
+    for name in tagged:
+        assert untagged_differences(_plain(tagged[name]), _plain(bare[name])) == []
+        assert untagged_differences(_plain(bare[name]), _plain(tagged[name])) == []
+
+
+def _angles(tmp_path, name, angle, units=None):
+    """Angles in deferred inputs, written in the default angle in scope."""
+
+    project = fs.Project(name=name, path=tmp_path / name, units=units)
+    sim = project.new_simulation(name="sim", physics="elastic", dimension=2)
+    sim.add_coordinate_system(CoordinateSystem(type="cylindrical", name="well"))
+    model = fs.LayeredModel(dimension=2, x_limits=[0.0, 10.0])
+    model.add_surface(name="top", depth=0.0)
+    model.add_layer(
+        name="rock",
+        physics="elastic",
+        properties={
+            "Vp": 3000.0,
+            "Vs": 1500.0,
+            "rho": 2400.0,
+            "epsilon": 0.1,
+            "phi": angle(20.0),
+            "theta": angle(10.0),
+        },
+    )
+    model.add_surface(name="bottom", depth=20.0)
+    sim += model
+    acquisition = fs.Acquisition()
+    acquisition.add_sources(kind="pressure_monopole", coords=[[5.0, 1.0]])
+    fiber = fs.ReceiverFiber(gauge_length=10.0, radius=0.05, angle=angle(30.0))
+    acquisition.add_receiver_group(
+        name="das", device=fiber, coords=[[2.0, 10.0], [8.0, 10.0]]
+    )
+    sim += acquisition
+    with using_unit_defaults(sim.unit_defaults()):
+        theta = angle(90.0)
+        point = CoordinateValue([100.0, theta, 5.0], system="well").to_fs()
+        grid = CartesianGrid(
+            dims=["r", "theta", "z"],
+            x0=[0.0, angle(0.0), 0.0],
+            x1=[10.0, angle(180.0), 5.0],
+            n=[2, 3, 2],
+            system="well",
+        ).to_fs()
+    return {"simulation": sim.to_fs(), "point": point, "grid": grid}
+
+
+ANGLES = {
+    "degrees": (lambda degrees: degrees, None),
+    "radians": (lambda degrees: float(np.deg2rad(degrees)), {"angle": "rad"}),
+    "pint": (lambda degrees: degrees * u.deg, None),
+}
+
+
+@pytest.mark.parametrize("tagged", [False, True], ids=["bare", "tagged"])
+@pytest.mark.parametrize("variant", ["radians", "pint"])
+def test_bare_angles_follow_the_default_angle(tmp_path, variant, tagged):
+    angle, units = ANGLES[variant]
+    reference_angle, _ = ANGLES["degrees"]
+    with writing_tagged_quantities(tagged):
+        reference = _angles(tmp_path / "deg", "p", reference_angle)
+        other = _angles(tmp_path / variant, "p", angle, units=units)
+    for name in reference:
+        a, b = _plain(reference[name]), _plain(other[name])
+        assert untagged_differences(a, b) == [], name
+    point = _plain(reference["point"])
+    assert point["units"] == ["m", "deg", "m"]
+    assert _plain(reference["grid"])["units"] == ["m", "deg", "m"]
+    if tagged:
+        assert bare_dimensional_numbers(_plain(other["simulation"])) == []
+
+
+def test_early_resolved_angles_read_bare_degrees():
+    pint = fs.Motion([0, 1], [[0, 0], [1, 0]], rotation_angles=[0, 90] * u.deg)
+    bare = fs.Motion([0, 1], [[0, 0], [1, 0]], rotation_angles=[0, 90])
+    np.testing.assert_allclose(bare.rotation_angles, pint.rotation_angles)
+    with writing_tagged_quantities(True):
+        payload = bare.to_fs()
+    assert payload["rotation_angles"]["units"] == "rad"
+    np.testing.assert_allclose(payload["rotation_angles"]["value"], [0, np.pi / 2])

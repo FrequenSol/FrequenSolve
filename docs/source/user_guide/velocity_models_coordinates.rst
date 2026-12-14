@@ -92,9 +92,12 @@ motion paths, output planes and grids, ...). With nothing set it is SI:
    * - ``viscosity``, ``area``, ``slowness``, ...
      - ``Pa*s``, ``m^2``, ``s/m``, ...
      - ``viscosity``, ``kappa``, ``sp``
-   * - ``time``, ``frequency``, ``angle`` (fixed)
-     - ``s``, ``Hz``, ``rad``
-     - ``dt``, ``f_adapt``, dips, fiber ``angle``
+   * - ``angle``
+     - ``deg``
+     - dips, strikes, fiber ``angle``, anisotropy ``phi``/``theta``
+   * - ``time``, ``frequency`` (fixed)
+     - ``s``, ``Hz``
+     - ``dt``, ``f_adapt``
 
 ``fs.units.BUILTIN_DEFAULT_UNITS`` holds the full table. Set the defaults for
 every simulation of a project, or for one simulation:
@@ -113,9 +116,21 @@ every simulation of a project, or for one simulation:
 
 Values may be unit strings or Pint units (``u.km``). The project setting is
 saved with the project, so loaded projects and ``sim.copy()`` keep it.
-Time, frequency and angle defaults cannot be changed, because those inputs are
-used as soon as they are given (time steps, wavelets, sweeps, dips); pass a
-quantity such as ``2 * u.ms`` or ``10 * u.deg`` instead.
+Angles are the one exception to SI: bare angles are degrees, and
+``units={"angle": "rad"}`` (project) or ``sim.units.defaults["angle"]``
+changes that for angles written at export (anisotropy angles, fiber
+``angle``, angular coordinate values and grids). Angles used as soon as they
+are given (``dipping_plane_2d/3d``, borehole ``add_sector`` and
+``add_radial_crack``, ``Motion`` ``rotation_angles``,
+``CircularTransducerArray.acquisition()``) read bare numbers in degrees.
+Time and frequency defaults cannot be changed, because those inputs are
+used as soon as they are given (time steps, wavelets, sweeps); pass a
+quantity such as ``2 * u.ms`` instead.
+
+Solvers that list the ``units.tagged_quantities`` capability also receive
+times, frequencies, angles and other values they read in fixed units as
+``{"value", "units"}``; older solvers get bare numbers in the units they
+read.
 
 The solver input never contains a bare dimensional number from a bare input:
 the SDK writes each one with the units it was read in, so the solver's own
@@ -145,7 +160,7 @@ are read as given in every row.
    * - ``dipping_plane_2d/3d`` ``dip``/``strike``
      - angle
      - deg
-     - rad
+     - deg
    * - Layer properties (``vp``, ``vs``, ``vadapt``; ``rho``; ``k``, ``mu`` ...; viscosities; ``kappa``; ``sp``)
      - velocity, density, pressure, viscosity, area, slowness
      - km/s, g/cm^3, GPa, cP, darcy, s/km
@@ -177,7 +192,7 @@ are read as given in every row.
    * - Borehole ``add_radial_crack`` ``angle``, ``add_sector`` angles
      - angle
      - deg
-     - rad
+     - deg
    * - ``RadialModel`` lengths
      - length
      - m
@@ -221,7 +236,15 @@ are read as given in every row.
    * - ``ReceiverFiber`` ``angle``; transducer ``start_angle``
      - angle
      - deg
+     - default angle (deg)
+   * - Anisotropy ``phi``/``theta``; ``Motion`` ``rotation_angles``
+     - angle
      - rad
+     - default angle (deg)
+   * - Angle axes of cylindrical, spherical and geographic coordinate values and grids
+     - angle
+     - solver's
+     - default angle (deg)
    * - ``ReceiverArray`` ``offsets``; ``offset_domain`` ``min``/``max``
      - length
      - km

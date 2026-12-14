@@ -769,7 +769,7 @@ fixed. Receiver groups move independently of sources and of each other::
         [0, 1], [[400, 500], [700, 500]], quadrature_dt=0.001,
     )
     receiver_path = fs.Motion(
-        [0, 1], [[800, 600], [600, 600]], rotation_angles=[0, np.pi / 2],
+        [0, 1], [[800, 600], [600, 600]], rotation_angles=[0, 90],
     )
     simulation.acquisition = fs.Acquisition(
         source_geometry=fs.SourceGeometry(kind="pressure_monopole", sources=[
@@ -802,7 +802,7 @@ fixed. Receiver groups move independently of sources and of each other::
     pressure = harmonic.moving_receiver_trace("rover", "p")
 
 ``Motion`` accepts Pint time, length, and angle arrays. Bare values use seconds,
-Cartesian metres, and radians. ``quadrature_dt`` controls frequency source
+the default length (metres unless set), and degrees. ``quadrature_dt`` controls frequency source
 integration. Transient jobs sample at their integrator load nodes.
 ``SourceMotion`` remains an alias, and the job-level ``source_motion`` option
 is shorthand for a single moving source.
@@ -810,7 +810,7 @@ A receiver group's path gives the absolute position of its first receiver.
 Other authored coordinates define offsets from that anchor, using their explicit
 units or the simulation's default length units. Rotations move those
 offsets and rotate explicitly directional components. In 2D, use unwrapped
-``rotation_angles`` in radians; in 3D, use unit ``rotations`` quaternions in
+``rotation_angles`` (bare numbers are degrees); in 3D, use unit ``rotations`` quaternions in
 ``[w, x, y, z]`` order, interpolated by the shortest spherical arc. Full vector
 outputs remain in the global Cartesian frame.
 
@@ -945,13 +945,13 @@ volume Gaussian support is supported, without existing encoding, signatures,
 boundary loads or surveys. Coupled, axisymmetric and 2.5D motion, new fluid-injection
 mechanisms, and frequency-derivative/Hermite jobs are outside this interface.
 
-For 2D dipoles, forces or tensors, add unwrapped active ``rotation_angles`` in
-radians, one per trajectory knot. Positive rotation turns the first coordinate
+For 2D dipoles, forces or tensors, add unwrapped active ``rotation_angles``
+(bare numbers are degrees), one per trajectory knot. Positive rotation turns the first coordinate
 axis towards the second::
 
     motion = fs.SourceMotion(
         [0, 0.6, 1.2], [[500, 750], [860, 750], [1220, 750]],
-        rotation_angles=[0, np.pi, 2*np.pi], quadrature_dt=0.002,
+        rotation_angles=[0, 180, 360], quadrature_dt=0.002,
     )
 
 For 3D, use ``rotations=[[w,x,y,z], ...]`` unit quaternions. Their magnitudes are
