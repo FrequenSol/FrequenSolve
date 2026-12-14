@@ -71,6 +71,11 @@ def time_gain(trace: xr.DataArray, power: float = 1.0) -> xr.DataArray:
 def hilbert_envelope(signal: np.ndarray, axis: int = 0) -> np.ndarray:
     """Return the analytic-signal envelope along ``axis``.
 
+    The record is zero-padded to at least twice its length before the
+    Hilbert transform, so the envelope treats it as a finite record rather
+    than one period of a periodic signal: an event cut by the end of the
+    record does not wrap around to its start.
+
     Args:
         signal: Real-valued signal array.
         axis: Axis along which to compute the Hilbert transform.
@@ -79,9 +84,15 @@ def hilbert_envelope(signal: np.ndarray, axis: int = 0) -> np.ndarray:
         Envelope magnitude array with the same shape as ``signal``.
     """
 
+    from scipy.fft import next_fast_len
     from scipy.signal import hilbert
 
-    return np.abs(hilbert(np.asarray(signal), axis=axis))
+    values = np.asarray(signal)
+    count = values.shape[axis]
+    if count == 0:
+        return np.abs(values.astype(float))
+    analytic = hilbert(values, N=next_fast_len(2 * count), axis=axis)
+    return np.abs(np.take(analytic, np.arange(count), axis=axis))
 
 
 def pick_first_arrivals(
@@ -90,7 +101,12 @@ def pick_first_arrivals(
     *,
     axis: int = 0,
 ) -> np.ndarray:
-    """Pick first samples whose envelope exceeds a fraction of trace peak."""
+    """Pick first samples whose envelope exceeds a fraction of trace peak.
+
+    The envelope is that of the finite record (see :func:`hilbert_envelope`),
+    so a strong event truncated by the end of the record does not produce
+    picks near its start.
+    """
 
     values = np.asarray(signal)
     envelope = hilbert_envelope(values, axis=axis)
@@ -176,17 +192,107 @@ def _receiver_coords(trace: xr.DataArray) -> dict:
     return coords
 
 
+def _dominant_period(trace: xr.DataArray, rate: float) -> float:
+    """Return the period of the power-weighted mean frequency of a gather."""
+
+    values = np.nan_to_num(np.asarray(trace_values(trace), dtype=float))
+    power = np.sum(np.abs(np.fft.rfft(values, axis=0)) ** 2, axis=1)
+    frequency = np.fft.rfftfreq(values.shape[0], 1.0 / rate)
+    total = float(np.sum(power[1:]))
+    if not total > 0:
+        return values.shape[0] / rate
+    return 1.0 / float(np.sum(frequency[1:] * power[1:]) / total)
+
+
+def _fourier_delay(values: np.ndarray, delay: np.ndarray) -> np.ndarray:
+    """Delay each column by ``delay`` samples (band-limited, zero-padded)."""
+
+    from scipy.fft import irfft, next_fast_len, rfft
+
+    count = values.shape[0]
+    size = next_fast_len(2 * count)
+    wavenumber = 2.0 * np.pi * np.arange(size // 2 + 1) / size
+    spectrum = rfft(values, size, axis=0)
+    spectrum *= np.exp(-1j * wavenumber[:, None] * delay[None, :])
+    return irfft(spectrum, size, axis=0)[:count]
+
+
+def _correlation_peaks(
+    baseline: np.ndarray,
+    monitor: np.ndarray,
+    *,
+    max_shift: int | None,
+    subsample: bool,
+) -> np.ndarray:
+    """Return the lag, in samples, maximizing ``sum_t monitor(t + lag) baseline(t)``.
+
+    Columns are receivers. The correlation is linear (zero-padded). With
+    ``subsample`` the whole-sample peak is refined by Newton steps on the
+    band-limited (Fourier) interpolation of the correlation, which is exact
+    for a sampled band-limited signal; the refinement stays within one
+    sample of the whole-sample peak.
+    """
+
+    from scipy.fft import irfft, next_fast_len, rfft
+
+    count, receivers = baseline.shape
+    size = next_fast_len(2 * count)
+    spectrum = rfft(monitor, size, axis=0) * np.conj(rfft(baseline, size, axis=0))
+    correlation = irfft(spectrum, size, axis=0)
+    shifts = np.concatenate([np.arange(count), np.arange(-count + 1, 0)])
+    rows = np.concatenate([np.arange(count), np.arange(size - count + 1, size)])
+    keep = np.ones(shifts.shape, dtype=bool)
+    if max_shift is not None:
+        keep = np.abs(shifts) <= max_shift
+    shifts, rows = shifts[keep], rows[keep]
+    peak = shifts[np.argmax(correlation[rows], axis=0)].astype(float)
+    if not subsample:
+        return peak
+
+    # r(tau) = Re sum_j w_j R_j exp(2 pi i j tau / size) / size, the
+    # irfft interpolated between samples.
+    wavenumber = 2.0 * np.pi * np.arange(spectrum.shape[0]) / size
+    weights = np.full(spectrum.shape[0], 2.0)
+    weights[0] = 1.0
+    if size % 2 == 0:
+        weights[-1] = 1.0
+    terms = weights[:, None] * spectrum
+    lag = peak.copy()
+    for _ in range(8):
+        phase = np.exp(1j * wavenumber[:, None] * lag[None, :])
+        slope = np.real(np.sum(1j * wavenumber[:, None] * terms * phase, axis=0))
+        curvature = np.real(np.sum(-(wavenumber[:, None] ** 2) * terms * phase, axis=0))
+        step = np.divide(
+            -slope, curvature, out=np.zeros(receivers), where=curvature < 0
+        )
+        lag = np.clip(lag + step, peak - 1.0, peak + 1.0)
+        if np.all(np.abs(step) < 1e-9):
+            break
+    return lag
+
+
 def compute_timelag(
     baseline: xr.DataArray,
     monitor: xr.DataArray,
     *,
     threshold: float = 0.1,
-    window_length: float = 0.01,
+    window_length: float | None = None,
     max_lag: float | None = None,
     T_max: float | None = None,
     Tf: float | None = None,
+    subsample: bool = True,
 ) -> xr.DataArray:
     """Estimate receiver-by-receiver time lag in milliseconds.
+
+    Both gathers are windowed around first arrivals picked on ``baseline``
+    and cross-correlated per receiver. The lag is positive when ``monitor``
+    arrives later. By default it is estimated between samples, on the
+    band-limited interpolation of the cross-correlation, so gathers need not
+    be read with a large ``upscale`` for smooth lags.
+
+    Example:
+        >>> lag = fs.compute_timelag(baseline, monitor)
+        >>> lag = fs.compute_timelag(baseline, monitor, window_length=0.08)
 
     Args:
         baseline: Baseline time-domain gather with ``time`` and ``receiver``
@@ -194,9 +300,13 @@ def compute_timelag(
         monitor: Monitor time-domain gather aligned to ``baseline``.
         threshold: First-arrival envelope threshold relative to each trace peak.
         window_length: Window length around picked first arrivals in seconds.
+            Defaults to two periods of the baseline's power-weighted mean
+            frequency.
         max_lag: Optional maximum correlation lag in seconds.
         T_max: Optional final time to include.
         Tf: Deprecated alias retained for compatibility.
+        subsample: Estimate lags between samples (default). ``False`` returns
+            whole-sample lags.
 
     Returns:
         One-dimensional ``DataArray`` of receiver time lags in milliseconds.
@@ -204,6 +314,8 @@ def compute_timelag(
 
     baseline, monitor = _aligned_time_pair(baseline, monitor, T_max=T_max, Tf=Tf)
     rate = sampling_rate(baseline)
+    if window_length is None:
+        window_length = 2.0 * _dominant_period(baseline, rate)
     base_window, _ = window_first_arrivals(
         baseline,
         baseline,
@@ -220,21 +332,41 @@ def compute_timelag(
     )
 
     max_shift = None if max_lag is None else max(int(round(max_lag * rate)), 1)
-    lag = np.zeros(baseline.sizes["receiver"], dtype=np.float32)
-    n_time = base_window.shape[0]
-    for i in range(baseline.sizes["receiver"]):
-        corr = np.correlate(base_window[:, i], monitor_window[:, i], mode="full")
-        shifts = np.arange(-n_time + 1, n_time)
-        if max_shift is not None:
-            keep = np.abs(shifts) <= max_shift
-            corr = corr[keep]
-            shifts = shifts[keep]
-        lag[i] = -float(shifts[int(np.argmax(corr))]) / rate * 1000.0
+    base_window = np.asarray(base_window, dtype=float)
+    shift = _correlation_peaks(
+        base_window,
+        np.asarray(monitor_window, dtype=float),
+        max_shift=max_shift,
+        subsample=subsample,
+    )
+    if subsample:
+        # The baseline's window cuts a delayed monitor event differently from
+        # the baseline event, which biases the lag toward zero (by tens of
+        # percent for windows near one period). Advance the monitor by the
+        # current estimate and measure the residual until it vanishes.
+        values = np.asarray(trace_values(monitor), dtype=float)
+        for _ in range(50):
+            aligned = _fourier_delay(values, -shift)
+            aligned_window, _ = window_first_arrivals(
+                baseline,
+                aligned,
+                rate,
+                threshold_ratio=threshold,
+                window_length=window_length,
+            )
+            residual = _correlation_peaks(
+                base_window, aligned_window, max_shift=1, subsample=True
+            )
+            shift = shift + residual
+            if np.all(np.abs(residual) < 1e-6):
+                break
+    lag = (shift / rate * 1000.0).astype(np.float32)
 
     out = xr.DataArray(
         lag, dims=("receiver",), coords=_receiver_coords(baseline), name="timelag"
     )
     out.attrs["units"] = "ms"
+    out.attrs["window_length"] = float(window_length)
     return out
 
 
