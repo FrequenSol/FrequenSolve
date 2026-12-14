@@ -5,6 +5,7 @@ import builtins
 import html
 import logging
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -274,6 +275,24 @@ def _check_if_notebook() -> bool:
     if not callable(get_ipython):
         return False
     return get_ipython().__class__.__name__ == "ZMQInteractiveShell"
+
+
+def _ansi_colors_enabled(stream: Any = None) -> bool:
+    """Return whether status text printed to ``stream`` may use ANSI colours.
+
+    Colours are written only to an interactive terminal: never in Jupyter
+    (whose cells would show the raw escape codes), to pipes or files, or when
+    the ``NO_COLOR`` environment variable is set.
+    """
+
+    if os.environ.get("NO_COLOR") or _check_if_notebook():
+        return False
+    stream = sys.stdout if stream is None else stream
+    isatty = getattr(stream, "isatty", None)
+    try:
+        return bool(callable(isatty) and isatty())
+    except (OSError, ValueError):
+        return False
 
 
 @dataclass
@@ -683,6 +702,32 @@ class RunResult:
         if self.site is not None and hasattr(self.site, "fetch_outputs"):
             self.site.fetch_outputs(self.job)
         return self.job.results
+
+    @property
+    def dofs(self) -> Optional[int]:
+        """Return the run's problem size in unknowns (DOFs), or ``None``.
+
+        The solver's total degrees of freedom on the finest (adapted) mesh.
+        Frequency tasks adapt their own meshes; this is the largest of them,
+        and ``job.task_dofs()`` (or the ``dofs`` column of
+        ``job.frequency_status()`` and ``job.task_timings()``) gives each
+        task's count. ``None`` when no committed task result is available
+        locally.
+
+        Example::
+
+            result = site.submit(job).wait()
+            print(f"{result.dofs:,} unknowns")
+        """
+
+        task_dofs = getattr(self.job, "task_dofs", None)
+        if not callable(task_dofs):
+            return None
+        try:
+            sizes = task_dofs()
+        except (OSError, ValueError):
+            return None
+        return max(sizes.values()) if sizes else None
 
     def output_files(
         self,
@@ -1312,28 +1357,41 @@ class BaseSite:
         level: int = logging.INFO,
         *,
         force: bool = False,
+        styled: Optional[str] = None,
     ) -> None:
-        """Log a site message and optionally print it for interactive users."""
+        """Log a site message and optionally print it for interactive users.
+
+        Args:
+            message: Plain message text, as logged.
+            level: Logging level.
+            force: Print even when the site is not verbose.
+            styled: Optional ANSI-coloured variant printed instead of
+                ``message`` when standard output is a terminal.
+        """
 
         should_print = force or getattr(self, "verbose", False)
         log_level = logging.DEBUG if should_print and level <= logging.INFO else level
         logging.getLogger(self.__class__.__module__).log(log_level, message)
         if should_print:
-            print(message)
+            print(styled if styled and _ansi_colors_enabled() else message)
 
     def _emit_status(self, status: JobStatus, *, force: bool = True) -> None:
-        """Emit a normalized run status update."""
+        """Emit a normalized run status update.
+
+        Terminals show the site and state in colour; notebooks, pipes and logs
+        get the same text without escape codes.
+        """
 
         job = f" {status.job_id}" if status.job_id else ""
         state = str(status.state)
         color = STATUS_COLORS.get(state.lower(), STATUS_COLORS["unknown"])
-        message = (
+        detail = f" - {status.message}" if status.message else ""
+        message = f"{self.__class__.__name__}{job}: {state}{detail}"
+        styled = (
             f"{STATUS_PREFIX_COLOR}{self.__class__.__name__}{job}: "
-            f"{color}{state}{STATUS_RESET}"
+            f"{color}{state}{STATUS_RESET}{detail}"
         )
-        if status.message:
-            message = f"{message} - {status.message}"
-        self._emit(message, force=force)
+        self._emit(message, force=force, styled=styled)
 
     def prepare_job(
         self,

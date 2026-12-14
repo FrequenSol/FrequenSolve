@@ -2004,6 +2004,16 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             else self.operation_result()
         )
 
+    def _problem_size_results(self) -> list[tuple[int, Any]]:
+        """Return the committed transient results (one per azimuthal mode)."""
+        try:
+            results = self.results
+        except (OSError, ValueError):
+            return []
+        if isinstance(results, dict):
+            return [(index + 1, result) for index, result in results.items()]
+        return [(1, results)]
+
     def frequency_status(self) -> Any:
         """Report trajectories through the common task-status API."""
         if self.n_modes is not None:

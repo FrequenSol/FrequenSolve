@@ -203,6 +203,31 @@ def test_failed_run_reports_warnings_before_raising(results):
     assert len(emitted) == 2
 
 
+def test_ignored_material_properties_are_kept_but_not_emitted(tmp_path):
+    root = tmp_path / "results"
+    ignored = (
+        "Material layer 'overburden' provides properties unsupported by requested "
+        "physics 'acoustic'. Active properties: vp, rho, vs. Using physics kind: "
+        "'acoustic' and ignoring unsupported properties: vs."
+    )
+    for task in (1, 2):
+        record(
+            task_dir(root, task),
+            [entry(ignored, code="FS_MATERIAL_PHYSICS_SUPERSET"), entry(SOFT_MAX)],
+        )
+
+    with pytest.warns(SolverWarning) as emitted:
+        result = local_run(root).wait()
+
+    assert [str(item.message) for item in emitted] == [
+        f"{SOFT_MAX} (2 times in tasks 1-2)"
+    ]
+    assert [warning.code for warning in result.solver_warnings] == [
+        "FS_MATERIAL_PHYSICS_SUPERSET",
+        "FS_WARNING",
+    ]
+
+
 def test_users_can_silence_the_category_and_still_read_the_result(results):
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=SolverWarning)

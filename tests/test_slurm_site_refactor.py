@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import io
 import json
 import logging
 import os
@@ -478,7 +479,8 @@ def test_run_handle_wait_prints_status_output_by_default(capsys):
     run.wait(timeout=1.0, poll_interval=0.0)
 
     captured = capsys.readouterr()
-    assert "\033[38;5;244mDummyBaseSite: \033[38;5;40mcompleted\033[0m" in captured.out
+    assert "DummyBaseSite: completed" in captured.out
+    assert "\033[" not in captured.out
 
 
 def test_skipped_run_handle_prints_status_by_default(capsys):
@@ -487,10 +489,39 @@ def test_skipped_run_handle_prints_status_by_default(capsys):
     RunHandle.skipped(site, DummyJob())
 
     captured = capsys.readouterr()
-    assert (
-        "\033[38;5;244mDummyBaseSite: \033[38;5;244mskipped\033[0m - Run is current"
-        in captured.out
+    assert "DummyBaseSite: skipped - Run is current" in captured.out
+    assert "\033[" not in captured.out
+
+
+class _TerminalStdout(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def test_status_is_coloured_only_on_a_terminal(monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    terminal = _TerminalStdout()
+    monkeypatch.setattr(sys, "stdout", terminal)
+
+    RunHandle.skipped(DummyBaseSite(verbose=False), DummyJob())
+
+    assert terminal.getvalue() == (
+        "\033[38;5;244mDummyBaseSite: \033[38;5;244mskipped\033[0m - Run is current\n"
     )
+
+
+def test_status_is_plain_in_notebooks_and_with_no_color(monkeypatch):
+    import frequensolve.orchestrator.sites.base as base
+
+    terminal = _TerminalStdout()
+    monkeypatch.setattr(sys, "stdout", terminal)
+    monkeypatch.setattr(base, "_check_if_notebook", lambda: True)
+    RunHandle.skipped(DummyBaseSite(verbose=False), DummyJob())
+    monkeypatch.setattr(base, "_check_if_notebook", lambda: False)
+    monkeypatch.setenv("NO_COLOR", "1")
+    RunHandle.skipped(DummyBaseSite(verbose=False), DummyJob())
+
+    assert terminal.getvalue() == "DummyBaseSite: skipped - Run is current\n" * 2
 
 
 def test_run_handle_cancel_delegates_to_site():

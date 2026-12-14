@@ -64,6 +64,7 @@ from frequensolve.orchestrator.sites.base import (
     _remove_emptied_directories,
 )
 from frequensolve.orchestrator.sites.execution import resolve_execution
+from frequensolve.orchestrator.utils.progress import ProgressGroup
 from frequensolve.project import Project
 from frequensolve.simulation.jobs.base import BaseJob
 
@@ -585,6 +586,8 @@ class Backend:
         self._worker_seconds = 0.0
         self._unmeasured_runs = 0
         self._recorders: Dict[int, List[BaseJob]] = {}
+        # Every job of this backend shares one notebook progress display.
+        self.progress = ProgressGroup(f"FrequenSolve runs: {self.prefix}")
 
     @property
     def site(self) -> BaseSite:
@@ -810,8 +813,9 @@ class Backend:
                 when the run does not succeed.
         """
 
-        handle = self.submit(job, postprocess_only=postprocess_only)
-        result = handle.wait(check=check)
+        with self.progress:
+            handle = self.submit(job, postprocess_only=postprocess_only)
+            result = handle.wait(check=check)
         self._record_timing(result, handle)
         return result
 
@@ -841,7 +845,8 @@ class Backend:
             ]
             for job in jobs:
                 self._record(job)
-            results = site.wait_all(handles, check=check)
+            with self.progress:
+                results = site.wait_all(handles, check=check)
             for result, handle in zip(results, handles):
                 self._record_timing(result, handle)
             return results
@@ -851,9 +856,10 @@ class Backend:
 
     def run_preparation(self, job: BaseJob, *, check: bool = True) -> RunResult:
         """Account geometry-only preparation with the site's default rank profile."""
-        handle = self.site.submit(job)
-        self._record(job)
-        result = handle.wait(check=check)
+        with self.progress:
+            handle = self.site.submit(job)
+            self._record(job)
+            result = handle.wait(check=check)
         self._record_timing(result, handle)
         return result
 
