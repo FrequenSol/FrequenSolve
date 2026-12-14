@@ -98,6 +98,8 @@ six Born columns using a random complex weight. See
 The arrays in each NPZ follow the stored frequency order and the station
 and transmitter order in the script.
 
+The survey starts with four physical root elements. Changing ``--nx``
+changes the maximum adapted cell size while keeping the same roots.
 For a 3D test use ``--dimension 3 --nx 32 --order 2`` with a 3D executable.
 For 3D CSEM subtraction start with ``--mode csem --fixed-grid --nx 16``.
 This sets a common adaptation frequency and caps element size at half

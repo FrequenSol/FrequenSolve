@@ -95,9 +95,9 @@ def build(
     )
     model.add_surface(4.0, name="base")
     sim += model
-    # Layered generators replace the last root count with the layer count.
-    # hmax enforces depth resolution on the adapted grid.
-    n = [nx // 2, 1] if dimension == 2 else [nx // 2, 3 * nx // 8, 1]
+    # Four physical roots in either dimension keep the initial partition coarse.
+    # nx controls only the size cap on the adapted mesh.
+    n = [4, 1] if dimension == 2 else [2, 2, 1]
     sim += model.hex_mesh_generator(n)
     hmax = 8.01 / nx
     if fixed_grid and mode == "csem":
