@@ -65,10 +65,6 @@ notebook = [
     "ipykernel>=6.29.5,<7",
 ]
 
-meshing = [
-    "gmsh>=4.13,<5.0",
-]
-
 fast-fft = [
     "pyfftw>=0.14,<0.16",
 ]
@@ -250,7 +246,6 @@ module = [
     "boto3",
     "botocore.*",
     "distro",
-    "gmsh",
     "h5py",
     "mpl_toolkits.*",
     "nest_asyncio",

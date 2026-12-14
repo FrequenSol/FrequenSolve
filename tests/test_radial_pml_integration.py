@@ -4,7 +4,9 @@ FS_TEST_RADIAL_EXECUTABLE selects the task-built fs2d_s executable. No 3D solve
 is launched by this module. Run with pytest -m integration --basetemp=<scratch>.
 """
 
+import gzip
 import os
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -20,10 +22,22 @@ pytestmark = [
     ),
 ]
 
+FIXTURES = Path(__file__).parent / "fixtures" / "radial"
+
+
+def _fixture_mesh(tmp_path, name):
+    """Attach a recorded mesh that fits small elastic grains in the fluid core.
+
+    ``RadialModel.mesh`` seeds circular layers only, so these regressions keep
+    the dense grain meshes they were found on as fixtures.
+    """
+    path = tmp_path / f"{name}.gmp"
+    path.write_bytes(gzip.decompress((FIXTURES / f"{name}.gmp.gz").read_bytes()))
+    return fs.MeshManager(file=path, format="gmp")
+
 
 @pytest.mark.parametrize("physics", ["acoustic", "elastic"])
 def test_radial_absorption_and_rotational_symmetry(tmp_path, physics):
-    pytest.importorskip("gmsh")
     u = fs.ureg
     project = fs.Project(name="radial", path=tmp_path / "project", log_to_console=False)
     sim = project.new_simulation(name=physics, dimension=2, physics=physics)
@@ -35,7 +49,7 @@ def test_radial_absorption_and_rotational_symmetry(tmp_path, physics):
         properties["Vs"] = 750 * u.m / u.s
     model.add_layer(name="medium", radius=16, properties=properties, physics=physics)
     sim += model
-    sim += model.mesh(tmp_path / "radial.gmp", element_size=1, curvature_points=64)
+    sim += model.mesh(tmp_path / "radial.gmp")
     sim.mesh.set_adapt(elems_per_wave=2, order=3, f_adapt=200_000, adapt_sources=0)
     sim += model.pml(
         pml_wavelengths=1,
@@ -139,7 +153,6 @@ def test_coupled_radial_small_grid_growth_keeps_mumps_on_its_grid(tmp_path, orde
     """
     import json
 
-    pytest.importorskip("gmsh")
     u = fs.ureg
     project = fs.Project(name="growth", path=tmp_path / "project", log_to_console=False)
     sim = project.new_simulation(name="pipe", dimension=2, physics="coupled")
@@ -172,7 +185,7 @@ def test_coupled_radial_small_grid_growth_keeps_mumps_on_its_grid(tmp_path, orde
             },
         )
     sim += model
-    sim += model.mesh(tmp_path / "pipe.gmp", element_size=1.5, curvature_points=64)
+    sim += _fixture_mesh(tmp_path, "cased_pipe_five_grains")
     sim.mesh.set_adapt(elems_per_wave=2, order=order, f_adapt=200_000, adapt_sources=0)
     sim += model.pml(
         pml_wavelengths=1, pml_reflectivity=1e-4, pml_cfs_frequency=0, pml_multiaxial=0
@@ -230,7 +243,6 @@ def test_coarse_particle_grading_closes_inherited_hanging_vertices(tmp_path):
     import json
     import subprocess
 
-    pytest.importorskip("gmsh")
     u = fs.ureg
     project = fs.Project(name="grading", path=tmp_path, log_to_console=False)
     sim = project.new_simulation(name="pipe", dimension=2, physics="coupled")
@@ -255,7 +267,7 @@ def test_coarse_particle_grading_closes_inherited_hanging_vertices(tmp_path):
             properties=solid,
         )
     sim += model
-    sim += model.mesh(tmp_path / "mesh.gmp", element_size=4, curvature_points=12)
+    sim += _fixture_mesh(tmp_path, "cased_pipe_two_particles")
     sim.mesh.set_adapt(elems_per_wave=2, order=4, f_adapt=2_000_000, adapt_sources=2)
     for i in range(2):
         sim.mesh.add_surface_grading(
