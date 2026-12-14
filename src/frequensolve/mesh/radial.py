@@ -143,12 +143,6 @@ def build_sector_mesh(
             f"RadialModel.mesh seeds concentric circular layers; for elliptical "
             f"layers, {attach}"
         )
-    fitted = [item["name"] for item in model.inclusions if item.get("fitted", True)]
-    if fitted:
-        raise ValueError(
-            f"RadialModel.mesh does not fit inclusion surfaces ({', '.join(fitted)}); "
-            f"add them without fitted=True to make them material-only, or {attach}"
-        )
     if core not in {"triangles", "ogrid"} or (core == "ogrid" and sectors != 4):
         raise ValueError("core must be triangles or ogrid (four sectors only)")
     if core_radius is not None:
