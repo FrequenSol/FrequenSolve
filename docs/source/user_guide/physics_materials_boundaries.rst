@@ -100,9 +100,10 @@ and transmitter order in the script.
 
 For a 3D test use ``--dimension 3 --nx 32 --order 2`` with a 3D executable.
 For 3D CSEM subtraction start with ``--mode csem --fixed-grid --nx 16``.
-This sets a common sizing velocity, adaptation frequency and source
-grading for the background and target. It can produce more cells than
-the nominal target count suggests. Verify mesh consistency before
+This sets a common adaptation frequency and caps element size at half
+the shortest skin depth in the model family. Both models retain automatic
+Maxwell sizing. It can produce more cells than the nominal target count
+suggests. Verify mesh consistency before
 interpreting small differences near a source. A conductivity-dependent
 mesh can produce a large spurious secondary signal there.
 Use ``--backend mg`` for CPU multigrid. For SYCL select ``--backend sycl``
@@ -130,6 +131,40 @@ backend to select a station, change frequency and move the active source
 among the five transmitter locations. The example maps are synthetic
 response differences. Check absolute fields and convergence independently
 before interpreting amplitudes.
+
+Weighting uncertain measurements
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use ``--invert --uncertainty-weighted`` to simulate five times the standard
+error at every fifth station. This mode reports whitened RMS per real
+component in the recovery history. The unweighted 8 Hz prediction remains
+an independent check.
+
+For observations in physical units, assign separate floors to the impedance
+rows (ohms) and tipper (dimensionless). For CSEM use the channel's field
+units. The following arrays describe one frequency and have shape
+``(stations, 3, 2)``. Set ``valid`` to a boolean mask of usable observations.
+
+.. code-block:: python
+
+   floor = np.array([z_floor, z_floor, tipper_floor])[:, None]
+   weights = em.DataWhitening(observed, floor=floor, relative=fraction, mask=valid)
+   residual = weights.apply(response.transfer - observed)
+   objective = 0.5 * np.vdot(residual, residual).real
+   column = weights.apply(response.jvp(born_fields))
+   field_dual = response.vjp(weights.adjoint(residual))
+
+Supply standard errors per real or imaginary component. The variance is
+``floor**2 + (relative * abs(observed))**2``. Hold these weights fixed during
+the inversion. Apply them after forming the observable so impedance and
+tipper include the magnetic denominator. If data are rescaled, transform
+their errors by the same scale.
+
+For correlated errors, reshape the MT array to ``(stations, 6)`` and pass
+``covariance=`` with one real 12 by 12 block per station, interleaving real
+and imaginary parts. Flatten tangents the same way and restore the transfer
+shape before ``vjp``. Masked channels are dropped before Cholesky
+factorization. Each frequency can use its own uncertainties.
 
 Model Material Properties
 -------------------------

@@ -134,10 +134,11 @@ def test_paired_csem_grading(tmp_path):
         job.save()
         path = tmp_path / key / "simulations/csem/csem.json"
         payload = json.loads(path.read_text())
-        speed = payload["Model"]["subdomains"][0]["properties"]["vadapt"]
+        assert "vadapt" not in payload["Model"]["subdomains"][0]["properties"]
         adapt = payload["Mesh"]["adapt"]
-        assert adapt["f_adapt"] == 16 and adapt["src_grading"]["factor"] == 8
-        sizing.append((speed, adapt))
+        assert adapt["f_adapt"] == 16 and adapt["elems_per_wave"] == 2
+        assert "src_grading" not in adapt and "adapt_sources" not in adapt
+        sizing.append(adapt)
     assert sizing[0] == sizing[1]
 
 
