@@ -171,6 +171,10 @@ class InexactNewtonOptions:
     ``objective_minimum_iterations`` prevents that test from firing before a
     useful reduction trend has been established.  Gradient and step tests
     remain independent safeguards.
+
+    ``minimum_step_length`` is relative to each line search's first trial
+    step, ``min(1, step_limit)``: backtracking stops after the same number of
+    reductions whatever the objective's scale.
     """
 
     max_iterations: int = 50
@@ -274,6 +278,9 @@ class LBFGSOptions:
     ``initial_objective`` reference follow :class:`InexactNewtonOptions`.
     ``max_iterations=None`` removes the outer iteration limit; convergence,
     evaluation limits, and failed line searches still stop the optimizer.
+    ``minimum_step_length`` is relative to each line search's first trial
+    step, ``min(1, step_limit)``, so a step limit that shrinks with a large
+    objective never falls below the backtracking floor.
     """
 
     max_iterations: Optional[int] = 50
@@ -1075,6 +1082,9 @@ def minimize_inexact_newton(
             )
 
         step_length = min(1.0, maximum_step)
+        # Relative to the first trial so a step limit (whose length scales
+        # inversely with the objective) never sits below the backtracking floor.
+        minimum_step = options.minimum_step_length * step_length
         line_search_evaluations = 0
         line_search_trials = 0
         accepted = False
@@ -1082,7 +1092,7 @@ def minimize_inexact_newton(
         trial = model
         trial_value = value
         try:
-            while step_length >= options.minimum_step_length and (
+            while step_length >= minimum_step and (
                 options.max_line_search_trials is None
                 or line_search_trials < options.max_line_search_trials
             ):
@@ -1606,7 +1616,10 @@ def minimize_lbfgs(
                     break
 
                 step_length = min(1.0, maximum_step)
-                while step_length >= options.minimum_step_length and (
+                # Relative floor: the same number of halvings under any
+                # objective scaling (see LBFGSOptions.minimum_step_length).
+                minimum_step = options.minimum_step_length * step_length
+                while step_length >= minimum_step and (
                     options.max_line_search_trials is None
                     or line_search_trials < options.max_line_search_trials
                 ):
