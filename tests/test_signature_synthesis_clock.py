@@ -1,6 +1,7 @@
 """Time synthesis puts in-solve source signatures on the synthesis clock."""
 
 import json
+import warnings
 
 import h5py
 import numpy as np
@@ -138,3 +139,72 @@ def test_standalone_store_warns_that_the_signature_clock_is_unknown(solved):
     _, path, _ = solved
     with pytest.warns(UserWarning, match="in-solve source signature"):
         TraceDataset.open(path).td("r", "p", 1)
+
+
+def _record_scales(path, signals, unresolved=None):
+    """Add the per-source clock scales Sauce copies into the trace store."""
+
+    scales = [
+        np.nan if signals[k].continuous_scale is None else signals[k].continuous_scale
+        for k in sorted(signals)
+    ]
+    with h5py.File(path, "a") as h5:
+        h5["survey/sources/source_id"] = np.arange(1, len(scales) + 1, dtype="i4")
+        dataset = h5.create_dataset(
+            "survey/source_signature_continuous_scale", data=np.asarray(scales)
+        )
+        dataset.attrs["units"] = "s"
+        if unresolved is not None:
+            dataset.attrs["unresolved_sources"] = np.asarray(unresolved, dtype="i4")
+            dataset.attrs["unresolved_reason"] = "members on different clocks"
+
+
+def test_standalone_store_uses_the_recorded_signature_clock(tmp_path, solved):
+    signals, path, simulation = solved
+    _record_scales(path, signals)
+    unit = _job_dataset(
+        tmp_path,
+        _write_traces(tmp_path / "unit.h5", [np.ones(FREQUENCY.size)]),
+        tmp_path / "missing.json",
+    )
+    standalone = TraceDataset.open(path)
+    job = _job_dataset(tmp_path, path, simulation)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for shot, signal in signals.items():
+            expected = unit.td("r", "p", 1, signal).values
+            peak = np.abs(expected).max()
+            assert peak > 0
+            for traces in (standalone, job):
+                np.testing.assert_allclose(
+                    traces.td("r", "p", shot).values, expected, atol=1e-6 * peak
+                )
+
+
+def test_recorded_signature_clock_needs_no_artifact(tmp_path, solved):
+    signals, path, simulation = solved
+    _record_scales(path, signals)
+    reference = json.loads(simulation.read_text())["Acquisition"]["source_signature"]
+    (tmp_path / reference["file"]).unlink()
+    unit = _job_dataset(
+        tmp_path,
+        _write_traces(tmp_path / "unit.h5", [np.ones(FREQUENCY.size)]),
+        tmp_path / "missing.json",
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        actual = _job_dataset(tmp_path, path, simulation).td("r", "p", 1).values
+    expected = unit.td("r", "p", 1, signals[1]).values
+    np.testing.assert_allclose(actual, expected, atol=1e-6 * np.abs(expected).max())
+
+
+def test_unresolved_encoded_source_warns_without_job_advice(solved):
+    signals, path, _ = solved
+    _record_scales(path, signals, unresolved=[2])
+    traces = TraceDataset.open(path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        traces.td("r", "p", 1)
+    with pytest.warns(UserWarning, match="members on different clocks") as record:
+        traces.td("r", "p", 2)
+    assert "from their job" not in str(record[0].message)

@@ -216,7 +216,78 @@ def _definition_continuous_scale(definition: Mapping[str, Any]) -> Optional[floa
 
 
 class _SignatureUnavailable(Exception):
-    """The in-solve source signature behind a trace file cannot be located."""
+    """The in-solve source signature behind a trace file cannot be located.
+
+    ``job_helps`` is false when opening the traces from their job would not
+    resolve the clock either.
+    """
+
+    def __init__(self, message: str, *, job_helps: bool = True):
+        super().__init__(message)
+        self.job_helps = job_helps
+
+
+@dataclass(frozen=True)
+class _TraceSignatureScales:
+    """``continuous_scale`` per trace source, as Sauce copied it into the trace file.
+
+    ``scales`` follows ``source_ids`` (NaN: dimensionless or no signature);
+    ``unresolved`` lists encoded sources whose physical sources have
+    signatures on different clocks.
+    """
+
+    scales: np.ndarray
+    source_ids: np.ndarray
+    unresolved: frozenset
+    reason: str
+
+    def for_source(self, source: Any) -> Optional[float]:
+        index = -1
+        if not isinstance(source, (bool, np.bool_)):
+            try:
+                matches = np.flatnonzero(self.source_ids == int(source))
+                index = int(matches[0]) if matches.size == 1 else -1
+            except (TypeError, ValueError):
+                index = -1
+        if index < 0:
+            raise _SignatureUnavailable(
+                f"the trace file records no signature clock for source {source!r}",
+                job_helps=False,
+            )
+        if int(self.source_ids[index]) in self.unresolved:
+            raise _SignatureUnavailable(
+                self.reason
+                or "its physical sources have signatures on different sample clocks",
+                job_helps=False,
+            )
+        value = self.scales[index]
+        return None if np.isnan(value) else float(value)
+
+
+_TRACE_SIGNATURE_SCALE = "survey/source_signature_continuous_scale"
+
+
+def _read_trace_signature_scales(h5: h5py.File) -> Optional[_TraceSignatureScales]:
+    """Read the per-trace-source signature clocks a trace file carries, if any."""
+
+    if _TRACE_SIGNATURE_SCALE not in h5:
+        return None
+    dataset = h5[_TRACE_SIGNATURE_SCALE]
+    scales = np.asarray(dataset[()], dtype=float).ravel()
+    source_ids = _dataset_ints(h5, "survey/sources/source_id")
+    if source_ids.size != scales.size:
+        source_ids = np.arange(1, scales.size + 1, dtype=np.int64)
+    unresolved = dataset.attrs.get("unresolved_sources")
+    reason = dataset.attrs.get("unresolved_reason")
+    return _TraceSignatureScales(
+        scales=scales,
+        source_ids=source_ids,
+        unresolved=frozenset(
+            int(value)
+            for value in np.ravel(unresolved if unresolved is not None else [])
+        ),
+        reason=_attr_strings(reason)[0] if reason is not None else "",
+    )
 
 
 @dataclass(frozen=True)
@@ -2424,28 +2495,40 @@ class TraceStore:
         return attrs
 
     def _signature_continuous_scale(
-        self, signature_hash: str, source: Any
+        self, group: str, signature_hash: str, source: Any
     ) -> Optional[float]:
         """Return ``continuous_scale`` of the signature the solver applied.
 
-        The scale is read from the job's source-signature artifact, found
-        through the simulation file the traces were solved with. ``None``
-        means a dimensionless signature, or one that cannot be located; the
-        latter warns once, since its time gathers cannot be put on the
-        synthesis clock.
+        The trace file's own per-source record, written by the solver beside
+        ``survey/source_signature_hash``, is authoritative and needs no
+        project. Files without it fall back to the job's source-signature
+        artifact, found through the simulation file the traces were solved
+        with. ``None`` means a dimensionless signature, or one that cannot be
+        located; the latter warns once, since its time gathers cannot be put
+        on the synthesis clock.
         """
 
         cache = self._signature_scale_cache
-        if signature_hash not in cache:
-            try:
-                cache[signature_hash] = _read_signature_scales(
-                    self.metadata.get("simulation"),
-                    self.metadata.get("project"),
-                    signature_hash,
-                )
-            except _SignatureUnavailable as exc:
-                cache[signature_hash] = exc
-        table = cache[signature_hash]
+        try:
+            path = self._trace_file_for_group(group)
+        except (FileNotFoundError, KeyError):
+            path = None
+        file_key = ("trace_file", str(path))
+        if path is not None and file_key not in cache:
+            with h5py.File(path, "r") as h5:
+                cache[file_key] = _read_trace_signature_scales(h5)
+        table = cache.get(file_key)
+        if table is None:
+            if signature_hash not in cache:
+                try:
+                    cache[signature_hash] = _read_signature_scales(
+                        self.metadata.get("simulation"),
+                        self.metadata.get("project"),
+                        signature_hash,
+                    )
+                except _SignatureUnavailable as exc:
+                    cache[signature_hash] = exc
+            table = cache[signature_hash]
         try:
             if isinstance(table, _SignatureUnavailable):
                 raise table
@@ -2454,13 +2537,18 @@ class TraceStore:
             key = (signature_hash, str(exc))
             if key not in cache:
                 cache[key] = True
+                advice = (
+                    " Open the traces from their job (result.traces() or "
+                    "TraceDataset.from_job(job)) to convert it."
+                    if exc.job_helps
+                    else ""
+                )
                 warnings.warn(
                     "These traces were solved with an in-solve source signature "
                     f"({signature_hash}), but {exc}. Time gathers are synthesized "
                     "without converting the signature to the synthesis clock, so "
                     "their amplitudes are correct only if a 'dft' signature was "
-                    "sampled at 1 / (2 f_max). Open the traces from their job "
-                    "(result.traces() or TraceDataset.from_job(job)) to convert it.",
+                    f"sampled at 1 / (2 f_max).{advice}",
                     UserWarning,
                     stacklevel=4,
                 )
@@ -2483,7 +2571,7 @@ class TraceStore:
         attrs = self._physical_value_attrs(group, component, source)
         if attrs.get("source_signature_applied"):
             scale = self._signature_continuous_scale(
-                attrs["source_signature_hash"], source
+                group, attrs["source_signature_hash"], source
             )
             if scale is not None:
                 scales.append(scale)
@@ -3045,8 +3133,9 @@ class TraceStore:
                 a ``SampledWavelet`` keeps its own clock, so an event arrives
                 at its recorded peak time. Traces solved with an in-solve
                 ``SourceSignature`` are converted the same way, using the
-                signature recorded with the job; a store opened without its
-                job warns that it cannot.
+                clock scale the solver recorded in the trace file (or, for
+                older files, the signature recorded with the job); an older
+                store opened without its job warns that it cannot.
             upscale: Time-sampling refinement factor; preserves trace amplitudes.
             T_max: Optional maximum time to return.
             laplace_compensation: ``"auto"``, ``"on"``, ``"off"``, or boolean
