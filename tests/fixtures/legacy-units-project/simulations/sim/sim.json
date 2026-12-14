@@ -1,135 +1,289 @@
 {
-  "_type": "SeismicSimulation",
-  "name": "sim",
-  "physics": "elastic",
-  "dimension": 2,
-  "project_path": "legacy",
-  "Model": {
-    "_type": "LayeredModel",
-    "name": "model",
-    "dimension": 2,
-    "subdomains": [
-      {
-        "mesh_block_id": 1,
-        "name": "rock",
-        "physics": "elastic",
-        "properties": {
-          "vp": {
-            "value": 3.0
-          },
-          "vs": {
-            "value": 1.5
-          },
-          "rho": {
-            "value": 2.4
-          },
-          "epsilon": {
-            "value": 0.1
-          },
-          "delta": {
-            "value": 0.05
-          },
-          "phi": {
-            "value": 0.5
-          },
-          "theta": {
-            "value": 0.25
-          }
-        }
+   "_type": "SeismicSimulation",
+   "name": "sim",
+   "physics": "acoustic",
+   "dimension": 2,
+   "project_path": "/legacy-project-root",
+   "Model": {
+      "_type": "LayeredModel",
+      "name": "model",
+      "dimension": 2,
+      "subdomains": [
+         {
+            "mesh_block_id": 1,
+            "name": "water",
+            "properties": {
+               "vp": {
+                  "value": 1.5
+               },
+               "rho": {
+                  "value": 1.0
+               }
+            }
+         },
+         {
+            "mesh_block_id": 2,
+            "name": "rock",
+            "properties": {
+               "vp": {
+                  "blend": {
+                     "surface": "salt",
+                     "width": 0.02,
+                     "inside": {
+                        "value": 4.5
+                     },
+                     "outside": {
+                        "parameterized": {
+                           "id": "background",
+                           "reference": {
+                              "value": 2.5
+                           },
+                           "transform": "identity",
+                           "control": {
+                              "kind": "hat",
+                              "coordinate_system": "global",
+                              "axis": "z",
+                              "origin": 0.0,
+                              "spacing": 0.5,
+                              "coefficients": [
+                                 0.0,
+                                 0.0,
+                                 0.0
+                              ]
+                           }
+                        }
+                     }
+                  }
+               },
+               "rho": {
+                  "value": 2.2
+               }
+            }
+         }
+      ],
+      "surfaces": [
+         {
+            "name": "top",
+            "interface": true,
+            "depth": {
+               "value": 0.0
+            }
+         },
+         {
+            "name": "dome",
+            "interface": true,
+            "depth": {
+               "file": "simulations/sim/sim.h5",
+               "dataset": "inputs/model/surfaces/dome/depth",
+               "hash": "blake3:56f1fef2e3458cebdcf1f0b6a64076506663d60670a4d1a94703336299d7c269"
+            }
+         },
+         {
+            "name": "bottom",
+            "interface": true,
+            "depth": {
+               "value": 1.0
+            }
+         },
+         {
+            "_type": "rbf_level_set",
+            "name": "salt",
+            "kernel": "wendland_c2",
+            "support_radius": 0.3,
+            "bias": 0.02,
+            "centers": [
+               [
+                  1.0,
+                  0.7
+               ]
+            ],
+            "coefficients": [
+               -0.05
+            ]
+         }
+      ],
+      "x_limits": [
+         0.0,
+         2.0
+      ],
+      "ordering": "top_down"
+   },
+   "Mesh": {
+      "adapt": {
+         "elems_per_wave": 2.0,
+         "order": 3,
+         "f_low": 5.0,
+         "f_adapt": 10.0,
+         "src_grading": {
+            "d0": 0.0,
+            "d1": 0.05,
+            "factor": 4.0
+         },
+         "surface_gradings": [
+            {
+               "surface": "dome",
+               "mode": "abs_band",
+               "d0": 0.0,
+               "d1": 0.03,
+               "factor": 2.0
+            }
+         ]
+      },
+      "generator": {
+         "_type": "HexMeshGenerator",
+         "path": "simulations/sim",
+         "n": [
+            4,
+            2
+         ],
+         "l_bound": [
+            0.0,
+            0.0
+         ],
+         "u_bound": [
+            2.0,
+            1.0
+         ]
       }
-    ],
-    "x_limits": [
-      0.0,
-      1.0
-    ],
-    "ordering": "top_down",
-    "surfaces": [
+   },
+   "BCs": [
       {
-        "name": "top",
-        "interface": true,
-        "depth": {
-          "value": 0.0
-        }
+         "conditions": [
+            "free"
+         ],
+         "boundaries": [
+            "z_min"
+         ],
+         "name": "surface"
       },
       {
-        "name": "bottom",
-        "interface": true,
-        "depth": {
-          "value": 1.0
-        }
+         "conditions": [
+            "pml"
+         ],
+         "boundaries": [
+            "x_min",
+            "x_max",
+            "z_max"
+         ],
+         "pml_advanced": {
+            "size_limit": {
+               "value": 0.2,
+               "units": "m"
+            },
+            "max_volume_ratio": 2.0
+         },
+         "_type": "PML",
+         "preset": "balanced"
       }
-    ]
-  },
-  "Mesh": {
-    "adapt": {
-      "elems_per_wave": 2.0,
-      "order": 3,
-      "adapt_sources": 1
-    }
-  },
-  "Solver": {
-    "precision": "single"
-  },
-  "Discretization": {},
-  "schema": "fs-simulation-1",
-  "Acquisition": {
-    "schema": "fs-acquisition-2",
-    "receiver_groups": [
-      {
-        "name": "rover",
-        "motion": {
-          "times": [
-            0.0,
-            1.0
-          ],
-          "positions": [
-            [
-              0.2,
-              0.1
-            ],
-            [
-              0.3,
-              0.1
-            ]
-          ],
-          "rotation_angles": [
-            0.0,
-            1.0
-          ]
-        },
-        "device": {
-          "_type": "ReceiverNode",
-          "name": "n",
-          "components": [
-            {
-              "name": "p",
-              "field": "pressure"
+   ],
+   "Solver": {
+      "precision": "single"
+   },
+   "Discretization": {},
+   "schema": "fs-simulation-1",
+   "Acquisition": {
+      "schema": "fs-acquisition-2",
+      "receiver_groups": [
+         {
+            "name": "line",
+            "device": {
+               "_type": "ReceiverNode",
+               "name": "hydrophone",
+               "components": [
+                  {
+                     "name": "p",
+                     "field": "pressure"
+                  }
+               ]
+            },
+            "coordinates": {
+               "_type": "CoordsArray",
+               "value": [
+                  [
+                     0.1,
+                     0.06
+                  ],
+                  [
+                     1.9,
+                     0.06
+                  ]
+               ]
             }
-          ]
-        },
-        "coordinates": {
-          "_type": "CoordsArray",
-          "value": [
-            [
-              0.2,
-              0.1
-            ]
-          ]
-        }
+         },
+         {
+            "name": "array",
+            "device": {
+               "_type": "ReceiverArray",
+               "components": [
+                  {
+                     "name": "p",
+                     "field": "pressure"
+                  }
+               ],
+               "offsets": [
+                  [
+                     -0.002,
+                     0.0
+                  ],
+                  [
+                     0.002,
+                     0.0
+                  ]
+               ],
+               "reduction": "mean"
+            },
+            "coordinates": {
+               "_type": "CoordsArray",
+               "value": [
+                  [
+                     0.5,
+                     0.08
+                  ]
+               ]
+            }
+         },
+         {
+            "name": "das",
+            "device": {
+               "_type": "ReceiverFiber",
+               "components": [],
+               "gauge_length": 0.01,
+               "channel_spacing": 0.005
+            },
+            "coordinates": {
+               "_type": "CoordsArray",
+               "value": [
+                  [
+                     0.2,
+                     0.1
+                  ],
+                  [
+                     1.8,
+                     0.1
+                  ]
+               ]
+            }
+         }
+      ],
+      "source_geometry": {
+         "_type": "Inline",
+         "kind": "pressure_monopole",
+         "sources": [
+            {
+               "name": "shot",
+               "coordinates": [
+                  0.6,
+                  0.02
+               ]
+            },
+            {
+               "name": "shot_2",
+               "coordinates": [
+                  1.4,
+                  0.02
+               ]
+            }
+         ]
       }
-    ],
-    "source_geometry": {
-      "_type": "Inline",
-      "kind": "scalar",
-      "sources": [
-        {
-          "name": "source_000001",
-          "coordinates": [
-            0.5,
-            0.1
-          ]
-        }
-      ]
-    }
-  }
+   }
 }

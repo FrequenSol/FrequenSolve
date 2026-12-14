@@ -472,26 +472,33 @@ class UnitDefaults:
 
     A bare number of a dimension is read in the simulation's default
     (``simulation.units.defaults``), else the project's (``Project(units=)``),
-    else :data:`BUILTIN_DEFAULT_UNITS`.
+    else :data:`BUILTIN_DEFAULT_UNITS`. A simulation loaded from a file saved
+    before this table existed reads its bare numbers in
+    :data:`LEGACY_DEFAULT_UNITS` first, as the SDK and solver did then.
 
     Args:
         simulation: Defaults set on the simulation.
         project: Defaults set on the project.
+        legacy: Units of a file saved before default units; they take
+            precedence.
     """
 
     simulation: Mapping[str, Any] = field(default_factory=dict)
     project: Mapping[str, Any] = field(default_factory=dict)
+    legacy: Mapping[str, Any] = field(default_factory=dict)
 
     def resolve(self, dimension: Any) -> Tuple[str, str]:
         """Return ``(units, source)`` for a dimension name or unit.
 
-        ``source`` is ``"simulation"``, ``"project"`` or ``"built-in"``.
+        ``source`` is ``"legacy"``, ``"simulation"``, ``"project"`` or
+        ``"built-in"``.
         """
 
         name = _dimension_key(dimension)
         if name is None:
             return _si_units(str(dimension)), "built-in"
         for source, table in (
+            ("legacy", self.legacy),
             ("simulation", self.simulation),
             ("project", self.project),
         ):
@@ -518,6 +525,24 @@ class UnitDefaults:
 
 
 _BUILTIN_DEFAULTS = UnitDefaults()
+
+# How files saved before the default-units table read their bare numbers.
+# The SDK and the solver then read bare lengths in km (model limits, depths,
+# surfaces, mesh bounds and gradings, source and receiver coordinates, fiber
+# lengths, receiver-array offsets, control and blend lengths), bare material
+# properties in the solver's registered units, and bare authored angles in
+# degrees. Fields that read bare numbers otherwise are rewritten with their
+# units when such a file is loaded.
+LEGACY_DEFAULT_UNITS: Mapping[str, str] = MappingProxyType(
+    {
+        "length": "km",
+        "velocity": "km/s",
+        "slowness": "s/km",
+        "density": "g/cm^3",
+        "pressure": "GPa",
+        "angle": "deg",
+    }
+)
 _ACTIVE_DEFAULTS: ContextVar[Optional[UnitDefaults]] = ContextVar(
     "frequensolve_unit_defaults", default=None
 )
@@ -1186,7 +1211,11 @@ def _walk_unitless(
         defaults = (
             own()
             if callable(own)
-            else UnitDefaults(simulation=config.defaults, project=defaults.project)
+            else UnitDefaults(
+                simulation=config.defaults,
+                project=defaults.project,
+                legacy=defaults.legacy,
+            )
         )
     with using_unit_defaults(defaults):
         children = _child_nodes(obj)

@@ -1,16 +1,12 @@
-"""Bare angles follow ``Project(units={"angle": ...})``; old saves keep radians.
+"""Bare angles follow ``Project(units={"angle": ...})``.
 
 Angles stored on objects resolved at export (Motion, borehole sectors and
 cracks) are read in the simulation's default angle then, like bare lengths.
 Helpers that build geometry when called (dipping planes, transducer
 apertures) read the default in scope at the call and refuse to export under
-a different one. Simulations saved before bare angles became degrees hold
-anisotropy angles and Motion rotations in radians and still load that way.
+a different one. Files saved before default units are covered by
+``test_legacy_units_migration.py``.
 """
-
-import json
-import shutil
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -21,7 +17,6 @@ from .test_borehole_sectors import make_well
 
 u = fs.ureg
 RAD = {"angle": "rad"}
-LEGACY = Path(__file__).parent / "fixtures" / "legacy-units-project"
 
 
 def _elastic_sim(tmp_path, units=None, *, depth=None, acquisition=None):
@@ -155,42 +150,6 @@ def test_transducer_acquisition_reads_the_project_angle_in_scope(tmp_path):
     np.testing.assert_allclose(angles, [-90.0, 0.0, 90.0, 180.0])
     with pytest.raises(ValueError, match="bare angles read in rad"):
         acquisition.to_fs()
-
-
-def _load_legacy(tmp_path):
-    root = tmp_path / "legacy"
-    shutil.copytree(LEGACY, root)
-    for path, key in [
-        (root / "legacy.json", "path"),
-        (root / "simulations" / "sim" / "sim.json", "project_path"),
-    ]:
-        data = json.loads(path.read_text())
-        data[key] = str(root)
-        path.write_text(json.dumps(data))
-    return fs.Project(name="legacy", path=root, load_if_exists=True)
-
-
-def test_simulation_saved_before_degrees_keeps_radians(tmp_path):
-    sim = _load_legacy(tmp_path).simulations[0]
-    properties = sim.to_fs()["Model"]["subdomains"][0]["properties"]
-    # The old SDK wrote bare properties in the solver's registered units.
-    assert properties["phi"] == {"value": 0.5, "units": "rad"}
-    assert properties["theta"] == {"value": 0.25, "units": "rad"}
-    assert properties["vp"] == {"value": 3.0, "units": "km/s"}
-    assert properties["rho"] == {"value": 2.4, "units": "g/cm^3"}
-    motion = sim.acquisition.receiver_groups[0].motion
-    np.testing.assert_allclose(motion.rotation_angles, [0.0, 1.0])
-
-
-def test_resaved_legacy_simulation_keeps_radians(tmp_path):
-    _load_legacy(tmp_path).save()
-    project = fs.Project(name="legacy", path=tmp_path / "legacy", load_if_exists=True)
-    reloaded = project.simulations[0]
-    properties = reloaded.to_fs()["Model"]["subdomains"][0]["properties"]
-    assert properties["phi"] == {"value": 0.5, "units": "rad"}
-    np.testing.assert_allclose(
-        reloaded.acquisition.receiver_groups[0].motion.rotation_angles, [0.0, 1.0]
-    )
 
 
 def test_check_units_reports_only_bare_borehole_angles():

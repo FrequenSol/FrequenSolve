@@ -37,13 +37,23 @@ prepared.
   `with fs.using_unit_defaults(project):` to use a project's. Exporting such
   geometry under a different default angle raises `ValueError`. Pass `Project(units={"length": "km", "velocity": "km/s", "density":
   "g/cm^3", "pressure": "GPa"})` to keep km-based scripts, or give the values
-  Pint units. Inputs given as quantities are unchanged. Simulations saved before this change hold bare numbers in
-  the solver's old fallback units. Their material properties, which carry no
-  units in those files, load in the solver's registered units (`vp` km/s,
-  `rho` g/cm^3, `phi`/`theta` radians), and saved `Motion` rotation angles stay
-  radians. Other bare values, such as km lengths, need the project reopened
-  with `fs.Project(name=..., path=..., load_if_exists=True, units={...km table...})`
-  so they keep their meaning. A property with a material control is written
+  Pint units. Inputs given as quantities are unchanged. Simulations saved
+  before this change load with their old meaning automatically: a simulation
+  file without the SDK's new `<name>.fsmeta` metadata reads its
+  bare numbers in `fs.units.LEGACY_DEFAULT_UNITS` (lengths km, velocities
+  km/s, densities g/cm^3, pressures GPa, angles deg) ahead of any project or
+  simulation default, bare material properties in the solver's registered
+  units (`phi`/`theta` radians), and the fields that were SI then
+  (coordinate-system origins, borehole fluid interfaces, linear-slip
+  stiffnesses, borehole wall sizes) in SI. Receiver coordinates written in the
+  then `units.defaults["length"]` keep those units, saved `Motion` paths stay
+  metres and radians, and saved output requests pass to the solver as
+  written. Bare coordinates in an angular coordinate system raise
+  `LegacyUnitsError`, since their lengths and angles cannot be told apart.
+  Saving such a simulation writes every value with its units and the
+  metadata, so it loads as a current file afterwards; until it is reopened,
+  bare numbers added to it read in the legacy table too (`check_units()`
+  reports them with source `"legacy"`). A property with a material control is written
   in the solver's property units (km/s, g/cm^3, GPa): its bare reference is
   read in the default units and converted, and its control coefficients are
   read in those solver units, until the solver optimizes controls in authored

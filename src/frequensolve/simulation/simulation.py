@@ -23,6 +23,13 @@ from frequensolve.mesh.mesh_manager import MeshManager
 from frequensolve.model.model import ModelBase
 from frequensolve.seismic.acquisition import Acquisition
 from frequensolve.seismic.receivers import CoordsArray
+from frequensolve.simulation._legacy_units import (
+    is_legacy_simulation_file,
+    legacy_unit_defaults,
+    migrate_legacy_simulation,
+    reading_legacy_input,
+    write_metadata,
+)
 from frequensolve.simulation.config import SimulationConfig
 from frequensolve.simulation.discretization import Discretization
 from frequensolve.simulation.solver import SolverConfig
@@ -210,7 +217,15 @@ class BaseSimulation(SimulationConfig):
         class_name = data["_type"]
         if class_name in class_registry:
             sim_class = class_registry[class_name]
-            sim = sim_class.from_fs(data)
+            if is_legacy_simulation_file(path):
+                # Saved before default units: bare numbers keep the units the
+                # SDK and solver read them in then.
+                data = migrate_legacy_simulation(data)
+                with reading_legacy_input():
+                    sim = sim_class.from_fs(data)
+                sim._legacy_unit_defaults = legacy_unit_defaults()
+            else:
+                sim = sim_class.from_fs(data)
             sim._file = path
             project = (
                 Path(project_path).expanduser().resolve()
@@ -608,6 +623,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         return UnitDefaults(
             simulation=dict(self.units.defaults),
             project=dict(getattr(project, "units", None) or {}),
+            legacy=dict(getattr(self, "_legacy_unit_defaults", None) or {}),
         )
 
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
@@ -793,6 +809,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             file,
             _file_status(file),
         ):
+            write_metadata(file)
             return file
         self._saved_identity = None
         atomic_write_json(
@@ -818,6 +835,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
                     ctx.store.path,
                     reclaimed / (1024**3),
                 )
+        write_metadata(file)
         if identity is not None:
             self._saved_identity = (identity, file, _file_status(file))
         return file

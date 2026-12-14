@@ -24,7 +24,7 @@ from frequensolve.model.property import (
     canonical_property_name,
 )
 from frequensolve.model.regions import ModelRegion
-from frequensolve.units import UnitInputs, _reading_solver_input, default_units
+from frequensolve.units import UnitInputs, default_units
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.mixins import (
     ExportContext,
@@ -38,17 +38,17 @@ __all__ = ["ModelSubdomain", "ModelBase"]
 
 
 def _saved_property_payload(name: str, value: Any) -> Any:
-    """Give a saved property without units its registered (contract) unit.
+    """Give a property saved before default units its registered unit.
 
-    Simulations and jobs saved since bare properties are read in the default
-    units write every property's units. A saved property without units was
-    written in the solver contract's registered unit, the one bare
-    properties used to mean: anisotropy ``phi`` and ``theta`` in radians,
-    where bare input angles are now degrees. Inputs authored in code are not
-    loaded through here and keep the default units.
+    Simulations saved before bare numbers used the default-units table wrote
+    bare properties in the solver's registered units: ``vp`` km/s, ``rho``
+    g/cm^3, anisotropy ``phi`` and ``theta`` radians, ``kappa`` darcy.
+    Properties saved since always carry their units.
     """
 
-    if not _reading_solver_input() or not isinstance(value, Mapping):
+    from frequensolve.simulation._legacy_units import _reading_legacy_input
+
+    if not _reading_legacy_input() or not isinstance(value, Mapping):
         return value
     try:
         units = PROPERTY_UNITS.get(canonical_property_name(name))
