@@ -28,9 +28,11 @@ from frequensolve.simulation.discretization import Discretization
 from frequensolve.simulation.solver import SolverConfig
 from frequensolve.units import (
     UnitConfig,
+    UnitDefaults,
     UnitReport,
     check_units,
     reading_solver_input,
+    using_unit_defaults,
 )
 from frequensolve.util.atomic import atomic_write_json
 from frequensolve.util.class_registry import class_registry, register_class
@@ -494,7 +496,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             if grp.coordinates.__class__.__name__ == "CoordsFromFile":
                 coord_ref = grp.coordinates
                 coords = coord_ref.get()
-                units = coord_ref.units or sim_copy.units.defaults.get("length")
+                units = coord_ref.units or sim_copy.unit_defaults().unit_for("length")
                 grp.coordinates = CoordsArray(
                     coordinates=coords,
                     units=units,
@@ -591,8 +593,28 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         )
         return _SimulationSurface(self, system)
 
+    def unit_defaults(self) -> UnitDefaults:
+        """Return the default units bare numbers of this simulation are read in.
+
+        ``units.defaults`` overrides the project's ``Project(units=...)``,
+        which overrides the built-in SI table.
+
+        Returns:
+            :class:`frequensolve.units.UnitDefaults`; ``.table()`` lists every
+            dimension with its units and where they come from.
+        """
+
+        project = getattr(self, "_project", None)
+        return UnitDefaults(
+            simulation=dict(self.units.defaults),
+            project=dict(getattr(project, "units", None) or {}),
+        )
+
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
         """Serialize the complete seismic simulation to solver JSON.
+
+        Bare dimensional numbers are written with the units of
+        :meth:`unit_defaults`.
 
         Args:
             ctx: Optional export context.
@@ -601,12 +623,16 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             JSON-compatible ``fs-simulation-1`` payload.
         """
 
+        with using_unit_defaults(self.unit_defaults()):
+            return self._to_fs(ctx)
+
+    def _to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
         self._synchronize_gravity_surface_loadings()
         ctx = copy.copy(ctx or self.export_context())
         ctx.physics = self.physics
         ctx.dimension = self.dimension
         if getattr(ctx, "default_length_units", None) is None:
-            ctx.default_length_units = self.units.defaults.get("length")
+            ctx.default_length_units = self.unit_defaults().unit_for("length")
         payload = super().to_fs(ctx)
         payload["schema"] = "fs-simulation-1"
         payload["_type"] = self.__class__.__name__
@@ -805,11 +831,12 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         """Find dimensional inputs of this simulation given as bare numbers.
 
         Returns:
-            Report of each input without units and the units assumed for it.
-            Print it to see a table.
+            Report of each input without units, the units assumed for it and
+            where they come from. Print it to see a table.
         """
 
-        return check_units(self)
+        with using_unit_defaults(self.unit_defaults()):
+            return check_units(self)
 
     def validate(
         self,
@@ -832,11 +859,12 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
 
         from frequensolve.validation import validate_simulation
 
-        return validate_simulation(
-            self,
-            raise_errors=raise_errors,
-            allow_unverified_remote_files=allow_unverified_remote_files,
-        )
+        with using_unit_defaults(self.unit_defaults()):
+            return validate_simulation(
+                self,
+                raise_errors=raise_errors,
+                allow_unverified_remote_files=allow_unverified_remote_files,
+            )
 
     def relocate(
         self,

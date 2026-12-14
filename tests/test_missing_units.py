@@ -5,6 +5,7 @@ import json
 import pickle
 import warnings
 
+import numpy as np
 import pytest
 import xarray as xr
 
@@ -40,11 +41,15 @@ def test_bare_density_is_reported_with_its_assumed_units(tmp_path):
     report = sim.check_units()
 
     assert [(m.path, m.dimension, m.assumed) for m in report] == [
-        ("model.subdomains['sed'].properties['rho']", "density", "g/cm^3")
+        ("model.subdomains['sed'].properties['rho']", "density", "kg/m^3")
     ]
+    assert report.missing[0].source == "built-in"
     table = str(report)
     assert table.splitlines()[0] == "1 input has no units:"
-    assert "model.subdomains['sed'].properties['rho']  density   g/cm^3   2000" in table
+    assert (
+        "model.subdomains['sed'].properties['rho']  density   kg/m^3   built-in  2000"
+        in table
+    )
     assert 'Project(missing_units="assume")' in table
 
 
@@ -77,13 +82,13 @@ def test_frequencies_times_and_lengths_count(tmp_path):
 
     assert {m.path: m.assumed for m in job.check_units()} == {
         "f_list": "Hz",
-        "simulation.mesh.mesh.u_bound": "km",
+        "simulation.mesh.mesh.u_bound": "m",
         "simulation.mesh.adapt.f_low": "Hz",
-        "simulation.acquisition.source_geometry.coordinates": "km",
+        "simulation.acquisition.source_geometry.coordinates": "m",
     }
 
 
-def test_default_length_units_cover_receiver_coordinates_only(tmp_path):
+def test_default_length_units_cover_every_bare_length(tmp_path):
     _, sim = _simulation(tmp_path, rho=2.0 * u.g / u.cm**3, length="m")
     sim.mesh.mesh = HexMeshGenerator(l_bound=[0, 0], u_bound=[1000, 500], n=[2, 1])
     acquisition = fs.Acquisition()
@@ -93,9 +98,14 @@ def test_default_length_units_cover_receiver_coordinates_only(tmp_path):
     acquisition.add_receiver_group(name="line", device=node, coords=[[100, 50]])
     sim += acquisition
 
-    # The SDK writes default length units onto receiver coordinates; the solver
-    # reads other bare lengths, and every material property, in fixed units.
-    assert [m.path for m in sim.check_units()] == ["mesh.mesh.u_bound"]
+    # The simulation's default length applies to every bare length.
+    assert {m.path: (m.assumed, m.source) for m in sim.check_units()} == {
+        "mesh.mesh.u_bound": ("m", "simulation"),
+        "acquisition.receiver_groups['line'].coordinates.coordinates": (
+            "m",
+            "simulation",
+        ),
+    }
 
 
 def test_converted_inputs_keep_their_units_through_copies(tmp_path):
@@ -242,6 +252,7 @@ def test_table_gives_list_items_one_row():
         "acquisition.sources[*].coordinates",
         "length",
         "km",
+        "built-in",
         "0.02",
         "..",
         "30",
@@ -272,11 +283,11 @@ def test_geometry_lengths_report_bare_numbers_and_accept_quantities():
         bias=50.0,
     )
     assert _report(model) == {
-        "surfaces['bottom'].depth.coords['x']": "km",
-        "implicit_surfaces['salt'].support_radius": "km",
-        "implicit_surfaces['salt'].centers": "km",
-        "implicit_surfaces['salt'].coefficients": "km",
-        "implicit_surfaces['salt'].bias": "km",
+        "surfaces['bottom'].depth.coords['x']": "m",
+        "implicit_surfaces['salt'].support_radius": "m",
+        "implicit_surfaces['salt'].centers": "m",
+        "implicit_surfaces['salt'].coefficients": "m",
+        "implicit_surfaces['salt'].bias": "m",
     }
 
     salt = RBFSurface(
@@ -321,9 +332,9 @@ def test_geometry_lengths_report_bare_numbers_and_accept_quantities():
 
 def test_receiver_motion_and_fracture_inputs_report_bare_numbers():
     fiber = fs.ReceiverFiber(
-        gauge_length=10.0, sample_spacing=2 * u.m, angle=60, radius=0.02
+        gauge_length=10.0, sample_spacing=2 * u.m, angle=np.pi / 3, radius=0.02
     )
-    assert _report(fiber) == {"gauge_length": "km", "radius": "km", "angle": "deg"}
+    assert _report(fiber) == {"gauge_length": "m", "radius": "m", "angle": "rad"}
 
     source = fs.PointSource(
         [0.4, 0.5] * u.km, motion=fs.Motion([0, 1], [[400, 500], [700, 500]])
@@ -345,7 +356,7 @@ def test_receiver_motion_and_fracture_inputs_report_bare_numbers():
         fracture_model="lower_dimensional_fluid",
         constitutive={"fluid_density": 1 * u.g / u.cm**3, "dynamic_viscosity": 1e-3},
     )
-    assert fracture.constitutive == pytest.approx(
+    assert fracture.to_fs()["constitutive"] == pytest.approx(
         {"fluid_density": 1000.0, "dynamic_viscosity": 1e-3}
     )
     assert _report(fracture) == {"constitutive['dynamic_viscosity']": "Pa*s"}
@@ -360,6 +371,6 @@ def test_perturbation_lengths_accept_quantities():
     a, b = fs.SimpleSurface("a", True, depth=depth), fs.SimpleSurface(
         "b", True, depth=depth
     )
-    a.perturb(std=5 * u.m, L0=[200 * u.m], seed=1)
-    b.perturb(std=0.005, L0=0.2, seed=1)
+    a.perturb(std=0.005 * u.km, L0=[0.2 * u.km], seed=1)
+    b.perturb(std=5.0, L0=200.0, seed=1)  # bare lengths: metres, like the depth
     np.testing.assert_allclose(a.depth.darr.values, b.depth.darr.values)
