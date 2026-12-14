@@ -2151,10 +2151,10 @@ class ImagingProblem:
     def observed_vector(self) -> DataVector:
         """Return the observed data as a :class:`DataVector`.
 
-        Available when the site exposes an ``observed`` hook (the test fake),
-        or when the observed data came from a forward job or a
-        ``TraceDataset``; packed trace stores need a reader that arrives with
-        the workflow layer.
+        Reads the site's ``observed`` hook (the test fake), a forward job, a
+        ``TraceDataset``, a trace store (:class:`TraceStoreRef`, frequency or
+        time samples transformed like Sauce) or a packed trace root, at this
+        view's frequencies in order.
         """
 
         if self.patches is not None:
@@ -2184,10 +2184,10 @@ class ImagingProblem:
             TraceDataset = None  # type: ignore[assignment,misc]
         if TraceDataset is not None and isinstance(source, TraceDataset):
             return DataVector(self.data_space.pack(source), self.data_space)
-        raise NotImplementedError(
-            "observed_vector needs the observed data as a forward job or a "
-            "TraceDataset; packed observed trace stores are read by Sauce only"
-        )
+        from ._observed_store import observed_vector_values
+
+        values = observed_vector_values(self.data_space, self._shared.groups)
+        return DataVector(values, self.data_space)
 
     def residual(self, v: Any = None) -> DataVector:
         """Return ``forward(v) - observed``."""
