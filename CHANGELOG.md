@@ -27,7 +27,11 @@ prepared.
   steps whose energy and constrained proximal maps Sauce solves in `--smooth`
   regularization jobs on the transient job, as in the frequency domain;
   `RegularizationJob` accepts a `TransientJob` source with an explicit input
-  vector.
+  vector. `capabilities()` reports boundaries the transient adjoints reject
+  (any PML on explicit clocks, elastic media or generalized-alpha; a PML
+  without `pml:fixed` termination) before any job runs. Observed traces on a
+  CFL-chosen clock whose end is not a step multiple are checked against the
+  solver's whole-step count instead of a rounded one.
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks

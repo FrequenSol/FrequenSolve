@@ -835,6 +835,119 @@ def test_regularization_jobs_take_a_transient_source(tmp_path, fake_results):
     )
 
 
+def _bounded_problem(tmp_path, fake_results, boundary, time):
+    site = TransientFWISite()
+    fake_results.append(site)
+    simulation = layered_simulation(tmp_path / "project", save=False)
+    simulation.BCs = fs.BoundaryConditions(
+        [
+            fs.BoundaryCondition(boundaries=["z_min"], conditions=["free"]),
+            boundary,
+        ]
+    )
+    simulation.save()
+    problem = im.ImagingProblem(
+        simulation,
+        controls=im.DepthProfile("vp", "sediment", count=4),
+        observed=_store(tmp_path / "observed.h5"),
+        time=time,
+        source=WAVELET,
+        site=site,
+        name="bounded",
+    )
+    site.problem = problem
+    return problem, site
+
+
+EXPLICIT = fs.TimeIntegration.explicit(
+    0.0, 0.4, dt=DT, scheme="central_difference", f_max=20.0
+)
+WALLS = ["x_min", "x_max", "z_max"]
+
+
+@pytest.mark.parametrize(
+    "boundary, time, match",
+    [
+        (fs.PML(boundaries=WALLS), EXPLICIT, "explicit transient FWI"),
+        (
+            fs.BoundaryCondition(boundaries=WALLS, conditions=["pml:fixed"]),
+            EXPLICIT,
+            "scheme='newmark'",
+        ),
+        (fs.PML(boundaries=WALLS), TIME, "conditions=\\['pml:fixed'\\]"),
+        (
+            fs.BoundaryCondition(boundaries=WALLS, conditions=["pml:impedance"]),
+            TIME,
+            "fixed outer termination",
+        ),
+        (
+            fs.BoundaryCondition(boundaries=WALLS, conditions=["pml:fixed"]),
+            fs.TimeIntegration(
+                0.0,
+                0.4,
+                dt=DT,
+                scheme="generalized_alpha",
+                rho_infinity=1.0,
+                f_max=20.0,
+            ),
+            "generalized_alpha",
+        ),
+        (
+            fs.BoundaryCondition(boundaries=WALLS, conditions=["absorbing"]),
+            TIME,
+            "'absorbing'",
+        ),
+    ],
+)
+def test_unsupported_boundaries_are_reported_before_any_job(
+    tmp_path, fake_results, boundary, time, match
+):
+    with pytest.raises(ValueError, match=match):
+        problem, site = _bounded_problem(tmp_path, fake_results, boundary, time)
+        report = problem.capabilities()
+        assert not report["ok"]
+        raise ValueError("; ".join(report["errors"]))
+    assert all(not site.jobs for site in fake_results)
+
+
+@pytest.mark.parametrize(
+    "boundary, time",
+    [
+        (fs.BoundaryCondition(boundaries=WALLS, conditions=["fixed"]), EXPLICIT),
+        (fs.BoundaryCondition(boundaries=WALLS, conditions=["pml:fixed"]), TIME),
+    ],
+)
+def test_supported_boundaries_pass(tmp_path, fake_results, boundary, time):
+    problem, _ = _bounded_problem(tmp_path, fake_results, boundary, time)
+    report = problem.capabilities()
+    assert report["ok"], report["errors"]
+
+
+def test_elastic_pml_is_reported():
+    from frequensolve.imaging._transient_problem import _boundary_errors
+
+    simulation = SimpleNamespace(
+        BCs=[fs.BoundaryCondition(boundaries=WALLS, conditions=["pml:fixed"])]
+    )
+    (error,) = _boundary_errors(simulation, TIME, "elastic")
+    assert error.startswith("elastic transient FWI supports fixed and free")
+    assert _boundary_errors(simulation, TIME, "acoustic") == []
+
+
+@pytest.mark.parametrize("cfl_dt", [0.385747e-3, 0.7e-3, 1.23e-3, 0.4e-3])
+def test_cfl_clocks_use_the_solver_step_count(cfl_dt):
+    """Sauce advances whole steps only: 1.2 s at 0.385747 ms is 3110 steps."""
+
+    from frequensolve.imaging._transient_problem import _check_clock, _steps
+
+    time = fs.TimeIntegration.explicit(0.0, 1.2, cfl=0.6).with_dt(cfl_dt)
+    expected = int(np.floor(1.2 / cfl_dt + 1e-9))
+    assert _steps(time) == time.steps == expected
+    _check_clock("observed", 0.0, cfl_dt, expected + 1, time)
+    with pytest.raises(ValueError, match=f"{expected + 1} samples"):
+        _check_clock("observed", 0.0, cfl_dt, expected + 2, time)
+
+
 def test_progress_skips_clockless_transient_postprocess_jobs():
     from frequensolve.orchestrator.utils.transient_progress import update_progress
 

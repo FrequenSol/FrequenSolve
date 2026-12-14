@@ -656,6 +656,7 @@ class TransientImagingProblem(ImagingProblem):
                 "GridParameters, MeshParameters); remove " + ", ".join(others)
             )
         errors.extend(_template_errors(template))
+        errors.extend(_boundary_errors(simulation, template.time, physics))
         names = [group.name for group in shared.groups]
         misfit = self.misfit
         errors.extend(_misfit_errors(misfit, names))
@@ -670,7 +671,7 @@ class TransientImagingProblem(ImagingProblem):
                     "the band or the time step"
                 )
         if misfit.windows and time.dt is not None:
-            start, end = float(time.start), float(time.start + _steps(time) * time.dt)
+            start, end = float(time.start), float(time.actual_end)
             wasserstein = _loss_and_comparison(misfit)[1] == "wasserstein"
             for window in misfit.windows:
                 if window.start < start - 1e-12 or window.end > end + 1e-12:
@@ -1358,6 +1359,70 @@ def _template(
     return template
 
 
+def _boundary_errors(simulation: Any, time: TimeIntegration, physics: str) -> List[str]:
+    """Return the boundary setups Sauce's transient material adjoints reject.
+
+    Explicit schemes take fixed and free boundaries only. Implicit schemes
+    also take a PML with a fixed outer termination (``"pml:fixed"``) for
+    acoustic Newmark/Gauss/Radau clocks, not elastic or generalized-alpha.
+    One condition per boundary entry.
+    """
+
+    from frequensolve.simulation.time import _EXPLICIT_SCHEMES
+
+    explicit = time.scheme in _EXPLICIT_SCHEMES
+    errors: List[str] = []
+    for bc in getattr(simulation, "BCs", None) or []:
+        conditions = [str(c).strip().lower() for c in (bc.conditions or [])]
+        label = (
+            f"boundary condition {bc.name!r}"
+            if getattr(bc, "name", None)
+            else f"boundaries {list(bc.boundaries)}"
+        )
+        if len(conditions) != 1:
+            errors.append(
+                f"transient FWI needs one condition per boundary entry; {label} "
+                f"combines {conditions}"
+            )
+            continue
+        condition = conditions[0]
+        if condition in {"fixed", "free"}:
+            continue
+        absorbing = condition.split(":", 1)[0] in {"pml", "sponge"}
+        if not absorbing:
+            errors.append(
+                f"transient FWI supports fixed, free and (implicit clocks) "
+                f"'pml:fixed' boundaries; {label} uses {condition!r}"
+            )
+        elif explicit:
+            errors.append(
+                f"explicit transient FWI (scheme={time.scheme!r}) supports fixed and "
+                f"free boundaries only; {label} uses {condition!r}: replace it by "
+                "'fixed' walls far enough away that their reflections miss the "
+                "record, or use an implicit clock (e.g. scheme='newmark') with "
+                "conditions=['pml:fixed']"
+            )
+        elif physics == "elastic":
+            errors.append(
+                f"elastic transient FWI supports fixed and free boundaries only; "
+                f"{label} uses {condition!r}: replace it by 'fixed' walls far "
+                "enough away that their reflections miss the record"
+            )
+        elif time.scheme == "generalized_alpha":
+            errors.append(
+                f"transient FWI with scheme='generalized_alpha' supports fixed and "
+                f"free boundaries only; {label} uses {condition!r}: use "
+                "scheme='newmark' (or a Gauss/Radau scheme) with the PML"
+            )
+        elif not condition.endswith(":fixed"):
+            errors.append(
+                f"transient FWI needs a PML with a fixed outer termination; {label} "
+                f"uses {condition!r} (impedance by default): use "
+                "fs.BoundaryCondition(boundaries=..., conditions=['pml:fixed'])"
+            )
+    return errors
+
+
 def _template_errors(template: TransientJob) -> List[str]:
     errors: List[str] = []
     time = template.time
@@ -1527,11 +1592,16 @@ def _site_memory_bytes(site: Any) -> Optional[float]:
 
 
 def _steps(time: TimeIntegration) -> int:
-    """Return the number of steps of a fixed clock (1 when it is adaptive)."""
+    """Return the completed steps of a fixed clock (1 when it is adaptive).
+
+    Sauce advances only whole steps that fit in the interval (an end that is
+    not a step multiple, e.g. a CFL-chosen step, ends at ``actual_end``):
+    ``TimeIntegration.steps`` is that count, never a rounded ratio.
+    """
 
     if time.dt is None:
         return 1
-    return max(1, int(round((float(time.end) - float(time.start)) / float(time.dt))))
+    return max(1, time.steps)
 
 
 def _check_clock(

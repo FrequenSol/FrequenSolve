@@ -1438,6 +1438,13 @@ naming the object and the fix. The current scope is:
   Dirac point sources.
 - Newmark, implicit generalized-alpha, Gauss, Radau, centered differences of
   orders two and four, RK4 and IMEX4.
+- Boundaries: ``"fixed"`` and ``"free"`` everywhere, one condition per
+  boundary entry. A PML needs an implicit acoustic clock other than
+  generalized-alpha (Newmark, Gauss or Radau) and a fixed outer termination,
+  ``fs.BoundaryCondition(boundaries=[...], conditions=["pml:fixed"])``
+  (``fs.PML`` terminates with an impedance condition). Explicit schemes and
+  elastic media take no PML: use fixed walls far enough away that their
+  reflections arrive after the record.
 - Material controls (``DepthProfile``, ``GridParameters``; ``MeshParameters``
   needs a solver that advertises ``imaging.transient.waveform``).
 - Tikhonov model regularization (``regularization=im.Tikhonov(...)`` on
