@@ -158,6 +158,71 @@ class LayeredSamplingMixin:
         self._apply_borehole_overrides(gridded, samples)
         return gridded
 
+    def sampling_grid(
+        self,
+        spacing: Any,
+        *,
+        units: Optional[Any] = None,
+    ) -> xr.DataArray:
+        """Return a zero-valued grid covering the model at a sample spacing.
+
+        The grid is the template that gridded authoring inputs need, for
+        example the random field of :meth:`Layer.perturb`::
+
+            grid = model.sampling_grid(10 * u.m)
+            model.layers["sediments"].perturb(
+                "vp", std=0.05, L0=[0.3, 0.05], grid=grid, seed=3
+            )
+
+        Each axis is divided into equal steps no longer than its spacing,
+        from the model's ``x`` (and ``y``) limits and its top to bottom
+        surface depths.
+
+        Args:
+            spacing: Maximum sample spacing, one Pint length or bare number
+                for every axis, or one per axis in ``x``, (``y``,) ``z``
+                order. Bare numbers are in ``units``.
+            units: Coordinate units of the grid. Defaults to the model's
+                ``x`` units (km when the model has none).
+
+        Returns:
+            A ``DataArray`` of zeros with dimensions ``("x", "z")`` in 2D and
+            ``("x", "y", "z")`` in 3D, whose coordinates carry ``units``.
+
+        Raises:
+            ValueError: If a spacing is not a positive finite length, or the
+                spacing count does not match the model dimension.
+        """
+
+        axes = self._sample_axes(None)
+        target = unit_expression(units) if units is not None else None
+        target = target or getattr(self, "_x_units", None) or "km"
+        values = list(spacing) if isinstance(spacing, (list, tuple)) else None
+        if values is None and is_quantity(spacing) and np.ndim(spacing.magnitude):
+            values = [spacing[i] for i in range(len(spacing))]
+        if values is None:
+            values = [spacing] * len(axes)
+        if len(values) != len(axes):
+            raise ValueError(
+                f"sampling_grid needs one spacing or {len(axes)} spacings "
+                f"({', '.join(axis.name for axis in axes)})"
+            )
+        axes_units = {axis.name: target for axis in axes}
+        counts = []
+        for axis, value in zip(axes, values):
+            step = (
+                float(value.to(target).magnitude)
+                if is_quantity(value)
+                else float(value)
+            )
+            if not np.isfinite(step) or step <= 0:
+                raise ValueError("sampling_grid spacing must be positive and finite")
+            low, high = self._axis_limits(axis.direction, target)
+            # A tiny tolerance keeps an exact division from adding a sample.
+            counts.append(max(2, int(np.ceil((high - low) / step - 1e-9)) + 1))
+        samples = self._uniform_samples(counts, axes, axes_units)
+        return samples.copy(data=np.zeros(samples.shape))
+
     def smooth(self, n: ArrayLike, sigma, **kwargs):
         """Smooth sampled material properties and write them back to each layer.
 

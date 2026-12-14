@@ -20,6 +20,9 @@ import numpy as np
 from frequensolve.seismic.spectra import (
     SAMPLED_END_TOLERANCE,
     SampledWavelet,
+    _coordinates,
+    _finite,
+    _jet_order,
     _loud_ends,
 )
 from frequensolve.simulation._transient_compat import (
@@ -875,7 +878,8 @@ class TimeIntegration(UnitInputs):
                 raise ValueError(
                     "TimeIntegration step count must fit the 12-digit output index"
                 )
-            dt = duration / max(1, math.ceil(n))
+            # Chosen here, not authored: check_units has no bare input to report.
+            dt = _known(duration / max(1, math.ceil(n)))
             object.__setattr__(self, "_step_cap", min(duration, duration / n))
         else:
             dt = _scalar_in_units(self.dt, "s", "dt")
@@ -997,6 +1001,18 @@ class TimeIntegration(UnitInputs):
     def with_dt(self, dt: Any) -> TimeIntegration:
         """Return this interval and scheme with an explicit timestep in seconds or units."""
         return self.replace(dt=dt)
+
+    @property
+    def dt_quantity(self) -> Quantity | None:
+        """The timestep as a Pint quantity in seconds; ``dt`` is the same in bare seconds.
+
+        Either form can be passed on as another configuration's ``dt``, for
+        example ``TimeIntegration.implicit(..., dt=gauss.dt_quantity)``.
+        ``None`` until the solver chooses a CFL timestep.
+        """
+        from frequensolve.units import ureg
+
+        return None if self.dt is None else float(self.dt) * ureg.s
 
     @property
     def _custom_newmark(self) -> bool:
@@ -1345,6 +1361,100 @@ class TimeIntegration(UnitInputs):
         return time
 
 
+@dataclass(frozen=True, init=False, eq=False)
+class _PulseWavelet(SampledWavelet):
+    """Samples of a Ricker or Gaussian TimeFunction with its exact spectrum.
+
+    ``at_frequencies`` and ``frequency_jet`` evaluate the pulse's continuous
+    Fourier transform ``W(z) = A P(z) exp(Q(z))`` analytically at complex
+    frequencies ``z = f + i laplace`` (kernel ``exp(-2 pi i z t)``), instead
+    of summing the samples. ``normalization="dft"`` divides it by ``dt``, the
+    convention of a recording's discrete transform.
+    """
+
+    function: TimeFunction
+
+    def __init__(self, function: TimeFunction, *, dt: Any, normalization: str) -> None:
+        frequency, width = function.frequency, function.width
+        if function.kind == "ricker":
+            # exp(-(pi f t)^2) and the spectrum's exp(-(f/fp)^2) fall to
+            # e^-36 at these half-width and Nyquist choices.
+            half = 6.0 / (math.pi * cast(float, frequency))
+            default_dt = 1.0 / (12.0 * cast(float, frequency))
+        else:
+            half = 6.0 * math.sqrt(2.0) * cast(float, width)
+            default_dt = math.sqrt(2.0) * math.pi * cast(float, width) / 12.0
+        step = default_dt if dt is None else _scalar_in_units(dt, "s", "dt")
+        if not math.isfinite(step) or step <= 0:
+            raise ValueError("dt must be a positive time")
+        count = int(math.ceil(2.0 * half / step)) + 1
+        t0 = cast(float, function.delay) - 0.5 * (count - 1) * step
+        times = t0 + np.arange(count) * step
+        super().__init__(
+            function.evaluate(times),
+            dt=step,
+            t0=t0,
+            normalization=normalization,
+        )
+        object.__setattr__(self, "function", function)
+
+    def describe(self) -> dict[str, Any]:
+        return {**super().describe(), "time_function": self.function.to_fs()}
+
+    def _spectrum_terms(self) -> tuple[Any, Any]:
+        """Return the polynomials ``A P(z)`` and ``Q(z)`` of the transform."""
+
+        f = self.function
+        delay = -2j * math.pi * cast(float, f.delay)
+        if f.kind == "ricker":
+            fp = cast(float, f.frequency)
+            prefactor = [0.0, 0.0, 2.0 / (math.sqrt(math.pi) * fp**3)]
+            exponent = [0.0, delay, -1.0 / fp**2]
+        else:
+            s = cast(float, f.width)
+            prefactor = [s * math.sqrt(2.0 * math.pi)]
+            exponent = [0.0, delay, -2.0 * (math.pi * s) ** 2]
+        scale = f.amplitude / (self.dt if self.normalization == "dft" else 1.0)
+        poly = np.polynomial.Polynomial
+        return poly(np.asarray(prefactor, dtype=complex) * scale), poly(
+            np.asarray(exponent, dtype=complex)
+        )
+
+    def frequency_jet(
+        self,
+        frequencies: Any,
+        *,
+        laplace: float = 0.0,
+        order: int = 1,
+        batch_bytes: int = 64 * 1024**2,
+    ) -> np.ndarray:
+        """Exact raw derivatives ``d^k W/df^k`` for ``k = 0..order``."""
+
+        order = _jet_order(order)
+        _, z = _coordinates(frequencies, laplace)
+        prefactor, exponent = self._spectrum_terms()
+        with np.errstate(over="ignore", invalid="ignore"):
+            envelope = np.exp(exponent(z))
+        slope = exponent.deriv()
+        rows = []
+        for _ in range(order + 1):
+            rows.append(prefactor(z) * envelope)
+            prefactor = prefactor.deriv() + prefactor * slope
+        return _finite(np.array(rows, dtype=np.complex128))
+
+    def at_frequencies(
+        self,
+        frequencies: Any,
+        *,
+        laplace: float = 0.0,
+        derivative: bool = False,
+        batch_bytes: int = 64 * 1024**2,
+    ) -> np.ndarray:
+        return self.frequency_jet(
+            frequencies, laplace=laplace, order=1 if derivative else 0
+        )[-1]
+
+
 @dataclass(frozen=True)
 class TimeFunction(UnitInputs):
     """Shared source multiplier evaluated in physical seconds.
@@ -1526,6 +1636,62 @@ class TimeFunction(UnitInputs):
     @classmethod
     def step(cls, *, delay: float | Quantity, amplitude: float = 1.0) -> TimeFunction:
         return cls("step", amplitude, delay)
+
+    def as_wavelet(
+        self, *, dt: float | Quantity | None = None, normalization: str = "integral"
+    ) -> SampledWavelet:
+        """Return this pulse as a wavelet for trace synthesis and filtering.
+
+        The result is a dimensionless :class:`SampledWavelet` that
+        ``TraceDataset.time_domain(wavelet=...)`` and the other trace readers
+        accept, so a frequency-domain sweep can be read with the same pulse a
+        transient job loads::
+
+            pulse = fs.TimeFunction.ricker(8 * u.Hz, delay=0.2 * u.s)
+            gather = traces.time_domain("receivers", "p", source=1, wavelet=pulse.as_wavelet())
+
+        A Ricker or Gaussian pulse keeps its samples for display, but its
+        spectrum is the exact continuous Fourier transform, evaluated
+        analytically at the readers' real or complex (damped) frequencies.
+        The default ``dt`` resolves the whole spectrum (a Ricker is sampled at
+        ``1 / (12 frequency)``, a Gaussian at ``0.37 width``); the readers use
+        the wavelet only up to its Nyquist frequency ``0.5 / dt``. A
+        ``sampled`` function returns its recording, scaled and shifted by its
+        amplitude and delay, with the recording's clock and normalization.
+
+        Args:
+            dt: Sample interval of a Ricker or Gaussian, in seconds or as a
+                time quantity.
+            normalization: ``"integral"`` (default) makes the spectrum the
+                continuous transform; ``"dft"`` divides it by ``dt``, like the
+                discrete transform of the samples. Time synthesis gives the
+                same traces with either.
+
+        Returns:
+            A dimensionless ``SampledWavelet``.
+
+        Raises:
+            ValueError: For constant, step and sine functions, which have no
+                finite spectrum, or ``dt`` given for a ``sampled`` function.
+        """
+
+        if normalization not in {"dft", "integral"}:
+            raise ValueError("normalization must be 'dft' or 'integral'")
+        if self.kind == "sampled":
+            if dt is not None:
+                raise ValueError("A sampled function keeps its recording's dt")
+            w = cast(SampledWavelet, self.wavelet)
+            return SampledWavelet(
+                self.amplitude * w.samples,
+                dt=w.dt,
+                t0=w.t0 + cast(float, self.delay),
+                normalization=w.normalization,
+            )
+        if self.kind not in {"ricker", "gaussian"}:
+            raise ValueError(
+                f"A {self.kind} TimeFunction has no finite spectrum to use as a wavelet"
+            )
+        return _PulseWavelet(self, dt=dt, normalization=normalization)
 
     def evaluate(self, time: Any, *, derivative: int = 0) -> np.ndarray:
         """Evaluate the value or first/second derivative of the interpolant."""

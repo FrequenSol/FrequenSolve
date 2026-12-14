@@ -397,7 +397,7 @@ def test_capabilities_reject_phase_objectives_interfaces_signature_df_and_extens
     _rejected(
         tmp_path,
         fake,
-        "rejects interface \\(geometry\\) controls: model.salt_top",
+        "rejects interface \\(geometry\\) controls: model.salt",
         controls=_space(salt=im.InterfaceParameters("salt_top")),
     )
     _rejected(

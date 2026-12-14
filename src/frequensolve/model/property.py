@@ -2786,6 +2786,11 @@ class Property:
         anisotropy = kwargs.get("anisotropy", [1.0] * len(self.darr.dims))
         seed = kwargs.get("seed", None)
         grid = grid if grid is not None else self.darr
+        if not grid.dims:
+            raise ValueError(
+                "A constant property has no grid to perturb; pass grid=, for "
+                "example grid=model.sampling_grid(10 * u.m) for a LayeredModel"
+            )
         da = von_karman_stochastic_field(grid, 0.0, std, k0, nu, anisotropy, seed)
 
         base = (

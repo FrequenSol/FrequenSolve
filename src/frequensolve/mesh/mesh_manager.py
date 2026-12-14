@@ -153,6 +153,88 @@ def _serialize_adapt_extra(extra: Mapping[str, Any], ctx=None) -> Dict[str, Any]
     return payload
 
 
+# Guided-wave sizing blocks Sauce reads under Mesh/adapt/<name>: the keys of
+# each block and of its normal/tangential grading sub-blocks.
+_GUIDED_WAVE_ADAPT = {
+    "scholte": {"enabled", "lower_bound", "normal", "tangential"},
+    "gravity_surface": {"enabled", "normal", "tangential"},
+    "krauklis": {"normal", "tangential"},
+    "stoneley": {"normal", "tangential"},
+}
+_GUIDED_NORMAL_KEYS = {"h0", "thickness", "grading", "factor"}
+_GUIDED_TANGENTIAL_KEYS = {"thickness", "grading", "factor"}
+
+
+def _guided_wave_adapt(name: str, value: Any) -> Dict[str, Any]:
+    """Return the ``Mesh/adapt/<name>`` block for a guided-wave option.
+
+    ``True``/``False`` switch Scholte and gravity-surface sizing on or off; a
+    mapping is checked against the keys Sauce reads and passed through.
+    """
+
+    allowed = _GUIDED_WAVE_ADAPT[name]
+    if isinstance(value, bool):
+        if "enabled" not in allowed:
+            raise TypeError(
+                f"set_adapt {name} takes a mapping of normal/tangential gradings; "
+                f"{name} sizing is always on where it applies"
+            )
+        return {"enabled": bool(value)}
+    if not isinstance(value, Mapping):
+        raise TypeError(
+            f"set_adapt {name} must be "
+            + ("a bool or " if "enabled" in allowed else "")
+            + f"a mapping, got {type(value).__name__}"
+        )
+    block = copy.deepcopy(dict(value))
+    unknown = sorted(set(block) - allowed)
+    if unknown:
+        raise ValueError(
+            f"Unknown set_adapt {name} keys {unknown}; accepted: {sorted(allowed)}"
+        )
+    for part, keys in (
+        (
+            "normal",
+            (
+                _GUIDED_NORMAL_KEYS
+                if name == "scholte"
+                else _GUIDED_NORMAL_KEYS - {"factor"}
+            ),
+        ),
+        ("tangential", _GUIDED_TANGENTIAL_KEYS),
+    ):
+        if part not in block:
+            continue
+        if not isinstance(block[part], Mapping):
+            raise TypeError(f"set_adapt {name}['{part}'] must be a mapping")
+        unknown = sorted(set(block[part]) - keys)
+        if unknown:
+            raise ValueError(
+                f"Unknown set_adapt {name}['{part}'] keys {unknown}; "
+                f"accepted: {sorted(keys)}"
+            )
+    if "enabled" in block and not isinstance(block["enabled"], bool):
+        raise TypeError(f"set_adapt {name}['enabled'] must be a bool")
+    if is_quantity(block.get("lower_bound")):
+        # Sauce reads {value, units}; a bare number is in km/s.
+        _scalar_in_units(block["lower_bound"], "km/s", f"set_adapt {name} lower_bound")
+        block["lower_bound"] = value_and_units_to_fs(block["lower_bound"])
+    return block
+
+
+def _with_guided_wave_adapt(extra: Mapping[str, Any], **options: Any) -> Dict[str, Any]:
+    """Return ``extra`` with the named guided-wave blocks of :meth:`set_adapt`."""
+
+    merged = dict(extra)
+    for name, value in options.items():
+        if value is None:
+            continue
+        if name in merged:
+            raise ValueError(f"Specify set_adapt {name} once")
+        merged[name] = _guided_wave_adapt(name, value)
+    return merged
+
+
 def _serialize_hp_payload(value: Any, ctx=None) -> Dict[str, Any]:
     if not isinstance(value, Mapping):
         raise TypeError(
@@ -1066,6 +1148,10 @@ class MeshManager:
         triangle_quad_refinement: Optional[bool] = None,
         aspect_limit: Optional[float] = None,
         guided_anisotropy: Optional[bool] = None,
+        scholte: Optional[Union[bool, Mapping[str, Any]]] = None,
+        gravity_surface: Optional[Union[bool, Mapping[str, Any]]] = None,
+        krauklis: Optional[Mapping[str, Any]] = None,
+        stoneley: Optional[Mapping[str, Any]] = None,
         f_low: Optional[float] = None,
         f_high: Optional[float] = None,
         f_adapt: Optional[float] = None,
@@ -1107,6 +1193,28 @@ class MeshManager:
             aspect_limit: Baseline physical element aspect limit (native default 3).
             guided_anisotropy: Relax aspect closure using the local guided-wave
                 sizing ratio (native default True). False restores physical closure.
+            scholte: Size fluid-solid interfaces for the Scholte wave, which is
+                slower than every bulk wave there (off by default). ``True``
+                enables it; a mapping sets ``enabled``, ``lower_bound`` (a
+                minimum sizing speed, Pint or km/s), ``normal`` (``h0``,
+                ``thickness``, ``grading``, ``factor``) and ``tangential``
+                (``thickness``, ``grading``, ``factor``). Sent as
+                ``Mesh/adapt/scholte``; a surface's own ``adapt/scholte``
+                overrides it.
+            gravity_surface: Size the top surface for surface gravity waves
+                under a :class:`GravitySurfaceBC` (off by default). ``True``
+                enables it; a mapping sets ``enabled``, ``normal`` and
+                ``tangential`` as for ``scholte``. Sent as
+                ``Mesh/adapt/gravity_surface``.
+            krauklis: Normal and tangential gradings of the Krauklis-wave
+                sizing around reduced fractures, which is always on:
+                ``{"normal": {"h0", "thickness", "grading"}, "tangential":
+                {"thickness", "grading", "factor"}}``. Sent as
+                ``Mesh/adapt/krauklis``; a fracture's own ``adapt/krauklis``
+                overrides it.
+            stoneley: Global borehole Stoneley-wave gradings, with the keys of
+                ``krauklis``. Sent as ``Mesh/adapt/stoneley``; borehole and
+                layer settings override it.
             f_low: Low frequency used for adaptation.
             f_high: High frequency used for adaptation.
             f_adapt: Explicit physical frequency in hertz or a Pint quantity.
@@ -1144,7 +1252,13 @@ class MeshManager:
             source_grading=source_grading,
             receiver_grading=receiver_grading,
             surface_gradings=surface_gradings,
-            extra=kwargs,
+            extra=_with_guided_wave_adapt(
+                kwargs,
+                scholte=scholte,
+                gravity_surface=gravity_surface,
+                krauklis=krauklis,
+                stoneley=stoneley,
+            ),
         )
         if previous is not None:
             if adapt.source_grading is None:
