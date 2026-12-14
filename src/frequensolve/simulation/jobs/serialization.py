@@ -43,7 +43,12 @@ from frequensolve.simulation.simulation import (
     _file_status,
 )
 from frequensolve.simulation.task_index import TASK_INDEX_VERSION
-from frequensolve.units import _units_or_default, reading_solver_input
+from frequensolve.units import (
+    _units_or_default,
+    contract_quantity,
+    contract_value,
+    reading_solver_input,
+)
 from frequensolve.util.atomic import atomic_write_json
 from frequensolve.util.class_registry import class_registry
 from frequensolve.util.mixins import ExportContext
@@ -232,7 +237,11 @@ class JobSerializationMixin:
             "project_path": str(self._project_path()),
             "simulation": self._simulation_reference(project_relative=project_relative),
             "workflow": self.workflow,
-            **({"f_list": f_list} if f_list is not None else {}),
+            **(
+                {"f_list": contract_quantity(f_list, "Hz")}
+                if f_list is not None
+                else {}
+            ),
             "Outputs": self.outputs.to_fs(workflow=self.workflow),
         }
         payload.update(self._wavenumber_payload())
@@ -467,7 +476,7 @@ class JobSerializationMixin:
 
     @staticmethod
     def _decode_frequencies(value: Any) -> np.ndarray:
-        array = np.asarray(value)
+        array = np.asarray(contract_value(value, "Hz", "f_list"))
         if array.size == 0:
             raise ValueError("Job f_list must contain at least one frequency")
         if array.ndim == 1:

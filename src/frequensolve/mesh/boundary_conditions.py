@@ -11,6 +11,7 @@ from frequensolve.units import (
     _is_unitless,
     _scalar_in_units,
     _with_units,
+    contract_quantity,
     default_units,
     is_quantity,
 )
@@ -292,6 +293,12 @@ class BoundaryCondition(UnitInputs, ExtraFieldsMixin):
         if advanced.get("size_limit") is not None:
             # Sauce reads {value, units}; a bare number has the default length.
             advanced["size_limit"] = _with_units(advanced["size_limit"], "length")
+        if advanced.get("cfs_frequency") is not None:
+            # Hz by contract; bare numbers are already in Hz.
+            advanced["cfs_frequency"] = contract_quantity(
+                _scalar_in_units(advanced["cfs_frequency"], "Hz", "cfs_frequency"),
+                "Hz",
+            )
         conditions = self.conditions or []
         bc_dict = {"conditions": list(conditions), "boundaries": self.boundaries}
         if advanced and any(

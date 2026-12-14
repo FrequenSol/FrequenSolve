@@ -31,7 +31,14 @@ from frequensolve.simulation._transient_compat import (
     _LegacyTimeOutputAPI,
     _LegacyTimeOutputOptions,
 )
-from frequensolve.units import UnitInputs, _known, _scalar_in_units, is_quantity
+from frequensolve.units import (
+    UnitInputs,
+    _known,
+    _scalar_in_units,
+    contract_quantity,
+    contract_values,
+    is_quantity,
+)
 from frequensolve.util.mixins import ExtraFieldsMixin
 
 if TYPE_CHECKING:
@@ -46,6 +53,24 @@ __all__ = [
     "CheckpointSchedule",
     "TimeOutput",
 ]
+
+_TIME_CONTRACT_UNITS = {
+    "start": "s",
+    "end": "s",
+    "time_step": "s",
+    "f_0": "Hz",
+    "fit_band": "Hz",
+    "pml_frequency": "Hz",
+}
+"""Contract units of the fs-time-domain-1 keys the SDK writes."""
+
+_TIME_FUNCTION_CONTRACT_UNITS = {
+    "delay": "s",
+    "frequency": "Hz",
+    "width": "s",
+    "dt": "s",
+    "t0": "s",
+}
 
 
 def _number(value: Any, name: str) -> float:
@@ -1210,12 +1235,12 @@ class TimeIntegration(UnitInputs):
     def to_fs(self) -> dict:
         payload = {
             "schema": "fs-time-domain-1",
-            "start": float(self.start),
-            "end": float(self.end),
+            "start": contract_quantity(float(self.start), "s"),
+            "end": contract_quantity(float(self.end), "s"),
             "method": self.method_name,
         }
         if self.dt is not None:
-            payload["time_step"] = float(self.dt)
+            payload["time_step"] = contract_quantity(float(self.dt), "s")
         if self.cfl is not None:
             payload["cfl"] = self.cfl
         if self.regional is not None:
@@ -1223,7 +1248,9 @@ class TimeIntegration(UnitInputs):
         if self.adapt is not None:
             payload["adapt"] = self.adapt.to_fs()
         if self.pml_frequency is not None:
-            payload["pml_advanced"] = {"sizing_frequency": float(self.pml_frequency)}
+            payload["pml_advanced"] = {
+                "sizing_frequency": contract_quantity(float(self.pml_frequency), "Hz")
+            }
         if self.scheme == "newmark":
             payload["newmark"] = {"beta": self.beta, "gamma": self.gamma}
         elif self.scheme == "generalized_alpha":
@@ -1231,12 +1258,12 @@ class TimeIntegration(UnitInputs):
         elif self.scheme == "explicit_generalized_alpha":
             payload["explicit_generalized_alpha"] = {"rho_b": self.rho_b}
         elif self.fit_band is not None:
-            payload["fit_band"] = list(self.fit_band)
+            payload["fit_band"] = contract_quantity(list(self.fit_band), "Hz")
         elif self.f_0:
             if self.method_name == "gauss4":
-                payload["gauss"] = {"f_0": self.f_0}
+                payload["gauss"] = {"f_0": contract_quantity(self.f_0, "Hz")}
             else:
-                payload["f_0"] = self.f_0
+                payload["f_0"] = contract_quantity(self.f_0, "Hz")
         return payload
 
     @classmethod
@@ -1269,6 +1296,13 @@ class TimeIntegration(UnitInputs):
             },
             "TimeIntegration",
         )
+        data = contract_values(data, _TIME_CONTRACT_UNITS)
+        if "pml_advanced" in data:
+            data["pml_advanced"] = contract_values(
+                data["pml_advanced"], {"sizing_frequency": "Hz"}
+            )
+        if "gauss" in data:
+            data["gauss"] = contract_values(data["gauss"], {"f_0": "Hz"})
         if data.get("schema", "fs-time-domain-1") != "fs-time-domain-1":
             raise ValueError("Expected fs-time-domain-1")
         name = data.get("method", "newmark" if "newmark" in data else "radau3")
@@ -1880,16 +1914,16 @@ class TimeFunction(UnitInputs):
         result = {
             "kind": self.kind,
             "amplitude": float(self.amplitude),
-            "delay": float(self.delay),
+            "delay": contract_quantity(float(self.delay), "s"),
         }
-        for key in ("frequency", "width"):
+        for key, units in (("frequency", "Hz"), ("width", "s")):
             if getattr(self, key) is not None:
-                result[key] = float(getattr(self, key))
+                result[key] = contract_quantity(float(getattr(self, key)), units)
         if self.wavelet is not None:
             result.update(
                 samples=self.wavelet.samples.tolist(),
-                dt=self.wavelet.dt,
-                t0=self.wavelet.t0,
+                dt=contract_quantity(self.wavelet.dt, "s"),
+                t0=contract_quantity(self.wavelet.t0, "s"),
             )
         return result
 
@@ -1900,6 +1934,7 @@ class TimeFunction(UnitInputs):
             {"kind", "amplitude", "delay", "frequency", "width", "samples", "dt", "t0"},
             "Time.source",
         )
+        data = contract_values(data, _TIME_FUNCTION_CONTRACT_UNITS)
         if data.get("kind") == "sampled":
             if not {"samples", "dt"} <= data.keys():
                 raise ValueError("Sampled sources require samples and dt")
@@ -2095,9 +2130,9 @@ class TimeOutput(UnitInputs, _LegacyTimeOutputAPI):
         if self.align != "auto" and not legacy:
             payload["align"] = self.align
         if self.times is not None:
-            payload["times"] = list(self.times)
+            payload["times"] = contract_quantity(list(self.times), "s")
         elif self.interval is not None:
-            payload["interval"] = float(self.interval)
+            payload["interval"] = contract_quantity(float(self.interval), "s")
         else:
             payload["stride"] = int(self.stride or 1)
         if self._legacy.shard_samples is not None:
@@ -2113,6 +2148,7 @@ class TimeOutput(UnitInputs, _LegacyTimeOutputAPI):
             {"stride", "interval", "times", "align", *_TIME_OUTPUT_ARGS},
             "Time.output",
         )
+        fields = contract_values(fields, {"interval": "s", "times": "s"})
         options = {
             name: fields.pop(name) for name in _TIME_OUTPUT_ARGS if name in fields
         }

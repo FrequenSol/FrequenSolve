@@ -79,6 +79,7 @@ from frequensolve.solver import (
     solver_backend_name,
 )
 from frequensolve.solver_warnings import SolverWarning, read_solver_warnings
+from frequensolve.units import contract_value
 
 logger = logging.getLogger(__name__)
 
@@ -248,6 +249,7 @@ def _job_task_frequency(job_file: Union[str, Path], task_id: int) -> Optional[co
     frequencies = data.get("f_list")
     if frequencies is None:
         return None
+    frequencies = contract_value(frequencies, "Hz", "f_list")
     if not isinstance(frequencies, list) or task_id >= len(frequencies):
         raise ArtifactContractError(
             f"job f_list does not define local task {task_id + 1}"

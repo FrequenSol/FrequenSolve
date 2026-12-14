@@ -12,6 +12,7 @@ from frequensolve.units import (
     UnitInputs,
     _as_unit_defaults,
     _units_or_default,
+    contract_quantity,
     default_units,
     ureg,
 )
@@ -331,15 +332,18 @@ class SurfacePressureLoading(UnitInputs):
             if has_frequency:
                 packed, frequencies = _pack_frequency_field(data, spatial_dims)
                 field_payload.update(
-                    {"domain": "frequency", "frequencies": frequencies}
+                    {
+                        "domain": "frequency",
+                        "frequencies": contract_quantity(frequencies, "Hz"),
+                    }
                 )
             else:
                 packed, t0, dt = _pack_time_field(data, spatial_dims)
                 field_payload.update(
                     {
                         "domain": "time",
-                        "time_origin": t0,
-                        "time_step": dt,
+                        "time_origin": contract_quantity(t0, "s"),
+                        "time_step": contract_quantity(dt, "s"),
                         "window": self.window,
                         "detrend": self.detrend,
                     }

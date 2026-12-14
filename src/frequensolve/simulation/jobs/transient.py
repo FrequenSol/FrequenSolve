@@ -40,6 +40,7 @@ from frequensolve.simulation.time import (
     _path,
     _schedule_quanta,
 )
+from frequensolve.units import contract_quantity, contract_value, contract_values
 from frequensolve.util.class_registry import register_class
 
 if TYPE_CHECKING:
@@ -356,11 +357,17 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         adapt = getattr(simulation.mesh, "adapt", None)
         if adapt is None and self.time.f_max is not None:
             defaults["Mesh"] = {
-                "adapt": {"elems_per_wave": 2, "order": 2, "f_adapt": self.time.f_max}
+                "adapt": {
+                    "elems_per_wave": 2,
+                    "order": 2,
+                    "f_adapt": contract_quantity(self.time.f_max, "Hz"),
+                }
             }
         elif adapt is not None:
             if adapt.f_adapt is None and self.time.f_max is not None:
-                defaults["Mesh"] = {"adapt": {"f_adapt": self.time.f_max}}
+                defaults["Mesh"] = {
+                    "adapt": {"f_adapt": contract_quantity(self.time.f_max, "Hz")}
+                }
         result = merge_simulation_overrides(defaults, explicit)
         from frequensolve.simulation._acquisition_motion import (
             compile_receivers,
@@ -678,7 +685,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 "mass_damping must be a finite nonnegative rate in inverse seconds"
             )
         if damping:
-            payload["mass_damping"] = float(damping)
+            payload["mass_damping"] = contract_quantity(float(damping), "1/s")
         if self._trace_schedule is not None:
             payload["trace_output"] = self._trace_schedule.to_fs(legacy=True)
         if any(schedules.values()) or not self.outputs.trace_enabled:
@@ -708,9 +715,12 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 )
             )
         if time.cfl is not None and time.dt is None:
-            payload["alignment"] = _schedule_quanta(
-                time.start, self._schedule_inputs(schedules, acquisition)
-            )
+            payload["alignment"] = {
+                key: contract_quantity(value, "s")
+                for key, value in _schedule_quanta(
+                    time.start, self._schedule_inputs(schedules, acquisition)
+                ).items()
+            }
         if self.n_modes is not None:
             payload["n_modes"] = self.n_modes
         if self.restart is not None:
@@ -748,7 +758,10 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         ):
             return {"type": "dirac"}
         if hasattr(self, "_imported_point_source"):
-            return copy.deepcopy(self._imported_point_source)
+            imported = copy.deepcopy(self._imported_point_source)
+            if "f_max" in imported:
+                imported["f_max"] = contract_quantity(imported["f_max"], "Hz")
+            return imported
         if self.time.f_max is not None:
             frequency = self.time.f_max
         else:
@@ -794,7 +807,11 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             raise ValueError(
                 "Automatic point sources require time.f_max or a positive source/mesh bandwidth"
             )
-        return {"type": "gaussian", "f_max": frequency, "amplitude_ratio": 0.98}
+        return {
+            "type": "gaussian",
+            "f_max": contract_quantity(frequency, "Hz"),
+            "amplitude_ratio": 0.98,
+        }
 
     def to_fs(self, ctx: Any = None, *, project_relative: Any = False) -> dict:
         payload = super().to_fs(ctx, project_relative=project_relative)
@@ -866,10 +883,13 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             "Time",
         )
         n_modes = config.pop("n_modes", None)
-        mass_damping = config.pop("mass_damping", 0.0)
+        mass_damping = contract_values(config, {"mass_damping": "1/s"}).pop(
+            "mass_damping", 0.0
+        )
+        config.pop("mass_damping", None)
         point_source_config = config.pop("point_source", {"type": "dirac"})
         point_source_config = _fields(
-            point_source_config,
+            contract_values(point_source_config, {"f_max": "Hz"}),
             {"type", "f_max", "amplitude_ratio"},
             "Time.point_source",
         )
@@ -947,7 +967,10 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         if requests and job.time._step_cap is not None:
             resolved_dt = job.resolved_time.dt
             if resolved_dt is None or not np.isclose(
-                config["time_step"], resolved_dt, rtol=1e-12, atol=0
+                contract_value(config["time_step"], "s", "time_step"),
+                resolved_dt,
+                rtol=1e-12,
+                atol=0,
             ):
                 raise ValueError(
                     "Saved time_step differs from the output-aligned integration grid"

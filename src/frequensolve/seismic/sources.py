@@ -40,6 +40,8 @@ from frequensolve.units import (
     _as_unit_defaults,
     _is_unitless,
     _scalar_in_units,
+    contract_quantity,
+    contract_value,
     default_units,
     is_quantity,
     unit_expression,
@@ -2069,7 +2071,9 @@ class SourceEncoding(ExtraFieldsMixin):
                 raise ValueError(
                     "TimeQuadrature cannot include dense storage, frequency axes or filters"
                 )
-            times = np.array(self.extra.pop("times", []), dtype=float)
+            times = np.array(
+                contract_value(self.extra.pop("times", []), "s", "times"), dtype=float
+            )
             amplitudes = np.array(self.extra.pop("amplitudes", []), dtype=float)
             ids = np.asarray(self.extra.pop("source_ids", []))
             if self.extra:
@@ -2686,7 +2690,7 @@ class SourceEncoding(ExtraFieldsMixin):
             return {
                 "_type": "TimeQuadrature",
                 "name": self.field_names()[0],
-                "times": self._storage.times.tolist(),
+                "times": contract_quantity(self._storage.times, "s"),
                 "amplitudes": self._storage.amplitudes.tolist(),
                 "source_ids": self._storage.source_ids.tolist(),
                 **(

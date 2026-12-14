@@ -15,6 +15,8 @@ from frequensolve.units import (
     _reading_solver_input,
     _scalar_in_units,
     _with_units,
+    contract_quantity,
+    contract_value,
     is_quantity,
     value_and_units_to_fs,
 )
@@ -951,8 +953,13 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
                 else {}
             ),
             **{
-                name: (
-                    _scalar_in_units(value, "Hz", name) if is_quantity(value) else value
+                name: contract_quantity(
+                    (
+                        _scalar_in_units(value, "Hz", name)
+                        if is_quantity(value)
+                        else value
+                    ),
+                    "Hz",
                 )
                 for name in ("f_low", "f_high", "f_adapt")
                 if (value := getattr(self, name)) is not None
@@ -1006,9 +1013,9 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
             aspect_limit=data.pop("aspect_limit", None),
             guided_anisotropy=data.pop("guided_anisotropy", None),
             # Saved payloads hold these in Hz.
-            f_low=_known(data.pop("f_low", None)),
-            f_high=_known(data.pop("f_high", None)),
-            f_adapt=_known(data.pop("f_adapt", None)),
+            f_low=_known(contract_value(data.pop("f_low", None), "Hz", "f_low")),
+            f_high=_known(contract_value(data.pop("f_high", None), "Hz", "f_high")),
+            f_adapt=_known(contract_value(data.pop("f_adapt", None), "Hz", "f_adapt")),
             adapt_order=data.pop("adapt_order", False),
             source_grading=_pop_alias(data, "source_grading", "src_grading"),
             receiver_grading=_pop_alias(data, "receiver_grading", "rcv_grading"),

@@ -58,11 +58,14 @@ __all__ = [
     "UnitConfig",
     "UnitReport",
     "check_units",
+    "contract_quantity",
+    "contract_value",
     "is_quantity",
     "quantity_to_fs",
     "unit_expression",
     "ureg",
     "value_and_units_to_fs",
+    "writing_tagged_quantities",
 ]
 
 
@@ -338,23 +341,24 @@ BUILTIN_DEFAULT_UNITS: Mapping[str, str] = MappingProxyType(
         "magnetic permeability": "H/m",
         "magnetic field": "T",
         "thermal conductivity": "W/m/K",
-        "angle": "rad",
+        "angle": "deg",
     }
 )
 """Units a bare number is read in, by dimension, when nothing else is set.
 
-The table is SI. ``Project(units=...)`` replaces entries for every simulation
-of a project and ``simulation.units.defaults`` replaces them for one
-simulation. Time, frequency and angle stay fixed (see :data:`FIXED_DIMENSIONS`).
+The table is SI except for angles, which are degrees. ``Project(units=...)``
+replaces entries for every simulation of a project and
+``simulation.units.defaults`` replaces them for one simulation. Time and
+frequency stay fixed (see :data:`FIXED_DIMENSIONS`).
 """
 
-FIXED_DIMENSIONS = frozenset({"time", "frequency", "angle"})
+FIXED_DIMENSIONS = frozenset({"time", "frequency"})
 """Dimensions whose default unit cannot be changed.
 
 Inputs in these dimensions are used as soon as they are given (time steps,
-wavelets, sweeps, dips), before the object knows its simulation, so a project
-or simulation default could not reach them consistently. Give such inputs as
-quantities, e.g. ``2 * u.ms`` or ``10 * u.deg``, to use other units.
+wavelets, sweeps), before the object knows its simulation, so a project or
+simulation default could not reach them consistently. Give such inputs as
+quantities, e.g. ``2 * u.ms``, to use other units.
 """
 
 _DIMENSION_ALIASES = {
@@ -569,6 +573,27 @@ def _units_or_default(units: Any, dimension: str) -> str:
     return unit_expression(units)
 
 
+def _angle_in(value: Any, units: str, name: str) -> float:
+    """Return a scalar angle in ``units``; a bare number is in the default angle.
+
+    The default is the one in scope: the simulation's or project's while it
+    exports or checks inputs, else :data:`BUILTIN_DEFAULT_UNITS` (degrees).
+    """
+
+    if isinstance(value, Mapping):
+        if set(value) - {"value", "units"} or "value" not in value:
+            raise ValueError(f"{name} requires a value/units mapping")
+        value = Q_(value["value"], value.get("units") or default_units("angle"))
+    if not is_quantity(value):
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+            raise ValueError(f"{name} must be a real angle")
+        value = Q_(float(value), default_units("angle"))
+    try:
+        return float(value.to(units).magnitude)
+    except Exception as exc:
+        raise ValueError(f"{name} must be an angle") from exc
+
+
 def _with_units(value: Any, dimension: str, units: Any = None) -> Any:
     """Return a dimensional value in payload form, ``{"value", "units"}``.
 
@@ -596,6 +621,101 @@ def _with_units(value: Any, dimension: str, units: Any = None) -> Any:
         }
     plain = value.values if _has_dataarray_values(value) else value
     return {"value": _plain_value(plain), "units": _units_or_default(units, dimension)}
+
+
+# --- Contract-unit quantities -------------------------------------------------
+#
+# Some solver keys have a unit fixed by their contract: times in s, frequencies
+# in Hz, fracture constants in SI. The SDK holds such values in that unit.
+# Solvers advertising ``units.tagged_quantities`` read them as
+# ``{"value", "units"}``; older solvers read only the bare number, so the tag is
+# written only while :func:`writing_tagged_quantities` is active.
+
+_TAGGED_QUANTITIES: ContextVar[bool] = ContextVar(
+    "frequensolve_tagged_quantities", default=False
+)
+
+
+@contextmanager
+def writing_tagged_quantities(enabled: bool = True) -> Iterator[bool]:
+    """Write contract-unit values as ``{"value", "units"}`` while active.
+
+    Args:
+        enabled: Whether the target solver reads the tagged form.
+    """
+
+    token = _TAGGED_QUANTITIES.set(bool(enabled))
+    try:
+        yield bool(enabled)
+    finally:
+        _TAGGED_QUANTITIES.reset(token)
+
+
+def tagged_quantities_enabled() -> bool:
+    """Whether contract-unit values are written with their units right now."""
+
+    return _TAGGED_QUANTITIES.get()
+
+
+def contract_quantity(value: Any, units: str) -> Any:
+    """Return a value held in its contract unit as written for the solver.
+
+    Args:
+        value: Number, array or nested list already in ``units``; ``None``
+            stays ``None``.
+        units: The key's contract unit, such as ``"s"`` or ``"Hz"``.
+
+    Returns:
+        ``{"value": ..., "units": units}`` while tagged quantities are written,
+        otherwise the plain value.
+    """
+
+    if value is None:
+        return None
+    plain = _plain_value(value)
+    if not _TAGGED_QUANTITIES.get():
+        return plain
+    return {"value": plain, "units": units}
+
+
+def contract_value(value: Any, units: str, name: str = "value") -> Any:
+    """Read a contract-unit payload value, bare or ``{"value", "units"}``.
+
+    Args:
+        value: Bare number or list (already in ``units``), a value/units
+            mapping, or a Pint quantity.
+        units: The key's contract unit.
+        name: Name used in error messages.
+
+    Returns:
+        The plain number or (nested) list in ``units``.
+    """
+
+    if isinstance(value, Mapping) and "value" in value:
+        extra = set(value) - {"value", "units"}
+        if extra:
+            raise ValueError(f"{name} has unexpected keys {sorted(extra)}")
+        if not value.get("units"):
+            return _plain_value(value["value"])
+        value = Q_(np.asarray(value["value"], dtype=float), value["units"])
+    if is_quantity(value):
+        try:
+            return _plain_value(value.to(units).magnitude)
+        except Exception as exc:
+            raise ValueError(f"{name} must have units compatible with {units}") from exc
+    return value
+
+
+def contract_values(
+    data: Mapping[str, Any], units: Mapping[str, str]
+) -> Dict[str, Any]:
+    """Return a copy of ``data`` with the listed keys read by :func:`contract_value`."""
+
+    out = dict(data)
+    for key, unit in units.items():
+        if out.get(key) is not None:
+            out[key] = contract_value(out[key], unit, key)
+    return out
 
 
 def _has_dataarray_values(value: Any) -> bool:

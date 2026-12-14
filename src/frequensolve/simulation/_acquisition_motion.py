@@ -11,6 +11,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from frequensolve.simulation.source_motion import Motion
 from frequensolve.simulation.time import _GRID_RTOL, TimeFunction, TimeIntegration
+from frequensolve.units import contract_quantity, contract_value
 
 if TYPE_CHECKING:
     from frequensolve.seismic.acquisition import Acquisition
@@ -230,7 +231,7 @@ def frequency_sources(
         for j, point in enumerate(points):
             point["name"] = f"motion_{offset + j + 1:06d}"
         geometry.extend(points)
-        times.extend(q["times"])
+        times.extend(contract_value(q["times"], "s", "times"))
         amplitudes.extend(q["amplitudes"])
         ids.extend(offset + v for v in q["source_ids"])
     result = copy.deepcopy(acquisition)
@@ -354,7 +355,7 @@ def compile_receivers(
             directions.append(np.repeat(v, len(x), axis=0).tolist())
         group.motion = None
         group.extra["motion_sampling"] = dict(
-            times=t.tolist(),
+            times=contract_quantity(t, "s"),
             receiver_count=len(x),
             transient=transient,
             directions=directions,
@@ -383,7 +384,7 @@ def receiver_trace_coordinates(
     sampling = receiver.extra.get("motion_sampling")
     if sampling is None:
         return {}
-    clock = np.asarray(sampling["times"])
+    clock = np.asarray(contract_value(sampling["times"], "s", "motion_sampling.times"))
     times = np.asarray(times)
     indices = np.searchsorted(clock, times).clip(0, len(clock) - 1)
     lower = np.maximum(indices - 1, 0)

@@ -30,6 +30,7 @@ from frequensolve.simulation.jobs.run_state import SkipPolicy
 from frequensolve.solver import (
     BOREHOLE_MATERIAL_SECTORS,
     BOREHOLE_RADIAL_CRACKS,
+    UNIT_TAGGED_QUANTITIES,
     SolverCapabilities,
     SolverFeatureError,
     require_held_control_support,
@@ -37,7 +38,7 @@ from frequensolve.solver import (
 )
 from frequensolve.solver_warnings import SolverWarning
 from frequensolve.solver_warnings import warn as warn_solver_warnings
-from frequensolve.units import MISSING_UNITS_DEFAULT
+from frequensolve.units import MISSING_UNITS_DEFAULT, writing_tagged_quantities
 
 from .execution import ExecutionDetails
 
@@ -1372,10 +1373,11 @@ class BaseSite:
                 getattr(project, "missing_units", MISSING_UNITS_DEFAULT)
             )
         if hasattr(job, "save"):
-            job.save()
-            self._require_solver_features(job)
-            if hasattr(project, "_save_for_submission"):
-                project._save_for_submission()
+            with writing_tagged_quantities(self._reads_tagged_quantities(job)):
+                job.save()
+                self._require_solver_features(job)
+                if hasattr(project, "_save_for_submission"):
+                    project._save_for_submission()
         if sync_project and project is not None and hasattr(self, "sync"):
             self.sync(project)
         return job
@@ -1390,6 +1392,22 @@ class BaseSite:
         """
 
         return None
+
+    def _reads_tagged_quantities(self, job: Any) -> bool:
+        """Whether the backend that runs ``job`` reads contract-unit values with units.
+
+        Only a backend that lists the capability gets tagged values; one that
+        cannot be queried gets bare numbers in the contract units, which every
+        backend reads.
+        """
+
+        simulation = getattr(job, "effective_simulation", None)
+        if simulation is None:
+            simulation = getattr(job, "simulation", None)
+        if simulation is None:
+            return False
+        report = self.solver_capabilities(**solver_backend_selection(simulation))
+        return report is not None and report.supports(UNIT_TAGGED_QUANTITIES)
 
     def _require_solver_features(self, job: Any) -> None:
         """Reject saved job inputs that the configured solver would silently ignore."""
