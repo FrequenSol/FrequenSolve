@@ -67,7 +67,9 @@ __all__ = [
 ]
 
 
+_EM_SOURCE_KINDS = {"electric_current", "magnetic_current", "magnetic_dipole"}
 _SOURCE_KINDS = {
+    *_EM_SOURCE_KINDS,
     "gradient",
     "scalar",
     "vector",

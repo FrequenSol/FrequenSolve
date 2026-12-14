@@ -310,6 +310,23 @@ def test_validation_catches_bad_source_kind(tmp_path):
         _simple_job(tmp_path, source_kind="moment")
 
 
+def test_maxwell_source_validation(tmp_path):
+    from frequensolve import em
+
+    job = _simple_job(tmp_path, physics="em", receiver_field="electric_z")
+    assert "acquisition.source.kind.unsupported" in _codes(job.validate())
+    job.simulation.acquisition = em.magnetotelluric(
+        [[0.5, 0.25]], resistivity_ohm_m=[100]
+    )
+    assert job.validate().issues == []
+    job.simulation.acquisition = em.controlled_source(
+        [[0.5, 0.25]], [[0.75, 0.1]], direction=[1, 0, 0], moment=1
+    )
+    assert job.validate().issues == []
+    job.simulation.physics = "acoustic"
+    assert "acquisition.source.kind.unsupported" in _codes(job.validate())
+
+
 def test_validation_accepts_inline_point_kind_overrides(tmp_path):
     job = _simple_job(tmp_path)
     job.simulation.acquisition.source_geometry.sources[0].kind = "vector"

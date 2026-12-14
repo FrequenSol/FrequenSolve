@@ -23,6 +23,114 @@ Related tutorials:
 - :download:`Coupled modeling <../../../tutorials/01_modeling_basics/04_coupled.ipynb>`
   for mixed material families in one model.
 
+Frequency-domain geophysical EM
+-------------------------------
+
+Use a Cartesian ``physics="em"`` simulation, an ``em:geophysics`` layer with
+conductivity in S/m or resistivity in ohm metres, and a frequency-domain job.
+The :download:`buried conductor example <../../../examples/em_survey.py>`
+builds a complete synthetic survey, checks GPU routing when requested and
+uses Born fields for a small log-conductivity inversion.
+
+.. code-block:: python
+
+   from frequensolve import em
+
+   stations = [[2.0, 0.035], [3.0, 0.035], [4.0, 0.035]]
+   mt = em.magnetotelluric(
+       stations, resistivity_ohm_m=[30, 100], thickness_m=[500]
+   )
+   csem = em.controlled_source(
+       stations, [[1.0, 0.16]], direction=[0, 0, -1], moment=1000
+   )
+
+Choose one acquisition per simulation. Coordinates follow the simulation's
+length units. MT thickness and surface elevation use metres. Set impedance
+faces for the two MT plane waves. Their background supplies incident data.
+Model the finite-element interior separately, including any air layer.
+The example uses an earth-only box with fixed exterior data. For conductive
+earth a representative ``sim.extra["em_reference_conductivity"]`` in S/m
+can improve scaling. Recheck element conditioning when including air.
+
+Point electric current, impressed magnetic current and physical magnetic
+dipole moments use A m, V m and A m² in 3D. Divide by one metre in 2D.
+Specify three direction components even in 2D. Solver components in a 2D
+profile are north, down and minus east. The 3D helper assumes north, east
+and down. The native magnetic channel is μ₀H in tesla. In a permeable medium
+it differs from magnetic flux density B.
+
+.. code-block:: python
+
+   fields = em.read_fields(shard, frequency_hz=4.0)
+   response = em.MTResponse(fields, frequency_hz=4.0, dimension=2)
+   rho_ne = response.apparent_resistivity_ohm_m[:, 0, 1]
+   phase_ne = response.phase_deg[:, 0, 1]
+
+The dense shard must contain the six channels authored by the survey
+helpers. Use positive real frequencies and two independent incident
+polarizations. Phases are signed for exp(+iωt). The transfer matrix stacks
+the dimensionless downward tipper below the two impedance rows in ohms.
+Use compatible weights when combining them. ``response.jvp`` accepts SI
+field increments and ``response.vjp`` returns SI field covectors. Both keep
+the incident background fixed. The example fits complex data and reserves
+one frequency for prediction. It uses a common synthetic model family.
+
+Running the example
+^^^^^^^^^^^^^^^^^^^
+
+Use a new output directory. The double precision reference uses MUMPS.
+For the recovery plot, install Matplotlib and download the
+:download:`plotting script <../../../examples/em_figures.py>` as well.
+
+.. code-block:: console
+
+   python em_survey.py --solver /path/to/fs2d --output profile --nx 32 --order 3 --invert
+   python em_figures.py profile
+
+The example uses independent MT and controlled-source fits, four
+Gauss–Newton updates and six native Born solves per update. The synthetic
+noise norm is 1% of the 4 Hz anomaly norm. Complex MT impedances are scaled
+by the half-space impedance magnitude. The 2D current survey fits the
+along-strike electric field. The 8 Hz data are used only for prediction.
+At the starting model the example checks the native adjoint against all
+six Born columns using a random complex weight. See
+:doc:`control_sensitivities` for the observation derivative.
+The arrays in each NPZ follow the stored frequency order and the station
+and transmitter order in the script.
+
+For a 3D test use ``--dimension 3 --nx 32 --order 2`` with a 3D executable.
+For 3D CSEM subtraction start with ``--mode csem --fixed-grid --nx 16``.
+This sets a common sizing velocity, adaptation frequency and source
+grading for the background and target. It can produce more cells than
+the nominal target count suggests. Verify mesh consistency before
+interpreting small differences near a source. A conductivity-dependent
+mesh can produce a large spurious secondary signal there.
+Use ``--backend mg`` for CPU multigrid. For SYCL select ``--backend sycl``
+and a single precision build with resident solve diagnostics. Use
+``--ranks`` and ``--threads`` to set MPI and OpenMP parallelism. Local MPI
+runs use ``mpirun`` and require device binding through the environment or
+launcher. Validate float32 results against the double precision case.
+
+For scheduled SYCL jobs, replace ``--solver`` with
+``--prepare /absolute/remote/project``. Copy each mode and model's
+``upload/`` contents to its corresponding remote subdirectory, for example
+``project/mt/background/``. Generate the mesh once there on one rank.
+Run the survey job for indices 1 through 4 with the configured ranks and
+save each result to ``result1`` through ``result4`` with stdout in
+``task.log`` in that result directory. For 2D, optional ``--linearize``
+also prepares six 4 Hz background jobs. Run each at index 1, writing to
+``born0`` through ``born5``. Retrieve the logs, task result JSON and trace
+shards into the same directory structure beneath the local output
+directory. Replace ``--prepare /absolute/remote/project`` with ``--collect``
+to check convergence, device routing and the MPI transport before
+exporting the compact arrays. Run the plotting script on the collected
+3D directory to compare the frequency maps.
+Use ``python em_figures.py volume --explore`` with a graphical Matplotlib
+backend to select a station, change frequency and move the active source
+among the five transmitter locations. The example maps are synthetic
+response differences. Check absolute fields and convergence independently
+before interpreting amplitudes.
+
 Model Material Properties
 -------------------------
 

@@ -22,6 +22,7 @@ from frequensolve.seismic.receivers import (
     ReceiverArray,
     ReceiverGroup,
 )
+from frequensolve.seismic.sources import _EM_SOURCE_KINDS
 from frequensolve.units import unit_expression
 from frequensolve.util.physics import canonical_dimension, canonical_physics
 
@@ -422,11 +423,14 @@ def _validate_acquisition(acquisition: Any, ctx: _ValidationContext) -> None:
                 path=f"acquisition.receiver_groups[{index}].sampling.survey",
             )
     if source_geometry is None:
-        ctx.report.warning(
-            "acquisition.sources.missing",
-            "Acquisition has no source geometry.",
-            path="acquisition.source_geometry",
-        )
+        if not getattr(acquisition, "boundary_loadings", None) and not getattr(
+            acquisition, "extra", {}
+        ).get("impedance_sources"):
+            ctx.report.warning(
+                "acquisition.sources.missing",
+                "Acquisition has no source geometry.",
+                path="acquisition.source_geometry",
+            )
     else:
         _validate_source_geometry(source_geometry, ctx)
         _validate_source_encoding(
@@ -454,6 +458,12 @@ def _validate_source_geometry(
         _validate_source_kind(
             kind, f"{path}.kind", ctx.report, physics=ctx.simulation.physics
         )
+        if kind in _EM_SOURCE_KINDS and ctx.simulation.dimension not in (2, 3):
+            ctx.report.error(
+                "acquisition.source.dimension.unsupported",
+                "Maxwell point sources require Cartesian dimension 2 or 3.",
+                path=f"{path}.kind",
+            )
 
     _validate_domain_id(getattr(geometry, "domain", None), f"{path}.domain", ctx)
 
@@ -1151,6 +1161,16 @@ def _validate_source_kind(
     kind: Any, path: str, report: ValidationReport, *, physics: Any
 ) -> None:
     value = str(kind).strip().lower()
+    if physics == "em" or value in _EM_SOURCE_KINDS:
+        if physics != "em" or value not in _EM_SOURCE_KINDS:
+            report.error(
+                "acquisition.source.kind.unsupported",
+                "Maxwell point sources require EM physics and one of "
+                + ", ".join(sorted(_EM_SOURCE_KINDS))
+                + ".",
+                path=path,
+            )
+        return
     if physics == "anisotropic_acoustic":
         if value not in {"pressure_monopole", "volume_injection", "scalar"}:
             report.error(
