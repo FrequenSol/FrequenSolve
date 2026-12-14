@@ -765,7 +765,7 @@ fixed. Receiver groups move independently of sources and of each other::
         outputs=fs.TraceOutput(schedule=fs.TimeOutput(stride=5)),
     )
     harmonic = fs.FrequencyDomainJob(
-        "moving_frequency", simulation, np.arange(1, 161) * 0.5 - 1j,
+        "moving_frequency", simulation, np.arange(161) * 0.5 - 1j,
         receiver_times=np.arange(201) * 0.005,
     )
     # After solving the frequency job:
@@ -939,16 +939,18 @@ Poroelastic frequency jobs use DPG, while transient jobs use Galerkin; assess
 their spatial convergence separately when comparing wavefields.
 
 Emission is zero outside the motion's time interval. For direct reconstruction
-on ``f_k = k*df + i*laplace`` with ``k = 1..N``, use
+on ``f_k = k*df + i*laplace`` with ``k = 0..N``, use
 
 .. math::
 
    u(t) \approx df\,e^{-2\pi\,\mathrm{laplace}\,t}
-   \operatorname{Re}\left[2\sum_{k=1}^{N}U_k e^{2\pi i k\,df\,t}\right].
+   \operatorname{Re}\left[U_0 + 2\sum_{k=1}^{N}U_k e^{2\pi i k\,df\,t}\right].
 
-The DC term is taken as zero, as in ``TimeDomainJob``. A zero-mean wavelet has
-no DC content, so no zero-frequency solve is needed; a source with a static
-part loses its trace mean.
+With damping (``laplace < 0``), ``f_0 = i*laplace`` is a regular solve and
+``U_0`` is the mean of the damped trace, which is not zero even for a
+zero-mean wavelet; include it, as ``TimeDomainJob`` does for damped sweeps.
+Without damping, 0 Hz is rejected: start the grid at ``k = 1`` and take
+``U_0`` as zero, which is exact for a zero-mean wavelet.
 
 Do not apply another source wavelet. Choose ``1/df`` longer than the record plus
 a guard interval. Check source quadrature, bandwidth, frequency spacing and
@@ -977,13 +979,14 @@ one frequency slice at a time into the trace; it does not form a path-by-time
 IFFT array. The underlying frequency trace files retain the full time-major path
 catalog for reuse. Their row count is recording times times physical receivers.
 
-Default synthesis uses a uniform frequency grid of spacing ``df`` that starts
-at ``df``, with constant nonpositive Laplace offset. Every weight is ``2*df``
-and the DC term is treated as zero, the same convention as ``TimeDomainJob``;
-a source with a static part therefore loses its trace mean. Preflight
-validation rejects nonpositive real frequencies, so start the job's grid at
-``df``. A job that was run with a zero-real-frequency sample is still
-synthesized, with weight ``df`` on that sample. The upper bin is treated as an
+Default synthesis uses a uniform frequency grid of spacing ``df`` with
+constant nonpositive Laplace offset, starting at zero or at ``df``. Positive
+frequencies have weight ``2*df`` and the zero-frequency sample, when present,
+weight ``df``. Preflight validation accepts a zero real frequency only with
+damping (``f = -i*sigma``), so start an undamped grid at ``df``; its
+zero-frequency term is then zero, which is exact for a zero-mean wavelet. A
+damped grid that starts at ``df`` shifts each trace by minus the mean of the
+damped trace, so include ``-i*sigma``. The upper bin is treated as an
 ordinary positive frequency, not a special Nyquist bin; choose a sufficiently
 high cutoff. Supply
 explicit real ``weights=`` in the order of the job's ``f_list`` for another

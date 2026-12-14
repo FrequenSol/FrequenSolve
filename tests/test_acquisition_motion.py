@@ -475,11 +475,18 @@ def test_validation_accepts_the_compiled_moving_frequency_job(tmp_path):
     report = fs.validate_job(job)
     assert not report.errors, [issue.code for issue in report.errors]
 
-    # A real 0 Hz solve stays rejected, damped or not.
-    zero = fs.FrequencyDomainJob(
-        "zero", sim, [0 - 0.25j, 0.5 - 0.25j], receiver_times=[0, 0.5]
+    # The damped zero frequency f = -i*sigma is a regular solve; 0 Hz is not.
+    damped_zero = fs.FrequencyDomainJob(
+        "damped_zero", sim, [0 - 0.25j, 0.5 - 0.25j], receiver_times=[0, 0.5]
     )
+    assert not fs.validate_job(damped_zero).errors
+    zero = fs.FrequencyDomainJob("zero", sim, [0, 0.5], receiver_times=[0, 0.5])
     codes = [issue.code for issue in fs.validate_job(zero).errors]
+    assert codes == ["job.frequency.nonpositive"]
+    negative = fs.FrequencyDomainJob(
+        "negative", sim, [-0.5 - 0.25j, 0.5 - 0.25j], receiver_times=[0, 0.5]
+    )
+    codes = [issue.code for issue in fs.validate_job(negative).errors]
     assert codes == ["job.frequency.nonpositive"]
 
 
@@ -538,3 +545,53 @@ def test_df_start_synthesis_matches_zero_start_without_dc_response():
 
     with pytest.raises(ValueError, match="starting at df"):
         synthesize_samples(f[2:], t, samples[2:])
+
+
+def test_damped_zero_frequency_sample_restores_the_damped_trace_mean():
+    # A damped zero-mean pulse e^{-2 pi sigma t} u(t) has a nonzero mean, which
+    # only the f = -i*sigma sample carries. Synthesize the exact spectrum of a
+    # Gaussian derivative and compare with the pulse itself.
+    df, sigma = 0.25, 0.3
+    t0, width = 1.0, 0.08
+    t = np.linspace(0.0, 3.0, 301)
+    f = np.arange(0, 201) * df - 1j * sigma
+
+    def spectrum(freq):
+        # u(t) = -(t - t0) exp(-((t - t0)/width)^2): zero mean, odd about t0.
+        gauss = width * np.sqrt(np.pi) * np.exp(-((np.pi * width * freq) ** 2))
+        return 1j * np.pi * width**2 * freq * gauss * np.exp(-2j * np.pi * freq * t0)
+
+    exact = -(t - t0) * np.exp(-(((t - t0) / width) ** 2))
+    samples = [np.full((len(t), 1), spectrum(fk)) for fk in f]
+    with_zero = synthesize_samples(f, t, samples)[:, 0]
+    without_zero = synthesize_samples(f[1:], t, samples[1:])[:, 0]
+    scale = np.abs(exact).max()
+    np.testing.assert_allclose(with_zero, exact, atol=1e-6 * scale)
+    # Without the zero sample the trace is offset by -df*U(-i*sigma)e^{2 pi sigma t}.
+    damped_mean = (samples[0][0, 0] * df).real
+    assert np.abs(without_zero - exact).max() > 1e-3 * scale
+    np.testing.assert_allclose(
+        with_zero - without_zero,
+        damped_mean * np.exp(2 * np.pi * sigma * t),
+        atol=1e-12 * scale,
+    )
+
+
+def test_damped_time_domain_sweep_keeps_the_zero_frequency_sample(tmp_path):
+    sim = _water_simulation(tmp_path)
+    damped = fs.TimeDomainJob("damped", sim, f_max=2.0, df=0.5, laplace=-0.3)
+    np.testing.assert_allclose(
+        np.asarray(damped.f_list, dtype=complex), np.arange(5) * 0.5 - 0.3j
+    )
+    reloaded = fs.BaseJob.load(damped.save())
+    np.testing.assert_allclose(
+        np.asarray(reloaded.f_list, dtype=complex), np.arange(5) * 0.5 - 0.3j
+    )
+    undamped = fs.TimeDomainJob("undamped", sim, f_max=2.0, df=0.5)
+    np.testing.assert_allclose(np.asarray(undamped.f_list), np.arange(1, 5) * 0.5)
+    explicit = fs.TimeDomainJob(
+        "explicit", sim, f_max=2.0, f_min=0.5, df=0.5, laplace=-0.3
+    )
+    np.testing.assert_allclose(
+        np.asarray(explicit.f_list, dtype=complex), np.arange(1, 5) * 0.5 - 0.3j
+    )

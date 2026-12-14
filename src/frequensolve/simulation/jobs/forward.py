@@ -540,8 +540,11 @@ class TimeDomainJob(BaseJob):
         name: Job name used in project paths and serialized payloads.
         simulation: Simulation object to run.
         f_max: Maximum frequency in the sweep.
-        f_min: Minimum frequency in the sweep. A zero minimum is advanced to
-            the first positive frequency increment.
+        f_min: Minimum frequency in the sweep. Without damping a zero minimum
+            is advanced to the first positive frequency increment. With
+            damping the sweep keeps the zero-frequency sample ``-1j*sigma``,
+            whose regular solve restores the mean of the damped trace; pass
+            ``f_min=df`` to omit it.
         damping_factor: Optional time-domain damping factor converted to a
             Laplace value.
         laplace: Optional explicit Laplace damping value. Mutually exclusive
@@ -652,7 +655,11 @@ class TimeDomainJob(BaseJob):
             laplace = -np.log(float(damping_factor)) / (2.0 * np.pi * period)
 
         target_df = float(df)
-        if f_min == 0.0:
+        laplace = -abs(float(laplace or 0.0))
+        # Undamped sweeps skip 0 Hz: the solve is singular and a zero-mean
+        # source has no DC content. A damped sweep keeps the regular solve at
+        # f = -i*sigma, which carries the mean of the damped trace.
+        if f_min == 0.0 and laplace == 0.0:
             f_min = f_min + target_df
         dense_f_list = np.arange(f_min, f_max + target_df / 2, target_df)
         f_list = dense_f_list
@@ -668,7 +675,6 @@ class TimeDomainJob(BaseJob):
                 # checks even though the physical frequencies are equivalent.
                 f_list = np.append(f_list, dense_endpoint)
 
-        laplace = -abs(float(laplace or 0.0))
         if laplace != 0.0:
             f_list = f_list + 1j * laplace
 

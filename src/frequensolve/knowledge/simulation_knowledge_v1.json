@@ -1465,8 +1465,8 @@
       "code": "job.frequency.nonpositive",
       "severity": "error",
       "path": "f_list[*]",
-      "explanation": "A modeled frequency has a real component that is zero or negative.",
-      "remediation": "Use a frequency with a positive real component."
+      "explanation": "A modeled frequency has a negative real component, or a zero real component without Laplace damping. The damped zero frequency f = -i*sigma (sigma > 0) is accepted.",
+      "remediation": "Use a frequency with a positive real component, or the damped zero frequency 0 - i*sigma of a damped grid."
     },
     {
       "code": "outputs.vtk.frequency_count",

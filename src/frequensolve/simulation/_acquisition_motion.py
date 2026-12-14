@@ -412,9 +412,12 @@ def synthesize_samples(
     samples yields one array per frequency with leading dimension len(times).
     Default weights implement the uniform nonnegative-frequency Fourier sum
     ``df*u(0) + 2*df*sum_k Re(u(k*df))`` on a grid of spacing ``df`` that
-    starts at ``df`` or at zero, with one shared Laplace damping. A grid that
-    starts at ``df`` treats the zero-frequency (DC) term as zero, like
-    ``TimeDomainJob``; a source with a static part then loses its trace mean.
+    starts at ``df`` or at zero, with one shared Laplace damping. On a damped
+    grid the zero-frequency sample is ``f = -i*sigma``; it is used with weight
+    ``df`` when present and keeps the mean of the damped trace. A grid that
+    starts at ``df`` treats that term as zero: exact for an undamped zero-mean
+    source, while a damped reconstruction is then offset by minus the mean of
+    the damped trace.
     """
     f = np.asarray(frequencies, dtype=complex)
     t = np.asarray(times, dtype=float)
