@@ -558,3 +558,20 @@ def test_explicit_replay_budget_wins(tmp_path, fake_results):
     assert (request["slots"], request["ram_slots"]) == (8, 2)
     with pytest.raises(ValueError, match="needs slots"):
         _problem(tmp_path, fake_results, ram_slots=2)
+
+
+def test_explicit_evaluations_check_the_recorded_step_at_the_default_cfl(
+    tmp_path, fake_results
+):
+    time = fs.TimeIntegration.explicit(0.0, 0.4, cfl=0.5, f_max=20.0).with_dt(DT)
+    problem, site = _problem(tmp_path, fake_results)
+    problem = im.ImagingProblem(
+        problem._shared.source_simulation,
+        controls=im.DepthProfile("vp", "sediment", count=4),
+        observed=_store(tmp_path / "observed.h5"),
+        time=time,
+        source=WAVELET,
+        site=site,
+        name="explicit",
+    )
+    assert problem.time.dt == DT and problem.time.cfl == 0.9

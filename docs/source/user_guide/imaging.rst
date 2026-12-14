@@ -1394,7 +1394,13 @@ Stages select a trace passband with ``band=`` instead of frequencies:
 
 The observed job supplies the clock, the wavelet and the point-source
 treatment, and its traces are written once to a trace store in the problem's
-work directory. Recorded data instead come from a store written by
+work directory. Every evaluation keeps that clock. With an explicit scheme
+(``fs.TimeIntegration.explicit(start, end, cfl=...)``) the solver picks the
+step from the true model; evaluations check the recorded step against the
+stability bound at the solver's default CFL number 0.9, so recording with a
+smaller ``cfl`` (e.g. 0.6) leaves room for faster trial models. Keep the
+controls' ``limits`` inside that room: a trial model beyond it fails with
+"exceeds the explicit CFL cap". Recorded data instead come from a store written by
 :func:`~frequensolve.convert_traces` on the simulation clock; pass the clock
 and wavelet yourself:
 

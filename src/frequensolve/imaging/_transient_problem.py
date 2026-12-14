@@ -23,6 +23,7 @@ catalog, never on version numbers):
 from __future__ import annotations
 
 import copy
+import dataclasses
 import logging
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -72,6 +73,8 @@ _UNSET: Any = object()
 #: Stored planes per state (displacement, velocity, acceleration and a
 #: scheme auxiliary): an upper bound for the history size estimate.
 _STATE_PLANES = 4
+#: Sauce's default explicit CFL number (``Time/cfl``).
+_DEFAULT_CFL = 0.9
 
 
 def _misfit_payload(
@@ -952,6 +955,11 @@ def _template(
         raise TypeError("time must be a fs.TimeIntegration")
     if not isinstance(source, TimeFunction):
         raise TypeError("source must be a fs.TimeFunction")
+    if time.dt is not None and time.cfl is not None and time.cfl < _DEFAULT_CFL:
+        # The CFL number chose the recorded step; evaluations keep that step
+        # and only check it against the stability bound at the solver default,
+        # so trial models up to that velocity stay valid.
+        time = dataclasses.replace(time, cfl=_DEFAULT_CFL)
     if point_source != "dirac":
         owner = (
             f"TransientJob {reference.name!r}"
