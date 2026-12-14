@@ -204,3 +204,25 @@ def test_execution_is_a_validated_solver_option():
     assert SolverConfig.from_fs({"execution": "gpu"}).extra == {}
     with pytest.raises(ValueError, match="execution must be"):
         SolverConfig(execution="metal")
+
+
+def test_tolerance_above_the_acceptance_ceiling_is_rejected_up_front():
+    # Sauce stops at the tolerance, then rejects a final residual above
+    # acceptance_residual (1e-3 by default) with residual_limit.
+    with pytest.raises(ValueError, match="acceptance_residual 0.001") as error:
+        SolverConfig(tolerance=1e-2)
+    assert "SolverConfig(tolerance=0.01, acceptance_residual=0.01)" in str(error.value)
+    with pytest.raises(ValueError, match="configured acceptance_residual"):
+        SolverConfig(tolerance=1e-2, acceptance_residual=5e-3)
+    assert SolverConfig(tolerance=1e-3).to_fs()["tolerance"] == 1e-3
+
+
+def test_acceptance_residual_is_a_typed_round_tripping_field():
+    config = SolverConfig(tolerance=1e-2, acceptance_residual=1e-2)
+    payload = config.to_fs()
+    assert payload["acceptance_residual"] == 1e-2
+    assert "acceptance_residual" not in config.extra
+    assert SolverConfig.from_fs(payload) == config
+    assert "acceptance_residual" not in SolverConfig().to_fs()
+    with pytest.raises(ValueError, match="acceptance_residual must be"):
+        SolverConfig(acceptance_residual=0.0)

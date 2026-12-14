@@ -5748,7 +5748,7 @@ def test_trace_dataset_td_standard_taper_requires_first_derivative_group(tmp_pat
         derivative_order=0,
     )
 
-    with pytest.raises(ValueError, match="frequency-derivative.*surface_df"):
+    with pytest.raises(ValueError, match="frequency-derivative.*surface_df") as error:
         TraceDataset.open(packed_path).td(
             "surface",
             "p",
@@ -5756,6 +5756,8 @@ def test_trace_dataset_td_standard_taper_requires_first_derivative_group(tmp_pat
             wavelet=RickerWavelet(f=2.0),
             high_frequency_taper=True,
         )
+    # The message names the job setting that writes the derivative traces.
+    assert "TimeDomainJob(..., high_frequency_taper=True)" in str(error.value)
 
 
 def test_trace_dataset_td_hermite_phase_smoothing_removes_reference_delay(tmp_path):
