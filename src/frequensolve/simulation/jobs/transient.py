@@ -47,6 +47,12 @@ if TYPE_CHECKING:
 
 __all__ = ["TransientJob"]
 _DEFAULT_OUTPUTS = object()
+#: ``Regularization`` keys of the ``--smooth`` callback that a transient job rejects.
+_REGULARIZATION_CALLBACK_KEYS = frozenset(
+    {"operation", "inputs", "outputs", "result", "tau", "metric", "lower", "upper"}
+)
+#: Input files of a transient ``Regularization``.
+_REGULARIZATION_INPUTS = ("model", "context", "reference")
 
 
 def _spectra_only(output: Output) -> bool:
@@ -88,7 +94,11 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     misfit accepts an imaging ``Loss`` as its ``objective``. Solvers that
     advertise ``imaging.transient.waveform`` also accept ``value_only`` and the
     registry-discovery outputs ``state_output``/``manifest`` with
-    ``min_support``.
+    ``min_support``. Solvers that advertise ``imaging.transient.regularization``
+    accept a native model ``Regularization`` (added to the objective, and for
+    Tikhonov to the covector; its input files ``model``, ``context`` and
+    ``reference`` and the result-relative ``context_output``) and a covector
+    ``Smoothing`` with ``raw_gradient``.
     """
 
     frequency_independent = True
@@ -185,6 +195,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 "state_output",
                 "manifest",
                 "min_support",
+                "Regularization",
+                "Smoothing",
+                "raw_gradient",
             },
             "control_sensitivities",
         )
@@ -193,6 +206,21 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             if name in config or name == "observed":
                 path = _path(config.get(name), f"control_sensitivities.{name}")
                 config[name] = str((root / path).resolve())
+        if "Regularization" in config:
+            config["Regularization"] = TransientJob._control_regularization(
+                config["Regularization"], root
+            )
+        if "Smoothing" in config:
+            if not isinstance(config["Smoothing"], Mapping):
+                raise TypeError("control_sensitivities.Smoothing must be a mapping")
+            config["Smoothing"] = copy.deepcopy(dict(config["Smoothing"]))
+        if "raw_gradient" in config:
+            path = _path(config["raw_gradient"], "control_sensitivities.raw_gradient")
+            if Path(path).is_absolute():
+                raise ValueError(
+                    "control_sensitivities.raw_gradient must be a result-relative HDF5 file"
+                )
+            config["raw_gradient"] = path
         if "active" in config:
             active = config["active"]
             if (
@@ -246,6 +274,55 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             raise ValueError("ram_slots cannot exceed slots")
         if "misfit" in config:
             config["misfit"] = TransientJob._control_misfit(config["misfit"])
+        return config
+
+    @staticmethod
+    def _control_regularization(request: Any, root: Path) -> dict[str, Any]:
+        """Normalize a transient ``Regularization`` (Sauce evaluates it in the job).
+
+        Its configuration keys are those of the native regularization callback
+        (``SmoothingConfig.to_control_fs()``); ``model``, ``context`` and
+        ``reference`` are input control files, ``context_output`` a
+        result-relative output. The callback keys are rejected: the job adds
+        the energy to its own objective.
+        """
+        if not isinstance(request, Mapping):
+            raise TypeError("control_sensitivities.Regularization must be a mapping")
+        config = copy.deepcopy(dict(request))
+        callback = sorted(set(config) & _REGULARIZATION_CALLBACK_KEYS)
+        if callback:
+            raise ValueError(
+                "a transient job evaluates its Regularization itself; remove the "
+                f"callback keys {callback}"
+            )
+        for name in ("model", "context", "reference"):
+            if name in config:
+                path = _path(
+                    config[name], f"control_sensitivities.Regularization.{name}"
+                )
+                config[name] = str((root / path).resolve())
+        if "context_output" in config:
+            path = _path(
+                config["context_output"],
+                "control_sensitivities.Regularization.context_output",
+            )
+            if Path(path).is_absolute():
+                raise ValueError(
+                    "control_sensitivities.Regularization.context_output must be "
+                    "result-relative"
+                )
+            config["context_output"] = path
+        if "active" in config:
+            active = config["active"]
+            if (
+                not isinstance(active, (list, tuple))
+                or not active
+                or any(not isinstance(name, str) or not name.strip() for name in active)
+            ):
+                raise ValueError(
+                    "control_sensitivities.Regularization.active must name model controls"
+                )
+            config["active"] = list(active)
         return config
 
     @staticmethod
@@ -947,6 +1024,15 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                         project_path=project_path or data.get("project_path"),
                         source_project=data.get("project_path"),
                     )
+            regularization = controls.get("Regularization") or {}
+            for key in _REGULARIZATION_INPUTS:
+                if key in regularization:
+                    regularization[key] = _resolve_saved_job_path(
+                        regularization[key],
+                        base_path=base_path,
+                        project_path=project_path or data.get("project_path"),
+                        source_project=data.get("project_path"),
+                    )
         job = cls(
             data["name"],
             sim,
@@ -1581,11 +1667,18 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             self._external_input_fingerprint_cache = None
 
     def _input_fingerprint_payload(self) -> dict:
+        controls = self.control_sensitivities or {}
         inputs = {
             key: self._path_content_fingerprint(Path(value))
-            for key, value in (self.control_sensitivities or {}).items()
+            for key, value in controls.items()
             if key in {"observed", "current"}
         }
+        regularization = controls.get("Regularization") or {}
+        for key in _REGULARIZATION_INPUTS:
+            if key in regularization:
+                inputs[f"regularization_{key}"] = self._path_content_fingerprint(
+                    Path(regularization[key])
+                )
         path = self._restart_path()
         if path is None:
             return inputs
@@ -1644,9 +1737,42 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
 
     @property
     def control_objective_value(self) -> float:
-        """Read the committed half sum of squared pressure residuals."""
+        """Read the committed objective: the trace misfit plus any native regularization."""
         with h5py.File(self._control_artifact("control_objective"), "r") as file:
             return float(file["value"][()])
+
+    @property
+    def control_objective_terms(self) -> dict[str, Any]:
+        """Return the committed objective and its parts.
+
+        ``value`` is the objective; ``misfit`` the trace term and
+        ``regularization`` the native model regularization of a
+        ``Regularization`` request (zero without one).
+        ``regularization_in_gradient`` tells whether the covector holds the
+        regularization gradient (Tikhonov) or the data term only (TV/TGV).
+        """
+        with h5py.File(self._control_artifact("control_objective"), "r") as file:
+            value = float(file["value"][()])
+            if "regularization" not in file:
+                return {
+                    "value": value,
+                    "misfit": value,
+                    "regularization": 0.0,
+                    "regularization_in_gradient": False,
+                }
+            return {
+                "value": value,
+                "misfit": float(file["misfit"][()]),
+                "regularization": float(file["regularization"][()]),
+                "regularization_in_gradient": bool(
+                    file["regularization_in_gradient"][()]
+                ),
+            }
+
+    @property
+    def control_regularization_context(self) -> Path:
+        """Return the regularization context this job prepared (no ``context`` given)."""
+        return self._control_artifact("regularization_context")
 
     @staticmethod
     def _payload_for_layout(
