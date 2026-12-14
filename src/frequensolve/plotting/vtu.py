@@ -1202,6 +1202,7 @@ def plot_vtu(
     show_edges: bool = False,
     edge_color: str = "black",
     edge_width: float = 1.0,
+    edge_kwargs: Mapping[str, Any] | None = None,
     scalar_bar: bool | Mapping[str, Any] = True,
     background: str = "white",
     view: str | None = "x_depth",
@@ -1265,6 +1266,8 @@ def plot_vtu(
             additional edges to overlay.
         edge_color: Color used when ``show_edges=True``.
         edge_width: Line width used when ``show_edges=True``.
+        edge_kwargs: Extra ``plotter.add_mesh`` keyword arguments for the
+            edge overlay only, for example ``{"opacity": 0.5}``.
         scalar_bar: Whether to show a scalar bar, or scalar-bar keyword
             arguments.
         background: Plotter background color.
@@ -1280,7 +1283,8 @@ def plot_vtu(
             active renderer and leaves it open.
         return_mesh: Whether to return ``(plotter, mesh)``.
         **add_mesh_kwargs: Extra keyword arguments forwarded to
-            ``plotter.add_mesh``.
+            ``plotter.add_mesh`` for the field; the edge overlay takes
+            ``edge_color``, ``edge_width`` and ``edge_kwargs`` instead.
 
     Returns:
         ``None`` by default. When ``return_mesh=True``, returns ``(plotter,
@@ -1350,12 +1354,12 @@ def plot_vtu(
         edge_mesh = display_mesh.extract_all_edges()
         # VTK extracts no additional edges from valid 1D interface cells.
         if edge_mesh.n_points and edge_mesh.n_cells:
-            mesh_kwargs = {
+            overlay_kwargs = {
                 "color": edge_color,
                 "line_width": edge_width,
-                **add_mesh_kwargs,
+                **dict(edge_kwargs or {}),
             }
-            actors.append(plotter.add_mesh(edge_mesh, **mesh_kwargs))
+            actors.append(plotter.add_mesh(edge_mesh, **overlay_kwargs))
 
     exaggeration = 1.0
     if vertical_exaggeration is not None:

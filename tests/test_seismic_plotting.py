@@ -870,6 +870,36 @@ def test_vtu_optional_edges_preserve_line_and_surface_geometry(cell_type):
         plotter.close()
 
 
+def test_vtu_field_kwargs_stay_on_the_field_and_edges_keep_their_style():
+    pv = pytest.importorskip("pyvista")
+    mesh = pv.ImageData(dimensions=(3, 3, 1)).cast_to_unstructured_grid()
+    mesh.point_data["vp"] = np.linspace(1500.0, 2600.0, mesh.n_points)
+    plotter = pv.Plotter(off_screen=True)
+    try:
+        plot_vtu(
+            mesh,
+            "vp",
+            show_edges=True,
+            edge_color="red",
+            edge_width=3.0,
+            edge_kwargs={"opacity": 0.5},
+            opacity=0.25,
+            smooth_shading=True,
+            scalar_bar=False,
+            plotter=plotter,
+            show=False,
+        )
+        field, edges = plotter.renderer.actors.values()
+        assert field.prop.opacity == pytest.approx(0.25)
+        assert field.mapper.scalar_visibility
+        assert edges.prop.opacity == pytest.approx(0.5)
+        assert edges.prop.line_width == pytest.approx(3.0)
+        assert edges.prop.color == pv.Color("red")
+        assert not edges.mapper.scalar_visibility
+    finally:
+        plotter.close()
+
+
 def test_vtu_optional_edges_do_not_suppress_empty_input_error():
     pv = pytest.importorskip("pyvista")
     mesh = pv.UnstructuredGrid()
