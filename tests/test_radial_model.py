@@ -1,7 +1,5 @@
 """Radial model authoring, units, topology, and material ownership."""
 
-from concurrent.futures import ThreadPoolExecutor
-
 import numpy as np
 import pytest
 
@@ -100,76 +98,6 @@ def _section(path, name):
     return [row.split() for row in text.splitlines() if row and not row.startswith("@")]
 
 
-@pytest.mark.parametrize("dimension", [2, 3])
-def test_conforming_mesh_materials_and_orientation(tmp_path, dimension):
-    pytest.importorskip("gmsh")
-    model = pipe(dimension)
-    model.add_inclusion(
-        name="grain",
-        host="fluid",
-        center=[0] * dimension,
-        radius=1,
-        properties=STEEL,
-        physics="elastic",
-    )
-    path = tmp_path / "pipe.gmp"
-    manager = model.mesh(path, element_size=3, curvature_points=24)
-    assert manager.file == path
-    vertices = np.array(
-        [[float(v) for v in row[2:]] for row in _section(path, "Points")]
-    )
-    rows = _section(path, "Triangles" if dimension == 2 else "Tetras")
-    domains = np.array([int(row[1]) for row in rows])
-    cells = np.array([[int(v) for v in row[2:]] for row in rows]) - 1
-    assert set(domains) == {1, 2, 3, 4}
-    points = vertices[cells]
-    assert np.all(np.linalg.det(points[:, 1:] - points[:, :1]) > 0)
-    centroids = points.mean(axis=1)
-    # No element in the inclusion may straddle the host or another material.
-    assert np.all(np.linalg.norm(centroids[domains == 4], axis=1) < 1)
-    # Every outer boundary node belongs to a volume cell.
-    assert set(cells.ravel()) == set(range(len(vertices)))
-    if dimension == 2:
-        arcs = [row for row in _section(path, "Curves") if row[0] == "Arc"]
-        assert arcs
-        for row in arcs:
-            a, b = (vertices[int(i) - 1] for i in row[1:3])
-            center = np.array(row[3:], dtype=float)
-            assert np.isclose(np.linalg.norm(a - center), np.linalg.norm(b - center))
-
-
-def test_meshing_preserves_an_existing_gmsh_session(tmp_path):
-    gmsh = pytest.importorskip("gmsh")
-    gmsh.initialize(interruptible=False)
-    try:
-        gmsh.model.add("user_geometry")
-        gmsh.model.occ.addDisk(0, 0, 0, 3, 3)
-        gmsh.model.occ.synchronize()
-        original = gmsh.option.getNumber("Mesh.MeshSizeMax")
-        pipe().mesh(tmp_path / "mesh.gmp", element_size=3, curvature_points=16)
-        assert gmsh.model.getCurrent() == "user_geometry"
-        assert len(gmsh.model.getEntities(2)) == 1
-        assert gmsh.option.getNumber("Mesh.MeshSizeMax") == original
-    finally:
-        gmsh.finalize()
-
-
-def test_meshing_owns_gmsh_session_in_worker_thread(tmp_path):
-    gmsh = pytest.importorskip("gmsh")
-    model = pipe()
-    path = tmp_path / "mesh.gmp"
-
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        failed = executor.submit(model.mesh, tmp_path, element_size=3)
-        with pytest.raises(IsADirectoryError):
-            failed.result()
-        assert not gmsh.isInitialized()
-
-        executor.submit(model.mesh, path, element_size=3).result()
-        assert path.is_file()
-        assert not gmsh.isInitialized()
-
-
 def test_radial_material_uses_unoccupied_block_ids():
     from frequensolve.model import ModelSubdomain
 
@@ -195,28 +123,55 @@ def test_radial_pml_carries_physical_geometry():
         pipe().pml()
 
 
-@pytest.mark.parametrize("with_particles", [False, True])
-def test_coarse_thin_casing_has_positive_curved_jacobians(tmp_path, with_particles):
+@pytest.mark.parametrize(
+    "options", [{}, {"sectors": 8}, {"core_radius": 2}], ids=["default", "8", "ring"]
+)
+def test_seed_has_positive_curved_jacobians(tmp_path, options):
     """Straight triangle orientation alone misses inversions after exact curving."""
-    pytest.importorskip("gmsh")
     model = RadialModel(units="mm")
     model.add_layer(name="fluid", radius=10, properties=WATER)
     model.add_layer(name="casing", thickness=0.5, properties=STEEL, physics="elastic")
     model.add_layer(name="bath", radius=16, properties=WATER)
-    if with_particles:
-        rng = np.random.default_rng(4)
-        for i, center in enumerate(rng.uniform(-5, 5, size=(8, 2))):
-            model.add_inclusion(
-                name=f"grain{i}",
-                host="fluid",
-                center=center,
-                radius=0.05,
-                properties=STEEL,
-                physics="elastic",
-            )
-    path = tmp_path / "coarse.gmp"
-    model.mesh(path, element_size=4, curvature_points=12)
+    path = tmp_path / "seed.gmp"
+    model.mesh(path, **options)
+    assert any(row[0] == "TI" for row in _section(path, "Triangles"))
     _assert_positive_curved_jacobians(path)
+
+
+def _pipe_with_fitted_grain():
+    model = RadialModel(units="mm")
+    model.add_layer(name="fluid", radius=10, properties=WATER, physics="acoustic")
+    model.add_inclusion(
+        name="grain",
+        host="fluid",
+        center=[0, 0],
+        radius=1,
+        properties=STEEL,
+        physics="elastic",
+    )
+    return model
+
+
+def _elliptical_pipe():
+    model = RadialModel(units="mm")
+    model.add_layer(name="fluid", radius=[10, 8], properties=WATER)
+    return model
+
+
+@pytest.mark.parametrize(
+    "build, message",
+    [
+        (lambda: pipe(dimension=3), "3D pipe"),
+        (_elliptical_pipe, "elliptical"),
+        (_pipe_with_fitted_grain, r"inclusion surfaces \(grain\)"),
+    ],
+    ids=["3d", "ellipse", "fitted"],
+)
+def test_seed_names_the_geometry_it_cannot_mesh(tmp_path, build, message):
+    with pytest.raises(ValueError, match=message) as error:
+        build().mesh(tmp_path / "seed.gmp")
+    assert "MeshManager(file=...)" in str(error.value)
+    assert not (tmp_path / "seed.gmp").exists()
 
 
 def _assert_positive_curved_jacobians(path):
@@ -322,24 +277,6 @@ def test_inclusion_surface_name_collision_is_atomic():
         )
     assert len(model.subdomains) == count
     assert not model.inclusions
-
-
-def test_coarse_background_does_not_clamp_small_particle_geometry(tmp_path):
-    pytest.importorskip("gmsh")
-    model = pipe()
-    model.add_inclusion(
-        name="grain",
-        host="fluid",
-        center=[0, 0],
-        radius=0.03,
-        properties=STEEL,
-        physics="elastic",
-    )
-    path = tmp_path / "small.gmp"
-    model.mesh(path, element_size=4, curvature_points=16)
-    points = np.array([row[2:] for row in _section(path, "Points")], dtype=float)
-    boundary = np.isclose(np.linalg.norm(points, axis=1), 0.03, rtol=1e-8)
-    assert np.count_nonzero(boundary) >= 16
 
 
 @pytest.mark.parametrize("dimension", [2, 3])

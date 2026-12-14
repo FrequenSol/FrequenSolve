@@ -351,6 +351,14 @@ prepared.
 - Versioned the customer Cloud readiness contract to `2.0.0`; readiness now
   reports authoritative Solver Compute Unit availability and usage instead of
   the retired legacy compute-credit balance.
+- FrequenSolve no longer uses Gmsh, and the `meshing` optional dependency group
+  is removed. `RadialModel.mesh(path)` writes only the native curved seed
+  (`sectors`, `core`, `core_radius`; four sectors by default) and leaves the
+  resolution to adaptive refinement; `element_size` and `curvature_points` are
+  gone. The seed covers 2D models with concentric circular layers and
+  material-only inclusions (`fitted=False`). For a 3D pipe, elliptical layers
+  or fitted inclusions, attach a mesh made elsewhere with
+  `MeshManager(file=...)`; `RadialModel.mesh` raises with that advice.
 
 ## 0.0.1
 

@@ -47,8 +47,8 @@ class RadialModel(ModelBase):
 
     Material properties and per-layer ``physics`` follow ``LayeredModel``.
     ``add_inclusion`` places disjoint disks (2D) or spheres (3D) within a named
-    layer. ``mesh`` creates a conforming GMP mesh with optional Gmsh, used only
-    during authoring; execution and adaptive refinement remain native.
+    layer. ``mesh`` writes a coarse curved seed for a 2D model of circular
+    layers; native adaptive refinement supplies the resolution.
     """
 
     dimension: int
@@ -280,55 +280,34 @@ class RadialModel(ModelBase):
         self,
         path: str | Path,
         *,
-        element_size: Any = None,
-        curvature_points: int = 16,
-        sectors: int | None = None,
+        sectors: int = 4,
         core: str = "triangles",
         core_radius: Any = None,
     ) -> MeshManager:
-        """Write a conforming GMP mesh and return its ``MeshManager``.
+        """Write a coarse curved seed mesh (GMP) and return its ``MeshManager``.
 
-        ``sectors=4`` creates four curved triangles in the central disk and
-        four curved quads per annulus, independently of material-only inclusions.
-        ``core_radius`` optionally confines those triangles inside a mesh-only
-        circular ring, with same-material quads outside it; it creates no layer.
-        ``core="ogrid"`` instead uses a central diamond and four surrounding
-        quads (requires four sectors). This circular 2D seed needs no Gmsh; native adaptivity supplies resolution.
-        Otherwise requires ``frequensolve[meshing]``. Circular 2D edges retain exact arcs;
-        elliptical edges and 3D surfaces are faceted. Increase curvature_points
-        and reduce element_size to converge that geometric approximation.
-        Boundary labels are ``radial_outer`` and, in 3D, ``z_min``/``z_max``.
-        Use ``model.pml()`` to request native automatic radial extrusion and
-        stretching for frequency-domain and transient jobs.
+        The seed has ``sectors`` curved triangles in the central disk and
+        ``sectors`` curved quads per annulus; every circular interface is an
+        exact arc. Native adaptive refinement supplies the resolution, so the
+        seed only captures the topology. ``core_radius`` confines the
+        triangles inside a mesh-only circular ring, with same-material quads
+        outside it; it creates no layer. ``core="ogrid"`` instead uses a
+        central diamond and four surrounding quads (four sectors only).
+
+        The seed needs a 2D model with concentric circular layers. Material-only
+        inclusions (``fitted=False``) need no mesh entities and are allowed.
+        For a 3D pipe, elliptical layers or fitted inclusions, author the mesh
+        elsewhere and attach it with ``MeshManager(file=...)``. The outer
+        boundary is labelled ``radial_outer``; use ``model.pml()`` to request
+        native automatic radial extrusion and stretching for frequency-domain
+        and transient jobs.
         """
         from frequensolve.mesh.mesh_manager import MeshManager
-        from frequensolve.mesh.radial import build_radial_mesh, build_sector_mesh
+        from frequensolve.mesh.radial import build_sector_mesh
 
-        if sectors is not None:
-            if element_size is not None:
-                raise ValueError("Specify sectors or element_size, not both")
-            destination = Path(path).expanduser().resolve()
-            radius = None if core_radius is None else _length(core_radius, self.units)
-            build_sector_mesh(self, destination, sectors, core=core, core_radius=radius)
-            return MeshManager(file=destination, format="gmp")
-        if core != "triangles" or core_radius is not None:
-            raise ValueError("core and core_radius require a sector seed")
-        if element_size is None:
-            raise ValueError("Specify element_size or sectors")
-
-        size = _length(element_size, self.units)
-        if size.ndim != 0 or size <= 0:
-            raise ValueError("element_size must be a positive scalar length")
-        if (
-            isinstance(curvature_points, bool)
-            or int(curvature_points) != curvature_points
-            or curvature_points < 12
-        ):
-            raise ValueError("curvature_points must be an integer >= 12")
-        if not self.layers:
-            raise ValueError("Add at least one layer before meshing")
         destination = Path(path).expanduser().resolve()
-        build_radial_mesh(self, destination, float(size), int(curvature_points))
+        radius = None if core_radius is None else _length(core_radius, self.units)
+        build_sector_mesh(self, destination, sectors, core=core, core_radius=radius)
         return MeshManager(file=destination, format="gmp")
 
     def pml(self, **kwargs: Any) -> BoundaryCondition:
