@@ -149,6 +149,7 @@ __all__ = [
     "Stage",
     "block_curvatures",
     "curvature_scaling",
+    "relative_step_limit",
     "rms_step_limit",
     "rtm",
     "sensitivity_kernel",
@@ -244,6 +245,42 @@ def rms_step_limit(
         rms = float(np.linalg.norm(block) / math.sqrt(block.size))
         if rms > 0.0:
             limit = min(limit, maximum / rms)
+    return limit
+
+
+def relative_step_limit(
+    model: Any,
+    direction: Any,
+    block_slices: Sequence[slice],
+    fraction: float,
+    *,
+    span: Optional[Any] = None,
+) -> float:
+    """Return the largest step length keeping each block's update relative.
+
+    For every block the largest ``|step|`` stays at most ``fraction`` times
+    the block's largest ``|model|``. A block whose model is zero uses its
+    finite bound ``span`` (``upper - lower``) as the magnitude, else sets no
+    limit. Returns ``inf`` when no block limits the step.
+    """
+
+    fraction = float(fraction)
+    if not math.isfinite(fraction) or fraction <= 0.0:
+        raise ValueError("initial_step_fraction must be finite and positive")
+    values = np.asarray(model, dtype=np.float64).reshape(-1)
+    step = np.asarray(direction, dtype=np.float64).reshape(-1)
+    widths = None if span is None else np.asarray(span, dtype=np.float64).reshape(-1)
+    limit = math.inf
+    for block_slice in block_slices:
+        largest_step = float(np.max(np.abs(step[block_slice]), initial=0.0))
+        if largest_step == 0.0:
+            continue
+        magnitude = float(np.max(np.abs(values[block_slice]), initial=0.0))
+        if magnitude == 0.0 and widths is not None:
+            finite = widths[block_slice][np.isfinite(widths[block_slice])]
+            magnitude = float(np.max(finite, initial=0.0))
+        if magnitude > 0.0:
+            limit = min(limit, fraction * magnitude / largest_step)
     return limit
 
 
@@ -769,6 +806,15 @@ class _OptimizerConfig:
     scaling (see :func:`curvature_scaling`); ``preconditioner_refresh``
     re-estimates a bound preconditioner every that many accepted iterations
     inside :class:`FWI`.
+
+    The first iteration has no curvature history, so its unit trial step
+    carries the gradient's scale, which depends on the objective's units.
+    Without a ``step_limit``, that first trial is scaled so the largest update
+    in every block is at most ``initial_step_fraction`` (default 5 %) of the
+    block's largest current model magnitude (see
+    :func:`relative_step_limit`); backtracking proceeds from there. Later
+    iterations use the optimizer's own scaling. ``step_limit`` replaces this
+    default on every iteration; ``initial_step_fraction=None`` disables it.
     """
 
     max_iterations: Optional[int] = None
@@ -792,6 +838,9 @@ class _OptimizerConfig:
     step_limit: Optional[float] = None
     scaling_max_ratio: Optional[float] = None
     preconditioner_refresh: Optional[int] = None
+    # Out of repr, which FWI checkpoints compare on resume: it only sizes a
+    # solve's first, curvature-free trial, so older checkpoints stay resumable.
+    initial_step_fraction: Optional[float] = dataclasses.field(default=0.05, repr=False)
 
     kind: str = dataclasses.field(default="", init=False, repr=False)
 
@@ -803,6 +852,11 @@ class _OptimizerConfig:
             if not math.isfinite(limit) or limit <= 0.0:
                 raise ValueError("step_limit must be finite and positive")
             object.__setattr__(self, "step_limit", limit)
+        if self.initial_step_fraction is not None:
+            fraction = float(self.initial_step_fraction)
+            if not math.isfinite(fraction) or fraction <= 0.0:
+                raise ValueError("initial_step_fraction must be finite and positive")
+            object.__setattr__(self, "initial_step_fraction", fraction)
         if (
             self.preconditioner_refresh is not None
             and int(self.preconditioner_refresh) < 1
@@ -946,9 +1000,34 @@ class _OptimizerConfig:
             out = precondition(to_physical(y), r / scale)
             return _real_vector(out, size=size, name="preconditioned") / scale
 
+        # A restart continues with its curvature history; a fresh solve caps
+        # only its first, curvature-free trial relative to the model.
+        first_step_fraction = (
+            self.initial_step_fraction if limit is None and restart is None else None
+        )
+        first_iteration = [first_step_fraction is not None]
+        bound_span = (
+            None
+            if bounds is None
+            else np.broadcast_to(np.asarray(bounds[1], dtype=np.float64), (size,))
+            - np.broadcast_to(np.asarray(bounds[0], dtype=np.float64), (size,))
+        )
+
         def step_limit_fn(y: np.ndarray, dy: np.ndarray) -> float:
-            assert limit is not None
-            return rms_step_limit(to_physical(dy), block_slices, limit)
+            if limit is not None:
+                return rms_step_limit(to_physical(dy), block_slices, limit)
+            if not first_iteration[0]:
+                return math.inf
+            assert first_step_fraction is not None
+            return relative_step_limit(
+                to_physical(y),
+                to_physical(dy),
+                block_slices,
+                first_step_fraction,
+                span=bound_span,
+            )
+
+        has_step_limit = limit is not None or first_step_fraction is not None
 
         def transform(y: np.ndarray, dy: np.ndarray) -> np.ndarray:
             assert step_transform is not None
@@ -981,6 +1060,8 @@ class _OptimizerConfig:
             return _PhysicalIteration.of(it, scale)
 
         def on_iteration(it: InexactNewtonIteration) -> None:
+            if it.iteration >= 1:
+                first_iteration[0] = False
             physical = unscale_iteration(it)
             if history is not None:
                 loss_fn = getattr(objective, "loss", None)
@@ -1012,7 +1093,7 @@ class _OptimizerConfig:
             "bounds": scaled_bounds,
             "options": options,
             "preconditioner": None if precondition is None else p,
-            "step_limit": None if limit is None else step_limit_fn,
+            "step_limit": step_limit_fn if has_step_limit else None,
             "step_transform": None if step_transform is None else transform,
             "callback": on_iteration,
         }
@@ -1067,7 +1148,7 @@ class _OptimizerConfig:
                 bounds=scaled_bounds,
                 options=options,
                 callback=on_iteration,
-                step_limit=None if limit is None else step_limit_fn,
+                step_limit=step_limit_fn if has_step_limit else None,
             )
         elif self.kind == "lbfgs":
             result = minimize_lbfgs(f, g, y0, restart=restart, **kwargs)
@@ -1096,6 +1177,9 @@ class LBFGS(_OptimizerConfig):
         scaling_max_ratio: Curvature floor ratio for block scaling.
         preconditioner_refresh: Re-estimate a bound preconditioner every
             that many accepted iterations.
+        initial_step_fraction: Without ``step_limit``, largest first-trial
+            update per block as a fraction of the block's largest model
+            magnitude (default 0.05); ``None`` disables it.
     """
 
     memory: int = 10
