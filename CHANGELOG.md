@@ -533,6 +533,9 @@ prepared.
 - `RadialModel.add_inclusion` no longer takes `fitted` or `physics`. An
   inclusion changes its host layer's properties inside the disk or sphere,
   keeps the host's physics and adds no mesh entities.
+- `EikonalJob` and `EikonalConfig` accept an optional `mesh` section with
+  `aspect_limit` and `speed_variation`, the frequency-independent sizing Sauce
+  applies before an Eikonal solve.
 
 ## 0.0.1
 

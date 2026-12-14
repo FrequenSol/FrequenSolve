@@ -262,7 +262,15 @@ class EikonalConfig(UnitInputs):
         solver: Optional[Mapping[str, Any]] = None,
         products: Optional[Mapping[str, Any]] = None,
         output: Optional[Mapping[str, Any]] = None,
+        mesh: Optional[Mapping[str, Any]] = None,
     ):
+        """Author an Eikonal solve.
+
+        ``mesh`` optionally tightens the frequency-independent sizing Sauce
+        applies before the solve: ``aspect_limit`` (largest ratio of an
+        element's axis lengths, default 2) and ``speed_variation`` (largest
+        relative P-speed spread vmax/vmin - 1 inside one element, default 0.1).
+        """
         product_data = {
             "field": True,
             "characteristics": False,
@@ -291,6 +299,8 @@ class EikonalConfig(UnitInputs):
                 **_mapping(output or {}, "output"),
             },
         }
+        if mesh is not None:
+            payload["mesh"] = _mapping(mesh, "mesh")
         self._validate(payload)
         self._data = payload
 
@@ -324,7 +334,14 @@ class EikonalConfig(UnitInputs):
 
         payload = self.to_fs()
         for name, value in sections.items():
-            if name not in {"sources", "receivers", "solver", "products", "output"}:
+            if name not in {
+                "sources",
+                "receivers",
+                "solver",
+                "products",
+                "output",
+                "mesh",
+            }:
                 raise ValueError(f"Unknown Eikonal section: {name}")
             payload[name] = _mapping(value, name)
         return self.from_fs(payload)
@@ -340,7 +357,7 @@ class EikonalConfig(UnitInputs):
             "products",
             "output",
         }
-        _unknown(payload, top, "Eikonal")
+        _unknown(payload, top | {"mesh"}, "Eikonal")
         _required(payload, top, "Eikonal")
         if payload["schema"] != cls.schema:
             raise ValueError(f"Eikonal.schema must be {cls.schema!r}")
@@ -355,6 +372,18 @@ class EikonalConfig(UnitInputs):
             receivers_enabled=receivers["enabled"],
         )
         cls._validate_output(_mapping(payload["output"], "output"))
+        if "mesh" in payload:
+            cls._validate_mesh(_mapping(payload["mesh"], "mesh"))
+
+    @staticmethod
+    def _validate_mesh(data: Mapping[str, Any]) -> None:
+        _unknown(data, {"aspect_limit", "speed_variation"}, "mesh")
+        if "aspect_limit" in data:
+            _positive(data["aspect_limit"], "mesh.aspect_limit")
+            if float(data["aspect_limit"]) < 1:
+                raise ValueError("mesh.aspect_limit must be at least 1")
+        if "speed_variation" in data:
+            _positive(data["speed_variation"], "mesh.speed_variation")
 
     @staticmethod
     def _validate_sources(data: Mapping[str, Any]) -> None:
