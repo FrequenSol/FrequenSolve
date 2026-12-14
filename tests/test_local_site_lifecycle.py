@@ -1,9 +1,12 @@
+import asyncio
 import io
 import json
 import logging
 import os
 import signal
 import sys
+from pathlib import Path
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
@@ -1162,6 +1165,50 @@ def test_close_uses_cluster_close_without_retiring_workers(monkeypatch):
     assert site._dask_cluster is None
     assert site._futures == []
     assert site._active_n_workers is None
+
+
+@pytest.mark.integration
+def test_close_stops_a_worker_heartbeat_before_closing_rpc(tmp_path, monkeypatch):
+    def capture_worker_errors(path, dask_worker):
+        handler = logging.FileHandler(path)
+        handler.setLevel(logging.ERROR)
+        logging.getLogger("distributed.worker").addHandler(handler)
+
+    def pause_heartbeats(marker, dask_scheduler):
+        original = dask_scheduler.handlers["heartbeat_worker"]
+
+        async def heartbeat(comm=None, **kwargs):
+            Path(marker).touch()
+            await asyncio.sleep(12)
+            return original(comm=comm, **kwargs)
+
+        dask_scheduler.handlers["heartbeat_worker"] = heartbeat
+
+    errors = tmp_path / "worker.log"
+    marker = tmp_path / "heartbeat-in-flight"
+    monkeypatch.setenv("JUPYTER_PLATFORM_DIRS", "1")
+    with LocalSite(
+        solver=sys.executable,
+        n_workers=1,
+        threads_per_worker=1,
+        memory_per_worker=512,
+        dashboard_host="127.0.0.1",
+        local_directory=tmp_path / "workers",
+    ) as site:
+        site._initialize_dask()
+        client = site._dask_client_or_raise()
+        assert client.submit(sum, [1, 2]).result(timeout=10) == 3
+        client.run(capture_worker_errors, str(errors))
+        client.run_on_scheduler(pause_heartbeats, str(marker))
+        deadline = monotonic() + 12
+        while not marker.exists() and monotonic() < deadline:
+            sleep(0.02)
+        assert marker.exists(), "Expected a heartbeat in flight before shutdown"
+
+    assert (
+        "Failed to communicate with scheduler during heartbeat"
+        not in errors.read_text()
+    )
 
 
 @pytest.mark.parametrize("skip", [False, "false"])

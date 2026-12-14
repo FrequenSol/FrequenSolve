@@ -167,6 +167,9 @@ def read_solver_warnings(
         started = _run_start(directory)
         for path in sorted(directory.glob("warnings*.json")):
             for code, message, stamp in _entries(path):
+                # Older solvers recorded these profiling counters as warnings.
+                if code == "FS_GPU_GEMM_BATCHING":
+                    continue
                 if started is not None and stamp is not None and stamp < started:
                     continue
                 count, sources = found.get((code, message), (0, []))
