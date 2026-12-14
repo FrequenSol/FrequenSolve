@@ -387,6 +387,8 @@ def _validate_mesh(mesh: Any, ctx: _ValidationContext) -> None:
         )
         return
 
+    if isinstance(mesh, MeshManager):
+        _validate_surface_grading_references(mesh, ctx)
     if generator is None:
         return
     system = getattr(generator, "system", None)
@@ -408,6 +410,30 @@ def _validate_mesh(mesh: Any, ctx: _ValidationContext) -> None:
             "Mesh generator requires both l_bound and u_bound.",
             path="mesh.generator",
         )
+
+
+def _validate_surface_grading_references(
+    mesh: MeshManager, ctx: _ValidationContext
+) -> None:
+    """Reject a bare borehole surface name that several boreholes share."""
+
+    from frequensolve.model.layered.borehole import resolve_surface_reference
+
+    adapt = getattr(mesh, "adapt", None)
+    model = getattr(ctx.simulation, "model", None)
+    for index, grading in enumerate(getattr(adapt, "surface_gradings", None) or []):
+        surface = getattr(grading, "surface", None)
+        if not isinstance(surface, str):
+            continue
+        resolved, candidates = resolve_surface_reference(model, surface)
+        if len(candidates) > 1 and resolved == surface:
+            ctx.report.error(
+                "mesh.surface_grading.surface.ambiguous",
+                f"Surface grading {surface!r} names a surface of more than one "
+                "borehole.",
+                path=f"mesh.adapt.surface_gradings[{index}].surface",
+                hint=f"Grade one of {', '.join(candidates)}.",
+            )
 
 
 def _validate_axisymmetric_boundary_conditions(

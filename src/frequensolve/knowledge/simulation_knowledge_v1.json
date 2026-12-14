@@ -2043,6 +2043,13 @@
       "remediation": "Use a valid length unit compatible with the simulation model."
     },
     {
+      "code": "mesh.surface_grading.surface.ambiguous",
+      "severity": "error",
+      "path": "mesh.adapt.surface_gradings[*].surface",
+      "explanation": "A surface grading names a borehole surface by its bare name, and more than one borehole has a surface of that name. The solver registers borehole surfaces as <borehole>_<surface>.",
+      "remediation": "Grade the qualified name of the intended borehole surface, <borehole>_<surface>."
+    },
+    {
       "code": "mesh.type.invalid",
       "severity": "error",
       "path": "mesh",

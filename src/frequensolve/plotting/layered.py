@@ -6,10 +6,15 @@ from typing import Any, Dict, List
 
 import numpy as np
 import xarray as xr
+from numpy.typing import ArrayLike
 
 from frequensolve._optional import optional_dependency_error
 from frequensolve.model.property import canonical_property_name
-from frequensolve.units import default_units, unit_expression
+from frequensolve.seismic.receivers import (
+    ReceiverFiber,
+    _receiver_fiber_angle_degrees,
+)
+from frequensolve.units import default_units, is_quantity, unit_expression, ureg
 
 __all__ = ["plot_layered_model"]
 
@@ -277,84 +282,69 @@ def _plot_layered_model_2d(model: Any, property: str, resolution: List[int], **k
     save = kwargs.pop("save", None)
     dpi = kwargs.pop("dpi", None)
 
-    plt.rcParams.update({"font.size": fontsize})
+    # A local style keeps the font size from leaking into later figures.
+    with plt.rc_context({"font.size": fontsize}):
+        show = True
+        if "ax" in kwargs:
+            ax = kwargs.pop("ax")
+            show = False
+        else:
+            fig = plt.figure(**({"figsize": figsize} if figsize is not None else {}))
+            ax = fig.gca()
 
-    show = True
-    if "ax" in kwargs:
-        ax = kwargs.pop("ax")
-        show = False
-    else:
-        fig = plt.figure(**({"figsize": figsize} if figsize is not None else {}))
-        ax = fig.gca()
+        _annotate_samples(samples, units, label, axes_names, axes_units)
 
-    _annotate_samples(samples, units, label, axes_names, axes_units)
-
-    vmin, vmax = _plot_value_limits(
-        model,
-        property_key,
-        samples,
-        units,
-        kwargs.pop("vmin", None),
-        kwargs.pop("vmax", None),
-    )
-
-    samples = samples.clip(min=vmin, max=vmax)
-    image = samples.plot.imshow(
-        ax=ax,
-        x="x",
-        vmin=vmin,
-        vmax=vmax,
-        extend="neither",
-        add_colorbar=add_colorbar,
-        **kwargs,
-    )
-
-    if show_surfaces:
-        x_units = axes_units.get("x") if axes_units else None
-        y_units = axes_units.get("y") if axes_units else None
-        limits = {
-            "x": list(
-                model.x_limits_in(x_units)
-                if hasattr(model, "x_limits_in")
-                else model.x_limits
-            )
-        }
-        if model.y_limits is not None:
-            limits["y"] = list(
-                model.y_limits_in(y_units)
-                if hasattr(model, "y_limits_in")
-                else model.y_limits
-            )
-        for surface in model.surfaces:
-            surface.plot(
-                limits=limits,
-                ax=ax,
-                units=axes_units.get("z") if axes_units else None,
-                **surface_kwargs,
-            )
-
-    if show_boreholes and getattr(model, "boreholes", None):
-        _plot_boreholes(model, ax, axes_units=axes_units, **borehole_kwargs)
-
-    if acquisition is not None:
-        _plot_acquisition(
-            model, acquisition, ax, axes_units=axes_units, **scatter_kwargs
+        vmin, vmax = _plot_value_limits(
+            model,
+            property_key,
+            samples,
+            units,
+            kwargs.pop("vmin", None),
+            kwargs.pop("vmax", None),
         )
-    if aspect == "equal":
-        ax.set_aspect("equal")
-    if origin == "upper":
-        ax.invert_yaxis()
-    if save is not None:
-        plt.savefig(
-            save,
-            bbox_inches="tight",
-            **({"dpi": dpi} if dpi is not None else {}),
+
+        samples = samples.clip(min=vmin, max=vmax)
+        image = samples.plot.imshow(
+            ax=ax,
+            x="x",
+            vmin=vmin,
+            vmax=vmax,
+            extend="neither",
+            add_colorbar=add_colorbar,
+            **kwargs,
         )
-        plt.close()
+
+        if show_surfaces:
+            # Evaluate each surface on the image's x samples, as sample_uniform
+            # does, so a surface tabulated in other units lands in plot units.
+            x_units, z_units = _plot_axis_units(model, axes_units)
+            x_plot = np.asarray(samples.coords["x"].values, dtype=float)
+            for surface in model.surfaces:
+                depths = _surface_depths(model, surface, x_plot, x_units, z_units)
+                ax.plot(x_plot, depths, **surface_kwargs)
+
+        if show_boreholes and getattr(model, "boreholes", None):
+            _plot_boreholes(model, ax, axes_units=axes_units, **borehole_kwargs)
+
+        if acquisition is not None:
+            _plot_acquisition(
+                model, acquisition, ax, axes_units=axes_units, **scatter_kwargs
+            )
+        if aspect == "equal":
+            ax.set_aspect("equal")
+        if origin == "upper":
+            ax.invert_yaxis()
+        if save is not None:
+            plt.savefig(
+                save,
+                bbox_inches="tight",
+                **({"dpi": dpi} if dpi is not None else {}),
+            )
+            plt.close()
+            return image
+        if show:
+            plt.show()
         return image
-    if show:
-        plt.show()
-    return image
 
 
 def _length_value(value: Any, units: str | None = None) -> float:
@@ -403,6 +393,26 @@ def _surface_by_ref(model: Any, ref: Any) -> Any:
     raise ValueError(f"Unknown borehole extent surface reference: {ref!r}")
 
 
+def _surface_depths(
+    model: Any,
+    surface: Any,
+    x: ArrayLike,
+    x_units: str | None = None,
+    units: str | None = None,
+) -> np.ndarray:
+    """Evaluate a surface's depth at ``x`` (in ``x_units``) in ``units``."""
+
+    x = np.atleast_1d(np.asarray(x, dtype=float))
+    coord_attrs = {"units": x_units} if x_units is not None else {}
+    coords = xr.DataArray(dims=["x"], coords={"x": ("x", x, coord_attrs)})
+    depth = model._property_on_samples(surface.depth, coords)
+    values = np.broadcast_to(np.asarray(depth.values, dtype=float), x.shape)
+    source_units = surface.depth.units or depth.attrs.get("units")
+    if units is not None and source_units is not None:
+        values = (values * ureg(source_units)).to(units).magnitude
+    return np.array(values, dtype=float)
+
+
 def _surface_depth_at_x(
     model: Any,
     surface: Any,
@@ -410,16 +420,7 @@ def _surface_depth_at_x(
     x_units: str | None = None,
     units: str | None = None,
 ) -> float:
-    coord_attrs = {"units": x_units} if x_units is not None else {}
-    coords = xr.DataArray(dims=["x"], coords={"x": ("x", [x], coord_attrs)})
-    depth = model._property_on_samples(surface.depth, coords)
-    value = float(np.asarray(depth.values).reshape(-1)[0])
-    source_units = surface.depth.units or depth.attrs.get("units")
-    if units is not None and source_units is not None:
-        from frequensolve.units import ureg
-
-        value = float((value * ureg(source_units)).to(units).magnitude)
-    return value
+    return float(_surface_depths(model, surface, [x], x_units, units)[0])
 
 
 def _plot_boreholes(
@@ -560,13 +561,24 @@ def _annotate_samples(
             samples.coords["z"].attrs["units"] = axes_units["z"]
 
 
-def _receiver_label(name: Any) -> str:
-    """Legend label of a receiver group, without repeating a generic name."""
+_GENERIC_GROUP_NAMES = {
+    "Receivers": {"", "receiver", "receivers", "rcv", "rcvs"},
+    "Fiber": {"", "fiber", "fibers", "fibre", "fibres", "das"},
+}
+
+
+def _receiver_label(name: Any, kind: str = "Receivers") -> str:
+    """Legend label of a receiver group, without repeating a generic name.
+
+    ``kind`` is ``"Receivers"`` for point receivers or ``"Fiber"`` for a fiber
+    cable; a group named only by its kind (``"receivers"``, ``"fiber"``) is
+    labelled by the kind alone.
+    """
 
     name = str(name or "").strip()
-    if name.casefold() in {"", "receiver", "receivers", "rcv", "rcvs"}:
-        return "Receivers"
-    return f"Receivers ({name})"
+    if name.casefold() in _GENERIC_GROUP_NAMES.get(kind, {""}):
+        return kind
+    return f"{kind} ({name})"
 
 
 def _receiver_points(
@@ -614,6 +626,137 @@ def _source_points(
     return points
 
 
+def _plot_axis_units(
+    model: Any, axes_units: Dict[str, str] | None
+) -> tuple[str | None, str | None]:
+    """Return the ``(x, z)`` length units of 2D plot coordinates."""
+
+    axes_units = axes_units or {}
+    x_units = axes_units.get("x", getattr(model, "_x_units", None))
+    z_units = axes_units.get("z")
+    if z_units is None and hasattr(model, "_default_z_units"):
+        z_units = model._default_z_units()
+    return x_units, z_units
+
+
+def _metres_per_unit(units: str | None) -> float:
+    # Bare lengths are in the default length.
+    units = unit_expression(units or default_units("length"))
+    return float((1.0 * ureg(units)).to("m").magnitude)
+
+
+def _fiber_length_m(value: Any) -> float | None:
+    """Return a fiber length in metres; bare numbers are in the default length."""
+
+    if value is None:
+        return None
+    if isinstance(value, dict) and value.get("units") is None:
+        value = value["value"]
+    if is_quantity(value) or isinstance(value, dict):
+        return _length_value(value, "m")
+    return float(value) * _metres_per_unit(None)
+
+
+def _hermite_path(knots: np.ndarray, samples_per_segment: int = 32) -> np.ndarray:
+    """Sample the solver's cable curve through ``knots``.
+
+    The solver joins cable points with cubic Hermite segments, parametrised by
+    chord length, whose knot tangents average the neighbouring chords.
+    """
+
+    chords = np.diff(knots, axis=0)
+    lengths = np.linalg.norm(chords, axis=1)
+    total = float(lengths.sum())
+    if total <= 0.0:
+        return knots.copy()
+    du = np.maximum(lengths / total, 1.0e-14)
+    slopes = chords / du[:, None]
+    tangents = np.empty_like(knots)
+    tangents[0] = slopes[0]
+    tangents[-1] = slopes[-1]
+    tangents[1:-1] = 0.5 * (slopes[:-1] + slopes[1:])
+
+    eta = np.linspace(0.0, 1.0, samples_per_segment + 1)[:, None]
+    h1 = 2.0 * eta**3 - 3.0 * eta**2 + 1.0
+    h2 = -2.0 * eta**3 + 3.0 * eta**2
+    h3 = eta**3 - 2.0 * eta**2 + eta
+    h4 = eta**3 - eta**2
+    pieces = []
+    for i in range(len(knots) - 1):
+        piece = (
+            h1 * knots[i]
+            + h2 * knots[i + 1]
+            + du[i] * (h3 * tangents[i] + h4 * tangents[i + 1])
+        )
+        pieces.append(piece if i == 0 else piece[1:])
+    return np.concatenate(pieces)
+
+
+def _fiber_path_and_channels(
+    device: ReceiverFiber,
+    points: np.ndarray,
+    plot_units: tuple[str | None, str | None],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return a fiber's cable path and channel centres in plot coordinates.
+
+    Channels follow the solver's layout: channel ``i`` integrates the fiber
+    over ``[i * channel_spacing, i * channel_spacing + gauge_length]``, so
+    its centre sits half a gauge further along. A helical fiber is longer
+    than its cable by the winding factor, which moves the channel centres
+    closer together along the cable. Gauge-centre coordinates are the
+    channels themselves.
+    """
+
+    scale = np.array([_metres_per_unit(units) for units in plot_units])
+    knots = np.asarray(points, dtype=float) * scale
+    gauge = _fiber_length_m(device.gauge_length) or 0.0
+
+    if device.coordinate_mode == "gauge_centers":
+        first = knots[1] - knots[0]
+        last = knots[-1] - knots[-2]
+        knots = np.vstack(
+            [
+                knots[0] - 0.5 * gauge * first / np.linalg.norm(first),
+                knots,
+                knots[-1] + 0.5 * gauge * last / np.linalg.norm(last),
+            ]
+        )
+        return _hermite_path(knots) / scale, np.asarray(points, dtype=float)
+
+    path = _hermite_path(knots)
+    arc = np.concatenate(
+        [[0.0], np.cumsum(np.linalg.norm(np.diff(path, axis=0), axis=1))]
+    )
+    cable_length = float(arc[-1])
+
+    winding = 1.0
+    radius = _fiber_length_m(device.radius)
+    if radius is not None and (device.pitch is not None or device.angle is not None):
+        if device.pitch is not None:
+            pitch = _fiber_length_m(device.pitch)
+        else:
+            angle = np.deg2rad(_receiver_fiber_angle_degrees(device.angle))
+            pitch = 2.0 * np.pi * radius / np.tan(angle)
+        winding = float(np.hypot(2.0 * np.pi * radius, pitch) / pitch)
+    fiber_length = winding * cable_length
+
+    spacing = _fiber_length_m(device.channel_spacing) or gauge
+    tolerance = 1.0e-10 * max(1.0, fiber_length, gauge, spacing)
+    if fiber_length <= 0.0 or spacing <= 0.0:
+        count = 0
+    elif fiber_length <= gauge + tolerance:
+        count = 1
+    else:
+        count = int((fiber_length - gauge + tolerance) / spacing) + 1
+    centres = np.clip(
+        (np.arange(count) * spacing + 0.5 * gauge) / winding, 0.0, cable_length
+    )
+    channels = np.column_stack(
+        [np.interp(centres, arc, path[:, axis]) for axis in range(path.shape[1])]
+    )
+    return path / scale, channels / scale
+
+
 def _plot_acquisition(
     model: Any,
     acquisition: Any,
@@ -631,6 +774,32 @@ def _plot_acquisition(
 
     for igrp, group in enumerate(groups):
         coords = _receiver_points(model, group, axes_units)
+        color = colors[igrp % len(colors)]
+
+        device = getattr(group, "device", None)
+        if isinstance(device, ReceiverFiber) and len(coords) >= 2:
+            # A fiber's coordinates describe its cable, not its channels.
+            path, channels = _fiber_path_and_channels(
+                device, coords, _plot_axis_units(model, axes_units)
+            )
+            ax.plot(
+                path[:, 0],
+                path[:, -1],
+                color=color,
+                linewidth=1.5,
+                label=_receiver_label(group.name, "Fiber"),
+                zorder=6,
+            )
+            ax.scatter(
+                channels[:, 0],
+                channels[:, -1],
+                marker=".",
+                s=12,
+                zorder=6,
+                color=color,
+                **kwargs,
+            )
+            continue
 
         ax.scatter(
             coords[:, 0],
@@ -639,7 +808,7 @@ def _plot_acquisition(
             s=30,
             label=_receiver_label(group.name),
             zorder=6,
-            color=colors[igrp % len(colors)],
+            color=color,
             **kwargs,
         )
 
@@ -663,4 +832,6 @@ def _plot_acquisition(
             linewidths=0.5,
             **kwargs,
         )
-        ax.legend(bbox_to_anchor=(0, 1.02), loc="lower left")
+        # Inside the axes, so a figure saved without a tight bounding box
+        # keeps the legend.
+        ax.legend(loc="best")

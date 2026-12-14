@@ -602,7 +602,9 @@ class SurfaceGrading(UnitInputs, ExtraFieldsMixin):
     above one on at least one axis. Saved simulations load without this check.
 
     Args:
-        surface: Name of the implicit model surface to grade around.
+        surface: Name of the implicit model surface to grade around. A
+            borehole surface may be named as authored; see
+            ``MeshManager.add_surface_grading``.
         d1: Outer distance where the grading returns to ``factor_min``. Bare
             distances use the simulation's default length (metres unless set).
         factor: Grading factor near the surface; an alias of ``factor_max``.
@@ -1110,7 +1112,9 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
         """Add a surface-based grading rule.
 
         Args:
-            surface: Name of the implicit surface.
+            surface: Name of the implicit surface. A borehole surface may be
+                named as authored; the simulation exports it as the solver's
+                ``<borehole>_<surface>`` name when one borehole owns it.
             d1: Outer grading distance.
             factor: Grading factor near the surface, scalar or keyed by axis.
                 Unless ``mode="none"``, this or a ``factor_max``/``factor_min``
@@ -1409,7 +1413,9 @@ class MeshManager:
         """Add a surface-based grading rule to the mesh adaptor.
 
         Args:
-            surface: Name of the implicit surface.
+            surface: Name of the implicit surface. A borehole surface may be
+                named as authored; the simulation exports it as the solver's
+                ``<borehole>_<surface>`` name when one borehole owns it.
             d1: Outer grading distance.
             factor: Grading factor near the surface, scalar or keyed by axis.
                 Unless ``mode="none"``, this or a ``factor_max``/``factor_min``

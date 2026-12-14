@@ -319,7 +319,10 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
         return z0, z1
 
     def property_units(self, property: str) -> Optional[str]:
-        """Return the first declared units for a model property.
+        """Return the units of the first subdomain that defines a property.
+
+        A bare value counts in the default units of the property's dimension
+        (``m/s`` for ``vp`` unless the project or simulation sets another).
 
         Args:
             property: Property name or alias.
