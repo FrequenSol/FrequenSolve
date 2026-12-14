@@ -273,7 +273,10 @@ def test_time_gather_from_recorded_signature_and_double_filter_guard(tmp_path):
     traces = TraceDataset.open(path)
     raw = traces.fd("r", "p", source=1)
     assert raw.attrs["source_signature_applied"]
-    td = traces.td("r", "p", source=1)
+    # A store opened without its job cannot locate the signature's clock;
+    # this one was sampled on the synthesis clock, so it reads unconverted.
+    with pytest.warns(UserWarning, match="in-solve source signature"):
+        td = traces.td("r", "p", source=1)
     np.testing.assert_allclose(td.values[:, 0], samples, atol=1e-7)
     np.testing.assert_allclose(td.time.values, waveform.times)
     with pytest.raises(ValueError, match="already include"):

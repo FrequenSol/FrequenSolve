@@ -20,7 +20,6 @@ from xarray import DataArray
 from frequensolve.seismic.spectra import (
     GainDelay,
     TransferFunction,
-    synthesis_clock_scale,
 )
 from frequensolve.seismic.wavelet import Wavelet
 from frequensolve.simulation.sampling import UniformSweepSampling
@@ -185,23 +184,134 @@ def _source_strength_attrs(
     return attrs
 
 
-def _synthesis_clock_scale(wavelet: Wavelet | TransferFunction, dt: float) -> float:
-    """Return the factor that moves recorded spectra onto the synthesis clock.
+def _definition_continuous_scale(definition: Mapping[str, Any]) -> Optional[float]:
+    """Recompute ``continuous_scale`` from a stored ``describe()`` definition.
 
-    Time synthesis treats a wavelet spectrum as the DFT of the wavelet sampled
-    on the synthesis clock ``dt``; a bare analytical wavelet is sampled there.
-    Every transfer function reports through ``continuous_scale`` how its values
-    relate to the continuous Fourier transform: a sampled recording, an
-    airgun volume rate built from one, an analytical wavelet composed with a
-    transfer function, or any product of these. The continuous transform
-    divided by ``dt`` is the synthesis-clock DFT, so the reconstructed trace
-    does not depend on how a signal was sampled. Dimensionless transfer
-    functions such as ``GainDelay`` are unchanged.
+    Used for signature artifacts written before they recorded the scale.
+    Raises ``KeyError`` for definitions it cannot interpret.
     """
 
-    if isinstance(wavelet, Wavelet):
+    kind = definition.get("type")
+    if kind == "SampledWavelet":
+        if definition.get("normalization") == "dft":
+            return float(definition["dt_seconds"])
         return 1.0
-    return synthesis_clock_scale(wavelet, dt)
+    if kind == "AnalyticWavelet":
+        return 1.0
+    if kind == "AirgunVolumeRate":
+        return _definition_continuous_scale(definition["signature"])
+    if kind == "Product":
+        scales = [
+            scale
+            for scale in (
+                _definition_continuous_scale(definition["left"]),
+                _definition_continuous_scale(definition["right"]),
+            )
+            if scale is not None
+        ]
+        return float(np.prod(scales)) if scales else None
+    if kind in {"GainDelay", "TabulatedSpectrum"}:
+        return None
+    raise KeyError(f"unrecognized signature definition {kind!r}")
+
+
+class _SignatureUnavailable(Exception):
+    """The in-solve source signature behind a trace file cannot be located."""
+
+
+@dataclass(frozen=True)
+class _SignatureScales:
+    """Per-physical-source ``continuous_scale`` of an in-solve signature.
+
+    ``scales`` holds one value per physical source (NaN: dimensionless).
+    ``encoded`` is true when trace sources are encoded fields, which
+    superpose physical sources.
+    """
+
+    scales: np.ndarray
+    encoded: bool
+
+    def for_source(self, source: Any) -> Optional[float]:
+        values = self.scales
+        if np.all(np.isnan(values)):
+            return None
+        if np.allclose(values, values[0], rtol=1e-12, atol=0.0, equal_nan=False):
+            return float(values[0])
+        index = -1
+        if not isinstance(source, (bool, np.bool_)):
+            try:
+                index = int(source) - 1
+            except (TypeError, ValueError):
+                index = -1
+        if self.encoded or not 0 <= index < values.size:
+            raise _SignatureUnavailable(
+                "its physical sources have signatures on different sample "
+                "clocks, and this trace source does not select one of them"
+            )
+        value = values[index]
+        return None if np.isnan(value) else float(value)
+
+
+def _read_signature_scales(
+    simulation: Any, project: Any, expected_hash: str
+) -> _SignatureScales:
+    """Read the in-solve source signature's clocks from the job's simulation."""
+
+    if simulation is None:
+        raise _SignatureUnavailable("the trace store has no simulation file")
+    try:
+        with open(simulation, "r") as handle:
+            payload = json.load(handle)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise _SignatureUnavailable(
+            f"the job's simulation file {simulation} could not be read"
+        ) from exc
+    acquisition = payload.get("Acquisition") if isinstance(payload, Mapping) else None
+    reference = (
+        acquisition.get("source_signature")
+        if isinstance(acquisition, Mapping)
+        else None
+    )
+    if not isinstance(reference, Mapping) or "file" not in reference:
+        raise _SignatureUnavailable(
+            f"the simulation file {simulation} has no source signature"
+        )
+    if reference.get("hash") != expected_hash:
+        raise _SignatureUnavailable(
+            f"the simulation file {simulation} names signature "
+            f"{reference.get('hash')}, the traces were solved with {expected_hash}"
+        )
+    path = Path(reference["file"])
+    if not path.is_absolute():
+        base = Path(project) if project is not None else Path(simulation).parent
+        path = base / path
+    try:
+        with h5py.File(path, "r") as h5:
+            ids = np.asarray(h5["signal_definition_ids"][()], dtype=np.int64)
+            if "signal_continuous_scale" in h5:
+                per_definition = np.asarray(
+                    h5["signal_continuous_scale"][()], dtype=float
+                )
+            else:
+                definitions = _dataset_strings(h5, "signal_definitions")
+                per_definition = np.array(
+                    [
+                        np.nan if scale is None else scale
+                        for scale in (
+                            _definition_continuous_scale(json.loads(text))
+                            for text in definitions
+                        )
+                    ],
+                    dtype=float,
+                )
+    except (OSError, KeyError, ValueError) as exc:
+        raise _SignatureUnavailable(
+            f"the source signature file {path} could not be read ({exc})"
+        ) from exc
+    return _SignatureScales(
+        scales=per_definition[ids - 1],
+        encoded=acquisition.get("source_encoding") is not None,
+    )
 
 
 def _wavelet_attrs(wavelet: Wavelet | TransferFunction) -> Dict[str, Any]:
@@ -360,6 +470,7 @@ class TraceStore:
     _packed_group_files: Dict[str, Path]
     _packed_segment_entries: List[Dict[str, Any]]
     _physical_value_cache: Dict[Any, Any]
+    _signature_scale_cache: Dict[Any, Any]
     _consolidated: Optional[Path] = None
     _cache_dir: Optional[Path] = None
 
@@ -382,6 +493,7 @@ class TraceStore:
         self._packed_group_files = {}
         self._packed_segment_entries = []
         self._physical_value_cache = {}
+        self._signature_scale_cache = {}
 
     @classmethod
     def from_job(cls, job, upscale: int = 1):
@@ -2311,6 +2423,76 @@ class TraceStore:
             attrs["source_signature_applied"] = True
         return attrs
 
+    def _signature_continuous_scale(
+        self, signature_hash: str, source: Any
+    ) -> Optional[float]:
+        """Return ``continuous_scale`` of the signature the solver applied.
+
+        The scale is read from the job's source-signature artifact, found
+        through the simulation file the traces were solved with. ``None``
+        means a dimensionless signature, or one that cannot be located; the
+        latter warns once, since its time gathers cannot be put on the
+        synthesis clock.
+        """
+
+        cache = self._signature_scale_cache
+        if signature_hash not in cache:
+            try:
+                cache[signature_hash] = _read_signature_scales(
+                    self.metadata.get("simulation"),
+                    self.metadata.get("project"),
+                    signature_hash,
+                )
+            except _SignatureUnavailable as exc:
+                cache[signature_hash] = exc
+        table = cache[signature_hash]
+        try:
+            if isinstance(table, _SignatureUnavailable):
+                raise table
+            return table.for_source(source)
+        except _SignatureUnavailable as exc:
+            key = (signature_hash, str(exc))
+            if key not in cache:
+                cache[key] = True
+                warnings.warn(
+                    "These traces were solved with an in-solve source signature "
+                    f"({signature_hash}), but {exc}. Time gathers are synthesized "
+                    "without converting the signature to the synthesis clock, so "
+                    "their amplitudes are correct only if a 'dft' signature was "
+                    "sampled at 1 / (2 f_max). Open the traces from their job "
+                    "(result.traces() or TraceDataset.from_job(job)) to convert it.",
+                    UserWarning,
+                    stacklevel=4,
+                )
+            return None
+
+    def _td_clock_scale(
+        self, group: str, component: str, source: Any, wavelet: Any, dt: float
+    ) -> float:
+        """Factor that puts the gather's signal spectra on the synthesis clock.
+
+        Time synthesis treats the spectrum as a DFT on the clock ``dt``: the
+        continuous transform divided by ``dt``. The signal in the spectrum is
+        the in-solve source signature, the read-time wavelet, or their
+        convolution; each contributes its ``continuous_scale`` (a bare
+        analytical wavelet is sampled on the clock itself, so ``dt``), and the
+        product is divided by ``dt`` once. Dimensionless responses add none.
+        """
+
+        scales = []
+        attrs = self._physical_value_attrs(group, component, source)
+        if attrs.get("source_signature_applied"):
+            scale = self._signature_continuous_scale(
+                attrs["source_signature_hash"], source
+            )
+            if scale is not None:
+                scales.append(scale)
+        if isinstance(wavelet, Wavelet):
+            scales.append(dt)
+        elif getattr(wavelet, "continuous_scale", None) is not None:
+            scales.append(float(wavelet.continuous_scale))
+        return float(np.prod(scales)) / dt if scales else 1.0
+
     @staticmethod
     def _receiver_response_applied(h5: h5py.File, group: str) -> bool:
         catalog = "survey/receiver_groups/_catalog"
@@ -2861,7 +3043,10 @@ class TraceStore:
                 analytical wavelet's gather times are shifted by its
                 ``center``, so a zero-phase wavelet peaks at the event time;
                 a ``SampledWavelet`` keeps its own clock, so an event arrives
-                at its recorded peak time.
+                at its recorded peak time. Traces solved with an in-solve
+                ``SourceSignature`` are converted the same way, using the
+                signature recorded with the job; a store opened without its
+                job warns that it cannot.
             upscale: Time-sampling refinement factor; preserves trace amplitudes.
             T_max: Optional maximum time to return.
             laplace_compensation: ``"auto"``, ``"on"``, ``"off"``, or boolean
@@ -2983,7 +3168,9 @@ class TraceStore:
         solved_f_max = (
             fd.attrs["solved_f_max"] if derivative_assisted else self.metadata["f_max"]
         )
-        clock_scale = _synthesis_clock_scale(wavelet, 0.5 / float(solved_f_max))
+        clock_scale = self._td_clock_scale(
+            group, component, source, wavelet, 0.5 / float(solved_f_max)
+        )
         if clock_scale != 1.0:
             fd = fd.copy(data=fd.data * clock_scale)
 
@@ -3172,6 +3359,11 @@ class TraceStore:
             upscale=upscale,
         )
         fd = self.read_FD(group, component, source, wavelet, **kwargs)
+        clock_scale = self._td_clock_scale(
+            group, component, source, wavelet, 0.5 / float(self.metadata["f_max"])
+        )
+        if clock_scale != 1.0:
+            fd = fd.copy(data=fd.data * clock_scale)
 
         fd = fd.interp(frequency=sampling.F_list, kwargs={"fill_value": 0})
 
