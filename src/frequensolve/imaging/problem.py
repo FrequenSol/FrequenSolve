@@ -140,7 +140,12 @@ from frequensolve.solver import (
     KERNEL_DERIVATIVE_NORMAL_DIRECTIONS,
     solver_backend_selection,
 )
-from frequensolve.units import _solver_frequencies_in_hz
+from frequensolve.units import (
+    UnitDefaults,
+    _solver_frequencies_in_hz,
+    simulation_unit_defaults,
+    using_unit_defaults,
+)
 
 __all__ = ["ImagingProblem", "Linearization"]
 
@@ -314,16 +319,27 @@ def _misfit_with_loss(misfit: Misfit, loss: Any) -> Misfit:
 
 
 class _MisfitPayload:
-    """``Imaging.misfit`` adapter with the job's ``to_fs(ctx)`` calling convention."""
+    """``Imaging.misfit`` adapter with the job's ``to_fs(ctx)`` calling convention.
 
-    def __init__(self, misfit: Misfit, groups: Sequence[ObservedGroup]) -> None:
+    Bare dimensional misfit inputs (e.g. offset-taper distances) are written
+    with ``unit_defaults``, the simulation's default units.
+    """
+
+    def __init__(
+        self,
+        misfit: Misfit,
+        groups: Sequence[ObservedGroup],
+        unit_defaults: Optional[UnitDefaults] = None,
+    ) -> None:
         self.misfit = misfit
         self.groups = list(groups)
+        self.unit_defaults = unit_defaults
 
     def to_fs(
         self, ctx: Any = None, *, project_relative: bool = False
     ) -> Dict[str, Any]:
-        return self.misfit.to_fs(self.groups, ctx)
+        with using_unit_defaults(self.unit_defaults):
+            return self.misfit.to_fs(self.groups, ctx)
 
     def __repr__(self) -> str:
         return f"_MisfitPayload({self.misfit!r})"
@@ -388,7 +404,9 @@ class _Shared:
         self.kernel_derivative = _kernel_derivative(
             kernel_derivative, residuals=("derivative", "window")
         )
-        self.misfit_payload = _MisfitPayload(misfit, self.groups)
+        self.misfit_payload = _MisfitPayload(
+            misfit, self.groups, simulation_unit_defaults(self.simulation)
+        )
         if frequencies is None:
             frequencies = self.observed_data.frequencies
             if frequencies is None:
@@ -854,7 +872,9 @@ class ImagingProblem:
             return self._shared.misfit_payload
         if self._misfit_payload_cache is None:
             self._misfit_payload_cache = _MisfitPayload(
-                self.misfit, self._shared.groups
+                self.misfit,
+                self._shared.groups,
+                self._shared.misfit_payload.unit_defaults,
             )
         return self._misfit_payload_cache
 
@@ -1201,7 +1221,7 @@ class ImagingProblem:
         state: Optional[ControlState] = None,
         mesh_averaging_wavelengths: float = 0.5,
         mesh_transfer: Optional[str] = None,
-        mesh_smoothing_length: Optional[float] = None,
+        mesh_smoothing_length: Optional[Any] = None,
         transfer: Optional[Transfer] = None,
         discovery_frequencies: Optional[Iterable[Any]] = None,
     ) -> "ImagingProblem":
@@ -1225,14 +1245,17 @@ class ImagingProblem:
                 explicitly replacing mesh blocks.
             transfer: ``im.Transfer.nodal()`` (default) or
                 ``im.Transfer.l2(smooth=100 * u.m)`` for integral projection
-                with optional model smoothing. Bare smoothing lengths are meters.
+                with optional model smoothing. Bare smoothing lengths are in
+                the simulation's default length (``m`` unless
+                ``Project(units=...)`` says otherwise).
                 Use ``smooth_wavelengths`` instead for accepted-wavespeed-dependent smoothing.
                 Cannot be combined with the legacy mesh transfer keywords.
             mesh_transfer: Legacy spelling: ``"nodal"`` (default) or ``"l2"``. L2 transfer
                 integrates the source and target constrained bases on their
                 common partition, for refinement or coarsening.
-            mesh_smoothing_length: Nonnegative smoothing length in meters for
-                L2 transfer. Zero gives an L2 projection; positive values solve
+            mesh_smoothing_length: Nonnegative smoothing length for L2
+                transfer, a length quantity or a bare number in the default
+                length. Zero gives an L2 projection; positive values solve
                 the target mass-plus-length-squared-stiffness system. Smooths
                 control coefficients (log updates for log controls), not the
                 authored reference. Requires ``mesh_transfer="l2"``.
@@ -1262,7 +1285,8 @@ class ImagingProblem:
         """
 
         policy = resolve_transfer(transfer, mesh_transfer, mesh_smoothing_length)
-        mesh_transfer, mesh_smoothing_length = policy.method, policy.smoothing_length
+        mesh_transfer = policy.method
+        mesh_smoothing_length = policy.smoothing_length_m(self.simulation)
         shared = self._shared
         self._ensure_registry()
         old_full = shared.space
@@ -2206,7 +2230,8 @@ class ImagingProblem:
 
         - ``source.<i>.position`` (metres) moves the (inline) physical source
           point, converted to the point's authored coordinate units (its own
-          units, else the simulation's default length units, else ``km``).
+          units, else the simulation's default length, ``m`` unless
+          ``Project(units=...)`` says otherwise).
         - ``source.<i>.mechanism`` is installed when its coordinate scale is
           known (``/scaling/<block>`` of the state, else the problem's
           reference :attr:`mechanism_scaling`, else Sauce's registry

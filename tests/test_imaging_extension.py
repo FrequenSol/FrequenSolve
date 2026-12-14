@@ -241,12 +241,18 @@ def test_lags_and_half_offsets_normalize_units():
         "lags": {"count": 3, "origin": -20.0, "spacing": 20.0, "units": "ms"},
     }
     offsets = HalfOffsets("vp", [[-25.0, 0.0], [0.0, 0.0], [25.0, 0.0]], packet_mb=8)
-    assert offsets.n_axis == 3 and offsets.units == "m"
+    # bare half-offsets are in the default length (m) until bound
+    assert offsets.n_axis == 3 and offsets.units is None
+    assert offsets.length_units == "m"
     np.testing.assert_allclose(offsets.coordinates()[:, 0], [-25.0, 0.0, 25.0])
     assert offsets.to_fs()["offsets"]["packet_mb"] == 8.0
+    assert offsets.to_fs()["offsets"]["units"] == "m"
+    bound = offsets.with_default_length("km")
+    assert bound.units == "km"
+    np.testing.assert_allclose(bound.coordinates()[:, 0], [-25e3, 0.0, 25e3])
     km = HalfOffsets("vp", np.array([[0.1, 0.0]]) * u.km)
     np.testing.assert_allclose(km.coordinates(), [[100.0, 0.0]])
-    assert km.units == "m"
+    assert km.units == "km" and km.with_default_length("m") == km
 
     with pytest.raises(TypeError, match="replaced by HalfLags.*origin / 2"):
         Lags("vp", count=3, origin=-20 * u.ms, spacing=10 * u.ms)

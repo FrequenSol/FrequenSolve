@@ -275,6 +275,33 @@ def test_diff_gathers_returns_three_axes():
     assert all(axis.figure is fig for axis in axes)
 
 
+@pytest.mark.parametrize("stack", ["horizontal", "vertical"])
+def test_diff_gathers_labels_each_panel_once(stack):
+    trace = _time_trace()
+    fig, axes = diff_gathers(trace, 0.8 * trace, stack=stack)
+    try:
+        xlabels = [axis.get_xlabel() for axis in axes]
+        ylabels = [axis.get_ylabel() for axis in axes]
+        receiver, time = xlabels[-1], ylabels[0]
+        assert receiver and time
+        if stack == "vertical":
+            # shared receiver axis below the bottom panel; time on every panel
+            assert xlabels == ["", "", receiver]
+            assert ylabels == [time] * 3
+            width, height = fig.get_size_inches()
+            assert height > width
+        else:
+            assert xlabels == [receiver] * 3
+            assert ylabels == [time, "", ""]
+        assert [axis.get_title() for axis in axes] == [
+            "Baseline",
+            "Monitor",
+            "Difference",
+        ]
+    finally:
+        plt.close(fig)
+
+
 def test_frequency_plots_accept_dataarrays():
     trace = _frequency_trace()
 

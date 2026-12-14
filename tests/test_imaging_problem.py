@@ -1266,19 +1266,20 @@ def test_simulation_at_installs_mechanisms_from_reference_coordinates(tmp_path):
     assert point.amplitude["value"] == pytest.approx(3.0 * s_ref)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "imaging.controls.source_metres_per_unit still reads bare source "
-        "coordinates in km (_DEFAULT_LENGTH_UNITS) instead of the simulation's "
-        "default length (SI unless Project/simulation units say otherwise)"
-    ),
-)
 def test_source_metres_per_unit_reads_bare_points_in_the_default_length(tmp_path):
+    import frequensolve as fs
     from frequensolve.imaging.controls import source_metres_per_unit
 
     sim = layered_simulation(tmp_path / "bare", source_units=None, save=False)
     np.testing.assert_array_equal(source_metres_per_unit(sim), [1.0, 1.0])
+
+    # the simulation's own default, then its project's
+    sim.units.defaults = {"length": "km"}
+    np.testing.assert_array_equal(source_metres_per_unit(sim), [1000.0, 1000.0])
+    project = fs.Project(name="p", path=tmp_path / "p", units={"length": "ft"})
+    sim = project.new_simulation(name="s", physics="acoustic", dimension=2)
+    sim.acquisition.add_sources(kind="scalar", coords=[[1.0, 2.0]])
+    np.testing.assert_allclose(source_metres_per_unit(sim), [0.3048])
 
 
 def test_source_positions_convert_between_metres_and_bare_default_lengths(tmp_path):

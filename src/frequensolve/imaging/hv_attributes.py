@@ -9,6 +9,8 @@ from typing import Any
 
 import numpy as np
 
+from frequensolve.units import Q_, is_quantity, simulation_default_units
+
 from ._hv_research import HVResearchSolver, endpoint_projection
 from .receiver_pool import ReceiverPool
 from .spectral_attributes import SpectralAttribute, SpectralJetLinearization
@@ -158,7 +160,9 @@ class HVAttributeProblem:
 
     All PDE work runs through FrequenSolve's saved spectral states and modeled
     VJPs. Shared raw problems reuse the forward jets across attribute variants.
-    Coordinates must identify every physical output receiver, in length units.
+    Coordinates must identify every physical output receiver: length
+    quantities, or bare numbers in the simulation's default length (``m``
+    unless ``Project(units=...)`` says otherwise). ``sigma_m`` is in metres.
     Restriction retains the objective; use first-order optimization only.
     """
 
@@ -169,6 +173,9 @@ class HVAttributeProblem:
             raise ValueError("HV attributes require independent physical shots")
         if not isinstance(config, HVAttribute):
             raise TypeError("config must be HVAttribute")
+        if not is_quantity(coordinates):
+            units = simulation_default_units(problem.simulation, "length")
+            coordinates = Q_(np.asarray(coordinates, dtype=float), units)
         x = np.asarray(coordinates.to("m").magnitude, float)
         if x.ndim == 1:
             x = x[:, None]

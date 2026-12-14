@@ -455,7 +455,7 @@ def diff_gathers(
     A: float | None = None,
     units: str = "",
     cmap: str = "Greys",
-    figsize: tuple[float, float] = (10, 4),
+    figsize: tuple[float, float] | None = None,
     fontsize: float | None = 12,
     Tf: float | None = None,
     T_max: float | None = None,
@@ -481,7 +481,8 @@ def diff_gathers(
         A: Optional symmetric amplitude limit.
         units: Receiver axis display units label.
         cmap: Matplotlib colormap.
-        figsize: Figure size when creating axes.
+        figsize: Figure size when creating axes; defaults to ``(10, 4)``
+            side by side and ``(6, 9)`` stacked.
         fontsize: Optional global font size.
         Tf: Deprecated final-time alias.
         T_max: Optional final time to include.
@@ -491,7 +492,10 @@ def diff_gathers(
         amplify_diff: Multiplicative factor applied to the difference panel.
         titles: Three panel titles.
         title: Optional figure title.
-        stack: ``"horizontal"`` or ``"vertical"`` panel layout.
+        stack: ``"horizontal"`` or ``"vertical"`` panel layout. Panels share
+            the receiver axis when stacked and the time axis side by side;
+            every panel carries the label of its own axis, and the shared
+            one is labelled once (bottom row or left column).
         save: Optional output image path.
         show: Whether to show the figure.
         grid: Whether to draw grid lines on each axes.
@@ -512,15 +516,18 @@ def diff_gathers(
     x_axis = receiver_axis(baseline, units=units)
     time = coordinate_values(baseline, "time", scale=T_scale, require_numeric=True)
 
+    if stack not in ("horizontal", "vertical"):
+        raise ValueError("stack must be 'horizontal' or 'vertical'")
+    vertical = stack == "vertical"
     plt = _pyplot()
     _apply_font_size(fontsize)
     if ax is None:
-        if stack == "vertical":
+        if figsize is None:
+            figsize = (6, 9) if vertical else (10, 4)
+        if vertical:
             fig, axes = plt.subplots(3, 1, figsize=figsize, sharex=True)
-        elif stack == "horizontal":
-            fig, axes = plt.subplots(1, 3, figsize=figsize, sharey=True)
         else:
-            raise ValueError("stack must be 'horizontal' or 'vertical'")
+            fig, axes = plt.subplots(1, 3, figsize=figsize, sharey=True)
     else:
         axes = np.asarray(ax).ravel()
         if axes.size != 3:
@@ -549,8 +556,12 @@ def diff_gathers(
             grid=grid,
             colorbar=colorbar,
         )
-        axis.set_xlabel(x_axis.label)
-    axes[0].set_ylabel(coordinate_label(baseline, "time", "Time"))
+    time_label = coordinate_label(baseline, "time", "Time")
+    last = len(axes) - 1
+    for index, axis in enumerate(axes):
+        # The shared axis is labelled once: bottom panel / left panel.
+        axis.set_xlabel(x_axis.label if not vertical or index == last else "")
+        axis.set_ylabel(time_label if vertical or index == 0 else "")
     if title is not None:
         fig.suptitle(title)
 

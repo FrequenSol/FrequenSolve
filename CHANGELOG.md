@@ -58,6 +58,40 @@ prepared.
   read in the default units and converted, and its control coefficients are
   read in those solver units, until the solver optimizes controls in authored
   units.
+- **Imaging inputs follow the default units too.** Bare lengths in imaging
+  controls and workflows are read in the simulation's default length (m unless
+  `Project(units=...)` says otherwise) instead of km or a fixed metre:
+  `DepthProfile`/`GridParameters` spacings and extents, interface
+  displacements, source-position controls, `ControlVector.to_grid` grids
+  without units, `SourceAperture` offsets and bounds, half-offset and
+  `Extension(offset_scale=...)` values, `Transfer`/mesh smoothing lengths,
+  source tapers and spatial windows, mesh exports, HV coordinates and HV
+  `scale` (pressure), and the distances and velocities of `Preprocess`
+  hooks (`offset_taper` `d0`/`d1`, `scholte_notch`, `slow_velocity_mute` and
+  `slow_velocity_pass`), which are now written with their units. Material
+  control `limits=` are converted into the block's units: a bare limit is in
+  the property's default units, a quantity keeps its own, and the block is in
+  the reference's own units or, for a bare reference, the solver's registered
+  units (km/s, g/cm^3, GPa). Limits given in different units than the
+  reference were compared as raw numbers before.
+- **Explicit regularization weights on finely-authored blocks change
+  meaning.** The solver now keeps material control vectors in the units their
+  property is authored in, not always in its registered km/s, g/cm^3 or GPa.
+  For a block authored in finer units (m/s, kg/m^3, Pa), whose values are
+  larger by a factor `r` (1000 for m/s against km/s), an explicit Tikhonov
+  `alpha` therefore acts `r**2` more strongly and an explicit TV or TGV
+  weight `r` more strongly. Divide explicit weights by `r**2` (Tikhonov) or
+  `r` (TV/TGV) to keep a tuned regularization.
+  `NativeRegularization(fractional_scales=...)` and `ReceiverBlockDiagonal`
+  `scales` are likewise in the block's units: a kg/m^3 density block needs
+  `{"rho": 2000.0}`, a bare-authored one (written in g/cm^3) `{"rho": 2.0}`.
+- `FWIOperatorJob` documentation: under `sensitivity_quadrature="auto"` the
+  solver keeps native quadrature for every `fwi_operator` action, so FWI
+  gradients are exact covectors of the discrete objective; unweighted nodal
+  tensor sampling is for RTM images, or explicit `"tensor_points"`.
+- `diff_gathers(..., stack="vertical")` labels the shared receiver axis once
+  under the bottom panel and the time axis on every panel, and defaults to a
+  tall figure.
 - **Solver inputs carry their units for every dimensional value.** When the
   solver's capability catalog lists `units.tagged_quantities`, the SDK writes
   the values Sauce used to read in fixed units as `{"value", "units"}`: mesh

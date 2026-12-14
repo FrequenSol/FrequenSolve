@@ -13,8 +13,11 @@ pytestmark = pytest.mark.unit
 
 def test_transfer_factories_normalize_physical_lengths():
     assert im.Transfer.l2(smooth=0.1 * u.km) == im.Transfer.l2(smooth=100 * u.m)
-    assert im.Transfer.l2(smooth=100) == im.Transfer.l2(smooth=100 * u.m)
+    assert im.Transfer.l2(smooth=0.1 * u.km).smoothing_length_m() == 100.0
+    # bare lengths are in the default length (m) ...
+    assert im.Transfer.l2(smooth=100).smoothing_length_m() == 100.0
     assert im.Transfer.l2().smoothing_length == 0
+    assert im.Transfer.l2().smoothing_length_m() == 0.0
     assert im.Transfer.nodal().method == "nodal"
     assert im.Transfer.nodal().smoothing_length == 0
     with pytest.raises(dataclasses.FrozenInstanceError):
@@ -36,6 +39,20 @@ def test_transfer_rejects_wrong_units_and_vector_lengths():
         im.Transfer.l2(smooth=[10, 20] * u.m)
     with pytest.raises(TypeError, match="scalar length"):
         im.Transfer.l2(smooth="100 m")
+
+
+def test_bare_transfer_lengths_follow_the_simulation_default_length(tmp_path):
+    import frequensolve as fs
+
+    project = fs.Project(name="p", path=tmp_path / "p", units={"length": "km"})
+    km = project.new_simulation(name="km", physics="acoustic", dimension=2)
+    si = fs.Project(name="q", path=tmp_path / "q").new_simulation(
+        name="si", physics="acoustic", dimension=2
+    )
+    bare, pint = im.Transfer.l2(smooth=0.1), im.Transfer.l2(smooth=0.1 * u.km)
+    assert bare.smoothing_length_m(km) == pint.smoothing_length_m(km) == 100.0
+    assert bare.smoothing_length_m(si) == pytest.approx(0.1)
+    assert pint.smoothing_length_m(si) == 100.0
 
 
 @pytest.mark.parametrize(

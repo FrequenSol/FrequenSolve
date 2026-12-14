@@ -503,7 +503,8 @@ Source control coordinates
 ``source.<i>.position`` is in metres, as Sauce exports it, whatever units the
 simulation authors its source points in: FrequenSolve converts to and from
 the points' coordinate units (a point's own units, else the simulation's
-default length units, else Sauce's default ``km``) when it builds placeholder
+default length: ``m`` unless ``Project(units=...)`` or ``units.defaults``
+say otherwise) when it builds placeholder
 baselines and when :meth:`~frequensolve.imaging.ImagingProblem.simulation_at`
 moves a source. Signatures are dimensionless multipliers.
 
@@ -1336,8 +1337,9 @@ uses the outward extension of the boundary model, which is held fixed.
 
 For meshed materials, low-level ``FWIOperatorJob`` and ``ControlGradientJob``
 default to ``sensitivity_quadrature="auto"``, which retains wavefield quadrature
-for meshed materials and consistent discrete Jacobian actions. Tensor volume
-pullbacks instead default to nodal sensitivities (see below). Explicit
+for meshed materials and consistent discrete Jacobian actions. Every
+``FWIOperatorJob`` action keeps native quadrature under ``auto``; only RTM
+images default to nodal tensor sensitivities (see below). Explicit
 ``"material_intersections"`` evaluates volume pullbacks on wavefield/material-cell
 intersections. This experimental option leaves forward
 assembly, JVPs, face quadrature and wavefield DOFs unchanged, so its covector is
@@ -1404,7 +1406,12 @@ profiles and tensor hat lattices. Use ``regularization=`` on ``FWI``, ``Stage`` 
    result = im.FWI(problem, stages, regularization=regularization).run()
 
 To regularize fractional material changes, supply fixed reference scales in
-each control vector's units:
+each control vector's units. Sauce keeps a material control vector in the
+units its property is written in: a property authored with units keeps them,
+and a bare controlled property is written in the solver's registered units
+(``km/s``, ``s/km``, ``g/cm**3``, ``GPa``). For a model authored with bare
+SI numbers (``Ss``/``Sp`` in s/m, ``Rho`` in kg/m³), the blocks are in s/km
+and g/cm³:
 
 .. code-block:: python
 
@@ -1412,6 +1419,9 @@ each control vector's units:
        im.Smoothing(kind="tikhonov", alpha=alpha),
        fractional_scales={"ss": 0.8, "sp": 0.4, "rho": 2.0},
    )
+
+Had the same density been authored as ``2000 * u.kg / u.m**3``, its block would
+be in kg/m³ and need ``"rho": 2000.0``.
 
 Sauce evaluates each named block's energy on ``u / scale`` and freezes the
 scales in the prepared stage context. Tikhonov, TV and TGV all support this
@@ -2298,6 +2308,7 @@ resolved native coarse space; construct it using the normal mesh adaptation API:
        key: im.MeshParameters(prop, "solid", frequency=4, epw=0.5)
        for key, prop in {"ss": "Ss", "sp": "Sp", "rho": "Rho"}.items()
    })
+   # Scales in the blocks' units: bare Ss, Sp, Rho are written in s/km, g/cm³.
    local = im.ReceiverBlockDiagonal(
        controls=("ss", "sp", "rho"), probe_count=16,
        scales={"ss": 0.8, "sp": 0.4, "rho": 2.0},
@@ -2904,16 +2915,20 @@ Tensor-point sensitivities
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The default ``sensitivity_quadrature="auto"`` samples tensor-hat volume
-sensitivities at control nodes without cell-volume weights for RTM and FWI
-pullbacks. The gridded-image mapper supports curved elements and averages shared
+sensitivities at control nodes without cell-volume weights for RTM images
+only. Every ``FWIOperatorJob`` action keeps native quadrature under ``auto``,
+so FWI gradients are exact coefficient covectors of the discrete objective (the
+transpose of the JVP, as optimizers, Taylor tests and regularization weights
+require); pass ``sensitivity_quadrature="tensor_points"`` to sample FWI
+pullbacks at the nodes. The gridded-image mapper supports curved elements and averages shared
 samples. These are approximate nodal sensitivities, not integrated coefficient
 covectors, expressed per physical km^D rather than solver-coordinate volume.
 Tensor controls must be full-dimensional Cartesian grids sharing one
 layout per material layer. Depth-only layers keep native quadrature; mixed
 tensor/depth controls within a layer are rejected pending strip integration.
 
-Use explicit ``"wavefield"`` for discrete coefficient derivatives and transpose
-tests. Auto keeps Born/JVP, normal and WRI curvature actions discrete. Forward
+Use explicit ``"wavefield"`` for discrete coefficient derivatives of RTM
+images. Forward
 assembly and face terms are unchanged. Smoothing generated tensor sensitivities
 uses nodal input; explicit input vectors retain their configured input role.
 

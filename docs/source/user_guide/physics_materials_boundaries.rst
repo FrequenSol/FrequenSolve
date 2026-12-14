@@ -56,24 +56,29 @@ Model Material Properties
      - Shear :term:`quality factor` for attenuation.
    * - ``epsilon``
      - ``1``
-     - ``elastic:vti``, ``elastic:tti``, ``poroelastic:vti``, ``poroelastic:tti``
+     - ``elastic:vti``, ``elastic:tti``, ``elastic:hti``, ``poroelastic:vti``,
+       ``poroelastic:tti``
      - Thomsen-style P-wave :term:`anisotropy` parameter.
    * - ``gamma``
      - ``1``
-     - ``elastic:vti``, ``elastic:tti``, ``poroelastic:vti``, ``poroelastic:tti``
+     - ``elastic:vti``, ``elastic:tti``, ``elastic:hti``, ``poroelastic:vti``,
+       ``poroelastic:tti``
      - Thomsen-style S-wave anisotropy parameter.
    * - ``delta``
      - ``1``
-     - ``elastic:vti``, ``elastic:tti``, ``poroelastic:vti``, ``poroelastic:tti``
+     - ``elastic:vti``, ``elastic:tti``, ``elastic:hti``, ``poroelastic:vti``,
+       ``poroelastic:tti``
      - Thomsen-style near-vertical P-wave anisotropy parameter.
    * - ``phi``
      - angle
-     - ``elastic:tti``, ``poroelastic:tti``
-     - Symmetry-axis azimuth or rotation for tilted transverse isotropy.
+     - ``elastic:tti``, ``elastic:hti``, ``poroelastic:tti``
+     - Symmetry-axis azimuth from ``+x`` for tilted or horizontal transverse
+       isotropy (no effect in 2D).
    * - ``theta``
      - angle
      - ``elastic:tti``, ``poroelastic:tti``
-     - Symmetry-axis tilt for tilted transverse isotropy.
+     - Symmetry-axis tilt from ``+z`` for tilted transverse isotropy
+       (``elastic:hti`` fixes it at 90 degrees).
    * - ``k_dry``
      - ``M/(L*T^2)``
      - ``poroelastic:direct``, ``poroelastic:direct_jkd``
@@ -137,7 +142,31 @@ units.
 
 Required fields depend on the selected physics. ``acoustic`` requires
 ``Vp`` and ``Rho``. ``elastic:iso`` requires ``Vp``, ``Vs``, and ``Rho``;
-``elastic:vti`` and ``elastic:tti`` also require ``epsilon``. Direct
+``elastic:vti``, ``elastic:tti`` and ``elastic:hti`` also require ``epsilon``.
+``elastic:hti`` is horizontal transverse isotropy: a tilted medium whose
+symmetry axis is horizontal, at azimuth ``phi`` from ``+x`` (along ``x`` in
+2D). It accepts ``Qp``, ``Qs``, ``gamma``, ``delta`` and ``phi``; its tilt is
+fixed, so a ``theta`` property is ignored with a warning. The solver never
+infers HTI from the properties: select it with ``physics="elastic:hti"`` on the
+layer or simulation, for example
+
+.. code-block:: python
+
+   model.add_layer(
+       name="fractured",
+       physics="elastic:hti",
+       properties={
+           "Vp": 3000.0,  # m/s
+           "Vs": 1500.0,  # m/s
+           "Rho": 2400.0,  # kg/m^3
+           "epsilon": 0.1,
+           "delta": 0.05,
+           "gamma": 0.08,
+           "phi": 30.0,  # degrees
+       },
+   )
+
+Direct
 :term:`poroelastic` modes require ``k_dry``, ``mu_dry``, and the shared
 :term:`Biot` solid/fluid/transport properties. Elastic-frame poroelastic modes require
 ``Vp``, ``Vs``, ``Rho``, and the shared Biot properties. :term:`JKD` modes also

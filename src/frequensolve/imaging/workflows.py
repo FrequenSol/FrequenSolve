@@ -354,10 +354,13 @@ class Stage:
             wavelengths at the largest requested control sizing frequency.
         transfer: ``im.Transfer.nodal()`` (default) or
             ``im.Transfer.l2(smooth=100 * u.m)`` for explicit mesh changes.
-            Smoothing lengths accept length quantities or numbers in meters.
+            Smoothing lengths accept length quantities or numbers in the
+            simulation's default length (``m`` unless ``Project(units=...)``
+            says otherwise).
         mesh_transfer: Legacy spelling: ``"nodal"`` or ``"l2"``.
-        mesh_smoothing_length: L2 projection smoothing length in meters (zero
-            for unsmoothed projection). Applied once at the stage boundary.
+        mesh_smoothing_length: L2 projection smoothing length, a quantity or
+            a number in the default length (zero for unsmoothed projection).
+            Applied once at the stage boundary.
         controls: Change the control layout from this stage on: a complete
             :class:`~frequensolve.imaging.controls.ControlSpace` or a mapping
             ``{block key: new block spec}`` replacing those blocks (e.g.
@@ -385,7 +388,7 @@ class Stage:
     controls: Any = None
     mesh_averaging_wavelengths: float = 0.5
     mesh_transfer: Optional[str] = None
-    mesh_smoothing_length: Optional[float] = None
+    mesh_smoothing_length: Optional[Any] = None
     kernel_derivative: Optional[Mapping[str, Any]] = None
     transfer: Optional[Transfer] = None
     patches: Any = None
@@ -4886,6 +4889,7 @@ def sensitivity_kernel_job(
         misfit = _MisfitPayload(
             kernel_misfit,
             [dataclasses.replace(g, observed=None, derivatives={}) for g in groups],
+            problem._misfit_payload.unit_defaults,
         )
     else:
         observed_arg = observed
