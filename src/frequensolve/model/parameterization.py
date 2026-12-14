@@ -9,12 +9,15 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import numpy as np
 from numpy.typing import ArrayLike
 
+from frequensolve.geometry.frame import _fixed_value_dimension, _is_angle_axis
 from frequensolve.model.property import Property
 from frequensolve.units import (
+    BUILTIN_DEFAULT_UNITS,
     _magnitude_in,
     default_units,
     is_quantity,
     unit_expression,
+    ureg,
 )
 from frequensolve.util.mixins import ExportContext
 
@@ -69,25 +72,117 @@ def _coefficient_vector(values: ArrayLike, *, minimum: int) -> np.ndarray:
     return np.array(array, copy=True)
 
 
-# Axis names Sauce reads as angles; blank units keep them in radians.
-_ANGLE_AXES = frozenset(
-    ("theta", "phi", "azimuth", "polar", "colatitude", "lon", "longitude", "lat")
-    + ("latitude",)
-)
+# Control units: one unit, or one entry per tensor axis (``None`` = bare).
+_ControlUnits = Union[None, str, Tuple[Optional[str], ...]]
 
 
-def _control_units(units: Optional[str], axes: Sequence[str]) -> Optional[str]:
-    """Return the units to write for control positions.
+def _axis_units(
+    units: Any, axis: str, what: str, *, shared: bool = False
+) -> Optional[str]:
+    """Return the position units of ``axis`` after checking their dimension.
 
-    Bare positions are in the default length. Sauce reads blank units as km,
-    so they are always written, except on angular axes, which stay blank.
+    Angle axes (``theta``, ``phi``, ``lon``, ``lat``, ...) take angle units
+    and every other axis length units, as the solver requires. ``shared``
+    marks one unit given for every tensor axis, for the error hint.
     """
 
-    if units is not None:
-        return units
-    if any(str(axis).strip().lower() in _ANGLE_AXES for axis in axes):
+    if units is None:
         return None
-    return default_units("length")
+    if is_quantity(units):
+        units = units.units
+    text = units.strip() if isinstance(units, str) else unit_expression(units)
+    if not text:
+        raise ValueError(f"{what} units cannot be empty")
+    dimension = _fixed_value_dimension(axis)
+    try:
+        unit = ureg.Unit(text)
+    except Exception as exc:
+        raise ValueError(f"{what}: unknown units {text!r}") from exc
+    if (
+        unit.dimensionality
+        != ureg.Unit(BUILTIN_DEFAULT_UNITS[dimension]).dimensionality
+    ):
+        example = "'deg' or 'rad'" if dimension == "angle" else "'m' or 'km'"
+        hint = "; give one unit per axis" if shared else ""
+        raise ValueError(
+            f"{what} units {text!r} do not fit {dimension} axis {axis!r}: use "
+            f"{dimension} units such as {example}{hint}"
+        )
+    return text
+
+
+def _tensor_axis_units(
+    units: Any, axes: Sequence[str], what: str
+) -> List[Optional[str]]:
+    """Return one checked unit (or ``None``) per tensor axis.
+
+    ``units`` is ``None``, one unit for every axis, or one entry per axis.
+    """
+
+    if units is None:
+        return [None] * len(axes)
+    if isinstance(units, str) or not isinstance(units, Sequence):
+        return [_axis_units(units, axis, what, shared=True) for axis in axes]
+    entries = list(units)
+    if len(entries) != len(axes):
+        raise ValueError(
+            f"{what} units must be one unit or one per axis ({len(axes)}), got "
+            f"{len(entries)}"
+        )
+    return [_axis_units(entry, axis, what) for entry, axis in zip(entries, axes)]
+
+
+def _collapse_units(units: Sequence[Optional[str]]) -> _ControlUnits:
+    """Return one unit (or ``None``) when every axis agrees, else a tuple."""
+
+    return units[0] if len(set(units)) == 1 else tuple(units)
+
+
+def _export_units(units: Optional[str], axis: str) -> str:
+    """Return the units written for ``axis`` positions: given, else the default.
+
+    Bare positions are in the default unit of the axis dimension (degrees on
+    angle axes unless the project or simulation changes it), always written.
+    """
+
+    return units or default_units(_fixed_value_dimension(axis))
+
+
+def _stored_units(units: Optional[str], axis: str) -> Optional[str]:
+    """Return the units of positions read from solver input.
+
+    The solver reads blank angle positions in radians; blank lengths stay bare.
+    """
+
+    if units is None or not str(units).strip():
+        return "rad" if _is_angle_axis(axis) else None
+    return units
+
+
+def _quantity_positions(
+    values: Any, units: Optional[str], axis: str, what: str, name: str
+) -> Tuple[Any, Optional[str]]:
+    """Return positions with quantities converted, and their units.
+
+    Without ``units`` the first quantity's units are used; bare numbers in a
+    list that mixes them with quantities are already in those units.
+    """
+
+    items = list(values) if isinstance(values, (list, tuple)) else [values]
+    first = next((item for item in items if is_quantity(item)), None)
+    if first is None:
+        return values, units
+    units = _axis_units(units or first.units, axis, what)
+    return _magnitude_in(values, units, f"{what} {name}"), units
+
+
+def _per_axis(values: Any, count: int) -> Any:
+    """Return a Pint array as a list of per-axis quantities; others unchanged."""
+
+    if is_quantity(values) and np.ndim(values.magnitude) == 1:
+        if len(values) == count:
+            return [values[k] for k in range(count)]
+    return values
 
 
 @dataclass
@@ -98,7 +193,11 @@ class HatControl:
     ``"zero"`` (default) leaves the reference property there, ``"hold"``
     continues the first or last coefficient outward (see
     :data:`CONTROL_EXTRAPOLATIONS`). ``origin`` and ``spacing`` are in
-    ``units``, the simulation's default length when omitted.
+    ``units``, or Pint quantities. An angle axis (``theta``, ``phi``, ``lon``,
+    ``lat``, ...) takes angle units and bare angles are in the default angle
+    (degrees unless the project or simulation changes it); every other axis
+    takes length units and bare values are in the default length. The units
+    are always written to the solver input.
     """
 
     axis: str
@@ -113,11 +212,13 @@ class HatControl:
     def __post_init__(self) -> None:
         self.axis = str(self.axis).strip()
         self.coordinate_system = str(self.coordinate_system).strip()
-        self.units = None if self.units is None else str(self.units).strip()
+        self.units = _axis_units(self.units, self.axis, "hat control")
         self.extrapolate = _validate_extrapolate(self.extrapolate)
         quantities = [v for v in (self.origin, self.spacing) if is_quantity(v)]
         if quantities:
-            self.units = unit_expression(self.units or quantities[0].units)
+            self.units = _axis_units(
+                self.units or quantities[0].units, self.axis, "hat control"
+            )
             self.origin, self.spacing = (
                 _magnitude_in(v, self.units, "hat control position")
                 for v in (self.origin, self.spacing)
@@ -129,8 +230,6 @@ class HatControl:
             raise ValueError("hat control requires a coordinate axis")
         if not self.coordinate_system:
             raise ValueError("hat control requires a coordinate system")
-        if self.units == "":
-            raise ValueError("hat control units cannot be empty")
         if not np.isfinite(self.origin):
             raise ValueError("hat control origin must be finite")
         if not np.isfinite(self.spacing) or self.spacing <= 0.0:
@@ -163,10 +262,8 @@ class HatControl:
             "origin": self.origin,
             "spacing": self.spacing,
             "coefficients": np.asarray(self.coefficients).tolist(),
+            "units": _export_units(self.units, self.axis),
         }
-        units = _control_units(self.units, [self.axis])
-        if units is not None:
-            payload["units"] = units
         if self.extrapolate != "zero":
             payload["extrapolate"] = self.extrapolate
         return payload
@@ -181,9 +278,22 @@ class HatControl:
             coefficients=data["coefficients"],
             origin=data.get("origin", 0.0),
             coordinate_system=data.get("coordinate_system", "global"),
-            units=data.get("units"),
+            units=_stored_units(data.get("units"), data["axis"]),
             extrapolate=data.get("extrapolate", "zero"),
         )
+
+    @property
+    def axis_units(self) -> Tuple[Optional[str], ...]:
+        """Return the position units of the axis, ``(None,)`` when bare."""
+
+        return (self.units,)
+
+    def _bare_positions(self) -> List[Tuple[str, str, Any]]:
+        """Return ``(field, dimension, values)`` for positions without units."""
+
+        if self.units is not None:
+            return []
+        return [("spacing", _fixed_value_dimension(self.axis), self.spacing)]
 
 
 @dataclass
@@ -193,7 +303,10 @@ class BSplineControl:
     ``extrapolate`` says what happens outside the active knot interval:
     ``"zero"`` (default) leaves the reference property there, ``"hold"``
     continues the end values outward (see :data:`CONTROL_EXTRAPOLATIONS`).
-    ``knots`` are in ``units``, the simulation's default length when omitted.
+    ``knots`` are in ``units``, or Pint quantities; an angle axis takes angle
+    units (bare angles in the default angle, degrees unless changed) and any
+    other axis length units (bare values in the default length), as for
+    :class:`HatControl`. The units are always written to the solver input.
     """
 
     axis: str
@@ -208,9 +321,12 @@ class BSplineControl:
     def __post_init__(self) -> None:
         self.axis = str(self.axis).strip()
         self.coordinate_system = str(self.coordinate_system).strip()
-        self.units = None if self.units is None else str(self.units).strip()
+        self.units = _axis_units(self.units, self.axis, "B-spline control")
         self.extrapolate = _validate_extrapolate(self.extrapolate)
         self.degree = int(self.degree)
+        self.knots, self.units = _quantity_positions(
+            self.knots, self.units, self.axis, "B-spline control", "knots"
+        )
         self.knots = np.asarray(self.knots, dtype=np.float64)
         if self.knots.ndim != 1 or self.knots.size < 2:
             raise ValueError("B-spline knots must be a one-dimensional array")
@@ -240,8 +356,6 @@ class BSplineControl:
             raise ValueError("B-spline control requires a coordinate axis")
         if not self.coordinate_system:
             raise ValueError("B-spline control requires a coordinate system")
-        if self.units == "":
-            raise ValueError("B-spline control units cannot be empty")
         self.knots = np.array(self.knots, copy=True)
 
     @property
@@ -277,10 +391,8 @@ class BSplineControl:
             "degree": self.degree,
             "knots": np.asarray(self.knots).tolist(),
             "coefficients": np.asarray(self.coefficients).tolist(),
+            "units": _export_units(self.units, self.axis),
         }
-        units = _control_units(self.units, [self.axis])
-        if units is not None:
-            payload["units"] = units
         if self.extrapolate != "zero":
             payload["extrapolate"] = self.extrapolate
         return payload
@@ -295,9 +407,22 @@ class BSplineControl:
             coefficients=data["coefficients"],
             degree=data.get("degree", 3),
             coordinate_system=data.get("coordinate_system", "global"),
-            units=data.get("units"),
+            units=_stored_units(data.get("units"), data["axis"]),
             extrapolate=data.get("extrapolate", "zero"),
         )
+
+    @property
+    def axis_units(self) -> Tuple[Optional[str], ...]:
+        """Return the knot units of the axis, ``(None,)`` when bare."""
+
+        return (self.units,)
+
+    def _bare_positions(self) -> List[Tuple[str, str, Any]]:
+        """Return ``(field, dimension, values)`` for positions without units."""
+
+        if self.units is not None:
+            return []
+        return [("knots", _fixed_value_dimension(self.axis), self.knots)]
 
 
 def _lattice_vector(
@@ -331,16 +456,25 @@ class TensorHatControl:
     columns outward (each axis coordinate is clamped into the lattice span), so
     a sparse lattice over part of a domain reaches the domain edges.
 
+    Each axis has its own position units. An angle axis (``theta``, ``phi``,
+    ``lon``, ``lat``, ...) takes angle units and every other axis length
+    units; bare values are in the default angle (degrees unless the project or
+    simulation changes it) or the default length, and the units are always
+    written to the solver input. A lattice mixing both lists its units per
+    axis, ``units=("m", "deg")``, or gives Pint quantities per axis,
+    ``spacing=[0.5 * u.m, 30 * u.deg]``.
+
     Args:
         axes: Distinct axis names in coefficient storage order.
         shape: Number of nodes per axis (at least two each).
-        origin: First node coordinate per axis.
-        spacing: Positive node spacing per axis.
+        origin: First node coordinate per axis (numbers or quantities).
+        spacing: Positive node spacing per axis (numbers or quantities).
         coefficients: Flat coefficient vector of length ``prod(shape)`` or an
             array with shape ``shape``.
         coordinate_system: Coordinate system the axes belong to.
-        units: Optional length units shared by all axes; defaults to the
-            simulation's default length (written on export).
+        units: Position units: one unit for every axis, or one entry per axis
+            (``None`` for a bare axis). Stored as one unit when every axis
+            agrees, else as a tuple; :attr:`axis_units` lists them per axis.
         extrapolate: ``"zero"`` (default) or ``"hold"`` outside the lattice
             span, applied along every axis (see :data:`CONTROL_EXTRAPOLATIONS`).
     """
@@ -351,7 +485,7 @@ class TensorHatControl:
     spacing: Sequence[float]
     coefficients: ArrayLike
     coordinate_system: str = "global"
-    units: Optional[str] = None
+    units: Any = None
     extrapolate: str = "zero"
     kind: str = field(default="tensor_hat", init=False)
 
@@ -360,7 +494,6 @@ class TensorHatControl:
             raise ValueError("tensor hat axes must be a sequence of axis names")
         self.axes = tuple(str(axis).strip() for axis in self.axes)
         self.coordinate_system = str(self.coordinate_system).strip()
-        self.units = None if self.units is None else str(self.units).strip()
         self.extrapolate = _validate_extrapolate(self.extrapolate)
         ndim = len(self.axes)
         if ndim not in (2, 3):
@@ -371,8 +504,19 @@ class TensorHatControl:
             raise ValueError("tensor hat axes must be distinct")
         if not self.coordinate_system:
             raise ValueError("tensor hat control requires a coordinate system")
-        if self.units == "":
-            raise ValueError("tensor hat control units cannot be empty")
+        units = _tensor_axis_units(self.units, self.axes, "tensor hat control")
+        positions = {"origin": self.origin, "spacing": self.spacing}
+        for name, values in positions.items():
+            values = _per_axis(values, ndim)
+            if isinstance(values, (list, tuple)) and len(values) == ndim:
+                values = list(values)
+                for k, axis in enumerate(self.axes):
+                    values[k], units[k] = _quantity_positions(
+                        values[k], units[k], axis, "tensor hat control", name
+                    )
+            positions[name] = values
+        self.origin, self.spacing = positions["origin"], positions["spacing"]
+        self.units = _collapse_units(units)
         shape = np.asarray(self.shape)
         if shape.ndim != 1 or shape.size != ndim:
             raise ValueError(
@@ -412,6 +556,23 @@ class TensorHatControl:
         """Return the number of lattice axes."""
 
         return len(self.shape)
+
+    @property
+    def axis_units(self) -> Tuple[Optional[str], ...]:
+        """Return the position units of each axis, ``None`` for a bare axis."""
+
+        if isinstance(self.units, tuple):
+            return self.units
+        return (self.units,) * len(self.axes)
+
+    def _bare_positions(self) -> List[Tuple[str, str, Any]]:
+        """Return ``(field, dimension, values)`` for axes without units."""
+
+        return [
+            (f"spacing[{k}]", _fixed_value_dimension(axis), self.spacing[k])
+            for k, (axis, units) in enumerate(zip(self.axes, self.axis_units))
+            if units is None
+        ]
 
     @property
     def size(self) -> int:
@@ -465,9 +626,8 @@ class TensorHatControl:
             "spacing": np.asarray(self.spacing).tolist(),
             "coefficients": np.asarray(self.coefficients).tolist(),
         }
-        units = _control_units(self.units, self.axes)
-        if units is not None:
-            payload["units"] = units
+        units = [_export_units(u, a) for u, a in zip(self.axis_units, self.axes)]
+        payload["units"] = units[0] if len(set(units)) == 1 else units
         if self.extrapolate != "zero":
             payload["extrapolate"] = self.extrapolate
         return payload
@@ -476,14 +636,20 @@ class TensorHatControl:
     def from_fs(cls, data: Mapping[str, Any]) -> "TensorHatControl":
         """Deserialize a tensor hat control."""
 
+        axes = data["axes"]
+        units = data.get("units")
+        if not isinstance(axes, str):
+            entries = units if isinstance(units, list) else [units] * len(axes)
+            if len(entries) == len(axes):
+                units = [_stored_units(u, axis) for u, axis in zip(entries, axes)]
         return cls(
-            axes=data["axes"],
+            axes=axes,
             shape=data["shape"],
             origin=data["origin"],
             spacing=data["spacing"],
             coefficients=data["coefficients"],
             coordinate_system=data.get("coordinate_system", "global"),
-            units=data.get("units"),
+            units=units,
             extrapolate=data.get("extrapolate", "zero"),
         )
 
@@ -544,8 +710,10 @@ class TensorBSplineControl:
         coefficients: Flat coefficient vector of length ``prod(shape)`` or an
             array with shape ``shape``.
         coordinate_system: Coordinate system the axes belong to.
-        units: Optional length units shared by all knot vectors; defaults to
-            the simulation's default length (written on export).
+        units: Knot units: one unit for every axis, or one entry per axis
+            (``None`` for a bare axis), with the per-axis rules and storage of
+            :class:`TensorHatControl`. Knot vectors may also be Pint
+            quantities, each axis in its own units.
         extrapolate: ``"zero"`` (default) or ``"hold"`` outside the knot
             spans, applied along every axis (see :data:`CONTROL_EXTRAPOLATIONS`).
     """
@@ -555,7 +723,7 @@ class TensorBSplineControl:
     knots: Sequence[ArrayLike]
     coefficients: ArrayLike
     coordinate_system: str = "global"
-    units: Optional[str] = None
+    units: Any = None
     extrapolate: str = "zero"
     kind: str = field(default="tensor_bspline", init=False)
 
@@ -564,7 +732,6 @@ class TensorBSplineControl:
             raise ValueError("tensor B-spline axes must be a sequence of axis names")
         self.axes = tuple(str(axis).strip() for axis in self.axes)
         self.coordinate_system = str(self.coordinate_system).strip()
-        self.units = None if self.units is None else str(self.units).strip()
         self.extrapolate = _validate_extrapolate(self.extrapolate)
         ndim = len(self.axes)
         if ndim not in (2, 3):
@@ -575,15 +742,19 @@ class TensorBSplineControl:
             raise ValueError("tensor B-spline axes must be distinct")
         if not self.coordinate_system:
             raise ValueError("tensor B-spline control requires a coordinate system")
-        if self.units == "":
-            raise ValueError("tensor B-spline control units cannot be empty")
+        units = _tensor_axis_units(self.units, self.axes, "tensor B-spline control")
         self.degree = _tensor_degrees(self.degree, ndim)
         if isinstance(self.knots, (str, bytes)) or len(self.knots) != ndim:
             raise ValueError(
                 f"tensor B-spline knots must list one knot vector per axis ({ndim})"
             )
         knots: List[np.ndarray] = []
-        for axis, degree, values in zip(self.axes, self.degree, self.knots):
+        for k, (axis, degree, values) in enumerate(
+            zip(self.axes, self.degree, self.knots)
+        ):
+            values, units[k] = _quantity_positions(
+                values, units[k], axis, "tensor B-spline control", "knots"
+            )
             vector = np.asarray(values, dtype=np.float64)
             try:
                 # The per-axis rules are exactly those of a 1-D B-spline map.
@@ -597,6 +768,7 @@ class TensorBSplineControl:
                 raise ValueError(f"tensor B-spline axis {axis!r}: {exc}") from exc
             knots.append(np.array(vector, copy=True))
         self.knots = tuple(knots)
+        self.units = _collapse_units(units)
         self.coefficients = self._flatten(self.coefficients)
 
     def _flatten(self, values: ArrayLike) -> np.ndarray:
@@ -629,7 +801,7 @@ class TensorBSplineControl:
         coefficients: Optional[ArrayLike] = None,
         *,
         coordinate_system: str = "global",
-        units: Optional[str] = None,
+        units: Any = None,
         extrapolate: str = "zero",
     ) -> "TensorBSplineControl":
         """Return a tensor B-spline with open knots on per-axis breakpoints.
@@ -643,11 +815,12 @@ class TensorBSplineControl:
         Args:
             axes: Distinct axis names in coefficient storage order.
             nodes: Breakpoints per axis, as a sequence in ``axes`` order or a
-                mapping keyed by axis name.
+                mapping keyed by axis name; each may be a Pint quantity.
             degree: Degree per axis or one degree for every axis.
             coefficients: Flat or shaped coefficients; zeros by default.
             coordinate_system: Coordinate system the axes belong to.
-            units: Optional length units of the breakpoints.
+            units: Breakpoint units, one for every axis or one per axis (see
+                the class documentation).
             extrapolate: ``"zero"`` or ``"hold"`` outside the spans.
         """
 
@@ -667,8 +840,12 @@ class TensorBSplineControl:
                 f"tensor B-spline nodes must list breakpoints per axis ({len(axes)})"
             )
         degrees = _tensor_degrees(degree, len(axes))
+        axis_units = _tensor_axis_units(units, axes, "tensor B-spline control")
         knots: List[np.ndarray] = []
-        for axis, p, values in zip(axes, degrees, nodes):
+        for k, (axis, p, values) in enumerate(zip(axes, degrees, nodes)):
+            values, axis_units[k] = _quantity_positions(
+                values, axis_units[k], axis, "tensor B-spline control", "nodes"
+            )
             breaks = np.asarray(values, dtype=np.float64)
             if breaks.ndim != 1 or breaks.size < 2:
                 raise ValueError(
@@ -691,7 +868,7 @@ class TensorBSplineControl:
             knots=knots,
             coefficients=coefficients,
             coordinate_system=coordinate_system,
-            units=units,
+            units=axis_units,
             extrapolate=extrapolate,
         )
 
@@ -700,6 +877,23 @@ class TensorBSplineControl:
         """Return the number of tensor axes."""
 
         return len(self.axes)
+
+    @property
+    def axis_units(self) -> Tuple[Optional[str], ...]:
+        """Return the knot units of each axis, ``None`` for a bare axis."""
+
+        if isinstance(self.units, tuple):
+            return self.units
+        return (self.units,) * len(self.axes)
+
+    def _bare_positions(self) -> List[Tuple[str, str, Any]]:
+        """Return ``(field, dimension, values)`` for axes without units."""
+
+        return [
+            (f"knots[{k}]", _fixed_value_dimension(axis), self.knots[k])
+            for k, (axis, units) in enumerate(zip(self.axes, self.axis_units))
+            if units is None
+        ]
 
     @property
     def shape(self) -> Tuple[int, ...]:
@@ -720,8 +914,9 @@ class TensorBSplineControl:
     def axis_controls(self) -> List[BSplineControl]:
         """Return one zero-coefficient :class:`BSplineControl` per axis.
 
-        Each shares the tensor's coordinate system, units and extrapolation
-        policy, so it evaluates the one-dimensional factor of the basis.
+        Each has its axis' units and shares the tensor's coordinate system
+        and extrapolation policy, so it evaluates the one-dimensional factor
+        of the basis.
         """
 
         return [
@@ -731,11 +926,11 @@ class TensorBSplineControl:
                 degree=degree,
                 coefficients=np.zeros(count),
                 coordinate_system=self.coordinate_system,
-                units=self.units,
+                units=units,
                 extrapolate=self.extrapolate,
             )
-            for axis, knots, degree, count in zip(
-                self.axes, self.knots, self.degree, self.shape
+            for axis, knots, degree, count, units in zip(
+                self.axes, self.knots, self.degree, self.shape, self.axis_units
             )
         ]
 
@@ -777,14 +972,23 @@ class TensorBSplineControl:
             "kind": self.kind,
             "coordinate_system": self.coordinate_system,
         }
-        units = _control_units(self.units, self.axes)
-        if units is not None:
-            payload["units"] = units
+        units = [_export_units(u, a) for u, a in zip(self.axis_units, self.axes)]
+        shared = len(set(units)) == 1
+        if shared:
+            payload["units"] = units[0]
         if self.extrapolate != "zero":
             payload["extrapolate"] = self.extrapolate
+        # Mixed angle and length axes give each axis object its own units.
         payload["axes"] = [
-            {"axis": axis, "degree": degree, "knots": np.asarray(knots).tolist()}
-            for axis, degree, knots in zip(self.axes, self.degree, self.knots)
+            {
+                "axis": axis,
+                **({} if shared else {"units": axis_units}),
+                "degree": degree,
+                "knots": np.asarray(knots).tolist(),
+            }
+            for axis, axis_units, degree, knots in zip(
+                self.axes, units, self.degree, self.knots
+            )
         ]
         payload["coefficients"] = np.asarray(self.coefficients).tolist()
         return payload
@@ -800,13 +1004,16 @@ class TensorBSplineControl:
             raise ValueError(
                 "tensor B-spline axes must be objects with axis, degree and knots"
             )
+        shared = data.get("units")
         return cls(
             axes=[axis["axis"] for axis in axes],
             degree=[axis["degree"] for axis in axes],
             knots=[axis["knots"] for axis in axes],
             coefficients=data["coefficients"],
             coordinate_system=data.get("coordinate_system", "global"),
-            units=data.get("units"),
+            units=[
+                _stored_units(axis.get("units", shared), axis["axis"]) for axis in axes
+            ],
             extrapolate=data.get("extrapolate", "zero"),
         )
 
@@ -1113,7 +1320,7 @@ class ParameterizedProperty(Property):
         """Compose sampled reference values with controls in their own frame.
 
         ``context`` is an EvaluationContext with coordinates in the control's
-        declared length units. Updates vanish outside the control support
+        units on each axis. Updates vanish outside the control support
         unless the control holds its edge values (``extrapolate="hold"``).
         Mesh controls require solver materialization and fail explicitly here.
         """
@@ -1197,16 +1404,14 @@ class ParameterizedProperty(Property):
             else (getattr(self.control, "axis", None),)
         )
         coordinates = {}
-        for axis in axes:
+        for axis, units in zip(axes, self.control.axis_units):
             if axis not in grid.coords:
                 raise ValueError(f"control sampling grid has no axis {axis!r}")
             coord = grid.coords[axis].broadcast_like(grid).transpose(*grid.dims)
             values = np.asarray(coord.values, dtype=float)
             source_units = coord.attrs.get("units", grid.attrs.get("units"))
-            if self.control.units is not None and source_units is not None:
-                values = (
-                    ureg.Quantity(values, source_units).to(self.control.units).magnitude
-                )
+            if units is not None and source_units is not None:
+                values = ureg.Quantity(values, source_units).to(units).magnitude
             coordinates[axis] = values
         return EvaluationContext(
             coordinates,

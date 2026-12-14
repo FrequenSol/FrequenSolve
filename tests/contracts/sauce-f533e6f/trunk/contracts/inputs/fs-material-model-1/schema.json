@@ -589,7 +589,7 @@
         "units": {
           "type": "string",
           "minLength": 1,
-          "description": "Optional units for knots; defaults to the model coordinate units."
+          "description": "Units of the knots. Angle axes of the coordinate system (cylindrical theta, spherical theta and phi, geographic lon and lat) take angle units such as deg or rad and the other axes length units; a unit of the wrong dimension is rejected. Without units, angles are in the coordinate system's angle_units (radians by default) and lengths in km."
         },
         "extrapolate": {
           "type": "string",
@@ -647,7 +647,7 @@
         "units": {
           "type": "string",
           "minLength": 1,
-          "description": "Optional units for origin and spacing; defaults to the model coordinate units."
+          "description": "Units of origin and spacing. Angle axes of the coordinate system (cylindrical theta, spherical theta and phi, geographic lon and lat) take angle units such as deg or rad and the other axes length units; a unit of the wrong dimension is rejected. Without units, angles are in the coordinate system's angle_units (radians by default) and lengths in km."
         },
         "extrapolate": {
           "type": "string",
@@ -2260,8 +2260,21 @@
           "default": "global"
         },
         "units": {
-          "type": "string",
-          "description": "Units shared by all axes; defaults to model coordinate units."
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 3,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ],
+          "description": "Units of origin and spacing: one string, the unit of every axis, or one unit per axis in axes order (required when angle and length axes mix). Angle axes of the coordinate system (cylindrical theta, spherical theta and phi, geographic lon and lat) take angle units such as deg or rad and the other axes length units; a unit of the wrong dimension is rejected. Without units, angles are in the coordinate system's angle_units (radians by default) and lengths in km."
         },
         "extrapolate": {
           "type": "string",
@@ -2338,7 +2351,7 @@
         },
         "units": {
           "type": "string",
-          "description": "Units shared by all axis knots; defaults to model coordinate units."
+          "description": "Units of the knots of every axis without its own units. Angle axes of the coordinate system (cylindrical theta, spherical theta and phi, geographic lon and lat) take angle units such as deg or rad and the other axes length units; a unit of the wrong dimension is rejected. Without units, angles are in the coordinate system's angle_units (radians by default) and lengths in km."
         },
         "extrapolate": {
           "type": "string",
@@ -2365,6 +2378,11 @@
               "axis": {
                 "type": "string",
                 "minLength": 1
+              },
+              "units": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Units of this axis' knots, replacing the top-level units; give them when angle and length axes mix."
               },
               "degree": {
                 "type": "integer",

@@ -1930,6 +1930,28 @@ def test_grid_degree_turns_uniform_layouts_into_tensor_bsplines(simulation):
         ).bind(simulation)
 
 
+def test_grid_parameters_keep_angle_axis_units():
+    grid = CartesianGrid(
+        n=[3, 5], x0=[1, 0], x1=[3, 180], dims=["r", "theta"], units=["m", "deg"]
+    )
+    lattice = im.GridParameters("vp", grid=grid).build_control(None)
+    assert lattice.to_fs()["units"] == ["m", "deg"]
+
+    spec = im.GridParameters(
+        "vp",
+        nodes={"r": [1.0, 2.0, 3.0], "theta": [0.0, np.pi / 2, np.pi] * u.rad},
+        coordinate_system="well",
+        pin_zero={"theta": [90.0] * u.deg},
+    )
+    control = spec.build_control(None)
+    assert control.axis_units == (None, "rad")
+    assert [axis["units"] for axis in control.to_fs()["axes"]] == ["m", "rad"]
+    (block,) = spec.resolve("vp", None)
+    pinned = np.isclose(control.coordinates[:, 1], np.pi / 2)
+    np.testing.assert_array_equal(block.upper[pinned], 0.0)
+    assert np.isinf(block.upper[~pinned]).all()
+
+
 def test_pin_zero_fixes_lattice_rows_and_columns_within_the_limits(simulation):
     bound = im.ControlSpace(
         vp=im.GridParameters(

@@ -675,6 +675,188 @@ def test_tensor_bspline_parameterized_property_matches_sauce_contract():
     np.testing.assert_allclose(loaded.control.coordinates, prop.control.coordinates)
 
 
+def test_angle_axis_controls_write_the_default_angle():
+    from frequensolve.units import using_unit_defaults
+
+    hat = HatControl(axis="theta", spacing=30.0, coefficients=[0.0, 1.0, 0.0])
+    spline = BSplineControl(
+        axis="lon", degree=1, knots=[0, 0, 10, 20, 20], coefficients=[0, 1, 0]
+    )
+    assert hat.to_fs()["units"] == "deg"
+    assert spline.to_fs()["units"] == "deg"
+    with using_unit_defaults({"angle": "rad", "length": "km"}):
+        assert hat.to_fs()["units"] == "rad"
+        assert HatControl("r", 1.0, [0.0, 1.0]).to_fs()["units"] == "km"
+    for control, pointer in ((hat, "hatControlMap"), (spline, "bsplineControlMap")):
+        payload = control.to_fs()
+        _material_validator(f"#/$defs/{pointer}").validate(payload)
+        assert control_from_fs(payload).to_fs() == payload
+
+
+def test_angle_axis_controls_keep_quantity_units():
+    hat = HatControl(
+        axis="theta",
+        origin=Q_(-90.0, "deg"),
+        spacing=Q_(np.pi / 4, "rad"),
+        coefficients=[0.0, 1.0, 0.0],
+    )
+    assert hat.units == "deg"
+    assert hat.spacing == pytest.approx(45.0)
+    spline = BSplineControl(
+        axis="phi",
+        degree=1,
+        knots=Q_([0.0, 0.0, 0.5, 1.0, 1.0], "rad"),
+        coefficients=[0, 1, 0],
+    )
+    assert spline.to_fs()["units"] == "rad"
+    np.testing.assert_allclose(spline.knots, [0.0, 0.0, 0.5, 1.0, 1.0])
+    for control in (hat, spline):
+        restored = control_from_fs(control.to_fs())
+        assert restored.units == control.units
+        np.testing.assert_allclose(restored.coordinates, control.coordinates)
+
+
+@pytest.mark.parametrize(
+    "factory, message",
+    [
+        (lambda: HatControl("theta", 1.0, [0, 1], units="m"), "angle axis 'theta'"),
+        (lambda: HatControl("r", 1.0, [0, 1], units="deg"), "length axis 'r'"),
+        (lambda: HatControl("lat", Q_(1.0, "km"), [0, 1]), "angle axis 'lat'"),
+        (
+            lambda: BSplineControl("z", [0, 0, 1, 1], [0, 1], degree=1, units="rad"),
+            "length axis 'z'",
+        ),
+        (
+            lambda: _tensor_control(axes=["r", "theta"], units="m"),
+            "angle axis 'theta'.*one unit per axis",
+        ),
+        (lambda: _tensor_control(units=["m"]), "one per axis"),
+        (
+            lambda: _tensor_bspline(axes=["x", "theta"], units=["m", "m"]),
+            "angle axis 'theta'",
+        ),
+    ],
+)
+def test_control_units_must_fit_their_axis(factory, message):
+    with pytest.raises(ValueError, match=message):
+        factory()
+
+
+def test_mixed_tensor_hat_lists_units_per_axis():
+    control = _tensor_control(axes=["r", "theta"], units=["m", "deg"])
+    assert control.units == ("m", "deg")
+    assert control.axis_units == ("m", "deg")
+    payload = control.to_fs()
+    assert payload["units"] == ["m", "deg"]
+    _material_validator("#/$defs/tensorHatControlMap").validate(payload)
+    assert control_from_fs(payload).to_fs() == payload
+
+    quantities = _tensor_control(
+        axes=["r", "theta"],
+        origin=[Q_(1.0, "km"), Q_(0.0, "rad")],
+        spacing=[Q_(500.0, "m"), Q_(15.0, "deg")],
+    )
+    assert quantities.units == ("km", "rad")
+    np.testing.assert_allclose(quantities.spacing, [0.5, np.pi / 12])
+    # Bare axes take the default of their dimension; equal units collapse.
+    assert _tensor_control(axes=["r", "theta"]).to_fs()["units"] == ["m", "deg"]
+    assert _tensor_control(units=("km", "km")).units == "km"
+
+
+def test_mixed_tensor_bspline_gives_each_axis_object_its_units():
+    control = TensorBSplineControl.from_nodes(
+        ["r", "theta"],
+        {"r": Q_([0.0, 0.5, 1.0], "km"), "theta": [0.0, 90.0, 180.0, 270.0]},
+    )
+    assert control.units == ("km", None)
+    payload = control.to_fs()
+    assert "units" not in payload
+    assert [axis["units"] for axis in payload["axes"]] == ["km", "deg"]
+    assert list(payload["axes"][0]) == ["axis", "units", "degree", "knots"]
+    _material_validator("#/$defs/tensorBSplineControlMap").validate(payload)
+    restored = control_from_fs(payload)
+    assert restored.axis_units == ("km", "deg")
+    assert restored.to_fs() == payload
+    assert [c.units for c in restored.axis_controls] == ["km", "deg"]
+
+
+def test_angle_positions_without_units_read_as_radians():
+    hat = control_from_fs(
+        {"kind": "hat", "axis": "theta", "spacing": 0.5, "coefficients": [0, 1]}
+    )
+    assert hat.units == "rad"
+    lattice = control_from_fs(
+        {
+            "kind": "tensor_hat",
+            "axes": ["r", "theta"],
+            "shape": [2, 2],
+            "origin": [0, 0],
+            "spacing": [1, 0.5],
+            "coefficients": [0, 0, 0, 0],
+        }
+    )
+    assert lattice.axis_units == (None, "rad")
+    spline = control_from_fs(
+        {
+            "kind": "tensor_bspline",
+            "axes": [
+                {"axis": "r", "units": "km", "degree": 1, "knots": [0, 0, 1, 1]},
+                {"axis": "phi", "degree": 1, "knots": [0, 0, 1, 1]},
+            ],
+            "coefficients": [0, 0, 0, 0],
+        }
+    )
+    assert spline.axis_units == ("km", "rad")
+
+
+def test_bare_control_positions_are_reported_in_their_axis_default():
+    from frequensolve.model.property import PropertyMap
+
+    props = PropertyMap(
+        {
+            "vp": ParameterizedProperty(
+                1500.0, id="vp", control=HatControl("theta", 30.0, [0, 1, 0])
+            ),
+            "vs": ParameterizedProperty(
+                800.0, id="vs", control=_tensor_control(axes=["r", "theta"])
+            ),
+            "rho": ParameterizedProperty(
+                2000.0, id="rho", control=_tensor_control(units=["km", "km"])
+            ),
+        }
+    )
+    reported = {
+        path: units for path, units, _ in props._unitless_inputs({"angle": "rad"})
+    }
+    assert reported["['vp'].control.spacing"] == "rad"
+    assert reported["['vs'].control.spacing[0]"] == "m"
+    assert reported["['vs'].control.spacing[1]"] == "rad"
+    assert not any(path.startswith("['rho'].control") for path in reported)
+
+
+def test_mixed_tensor_samples_each_axis_in_its_units():
+    import xarray as xr
+
+    control = _tensor_control(
+        axes=["r", "theta"],
+        origin=[0.0, 0.0],
+        spacing=[1.0, 90.0],
+        units=["km", "deg"],
+        coefficients=np.arange(6.0),
+    )
+    prop = ParameterizedProperty(0.0, id="vp", control=control)
+    grid = xr.DataArray(
+        np.zeros((2, 2)),
+        dims=["r", "theta"],
+        coords={
+            "r": ("r", [500.0, 1000.0], {"units": "m"}),
+            "theta": ("theta", [np.pi / 2, np.pi], {"units": "rad"}),
+        },
+    )
+    # Coefficient (i_r, i_theta) is i_r + 2 i_theta, bilinear between nodes.
+    np.testing.assert_allclose(prop.get(grid), [[2.5, 4.5], [3.0, 5.0]])
+
+
 def test_mesh_control_has_no_inline_coefficients():
     control = MeshControl(space="materials")
 
