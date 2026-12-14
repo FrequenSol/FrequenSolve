@@ -35,7 +35,7 @@ The core workflow is intentionally repetitive across tutorials:
      - Paths are stable and job names describe the experiment.
    * - ``project.new_simulation(...)``
      - ``fs-simulation-1``
-     - ``physics``, ``dimension``, units, coordinate systems, model, mesh, BCs, acquisition, solver settings.
+     - ``physics``, ``dimension``, plain 2D ``line_length``, units, coordinate systems, model, mesh, BCs, acquisition, solver settings.
    * - ``LayeredModel``
      - ``fs-material-model-1``
      - Surfaces, material :term:`subdomains <subdomain>`, :term:`mesh block IDs <mesh block ID>`, layer physics, and canonical property names.

@@ -105,6 +105,20 @@ prepared.
   angles and attenuation frequencies. Bare numbers in an angular coordinate
   system are written with one unit per axis. Older solvers get the same values
   as bare numbers in the units they read.
+- Plain 2D simulations have one out-of-plane line length L for every source
+  kind: `project.new_simulation(..., dimension=2, line_length=100 * u.m)`,
+  default 1 km. A 2D point source of strength A loads the line density A/L,
+  so a 2D trace is the 3D response to a line of length L. 2.5D, axisymmetric
+  and 3D simulations reject `line_length`. Before, acoustic `volume_injection`
+  and `pressure_monopole` (acoustic `scalar`) sources used a fixed 1 m and
+  forces and moments 1 km; with the default L those acoustic 2D traces are now
+  1000 times smaller, while force and moment traces are unchanged.
+  `line_length=1 * u.m` reproduces the former acoustic traces (and makes force
+  and moment traces 1000 times larger). `AirgunSignature.acquisition`
+  now emits the total volume rate; a plain 2D simulation spreads it over its
+  `line_length`. Requires a solver with
+  the matching change; older solvers ignore `line_length` and keep the former
+  per-kind thicknesses.
 - Submitting a job reports dimensional inputs given as bare numbers, such as
   a material density, an adaptivity frequency or a source position, with the
   units the solver will read each one in. `Project(missing_units=...)` picks
