@@ -391,6 +391,26 @@ def test_extension_space_layout_and_vector_round_trip(setup, tmp_path):
         )
 
 
+def test_half_offset_vector_to_xarray_labels_offset_components(setup):
+    sim, problem, xp = setup
+    offsets = [[-25.0, 0.0], [0.0, 0.0], [25.0, 10.0]]
+    space = ExtensionSpace(problem.full_space, HalfOffsets("vp", offsets))
+    taps = space.pack({"vp": np.arange(15.0).reshape(5, 3, order="F")})
+
+    image = taps.to_xarray()["vp"]
+
+    assert image.dims[-1] == "offset" and image.shape[-1] == 3
+    np.testing.assert_array_equal(image.coords["offset"].values, [0, 1, 2])
+    np.testing.assert_allclose(image.coords["half_offset_x"].values, [-25.0, 0.0, 25.0])
+    np.testing.assert_allclose(image.coords["half_offset_z"].values, [0.0, 0.0, 10.0])
+    assert image.coords["half_offset_x"].attrs["units"] == "m"
+    np.testing.assert_array_equal(image.values, taps["vp"])
+    gather = image.swap_dims(offset="half_offset_x")
+    np.testing.assert_array_equal(
+        gather.sel(half_offset_x=25.0).values, taps["vp"][:, 2]
+    )
+
+
 # ---------------------------------------------------------------------------
 # construction and capabilities
 # ---------------------------------------------------------------------------
@@ -730,8 +750,10 @@ def test_solve_matches_the_closed_form_taps(setup, fake):
 def test_unconverged_inner_solve_is_reported(tmp_path, fake):
     sim, problem = _problem(tmp_path, fake)
     xp = problem.extend(_extension(max_iterations=0))
-    with pytest.raises(RuntimeError, match="did not converge"):
+    with pytest.raises(RuntimeError, match="did not converge") as failure:
         xp.value()
+    assert "relative residual" in str(failure.value)
+    assert "raise damping" in str(failure.value)
     lenient = problem.extend(_extension(max_iterations=0, require_convergence=False))
     assert np.isfinite(lenient.value())
     assert not lenient.linearize().converged

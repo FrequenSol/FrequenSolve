@@ -105,8 +105,11 @@ def test_response_failure_and_absolute_tolerance():
         damping=0.1,
         solver=options,
     )
-    with pytest.raises(RuntimeError, match="did not converge"):
+    with pytest.raises(RuntimeError, match="did not converge") as failure:
         system.reduced_normal([1.0])
+    assert "after 0 iterations" in str(failure.value)
+    assert "1 relative" in str(failure.value)
+    assert "raise damping" in str(failure.value)
     response, report = system.solve([1e-10])
     np.testing.assert_array_equal(response, 0)
     assert report["converged"]

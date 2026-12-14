@@ -457,6 +457,20 @@ def _field_fs(
     return field_.to_fs(control_id)
 
 
+def _unconverged_detail(report: Any, extension: "Extension") -> str:
+    """Explain an unconverged inner CG with its residual and the usual remedies."""
+    if not report.rhs_norm or report.residual_norm is None:
+        return ""
+    relative = report.residual_norm / report.rhs_norm
+    target = max(extension.tolerance, extension.absolute_tolerance / report.rhs_norm)
+    return (
+        f": relative residual {relative:.3g} > {target:.3g}. A damping**2 far below "
+        "the normal's scale makes the fit ill conditioned; raise damping or "
+        "max_iterations. The single-precision normal is consistent to only about "
+        "1e-4 relative, so tolerances near or below that may not be met"
+    )
+
+
 # ---------------------------------------------------------------------------
 # extension
 # ---------------------------------------------------------------------------
@@ -1085,8 +1099,10 @@ class ExtensionVector:
         """Return an ``xarray.Dataset`` with one array per control.
 
         Dimensions are the block's coordinate dimensions (or ``coefficient``)
-        times ``tau`` (half lags in seconds) or ``offset`` (index, with the
-        half-offset vectors in meters as the ``half_offset`` coordinate).
+        times ``tau`` (half lags in seconds) or ``offset`` (index). Half-offset
+        vector components in meters are ``half_offset_x`` and ``half_offset_z``
+        (and ``half_offset_y`` in 3D) coordinates along ``offset``; for example
+        ``image.swap_dims(offset="half_offset_x")`` indexes a horizontal gather.
         """
 
         import xarray as xr
@@ -1120,7 +1136,13 @@ class ExtensionVector:
             else:
                 offsets = field_.coordinates()
                 coords[axis] = np.arange(field_.n_axis)
-                coords["half_offset"] = ((axis, "component"), offsets)
+                names = ("x", "y", "z") if offsets.shape[1] == 3 else ("x", "z")
+                for name, component in zip(names, offsets.T):
+                    coords[f"half_offset_{name}"] = (
+                        axis,
+                        component,
+                        {"units": "m", "long_name": f"half offset {name}"},
+                    )
             data = values.reshape(shape + [field_.n_axis], order="F")
             arrays[self.space.control_ids[control]] = xr.DataArray(
                 data,
@@ -1439,6 +1461,7 @@ class ExtensionLinearization:
                     f"extension inner solve of task {task} "
                     f"({self.frequencies[task - 1]} Hz) did not converge after "
                     f"{report.iterations} iterations"
+                    + _unconverged_detail(report, self.extension)
                 )
             out.append((taps, report))
         return out
