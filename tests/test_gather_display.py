@@ -1,4 +1,4 @@
-"""Gather display: receiver-position axes, time units, gain and shared clips."""
+"""Gather display: receiver-position axes, time units and shared clips."""
 
 import matplotlib
 
@@ -9,8 +9,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-import frequensolve as fs
-from frequensolve.plotting.analysis import compute_timelag, time_gain
+from frequensolve.plotting.analysis import compute_timelag
 from frequensolve.plotting.traces import diff_gathers, plot_gather
 from frequensolve.units import ureg as u
 
@@ -74,39 +73,25 @@ def test_time_axis_label_follows_scale_and_units():
         plot_gather(gather, T_scale=1e3, time_units="ms")
 
 
-def test_time_gain_keeps_metadata_and_gains_units():
-    gather = _gather()
-    gained = time_gain(gather)
-    assert fs.time_gain is time_gain
-    assert gained.attrs["source_id"] == 1 and gained.attrs["time_gain"] == 1.0
-    assert u(gained.attrs["units"]) == u("Pa*s")
-    np.testing.assert_allclose(gained["x"], gather["x"])
-    expected = gather.values * np.maximum(gather["time"].values, 0)[:, None]
-    np.testing.assert_allclose(gained.values, expected)
-    # Any dimension order.
-    np.testing.assert_allclose(time_gain(gather.T).T.values, expected)
-
-
-def test_diff_gathers_share_the_baseline_percentile_clip_after_gain():
+def test_diff_gathers_share_the_baseline_percentile_clip():
     baseline = _gather()
     monitor = _gather(scale=3.0)
     fig, axes = diff_gathers(
         baseline,
         monitor,
-        time_gain=1,
         clip_percentile=97,
         amplify_diff=2.0,
         titles=("A", "B", "B - A"),
         stack="vertical",
         time_units="ms",
     )
-    gained = time_gain(baseline).values
-    expected = np.percentile(np.abs(gained), 97)
+    values = baseline.values
+    expected = np.percentile(np.abs(values), 97)
     for axis in axes:
         assert axis.images[0].get_clim() == pytest.approx((-expected, expected))
         assert axis.get_ylabel() == "Time [ms]"
     np.testing.assert_allclose(
-        axes[2].images[0].get_array(), 2.0 * (3.0 * gained - gained)
+        axes[2].images[0].get_array(), 2.0 * (3.0 * values - values)
     )
     assert [axis.get_title() for axis in axes] == ["A", "B", "B - A"]
     assert [axis.get_xlabel() for axis in axes] == ["", "", "X [m]"]

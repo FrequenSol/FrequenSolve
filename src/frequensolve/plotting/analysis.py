@@ -16,7 +16,6 @@ from frequensolve.seismic.trace_geometry import (
 )
 
 __all__ = [
-    "time_gain",
     "hilbert_envelope",
     "pick_first_arrivals",
     "window_first_arrivals",
@@ -24,48 +23,6 @@ __all__ = [
     "compute_nrms",
     "phase_velocity_transform",
 ]
-
-
-def time_gain(trace: xr.DataArray, power: float = 1.0) -> xr.DataArray:
-    """Return a gather multiplied by ``max(t, 0) ** power``, keeping metadata.
-
-    Unlike ``trace * trace["time"]``, the result keeps the trace attributes
-    (source, receiver group and wavelet metadata) and coordinates; its
-    ``units`` attribute becomes the gained unit (``"Pa*s"`` for ``Pa`` and
-    ``power=1``) and ``time_gain`` records the power.
-
-    Example:
-        >>> gained = fs.time_gain(gather)
-        >>> clip = float(np.percentile(np.abs(gained), 97))
-
-    Args:
-        trace: Gather with a ``time`` dimension, in any dimension order.
-        power: Gain power ``p``; ``1`` is the linear time gain.
-
-    Returns:
-        Gained copy of ``trace``.
-    """
-
-    from frequensolve.units import Q_, unit_expression
-
-    require_dims(trace, "time")
-    if not np.isfinite(float(power)):
-        raise ValueError("power must be finite")
-    time = coordinate_values(trace, "time", require_numeric=True)
-    weights = xr.DataArray(np.maximum(time, 0.0) ** float(power), dims="time")
-    gained = (trace * weights).transpose(*trace.dims)
-    gained.attrs = dict(trace.attrs)
-    gained.attrs["time_gain"] = float(power)
-    units = trace.attrs.get("units")
-    if units is not None:
-        time_units = trace.coords["time"].attrs.get("units", "s")
-        try:
-            gained.attrs["units"] = unit_expression(
-                (Q_(1.0, str(units)) * Q_(1.0, time_units) ** float(power)).units
-            )
-        except Exception:
-            gained.attrs.pop("units")
-    return gained
 
 
 def hilbert_envelope(signal: np.ndarray, axis: int = 0) -> np.ndarray:

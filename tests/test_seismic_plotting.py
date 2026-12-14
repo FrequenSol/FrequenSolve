@@ -204,15 +204,12 @@ def test_plot_gather_preserves_all_wavenumbers_and_shared_scale(
         plt.close(fig)
 
 
-def test_plot_gather_applies_time_gain_and_percentile_clip():
+def test_plot_gather_applies_the_percentile_clip():
     trace = _time_trace()
-    time = trace.time.values - 0.1
-    trace = trace.assign_coords(time=("time", time, trace.time.attrs))
-    gained = trace.values * np.maximum(time, 0.0)[:, None]
-    limit = float(np.percentile(np.abs(gained), 97))
-    fig, ax = plot_gather(trace, time_gain=1, clip_percentile=97)
+    limit = float(np.percentile(np.abs(trace.values), 97))
+    fig, ax = plot_gather(trace, clip_percentile=97)
     try:
-        np.testing.assert_allclose(ax.images[0].get_array(), gained)
+        np.testing.assert_allclose(ax.images[0].get_array(), trace.values)
         assert ax.images[0].get_clim() == pytest.approx((-limit, limit))
     finally:
         plt.close(fig)
@@ -229,16 +226,15 @@ def test_plot_gather_applies_time_gain_and_percentile_clip():
         plot_gather(trace, A=1.0, clip_percentile=97)
 
 
-def test_plot_gather_shares_gain_and_clip_across_wavenumbers():
+def test_plot_gather_shares_the_clip_across_wavenumbers():
     base = _time_trace()
     trace = xr.concat([base, -4 * base], dim="wavenumber")
     trace = trace.assign_coords(wavenumber=[-0.01, 0.01])
-    gained = trace.values * trace.time.values[None, :, None]
-    limit = float(np.percentile(np.abs(gained), 90))
-    fig, axes = plot_gather(trace, time_gain=1.0, clip_percentile=90)
+    limit = float(np.percentile(np.abs(trace.values), 90))
+    fig, axes = plot_gather(trace, clip_percentile=90)
     try:
         for i, axis in enumerate(axes):
-            np.testing.assert_allclose(axis.images[0].get_array(), gained[i])
+            np.testing.assert_allclose(axis.images[0].get_array(), trace.values[i])
             assert axis.images[0].get_clim() == pytest.approx((-limit, limit))
     finally:
         plt.close(fig)

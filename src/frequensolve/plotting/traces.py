@@ -66,26 +66,12 @@ def _amplitude_limit(values: np.ndarray, limit: Any | None) -> float:
     return maximum if maximum > 0 else 1.0
 
 
-def _gain_and_clip_options(
-    A: Any | None, time_gain: float | None, clip_percentile: float | None
-) -> None:
-    if time_gain is not None and not np.isfinite(float(time_gain)):
-        raise ValueError("time_gain must be a finite power of time")
+def _clip_options(A: Any | None, clip_percentile: float | None) -> None:
     if clip_percentile is not None:
         if A is not None:
             raise ValueError("Pass either A or clip_percentile, not both")
         if not 0.0 < float(clip_percentile) <= 100.0:
             raise ValueError("clip_percentile must be in (0, 100]")
-
-
-def _apply_time_gain(trace: xr.DataArray, power: float | None) -> xr.DataArray:
-    """Multiply a ``(time, receiver)`` gather by ``max(t, 0) ** power``."""
-
-    if power is None:
-        return trace
-    time = coordinate_values(trace, "time", require_numeric=True)
-    weights = np.maximum(time, 0.0) ** float(power)
-    return trace.copy(data=trace_values(trace) * weights[:, None])
 
 
 def _percentile_limit(values: np.ndarray, percentile: float) -> float:
@@ -358,7 +344,6 @@ def plot_gather(
     show: bool = False,
     grid: bool = False,
     colorbar: bool = False,
-    time_gain: float | None = None,
     clip_percentile: float | None = None,
     receiver_coord: str | None = None,
     time_units: Any = None,
@@ -374,23 +359,19 @@ def plot_gather(
     per wavenumber. The panels preserve k-domain values; no spatial inverse
     transform or averaging is performed.
 
-    A standard display gain is ``time_gain=1`` with ``clip_percentile=97``:
-    samples are scaled by ``t`` (zero before ``t = 0``) and the color range is
-    clipped at the 97th percentile of the gained absolute amplitude.
-
     The receiver axis shows the receiver position that varies most along the
     gather (``x``, ``y`` or ``z``, with its units), or the coordinate named by
     ``receiver_coord``; receiver numbers are the fallback.
 
     Example:
-        >>> fs.plot_gather(gather, cmap="gray", time_gain=1, clip_percentile=97,
-        ...                aspect=1.5, time_units="ms")
+        >>> fs.plot_gather(gather, cmap="gray", clip_percentile=97, aspect=1.5,
+        ...                time_units="ms")
 
     Args:
         trace: Time-domain gather with ``time`` and ``receiver`` dimensions.
         ax: Optional Matplotlib axes, or one axis per wavenumber.
-        A: Optional symmetric amplitude limit, applied after any gain.
-            Defaults to the largest absolute amplitude.
+        A: Optional symmetric amplitude limit. Defaults to the largest
+            absolute amplitude.
         units: Receiver axis display units label.
         cmap: Matplotlib colormap.
         figsize: Figure size when creating axes.
@@ -408,11 +389,8 @@ def plot_gather(
         show: Whether to show the figure.
         grid: Whether to draw grid lines.
         colorbar: Whether to add a colorbar.
-        time_gain: Optional display gain power ``p``; each sample is
-            multiplied by ``max(t, 0) ** p`` using the time coordinate.
-            ``None`` (default) applies no gain.
-        clip_percentile: Optional percentile in ``(0, 100]`` of the (gained)
-            absolute amplitude used as the symmetric color limit, shared by
+        clip_percentile: Optional percentile in ``(0, 100]`` of the absolute
+            amplitude used as the symmetric color limit, shared by
             all wavenumber panels. Mutually exclusive with ``A``.
         receiver_coord: Optional coordinate along ``receiver`` to label the
             receiver axis, such as ``"x"``, ``"z"``, ``"distance"`` (DAS) or
@@ -425,7 +403,7 @@ def plot_gather(
         ``(fig, ax)``, or ``(fig, axes)`` for wavenumber panels.
     """
 
-    _gain_and_clip_options(A, time_gain, clip_percentile)
+    _clip_options(A, clip_percentile)
     trace = as_trace_array(trace, caller="plot_gather")
     if "wavenumber" in trace.dims:
         if "wavenumber" not in trace.coords:
@@ -436,10 +414,7 @@ def plot_gather(
         if not len(wavenumbers) or not np.all(np.isfinite(wavenumbers)):
             raise ValueError("Wavenumber coordinates must be nonempty and finite")
         gathers = [
-            _apply_time_gain(
-                _prepare_time_gather(trace.isel(wavenumber=i), T_max=T_max, Tf=Tf),
-                time_gain,
-            )
+            _prepare_time_gather(trace.isel(wavenumber=i), T_max=T_max, Tf=Tf)
             for i in range(len(wavenumbers))
         ]
         stacked = np.stack([trace_values(gather) for gather in gathers])
@@ -490,7 +465,7 @@ def plot_gather(
         _finalize_figure(fig, save=save, show=show)
         return fig, axes
 
-    trace = _apply_time_gain(_prepare_time_gather(trace, T_max=T_max, Tf=Tf), time_gain)
+    trace = _prepare_time_gather(trace, T_max=T_max, Tf=Tf)
     values = trace_values(trace)
     x_axis = receiver_axis(trace, units=units, coord=receiver_coord)
     time, time_label = _time_axis(trace, T_scale=T_scale, time_units=time_units)
@@ -543,7 +518,6 @@ def diff_gathers(
     show: bool = False,
     grid: bool = False,
     colorbar: bool = False,
-    time_gain: float | None = None,
     clip_percentile: float | None = None,
     receiver_coord: str | None = None,
     time_units: Any = None,
@@ -552,12 +526,11 @@ def diff_gathers(
     """Plot baseline, monitor, and difference gathers on one color scale.
 
     The three panels share one symmetric color limit: ``A`` when given; with
-    ``clip_percentile``, that percentile of the (gained) absolute baseline
-    amplitude; otherwise the largest absolute amplitude of all three panels.
+    ``clip_percentile``, that percentile of the absolute baseline amplitude; otherwise the largest absolute amplitude of all three panels.
     The difference is ``amplify_diff * (monitor - baseline)``.
 
     Example:
-        >>> fs.diff_gathers(intact, fractured, cmap="gray", time_gain=1,
+        >>> fs.diff_gathers(intact, fractured, cmap="gray",
         ...                 clip_percentile=97, amplify_diff=5,
         ...                 titles=("Intact", "Fractured", "Difference x5"),
         ...                 stack="vertical")
@@ -567,7 +540,7 @@ def diff_gathers(
         monitor: Monitor time-domain gather aligned to ``baseline``; time and
             receiver coordinates must match exactly.
         ax: Optional sequence of three Matplotlib axes.
-        A: Optional symmetric amplitude limit, applied after any gain.
+        A: Optional symmetric amplitude limit.
         units: Receiver axis display units (see :func:`plot_gather`).
         cmap: Matplotlib colormap.
         figsize: Figure size when creating axes. Defaults to ``(10, 4)``
@@ -591,10 +564,8 @@ def diff_gathers(
         show: Whether to show the figure.
         grid: Whether to draw grid lines on each axes.
         colorbar: Whether to add colorbars.
-        time_gain: Optional display gain power ``p`` applied to every panel:
-            samples are multiplied by ``max(t, 0) ** p``.
-        clip_percentile: Optional percentile in ``(0, 100]`` of the gained
-            absolute baseline amplitude used as the shared color limit.
+        clip_percentile: Optional percentile in ``(0, 100]`` of the absolute
+            baseline amplitude used as the shared color limit.
             Mutually exclusive with ``A``.
         receiver_coord: Optional receiver-axis coordinate (see
             :func:`plot_gather`).
@@ -605,15 +576,11 @@ def diff_gathers(
         ``(fig, axes)``.
     """
 
-    _gain_and_clip_options(A, time_gain, clip_percentile)
+    _clip_options(A, clip_percentile)
     if stack not in {"horizontal", "vertical"}:
         raise ValueError("stack must be 'horizontal' or 'vertical'")
-    baseline = _apply_time_gain(
-        _prepare_time_gather(baseline, T_max=T_max, Tf=Tf), time_gain
-    )
-    monitor = _apply_time_gain(
-        _prepare_time_gather(monitor, T_max=T_max, Tf=Tf), time_gain
-    )
+    baseline = _prepare_time_gather(baseline, T_max=T_max, Tf=Tf)
+    monitor = _prepare_time_gather(monitor, T_max=T_max, Tf=Tf)
     baseline, monitor = xr.align(baseline, monitor, join="exact")
 
     data = [trace_values(baseline), trace_values(monitor)]
