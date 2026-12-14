@@ -871,6 +871,17 @@ def test_check_runs_every_identity(setup):
     assert report["passed"]
 
 
+def test_check_tolerance_follows_the_solver_precision(setup):
+    from frequensolve.imaging.operators import adjoint_test_tolerance
+
+    sim, problem, xp = setup
+    view = xp.restrict(frequencies=[4.0])
+    report = view.check(seed=3, taylor=False)
+    # single-precision solves cannot meet a double-precision tolerance
+    assert report["tolerance"] == adjoint_test_tolerance(sim) == 1.0e-2
+    assert report["passed"]
+
+
 # ---------------------------------------------------------------------------
 # FWI on the extended problem
 # ---------------------------------------------------------------------------
