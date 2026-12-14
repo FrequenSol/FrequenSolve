@@ -35,7 +35,9 @@ prepared.
   windows.** `control_sensitivities["misfit"]` accepts
   `comparison="focusing"` with `focus_half_width` (seconds around zero lag),
   and time windows may name one-based `receiver_ids` with start and end
-  vectors shared by all shots, or source-by-receiver matrices.
+  vectors shared by all shots, or source-by-receiver matrices. The IDs list
+  every acquisition receiver once, in any order. Wasserstein comparison takes
+  `transport_density="softplus"` (default) or `"signed_energy"`.
 - **Receiver components take `time_derivative`.** `ReceiverComponent` and
   `add_component` accept an integer power of the time derivative from -2 to
   2, which the solver already reads; the component's `units` then describe the

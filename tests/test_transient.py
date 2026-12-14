@@ -62,7 +62,11 @@ def test_generalized_alpha_job_roundtrip(tmp_path):
 
 @pytest.mark.parametrize(
     ("comparison", "objective"),
-    [("waveform", {"objective": Loss.huber(2.5)}), ("wasserstein", {})],
+    [
+        ("waveform", {"objective": Loss.huber(2.5)}),
+        ("wasserstein", {}),
+        ("wasserstein", {"transport_density": "signed_energy"}),
+    ],
 )
 def test_native_transient_misfit_roundtrip(tmp_path, comparison, objective):
     misfit = {
@@ -79,7 +83,12 @@ def test_native_transient_misfit_roundtrip(tmp_path, comparison, objective):
     payload = job.to_fs()["control_sensitivities"]["misfit"]
     assert payload == {
         "comparison": comparison,
-        **({"objective": objective["objective"].to_fs()} if objective else {}),
+        **(
+            {"objective": objective["objective"].to_fs()}
+            if "objective" in objective
+            else {}
+        ),
+        **({k: v for k, v in objective.items() if k == "transport_density"}),
         "band_hz": [1.0, 4.0],
         "windows": [{"start": 0.2, "end": 0.8, "taper": 0.1}],
     }
@@ -133,6 +142,7 @@ def test_native_transient_receiver_window_roundtrip(tmp_path, per_source):
     "override",
     [
         {"receiver_ids": [1, 1]},
+        {"receiver_ids": [1, 3]},
         {"start": [0.1]},
         {"start": [[0.1, 0.2]]},
         {"end": [0.13, 0.8]},
@@ -148,6 +158,18 @@ def test_native_transient_receiver_windows_reject_invalid_bounds(override):
     }
     with pytest.raises(ValueError, match="[Tt]ime window"):
         fs.TransientJob._control_misfit({"windows": [{**window, **override}]})
+
+
+@pytest.mark.parametrize(
+    ("misfit", "message"),
+    [
+        ({"transport_density": "signed_energy"}, "requires wasserstein"),
+        ({"comparison": "wasserstein", "transport_density": "energy"}, "softplus or"),
+    ],
+)
+def test_native_transient_misfit_rejects_invalid_transport_density(misfit, message):
+    with pytest.raises(ValueError, match=message):
+        fs.TransientJob._control_misfit(misfit)
 
 
 def test_native_transient_misfit_rejects_an_overlapping_edge_taper(tmp_path):

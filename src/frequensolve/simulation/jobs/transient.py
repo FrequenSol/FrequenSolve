@@ -78,6 +78,10 @@ def _control_window(request: Mapping[str, Any]) -> dict[str, Any]:
         receiver_ids = [_count(value, "receiver ID", 1) for value in ids]
         if not receiver_ids or len(receiver_ids) != len(set(receiver_ids)):
             raise ValueError("Time window receiver_ids must be nonempty and unique")
+        if max(receiver_ids) != len(receiver_ids):
+            raise ValueError(
+                "Time window receiver_ids must list every acquisition receiver once"
+            )
         endpoints = []
         for key in ("start", "end"):
             values = np.asarray(window.get(key), dtype=object)
@@ -139,11 +143,14 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     replay, and result-relative ``gradient`` and ``objective`` filenames. The
     optional ``misfit`` mapping selects ``comparison="focusing"``,
     ``"wasserstein"``, or the default ``"waveform"``. All accept ``band_hz``.
-    Focusing uses a ``focus_half_width`` in seconds around zero lag. The trace
-    comparisons accept time ``windows`` with ``start``, ``end``, and optional
-    ``taper`` in seconds. Supply one-based global ``receiver_ids`` to use
-    vectors of bounds shared by all shots or source-by-receiver matrices for
-    shot-specific bounds. Waveform misfit accepts an imaging ``Loss`` as its
+    Focusing uses a ``focus_half_width`` in seconds around zero lag. Wasserstein
+    takes ``transport_density="softplus"`` (default) or ``"signed_energy"``,
+    which transports the squared positive and negative parts separately. The
+    trace comparisons accept time ``windows`` with ``start``, ``end``, and
+    optional ``taper`` in seconds. Receiver-specific bounds list every
+    acquisition receiver once in ``receiver_ids`` (one-based global IDs, any
+    order) and give vectors shared by all shots or source-by-receiver matrices
+    for shot-specific bounds. Waveform misfit accepts an imaging ``Loss`` as its
     ``objective``. Solvers that advertise ``imaging.transient.waveform`` also
     accept ``value_only`` and the registry-discovery outputs
     ``state_output``/``manifest`` with ``min_support``. Solvers that advertise
@@ -383,7 +390,14 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         """Serialize receiver-objective settings for the native time-domain solver."""
         config = _fields(
             request,
-            {"comparison", "objective", "band_hz", "windows", "focus_half_width"},
+            {
+                "comparison",
+                "objective",
+                "band_hz",
+                "windows",
+                "focus_half_width",
+                "transport_density",
+            },
             "transient misfit",
         )
         comparison = config.get("comparison", "waveform")
@@ -413,6 +427,16 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             config["focus_half_width"] = half_width
         elif "focus_half_width" in config:
             raise ValueError("focus_half_width requires focusing comparison")
+        if "transport_density" in config:
+            density = config["transport_density"]
+            if config["comparison"] != "wasserstein":
+                raise ValueError("transport_density requires wasserstein comparison")
+            if not isinstance(density, str) or density.lower() not in {
+                "softplus",
+                "signed_energy",
+            }:
+                raise ValueError("transport_density must be softplus or signed_energy")
+            config["transport_density"] = density.lower()
         if "band_hz" in config:
             band = config["band_hz"]
             if not isinstance(band, (tuple, list)) or len(band) != 2:
