@@ -623,18 +623,17 @@ def _vp_coefficients(path):
 def test_job_saves_write_each_simulation_content_once(tmp_path, monkeypatch):
     from frequensolve.imaging.jobs import FWIOperatorJob
     from frequensolve.model.parameterization import (
+        HatControl,
         ParameterizedProperty,
-        TensorHatControl,
     )
     from frequensolve.simulation import simulation as module
     from tests.imaging_fakes import layered_simulation
 
     simulation = layered_simulation(tmp_path / "project", save=False)
-    control = TensorHatControl(
-        axes=("x", "z"),
-        shape=(4, 3),
-        origin=(0.0, 200.0),
-        spacing=(1000.0, 500.0),
+    control = HatControl(
+        axis="z",
+        origin=200.0,
+        spacing=100.0,
         coefficients=np.arange(12.0),
     )
     sediment = next(s for s in simulation.model.subdomains if s.name == "sediment")
@@ -716,8 +715,8 @@ def test_jobs_share_one_remote_staging_of_an_unchanged_simulation(
 ):
     from frequensolve.imaging.jobs import FWIOperatorJob
     from frequensolve.model.parameterization import (
+        HatControl,
         ParameterizedProperty,
-        TensorHatControl,
     )
     from frequensolve.simulation.jobs import remote as module
     from tests.imaging_fakes import layered_simulation
@@ -727,11 +726,10 @@ def test_jobs_share_one_remote_staging_of_an_unchanged_simulation(
     sediment.properties["vp"] = ParameterizedProperty(
         1900.0,
         id="vp",
-        control=TensorHatControl(
-            axes=("x", "z"),
-            shape=(4, 3),
-            origin=(0.0, 200.0),
-            spacing=(1000.0, 500.0),
+        control=HatControl(
+            axis="z",
+            origin=200.0,
+            spacing=100.0,
             coefficients=np.arange(12.0),
         ),
     )

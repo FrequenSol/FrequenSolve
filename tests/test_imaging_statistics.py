@@ -281,6 +281,8 @@ def test_illumination_reuses_frozen_joint_normal_and_preserves_rtm_default(tmp_p
 def test_illumination_smooths_bspline_lattices_on_their_breakpoints(
     tmp_path, monkeypatch, degree
 ):
+    # Exercise the internal lattice geometry on the fake site only.
+    monkeypatch.setenv("FS_INTERNAL_GRID_CONTROLS", "1")
     # Open-knot Greville abscissae crowd towards the ends; the interior keeps
     # the breakpoint spacing that sets the box radius.
     from frequensolve.imaging.curvature import NativeCurvature
