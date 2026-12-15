@@ -120,7 +120,9 @@ The survey starts with four physical root elements. Changing ``--nx``
 changes the maximum adapted cell size while keeping the same roots.
 The 3D default runs GPU-resident SYCL. Use ``--dimension 3 --nx 32 --order 2``
 with a SYCL build of ``fs3d_s``. The survey selects fast single-precision
-assembly and solves, FP32 Schur storage and no FP64 iterative refinement.
+assembly and solves with FP32 Schur storage. SYCL iterative refinement
+evaluates the residual and accumulates corrections on the GPU in FP64.
+The correction solves use the same single-precision operator.
 Collection checks device assembly and every rank's resident iterations.
 For 3D CSEM subtraction start with ``--mode csem --fixed-grid --nx 16``.
 This sets a common adaptation frequency and caps element size at half
