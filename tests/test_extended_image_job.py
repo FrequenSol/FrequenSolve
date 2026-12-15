@@ -131,6 +131,21 @@ def test_from_forward(simulation, transient, observed, override, expected):
     assert f.to_fs() == before
 
 
+@pytest.mark.parametrize("scheme", ["central_difference", "central_difference4", "rk4"])
+@pytest.mark.parametrize("observed", [None, "observed.h5"])
+def test_explicit_template_rejected_before_migration(simulation, scheme, observed):
+    forward = fs.TransientJob(
+        "pulse",
+        simulation,
+        time=fs.TimeIntegration.explicit(
+            0.0, 0.04, dt=0.004, scheme=scheme, f_max=20.0
+        ),
+        source=fs.TimeFunction.ricker(10.0, delay=0.2),
+    )
+    with pytest.raises(ValueError, match="fixed-step implicit"):
+        migration(forward, observed=observed)
+
+
 def test_invalid_templates_and_shifts(simulation):
     f = template(simulation, True)
     for opts in [

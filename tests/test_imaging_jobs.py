@@ -2232,6 +2232,70 @@ def test_control_gradient_fingerprints_include_observed_and_direction(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_image_kernel_preserves_independent_tap_tables(tmp_path):
+    sim = _elastic_simulation(tmp_path)
+    grid = CartesianGrid(x=[0, 25, 50], z=[0, 25], units="m")
+    lags = {"kind": "half_lag", "units": "ms", "half_lags": [-10, 0, 10]}
+    offsets = {
+        "kind": "half_offset",
+        "range": {"x": [-1, 1]},
+        "weights": [0.5, 1, 2],
+    }
+    job = ImageKernelJob(
+        "gathers",
+        sim,
+        [5.0],
+        grid=grid,
+        images={
+            "regular": "velocity",
+            "lags": {"IC": "velocity", "extension": lags},
+            "offsets": ImageSpec("fwi:elastic", "vp", [1], extension=offsets),
+        },
+    )
+    expected = [
+        {"name": "regular", "IC": "velocity"},
+        {"name": "lags", "IC": "velocity", "extension": lags},
+        {
+            "name": "offsets",
+            "IC": "fwi:elastic",
+            "property": "vp",
+            "sources": [1],
+            "extension": offsets,
+        },
+    ]
+    images = job.to_fs()["Imaging"]["images"]
+    assert images == expected
+    assert job.images["regular"] != job.images["lags"]
+    assert "half_lag" in repr(job.images["lags"])
+    images[1]["extension"]["half_lags"][0] = -50
+    offsets["range"]["x"][0] = -5
+    loaded = BaseJob.load(job.save())
+    assert loaded.images == job.images
+    saved = loaded.to_fs()["Imaging"]["images"]
+    assert saved[1]["extension"]["half_lags"] == [-10, 0, 10]
+    assert saved[2]["extension"]["range"]["x"] == [-1, 1]
+    assert saved[2]["extension"]["weights"] == [0.5, 1, 2]
+
+
+def test_image_kernel_rejects_incompatible_extensions(tmp_path):
+    extension = {"kind": "half_offset", "range": {"x": [-1, 1]}}
+    with pytest.raises(TypeError, match="mapping"):
+        ImageSpec("velocity", extension="half_offset")
+    with pytest.raises(ValueError, match="kind"):
+        ImageSpec("velocity", extension={"kind": "unknown"})
+    with pytest.raises(ValueError, match="pointwise"):
+        ImageSpec("k_split", extension=extension)
+    with pytest.raises(ValueError, match="extended_image"):
+        ImageKernelJob(
+            "ambiguous",
+            _elastic_simulation(tmp_path),
+            [5.0],
+            grid=CartesianGrid(x=[0, 25], z=[0, 25], units="m"),
+            images={"offsets": ImageSpec("velocity", extension=extension)},
+            extended_image={},
+        )
+
+
 def test_image_kernel_rtm_serializes_imaging_block(tmp_path):
     sim = _elastic_simulation(tmp_path)
     observed = tmp_path / "observed" / "traces"

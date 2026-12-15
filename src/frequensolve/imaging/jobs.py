@@ -3775,15 +3775,21 @@ class ControlGradientJob(_ImagingJobBase):
 
 
 class ImageSpec:
-    """One Cartesian image request: imaging condition plus optional property."""
+    """A Cartesian imaging condition with optional source, property and tap selection.
 
-    __slots__ = ("condition", "property", "sources")
+    Pass the solver's per-image ``extension`` mapping for a ``half_lag`` or
+    ``half_offset`` gather. Tap order, units and weights are preserved.
+    """
+
+    __slots__ = ("condition", "property", "sources", "extension")
 
     def __init__(
         self,
         condition: str,
         property: Optional[str] = None,
         sources: Optional[Sequence[int]] = None,
+        *,
+        extension: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self.condition = str(condition).strip()
         if not self.condition:
@@ -3796,6 +3802,20 @@ class ImageSpec:
             self.sources: Optional[List[int]] = ids
         else:
             self.sources = None
+        self.extension: Optional[Dict[str, Any]] = None
+        if extension is not None:
+            if not isinstance(extension, Mapping):
+                raise TypeError("image extension must be a mapping")
+            kind = extension.get("kind")
+            if kind not in ("half_lag", "half_offset"):
+                raise ValueError("image extension kind must be half_lag or half_offset")
+            if self.condition.replace("-", "_") in (
+                "up_down",
+                "k_split",
+                "fwi:acoustic_up_down",
+            ):
+                raise ValueError("image extension requires a pointwise condition")
+            self.extension = copy.deepcopy(dict(extension))
 
     @classmethod
     def from_value(cls, value: Any) -> "ImageSpec":
@@ -3813,7 +3833,12 @@ class ImageSpec:
             condition = value.get("IC", value.get("condition"))
             if condition is None:
                 raise ValueError("image mappings require an IC")
-            return cls(condition, value.get("property"), value.get("sources"))
+            return cls(
+                condition,
+                value.get("property"),
+                value.get("sources"),
+                extension=value.get("extension"),
+            )
         to_fs = getattr(value, "to_fs", None)
         if callable(to_fs):
             return cls.from_value(to_fs())
@@ -3827,16 +3852,25 @@ class ImageSpec:
             "IC": self.condition,
             **({"property": self.property} if self.property is not None else {}),
             **({"sources": list(self.sources)} if self.sources is not None else {}),
+            **(
+                {"extension": copy.deepcopy(self.extension)}
+                if self.extension is not None
+                else {}
+            ),
         }
 
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, ImageSpec) and (
-            (self.condition, self.property, self.sources)
-            == (other.condition, other.property, other.sources)
+        return (
+            isinstance(other, ImageSpec)
+            and self.condition == other.condition
+            and self.property == other.property
+            and self.sources == other.sources
+            and self.extension == other.extension
         )
 
     def __repr__(self) -> str:
-        return f"ImageSpec({self.condition!r}, property={self.property!r}, sources={self.sources!r})"
+        extra = f", extension={self.extension!r}" if self.extension is not None else ""
+        return f"ImageSpec({self.condition!r}, property={self.property!r}, sources={self.sources!r}{extra})"
 
 
 @register_class
@@ -3849,7 +3883,7 @@ class ImageKernelJob(_ImagingJobBase):
         f_list: One frequency per task.
         grid: Cartesian image grid (or its serialized mapping).
         images: ``image name -> ImageSpec`` (or string IC, ``(IC, property)``
-            tuple, or mapping with ``IC``/``property``/``sources``).
+            tuple, or mapping with ``IC``/``property``/``sources``/``extension``).
         observed: ``None`` for zero-data sensitivity kernels, one path for
             every receiver group, or a ``group -> path`` mapping.
         misfit: ``Imaging.misfit`` mapping or object with ``to_fs``.
@@ -3981,6 +4015,10 @@ class ImageKernelJob(_ImagingJobBase):
 
     def _validate(self) -> None:
         workflow = self.workflow
+        if "extended_image" in self.extra and any(
+            spec.extension is not None for spec in self.images.values()
+        ):
+            raise ValueError("Cannot combine extended_image with a per-image extension")
         if self.kernel_derivative and self.kernel_derivative.get("export_lower_orders"):
             raise ValueError(
                 "export_lower_orders is available through ControlGradientJob"
@@ -4279,9 +4317,7 @@ class ImageKernelJob(_ImagingJobBase):
             if path is not None:
                 observed[str(group["name"])] = path
         images = {
-            image["name"]: ImageSpec(
-                image.get("IC", "up_down"), image.get("property"), image.get("sources")
-            )
+            image["name"]: ImageSpec.from_value({"IC": "up_down", **image})
             for image in imaging.pop("images", [])
         }
         for key in ("schema", "name", "data_path"):

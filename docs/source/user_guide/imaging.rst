@@ -2696,6 +2696,30 @@ Both softenings bias the kinematics: an off-center node source is rewarded
 for mimicking the real source, so the point focus is the unbiased objective
 and the aperture is best kept small compared with the wavelength.
 
+Per-image gathers on a Cartesian grid
+------------------------------------
+
+For a frequency-domain ``ImageKernelJob``, request a separate tap table
+for each pointwise image. For example, this mapping selects half-lags in
+milliseconds and horizontal half-offsets in grid samples.
+
+.. code-block:: python
+
+   images = {
+       "pressure_lags": {
+           "IC": "pressure",
+           "extension": {"kind": "half_lag", "units": "ms", "half_lags": [-10, 0, 10]},
+       },
+       "velocity_offsets": {
+           "IC": "velocity",
+           "extension": {"kind": "half_offset", "range": {"x": [-2, 2]}},
+       },
+   }
+
+Pass ``images=images`` to ``ImageKernelJob``. You can also pass the same
+``extension`` mapping to ``ImageSpec``. Keep per-image extensions separate
+from the shared shift table of ``ExtendedImageJob``.
+
 Extended migration from a forward template
 -------------------------------------------
 
@@ -2756,8 +2780,10 @@ Use ``backpropagate="data"`` for the observations themselves. Explicit
 ``"residual"`` requires observations. Supply compatible recorded traces
 or a completed modeling job for the observations.
 
-For fixed-step acoustic transient RTM use the same grid and shifts. The
-clock must sample each full delay (twice the time half-shift) exactly.
+For acoustic transient RTM use the same grid and shifts with a fixed-step
+implicit clock. Each full delay (twice the time half-shift) must be an
+integer number of steps. Extended RTM runs on one CPU rank. Automatic
+placement selects the CPU. Forced GPU execution is unsupported.
 
 .. code-block:: python
 

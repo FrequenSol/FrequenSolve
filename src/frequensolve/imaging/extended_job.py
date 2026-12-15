@@ -17,6 +17,7 @@ from frequensolve.imaging.extended_image import HalfShifts, _index, _numbers, _s
 from frequensolve.imaging.jobs import ImageKernelJob, _input_path, _receiver_group_names
 from frequensolve.simulation.jobs.forward import FrequencyDomainJob
 from frequensolve.simulation.jobs.transient import TransientJob
+from frequensolve.simulation.time import _EXPLICIT_SCHEMES
 
 _PRESSURE = "pressure_correlation"
 _DISPLACEMENT = "displacement_correlation"
@@ -273,7 +274,7 @@ class ExtendedImageJob:
         length units to a CartesianGrid. Optional real weights apply once per frequency.
 
         Args:
-            forward: FrequencyDomainJob or fixed-step TransientJob template.
+            forward: FrequencyDomainJob or fixed-step implicit TransientJob template.
             name: Distinct migration job name.
             grid: Reusable CartesianGrid of image samples.
             shifts: Requested HalfShifts, including cuts or selected tuples.
@@ -311,6 +312,10 @@ class ExtendedImageJob:
         if physics not in ("acoustic", "elastic", "coupled"):
             raise ValueError("Expected acoustic, elastic or coupled physics")
         if transient:
+            if forward.time.method_name in _EXPLICIT_SCHEMES:
+                raise ValueError(
+                    "Extended RTM requires a fixed-step implicit time scheme"
+                )
             if physics == "elastic":
                 raise ValueError(
                     "Transient RTM supports acoustic and coupled simulations"
