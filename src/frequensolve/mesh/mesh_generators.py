@@ -431,7 +431,8 @@ class HexMeshGenerator(BaseMeshGenerator):
             per horizontal axis and one row per layer.
         units: Coordinate units for the bounds. Bare bounds without it are in
             the simulation's default length.
-        system: Coordinate-system name for the bounds.
+        system: Coordinate-system name for the bounds. The solver meshes a box
+            in the global frame, so only ``None`` and ``"global"`` are accepted.
         clip_to_envelope: Whether to clip the mesh to the model envelope.
         triangulate_strips: Whether to triangulate strip-like cells.
         horizontal_spacing: Optional layered-mesh horizontal spacing policy.
@@ -493,9 +494,15 @@ class HexMeshGenerator(BaseMeshGenerator):
         rel_path = ctx.rel_path if ctx is not None else Path()
         if self.l_bound is None or self.u_bound is None:
             raise ValueError("Mesh generator requires l_bound and u_bound")
+        if str(self.system) not in {"None", "global"}:
+            # The solver reads the bounds as a box in the global frame.
+            raise ValueError(
+                f"Mesh generator bounds cannot be given in coordinate system "
+                f"{self.system!r}: the solver reads l_bound/u_bound as a box in "
+                "the global frame. Give them in the global system."
+            )
         frame = _resolve_frame(self.system) if self.system is not None else None
         if frame is not None and frame.has_angles():
-            # The solver reads the bounds as lengths of a Cartesian box.
             raise ValueError(
                 f"Mesh generator bounds cannot be given in coordinate system "
                 f"{self.system!r}: its {frame.type} axes "
@@ -655,7 +662,8 @@ class TetMeshGenerator(HexMeshGenerator):
         u_bound: Upper coordinate bounds of the mesh box.
         n: Element counts in each direction before tetrahedralization.
         units: Coordinate units for the bounds.
-        system: Coordinate-system name for the bounds.
+        system: Coordinate-system name for the bounds. The solver meshes a box
+            in the global frame, so only ``None`` and ``"global"`` are accepted.
         clip_to_envelope: Whether to clip the mesh to the model envelope.
         triangulate_strips: Whether to triangulate strip-like cells.
         horizontal_spacing: Optional layered-mesh horizontal spacing policy.

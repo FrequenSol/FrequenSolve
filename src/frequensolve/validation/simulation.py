@@ -522,6 +522,14 @@ def _validate_mesh(mesh: Any, ctx: _ValidationContext) -> None:
     system = getattr(generator, "system", None)
     if system is not None:
         _validate_system_reference(system, "mesh.generator.system", ctx)
+        if str(system) not in {"", "None", "global"}:
+            ctx.report.error(
+                "mesh.generator.system.non_global",
+                f"Mesh generator bounds are in coordinate system {str(system)!r}; "
+                "the solver reads them as a box in the global frame.",
+                path="mesh.generator.system",
+                hint="Give l_bound/u_bound in the global system.",
+            )
     units = getattr(generator, "units", None)
     if units is not None:
         _validate_units(

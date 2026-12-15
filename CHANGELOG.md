@@ -5,6 +5,10 @@ prepared.
 
 ## Unreleased
 
+- **Mesh generator bounds are global.** The solver meshes `l_bound`/`u_bound`
+  as a box in the global frame and ignores a generator `system`, so a
+  generator `system` other than `"global"` is now a validation and export
+  error instead of being treated as that system's coordinates by the SDK.
 - **Angles in cylindrical, spherical and geographic systems always carry
   units.** Every angular `CoordinateSystem` now writes `angle_units` (the
   default angle, degrees unless the project or simulation changes it, or the

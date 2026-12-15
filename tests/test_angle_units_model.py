@@ -175,13 +175,24 @@ def test_stored_borehole_radius_profiles_carry_theta_and_z_units(tmp_path):
 
 
 def test_mesh_bounds_are_lengths_of_a_box():
+    rotated = fs.CoordinateSystem.cartesian("rotated", origin=[1.0, 0.0] * u.km)
+    for system in (WELL, rotated):
+        generator = fs.LayeredMeshGenerator(
+            l_bound=[0.0, 0.0], u_bound=[1.0, 2.0], n=[2, 2], system=system.name
+        )
+        with (
+            _frames_in_scope([system]),
+            pytest.raises(ValueError, match="as a box in the global frame"),
+        ):
+            generator.to_fs()
+    polar = fs.CoordinateSystem.cylindrical("global")
     generator = fs.LayeredMeshGenerator(
-        l_bound=[0.0, 0.0], u_bound=[1.0, 90.0], n=[2, 2], system="well"
+        l_bound=[0.0, 0.0], u_bound=[1.0, 90.0], n=[2, 2], system="global"
     )
     with (
-        _frames_in_scope([WELL]),
+        _frames_in_scope([polar]),
         pytest.raises(
-            ValueError, match="'well': its cylindrical axes .* include angles"
+            ValueError, match="'global': its cylindrical axes .* include angles"
         ),
     ):
         generator.to_fs()
