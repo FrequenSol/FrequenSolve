@@ -34,6 +34,8 @@ from frequensolve.solver import (
     UNIT_TAGGED_QUANTITIES,
     SolverCapabilities,
     SolverFeatureError,
+    require_angle_unit_support,
+    require_control_axis_unit_support,
     require_held_control_support,
     solver_backend_selection,
 )
@@ -1494,10 +1496,14 @@ class BaseSite:
             files.append(job.job_file)
         except (AttributeError, TypeError, ValueError):
             pass
-        require_held_control_support(
-            [Path(path) for path in files if path is not None],
-            lambda: self.solver_capabilities(**solver_backend_selection(simulation)),
-        )
+        saved = [Path(path) for path in files if path is not None]
+
+        def capabilities() -> Optional[SolverCapabilities]:
+            return self.solver_capabilities(**solver_backend_selection(simulation))
+
+        require_held_control_support(saved, capabilities)
+        require_control_axis_unit_support(saved, capabilities)
+        require_angle_unit_support(saved, capabilities)
         model = getattr(simulation, "model", None)
         if any(
             well.extra.get("radial_cracks") for well in getattr(model, "boreholes", [])

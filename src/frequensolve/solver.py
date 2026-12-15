@@ -58,6 +58,9 @@ CAPABILITIES_SCHEMA = "fs-solver-capabilities-2"
 #: B-spline and tensor-hat control maps; older builds ignore the key and use
 #: zero extrapolation.
 CONTROL_EXTRAPOLATE_HOLD = "physics.control_map.extrapolate_hold"
+#: Catalog operation of a backend that reads a ``tensor_hat`` ``units`` list
+#: and per-axis ``units`` in ``tensor_bspline`` axes; older builds ignore them.
+CONTROL_AXIS_UNITS = "physics.control_map.axis_units"
 BOREHOLE_RADIAL_CRACKS = "physics.borehole.radial_cracks"
 BOREHOLE_MATERIAL_SECTORS = "physics.borehole.material_sectors"
 #: Catalog operation of a backend that accepts several directions in one
@@ -75,6 +78,16 @@ UNIT_TAGGED_QUANTITIES = "units.tagged_quantities"
 #: accept ``relative_damping`` (Lanczos-scaled) and per-task extension damping.
 INNER_FIT_RELATIVE_DAMPING = "imaging.inner_fit.relative_damping"
 _CONTROL_MAP_KINDS = (None, "hat", "bspline", "tensor_hat", "tensor_bspline")
+_ANGULAR_SYSTEM_TYPES = frozenset(
+    {
+        "cylindrical",
+        "cylindricalcoordinatesystem",
+        "spherical",
+        "sphericalcoordinatesystem",
+        "geographic",
+        "geographiccoordinatesystem",
+    }
+)
 
 CompatibilityPolicy = Literal["warn", "strict", "off"]
 CompatibilityStatus = Literal["compatible", "untested", "unknown", "off"]
@@ -86,6 +99,7 @@ _EMITTED_WARNINGS: set = set()
 __all__ = [
     "CAPABILITIES_SCHEMA",
     "COMPATIBILITY_SCHEMA",
+    "CONTROL_AXIS_UNITS",
     "CONTROL_EXTRAPOLATE_HOLD",
     "EXTENSION_HALF_LAGS",
     "IDENTITY_QUERY_TIMEOUT_SECONDS",
@@ -105,12 +119,16 @@ __all__ = [
     "PreferredSolver",
     "UNIT_TAGGED_QUANTITIES",
     "check_solver_compatibility",
+    "angular_coordinate_systems",
+    "axis_unit_control_maps",
     "held_control_maps",
     "load_solver_compatibility",
     "query_local_solver_capabilities",
     "query_local_solver_identity",
     "query_remote_solver_capabilities",
     "query_remote_solver_identity",
+    "require_angle_unit_support",
+    "require_control_axis_unit_support",
     "require_held_control_support",
     "resolve_solver_policy",
     "solver_backend_name",
@@ -868,27 +886,116 @@ def held_control_maps(payload: Any, location: str = "") -> List[str]:
     return found
 
 
-# Held-control locations per JSON file, reused while the file is unchanged.
-_HELD_CONTROL_SCANS: Dict[str, Tuple[Tuple[int, int], Tuple[str, ...]]] = {}
+def axis_unit_control_maps(payload: Any, location: str = "") -> List[str]:
+    """Return the JSON locations of tensor control maps with per-axis units.
+
+    A ``tensor_hat`` ``units`` list and ``units`` inside ``tensor_bspline``
+    axes give each axis its own unit (angle axes beside length axes).
+    """
+
+    found: List[str] = []
+    if isinstance(payload, Mapping):
+        kind = payload.get("kind")
+        axes = payload.get("axes")
+        if (kind == "tensor_hat" and isinstance(payload.get("units"), list)) or (
+            kind == "tensor_bspline"
+            and isinstance(axes, list)
+            and any(isinstance(axis, Mapping) and "units" in axis for axis in axes)
+        ):
+            found.append(location or "/")
+        for key, value in payload.items():
+            found.extend(axis_unit_control_maps(value, f"{location}/{key}"))
+    elif isinstance(payload, list):
+        for index, value in enumerate(payload):
+            found.extend(axis_unit_control_maps(value, f"{location}/{index}"))
+    return found
 
 
-def _held_controls_in_file(path: Path) -> Tuple[str, ...]:
+def _angular_system(system: Any) -> bool:
+    if not isinstance(system, Mapping):
+        return False
+    return str(system.get("type", "")).strip().lower() in _ANGULAR_SYSTEM_TYPES
+
+
+def angular_coordinate_systems(payload: Any, location: str = "") -> List[str]:
+    """Return the JSON locations of cylindrical, spherical and geographic systems.
+
+    Systems are recognized in ``coordinate_systems`` lists and as the
+    ``global_coordinate_system`` wherever they appear.
+    """
+
+    found: List[str] = []
+    if isinstance(payload, Mapping):
+        for key, value in payload.items():
+            where = f"{location}/{key}"
+            if key == "global_coordinate_system" and _angular_system(value):
+                found.append(where)
+            elif key == "coordinate_systems" and isinstance(value, list):
+                found.extend(
+                    f"{where}/{index}"
+                    for index, system in enumerate(value)
+                    if _angular_system(system)
+                )
+            found.extend(angular_coordinate_systems(value, where))
+    elif isinstance(payload, list):
+        for index, value in enumerate(payload):
+            found.extend(angular_coordinate_systems(value, f"{location}/{index}"))
+    return found
+
+
+# Locations of gated input features per JSON file, keyed by catalog operation
+# and reused while the file is unchanged.
+_INPUT_FEATURE_SCANS: Dict[str, Tuple[Tuple[int, int], Dict[str, Tuple[str, ...]]]] = {}
+
+
+def _input_features_in_file(path: Path) -> Dict[str, Tuple[str, ...]]:
     try:
         status = path.stat()
     except OSError:
-        return ()
+        return {}
     key = str(path.resolve())
     marker = (status.st_mtime_ns, status.st_size)
-    cached = _HELD_CONTROL_SCANS.get(key)
+    cached = _INPUT_FEATURE_SCANS.get(key)
     if cached is not None and cached[0] == marker:
         return cached[1]
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return ()
-    found = tuple(held_control_maps(payload))
-    _HELD_CONTROL_SCANS[key] = (marker, found)
+        return {}
+    found = {
+        CONTROL_EXTRAPOLATE_HOLD: tuple(held_control_maps(payload)),
+        CONTROL_AXIS_UNITS: tuple(axis_unit_control_maps(payload)),
+        UNIT_TAGGED_QUANTITIES: tuple(angular_coordinate_systems(payload)),
+    }
+    _INPUT_FEATURE_SCANS[key] = (marker, found)
     return found
+
+
+def _missing_feature(
+    files: Iterable[Union[str, Path]],
+    capabilities: Callable[[], Optional[SolverCapabilities]],
+    operation: str,
+) -> Optional[Tuple[str, str]]:
+    """Return ``(locations, reason)`` when saved inputs need a missing operation.
+
+    ``capabilities`` is called only when the inputs use the feature; ``None``
+    (a site that cannot report its backend, or checking turned off) accepts.
+    """
+
+    used = [
+        f"{Path(path).name}:{location}"
+        for path in files
+        for location in _input_features_in_file(Path(path)).get(operation, ())
+    ]
+    if not used:
+        return None
+    report = capabilities()
+    if report is None or report.supports(operation):
+        return None
+    shown = ", ".join(used[:3]) + (
+        f" and {len(used) - 3} more" if len(used) > 3 else ""
+    )
+    return shown, report.missing_reason(operation)
 
 
 def require_held_control_support(
@@ -901,23 +1008,61 @@ def require_held_control_support(
     (a site that cannot report its backend, or checking turned off) accepts.
     """
 
-    held = [
-        f"{Path(path).name}:{location}"
-        for path in files
-        for location in _held_controls_in_file(Path(path))
-    ]
-    if not held:
+    missing = _missing_feature(files, capabilities, CONTROL_EXTRAPOLATE_HOLD)
+    if missing is None:
         return
-    report = capabilities()
-    if report is None or report.supports(CONTROL_EXTRAPOLATE_HOLD):
-        return
-    shown = ", ".join(held[:3]) + (
-        f" and {len(held) - 3} more" if len(held) > 3 else ""
-    )
-    reason = report.missing_reason(CONTROL_EXTRAPOLATE_HOLD)
+    shown, reason = missing
     raise SolverFeatureError(
         f"Control maps use extrapolate='hold' ({shown}), but the configured "
         f"solver does not advertise it: {reason}. Solver builds without it "
         "silently apply zero extrapolation; update the solver or use "
         "extrapolate='zero'."
+    )
+
+
+def require_control_axis_unit_support(
+    files: Iterable[Union[str, Path]],
+    capabilities: Callable[[], Optional[SolverCapabilities]],
+) -> None:
+    """Reject saved job files whose tensor control maps give per-axis units.
+
+    Solver builds that do not list ``physics.control_map.axis_units`` ignore
+    a ``tensor_hat`` ``units`` list and ``units`` in ``tensor_bspline`` axes.
+    ``capabilities`` is called only when such a map is present; ``None``
+    accepts.
+    """
+
+    missing = _missing_feature(files, capabilities, CONTROL_AXIS_UNITS)
+    if missing is None:
+        return
+    shown, reason = missing
+    raise SolverFeatureError(
+        f"Tensor control maps give each axis its own units ({shown}), but the "
+        f"configured solver does not advertise it: {reason}. Solver builds "
+        "without it ignore per-axis units and misplace the control nodes; "
+        "update the solver."
+    )
+
+
+def require_angle_unit_support(
+    files: Iterable[Union[str, Path]],
+    capabilities: Callable[[], Optional[SolverCapabilities]],
+) -> None:
+    """Reject saved job files with angular coordinate systems an older solver misreads.
+
+    The SDK writes each cylindrical, spherical or geographic system's
+    ``angle_units`` and per-component coordinate units, which only solvers
+    listing ``units.tagged_quantities`` read. ``capabilities`` is called only
+    when such a system is present; ``None`` accepts.
+    """
+
+    missing = _missing_feature(files, capabilities, UNIT_TAGGED_QUANTITIES)
+    if missing is None:
+        return
+    shown, reason = missing
+    raise SolverFeatureError(
+        f"Angular coordinate systems ({shown}) state their angle_units, but the "
+        f"configured solver does not advertise it: {reason}. Solver builds "
+        "without it read bare angles in radians and apply length units to "
+        "angle axes; update the solver."
     )
