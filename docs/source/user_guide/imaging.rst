@@ -110,7 +110,7 @@ Overview
 The layers, lowest first:
 
 - **Control spaces** (:class:`~frequensolve.imaging.ControlSpace`) turn material
-  profiles, lattices, interfaces, source parameters and reflectivity fields
+  profiles, property meshes, interfaces, source parameters and reflectivity fields
   into one real vector with transforms, bounds, coordinates and a support
   mask.
 - **Data** (:class:`~frequensolve.imaging.ObservedData`,
@@ -247,7 +247,9 @@ plain numbers in the model's units or Pint quantities.
        update is zero unless ``extrapolate="hold"`` continues the end values.
    * - :class:`~frequensolve.imaging.GridParameters` ``(props, subdomain=None, spacing | shape | grid | nodes, degree=1, coordinate_system, pin_zero, transform, limits, extrapolate)``
      - one ``model.<id>`` per property (tensor-hat lattice or tensor B-spline)
-     - Lattice over the subdomain's bounding box, or the whole model; nodes
+     - For inspecting tensor layouts only. Active inversion and extensions
+       require a supported basis such as a property mesh. The lattice covers
+       the subdomain's bounding box or the whole model. Nodes
        without support are frozen (see below). An explicit ``grid`` over part
        of the subdomain updates only its span unless ``extrapolate="hold"``
        continues the boundary rows and columns to the domain edges. A
@@ -279,8 +281,10 @@ plain numbers in the model's units or Pint quantities.
        salt=im.InterfaceParameters("salt_top", maximum_displacement=150 * u.m),
        src=im.SourceParameters(position=True, signature=True),
    )
-   lattice = im.GridParameters(["vp", "rho"], "salt_body", spacing=[100 * u.m, 50 * u.m])
-   whole_model = im.GridParameters("vp", spacing=[100 * u.m, 50 * u.m])
+   salt_model = im.ControlSpace(
+       vp=im.MeshParameters("vp", "salt_body", frequency=8 * u.Hz, epw=2.0),
+       rho=im.MeshParameters("rho", "salt_body", frequency=8 * u.Hz, epw=2.0),
+   )
 
 A single block can be passed directly as ``controls=``. ``limits=(lo, hi)``
 are value limits in physical units that the optimizer enforces as bound
@@ -364,6 +368,14 @@ downwards.
 
 Tensor grids
 ~~~~~~~~~~~~
+
+.. important::
+
+   Sauce disables active tensor hats and tensor B-splines for inversion
+   and extended imaging. The example below inspects an existing layout.
+   For derivatives use ``im.MeshParameters``. For regular Cartesian RTM
+   images use ``ImageKernelJob``. A display grid can still sample a
+   meshed gradient with ``linearization.gradient.to_grid(grid, "vp")``.
 
 A :class:`~frequensolve.imaging.GridParameters` block is the tensor product
 of one 1-D basis per axis, independent of the mesh, with the coefficients
@@ -1323,8 +1335,7 @@ uses the outward extension of the boundary model, which is held fixed.
 ``FWIOperatorJob``, and with it every ``ImagingProblem`` gradient, JVP, VJP and
 normal action, defaults to ``sensitivity_quadrature="wavefield"``: pullbacks
 integrate with the quadrature of the JVP, so ``J.H`` is the exact transpose of
-``J`` for every control basis, including degree-one ``GridParameters``
-lattices. ``"auto"`` is equivalent for every ``FWIOperatorJob`` action, which
+``J`` for supported active controls. ``"auto"`` is equivalent for every ``FWIOperatorJob`` action, which
 keeps native quadrature. ``ControlGradientJob`` defaults to ``"auto"``, which
 retains wavefield quadrature for meshed materials; only RTM images default to
 nodal tensor sensitivities (see below). Explicit
@@ -1433,8 +1444,8 @@ naming the object and the fix. The current scope is:
   ``fs.BoundaryCondition(boundaries=[...], conditions=["pml:fixed"])``
   (``fs.PML`` terminates with an impedance condition; sponges are rejected).
   The material controls do not act in the PML.
-- Material controls (``DepthProfile``, ``GridParameters``; ``MeshParameters``
-  needs a solver that advertises ``imaging.transient.waveform``).
+- Material controls include ``DepthProfile`` and ``MeshParameters``. The latter
+  needs a solver that advertises ``imaging.transient.waveform``.
 - Tikhonov model regularization (``regularization=im.Tikhonov(...)`` on
   ``FWI`` or ``Stage``, or ``smoothing=`` of kind ``"tikhonov"`` on the
   problem or a stage) needs a solver that advertises
@@ -1554,8 +1565,8 @@ Regularization, smoothing and preconditioning
 ---------------------------------------------
 
 FrequenSolve minimizes the data objective plus the model regularization value.
-Sauce owns the native control discretization, including meshed controls, B-spline
-profiles and tensor hat lattices. Use ``regularization=`` on ``FWI``, ``Stage`` or
+Sauce owns the native control discretization, including meshed controls and B-spline
+profiles. Use ``regularization=`` on ``FWI``, ``Stage`` or
 ``LSRTM``:
 
 .. code-block:: python
@@ -1962,7 +1973,7 @@ Gauss-Newton with a trust region
 :class:`~frequensolve.imaging.GaussNewton` is the Levenberg-Marquardt method in
 its trust-region form (More 1978; MINPACK ``lmder``; Nocedal & Wright,
 *Numerical Optimization*, ch. 4 and sec. 10.3) for small control spaces, such
-as depth profiles and coarse lattices with up to a few hundred free
+as depth profiles and coarse property meshes with up to a few hundred free
 coefficients. Use it when the Gauss-Newton matrix is badly conditioned, i.e.
 when some coefficients are sensed much more weakly than others. A damped
 Gauss-Newton preconditioner for ``NewtonCG`` changes only how CG converges,
@@ -2500,7 +2511,7 @@ at the linearization point, either by LSQR on the real-stacked Jacobian
 (``method="lsqr"``, uses ``lin.objective_residual()`` from the saved Sauce
 state) or by conjugate gradients on the Gauss-Newton normal equations
 (``method="cg"``, uses ``lin.normal`` and ``lin.gradient`` only). It is
-typically run over :class:`~frequensolve.imaging.GridParameters` or
+typically run over :class:`~frequensolve.imaging.MeshParameters` or
 reflectivity blocks. Older saved states without an objective residual must
 be regenerated before LSQR; CG can still use them. Quadratic regularization terms keep
 their reference model in both solvers. Both solvers call ``callback`` with the
@@ -2955,9 +2966,8 @@ are rejected; use Rademacher probes.
 **Requirements.** ``problem.wri()`` checks the problem when it is created and
 raises before any job runs, naming the setting to change:
 
-- material controls authored in the simulation (``DepthProfile``,
-  ``GridParameters``); source, reflectivity, mesh and interface blocks and
-  patches are rejected;
+- depth profiles authored in the simulation. Source, reflectivity, mesh and
+  interface blocks and patches are rejected, and tensor controls are disabled.
 - DPG (the simulation's default for frequency-domain jobs); 2.5-D is not
   supported;
 - ``Misfit.l2()`` waveform terms with the default normalization, unit term

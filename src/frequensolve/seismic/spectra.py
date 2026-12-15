@@ -548,9 +548,7 @@ class SampledWavelet(TransferFunction):
         width = max(1, batch_bytes // max(1, len(time) * 32))
         for first in range(0, len(f), width):
             last = min(first + width, len(f))
-            # Accelerate can set the divide flag during complex matrix multiplication.
-            # Validate the actual spectrum below, after applying normalization.
-            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            with np.errstate(over="ignore", invalid="ignore"):
                 kernel = np.exp(-2j * np.pi * time[:, None] * z[None, first:last])
                 values[:, first:last] = work @ kernel
         if self.normalization == "integral":
