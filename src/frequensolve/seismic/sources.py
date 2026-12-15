@@ -31,14 +31,19 @@ import xarray as xr
 from frequensolve.geometry.frame import (
     CoordinateValue,
     Direction,
+    _bare_coordinate_inputs,
+    _coordinate_frame,
+    _frame_of,
+    _split_coordinate_quantities,
+    _unit_dimension,
     coordinate_value_to_fs,
     direction_to_fs,
 )
 from frequensolve.seismic.convolution import ConvolutionFilters
+from frequensolve.seismic.receivers import _first_quantity_units
 from frequensolve.units import (
     UnitInputs,
     _as_unit_defaults,
-    _is_unitless,
     _scalar_in_units,
     contract_quantity,
     contract_value,
@@ -105,12 +110,138 @@ def _path_to_fs(path: Optional[Union[str, Path]], ctx: Optional[ExportContext]) 
     return str(ctx.relative_to_project(Path(path)))
 
 
+_MECHANISM_ANGLE_KEYS = ("strike", "dip", "rake", "azimuth", "plunge")
+
+
+def _mechanism_angle_levels(
+    mechanism: Mapping[str, Any], path: str = ""
+) -> Iterator[Tuple[str, Mapping[str, Any], Tuple[str, ...]]]:
+    """Yield ``(path, mapping, unit keys)`` for each place that holds angles.
+
+    The solver reads fault and axis angles from the mechanism itself, its
+    ``axis`` mapping, and the ``dc``/``clvd`` parts of a microseismic mixture
+    (and their ``axis``). A level's ``angle_units`` (inside ``axis`` also
+    ``units``, which takes precedence) gives the units of its bare angles.
+    """
+
+    yield path, mechanism, ("angle_units",)
+    axis = mechanism.get("axis")
+    if isinstance(axis, Mapping):
+        yield f"{path}axis.", axis, ("units", "angle_units")
+    if path:
+        return
+    for part in ("dc", "clvd"):
+        value = mechanism.get(part)
+        if isinstance(value, Mapping):
+            yield from _mechanism_angle_levels(value, f"{part}.")
+
+
+def _is_bare_number(value: Any) -> bool:
+    return isinstance(value, Number) and not isinstance(value, (bool, np.bool_))
+
+
+def _level_angle_units(level: Mapping[str, Any], keys: Tuple[str, ...]) -> Any:
+    return next((level[key] for key in keys if level.get(key) not in (None, "")), None)
+
+
+def _solver_angle_unit(units: Any) -> Optional[str]:
+    """Return ``"deg"``/``"rad"`` for units equal to them, else ``None``.
+
+    Raises:
+        ValueError: ``units`` is not an angle unit.
+    """
+
+    try:
+        degrees = ureg.Quantity(1.0, unit_expression(units)).m_as("degree")
+    except Exception as exc:
+        raise ValueError(
+            f"Mechanism angle units {unit_expression(units)!r} are not angle units"
+        ) from exc
+    if abs(degrees - 1.0) <= 1e-12:
+        return "deg"
+    if abs(degrees - 180.0 / np.pi) <= 1e-12 * 180.0 / np.pi:
+        return "rad"
+    return None
+
+
+def _mechanism_angle_to_fs(value: Any, units: Any) -> Any:
+    """Return one mechanism angle as ``{value, units}`` in degrees or radians."""
+
+    quantity = ureg.Quantity(float(value), unit_expression(units))
+    name = _solver_angle_unit(units)
+    if name is None:
+        return {"value": float(quantity.m_as("degree")), "units": "deg"}
+    return {"value": float(quantity.magnitude), "units": name}
+
+
 def _mechanism_to_fs(value: Any) -> Any:
+    """Serialize a source mechanism with the units of its angles written.
+
+    Pint angles become ``{value, units}``. Where bare strike, dip, rake,
+    azimuth or plunge values sit without ``angle_units``, the default angle
+    (degrees unless the project or simulation sets another) is written as
+    ``angle_units``. Units the solver does not spell are converted to degrees.
+    """
+
     if value is None:
         return None
     if isinstance(value, str):
         return {"type": value}
-    return copy.deepcopy(value)
+    if not isinstance(value, Mapping):
+        return copy.deepcopy(value)
+    payload = copy.deepcopy(dict(value))
+    for _, level, keys in list(_mechanism_angle_levels(payload)):
+        level = cast(Dict[str, Any], level)
+        for key in _MECHANISM_ANGLE_KEYS:
+            angle = level.get(key)
+            if is_quantity(angle):
+                angle = cast(Any, angle)
+                level[key] = _mechanism_angle_to_fs(angle.magnitude, angle.units)
+            elif isinstance(angle, Mapping) and "value" in angle:
+                if angle.get("units"):
+                    level[key] = _mechanism_angle_to_fs(angle["value"], angle["units"])
+                else:
+                    level[key] = angle["value"]  # bare: read in the level's units
+        bare = [key for key in _MECHANISM_ANGLE_KEYS if _is_bare_number(level.get(key))]
+        own = _level_angle_units(level, keys)
+        if own is None and not bare:
+            continue
+        units = own if own is not None else default_units("angle")
+        name = _solver_angle_unit(units)
+        if name is None:
+            for key in bare:
+                level[key] = float(
+                    ureg.Quantity(float(level[key]), unit_expression(units)).m_as(
+                        "degree"
+                    )
+                )
+            name = "deg"
+        if own is None:
+            level["angle_units"] = name
+        else:
+            for key in keys:
+                if level.get(key) not in (None, ""):
+                    level[key] = name
+    return payload
+
+
+def _bare_mechanism_angles(
+    name: str, mechanism: Any, defaults: Any
+) -> Iterator[Tuple[str, str, Any]]:
+    """Yield ``check_units`` entries for mechanism angles given as bare numbers."""
+
+    if not isinstance(mechanism, Mapping):
+        return
+    unit = _as_unit_defaults(defaults).unit_for("angle")
+    for path, level, keys in _mechanism_angle_levels(mechanism):
+        if _level_angle_units(level, keys) is not None:
+            continue
+        for key in _MECHANISM_ANGLE_KEYS:
+            angle = level.get(key)
+            if isinstance(angle, Mapping) and not angle.get("units"):
+                angle = angle.get("value")
+            if _is_bare_number(angle) and angle != 0:
+                yield f"{name}.{path}{key}", unit, angle
 
 
 def _source_direction_to_fs(value: Any) -> Any:
@@ -280,45 +411,185 @@ def _coordinate_rows(
     system: Optional[str] = None,
 ) -> List[Any]:
     extra: Dict[str, Any] = {}
+    frame = None
     if isinstance(coords, CoordinateValue):
         if units is None:
             units = coords.units
         if system is None:
             system = coords.system
         extra = copy.deepcopy(coords.extra)
+        frame = coords.__dict__.get("_frame")
         coords = coords.value
-
-    if is_quantity(coords):
-        target_units = units or coords.units
-        raw_values = coords.to(target_units).magnitude
-        units = target_units
-    else:
-        raw_values = coords
-    try:
-        values = np.asarray(raw_values, dtype=float)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("source coordinates must have shape (n, dim)") from exc
-
-    if values.ndim == 1:
-        values = values.reshape(1, -1)
-    if values.ndim != 2:
-        raise ValueError("source coordinates must have shape (n, dim)")
+    system, frame = _coordinate_frame(system, frame)
+    values, units = _coordinate_matrix(coords, units, _frame_of(system, frame))
 
     rows: List[Any] = []
     for row in values:
         value = row.tolist()
         if units is not None or system is not None or extra:
             rows.append(
-                CoordinateValue(
-                    value,
-                    units=units,
-                    system=system,
-                    extra=copy.deepcopy(extra),
+                _framed(
+                    CoordinateValue(
+                        value,
+                        units=copy.copy(units),
+                        system=system,
+                        extra=copy.deepcopy(extra),
+                    ),
+                    frame,
                 )
             )
         else:
             rows.append(value)
     return rows
+
+
+def _coordinate_matrix(
+    coords: Any, units: Any = None, frame: Any = None
+) -> Tuple[np.ndarray, Any]:
+    """Return source coordinates as an ``(n, dim)`` matrix and their units.
+
+    Pint quantities keep one unit per component where they differ in
+    dimension or the system has angle axes (see
+    :func:`frequensolve.seismic.receivers._split_coordinate_quantities`).
+    """
+
+    try:
+        values, units = _split_coordinate_quantities(coords, units, frame)
+    except (TypeError, ValueError) as exc:
+        if _first_quantity_units(coords) is not None:
+            raise
+        raise ValueError("source coordinates must have shape (n, dim)") from exc
+    if values.ndim == 1:
+        values = values.reshape(1, -1)
+    if values.ndim != 2:
+        raise ValueError("source coordinates must have shape (n, dim)")
+    return values, units
+
+
+def _framed(value: CoordinateValue, frame: Any) -> CoordinateValue:
+    """Keep the coordinate system ``value`` was made in for its export."""
+
+    if frame is not None:
+        value.__dict__["_frame"] = frame
+    return value
+
+
+def _convert_coordinate_units(
+    values: np.ndarray, units: Any, target: Any
+) -> np.ndarray:
+    """Convert coordinate components from ``units`` to ``target`` units.
+
+    Both are one unit or one entry per component; ``None`` entries (bare
+    components) must meet ``None``.
+    """
+
+    count = values.shape[-1]
+
+    def entries(spec: Any) -> List[Any]:
+        if isinstance(spec, (list, tuple)):
+            if len(spec) != count:
+                raise ValueError("coordinate units must be one per component")
+            return list(spec)
+        return [spec] * count
+
+    out = np.array(values, dtype=float)
+    for k, (have, want) in enumerate(zip(entries(units), entries(target))):
+        if (have is None) != (want is None):
+            raise ValueError("bare and unit-tagged coordinates cannot be combined")
+        if have is not None:
+            out[..., k] = ureg.Quantity(out[..., k], unit_expression(have)).m_as(
+                unit_expression(want)
+            )
+    return out
+
+
+def _one_coordinate_unit(
+    units: Any, system: Any, frame: Any = None, *, what: str
+) -> str:
+    """Return the single coordinate unit a solver reader takes.
+
+    Some readers take one unit, which the solver applies to the length axes;
+    angles are read in the coordinate system's ``angle_units``. A list must
+    give one length unit and, on angle axes, the system's angle units.
+
+    Raises:
+        ValueError: The units cannot be written as one unit.
+    """
+
+    resolved = _frame_of(system, frame)
+    if not isinstance(units, (list, tuple)):
+        text = unit_expression(units)
+        if resolved is not None and resolved.has_angles():
+            if _unit_dimension(text) != "length":
+                raise ValueError(
+                    f"{what} units {text!r} must be a length unit; angles in "
+                    f"coordinate system {resolved.name!r} are read in its "
+                    f"angle_units ({resolved.bare_angle_units()!r})"
+                )
+        return text
+    dims = None if resolved is None else resolved.component_dims(len(units))
+    lengths = set()
+    for k, entry in enumerate(units):
+        if entry is None:
+            continue
+        text = unit_expression(entry)
+        if resolved is not None and dims is not None and dims[k] == "angle":
+            angle = resolved.bare_angle_units()
+            if (
+                _unit_dimension(text) != "angle"
+                or abs(ureg.Quantity(1.0, text).m_as(angle) - 1.0) > 1e-12
+            ):
+                raise ValueError(
+                    f"{what} reads one coordinate unit; angles in coordinate "
+                    f"system {resolved.name!r} must be in its angle_units "
+                    f"({angle!r}), got {text!r}"
+                )
+            continue
+        lengths.add(text)
+    if len(lengths) > 1:
+        raise ValueError(f"{what} reads one coordinate unit; got {sorted(lengths)}")
+    return lengths.pop() if lengths else default_units("length")
+
+
+def _in_one_length_unit(
+    values: np.ndarray, units: Any, system: Any, frame: Any = None
+) -> Tuple[np.ndarray, str]:
+    """Express coordinates in one length unit and the system's angle units.
+
+    Returns the converted values and the length unit, the form of readers
+    that take one unit (angles are read in the system's ``angle_units``).
+    """
+
+    resolved = _frame_of(system, frame)
+    count = values.shape[-1]
+    dims = None if resolved is None else resolved.component_dims(count)
+    if resolved is None or dims is None or "angle" not in dims:
+        if isinstance(units, (list, tuple)):
+            present = [entry for entry in units if entry is not None]
+            one = unit_expression(present[0]) if present else default_units("length")
+            filled = [one if entry is None else entry for entry in units]
+            return _convert_coordinate_units(values, filled, one), one
+        return values, (
+            unit_expression(units) if units is not None else default_units("length")
+        )
+    listed = isinstance(units, (list, tuple))
+    given = (
+        list(units)
+        if listed
+        else [
+            units if units is not None and _unit_dimension(units) == dim else None
+            for dim in dims
+        ]
+    )
+    angle = resolved.bare_angle_units()
+    lengths = [entry for entry, dim in zip(given, dims) if dim == "length" and entry]
+    length = unit_expression(lengths[0]) if lengths else default_units("length")
+    source = [
+        entry if entry is not None else (angle if dim == "angle" else length)
+        for entry, dim in zip(given, dims)
+    ]
+    target = [angle if dim == "angle" else length for dim in dims]
+    return _convert_coordinate_units(values, source, target), length
 
 
 def _reference_rows(values: Any, n_fields: int) -> List[Any]:
@@ -483,15 +754,16 @@ def _coordinate_array_with_metadata(
 
     units = None
     system = None
+    frame = None
     if isinstance(value, CoordinateValue):
         units = value.units
         system = value.system
+        frame = value.__dict__.get("_frame")
         value = value.value
-    if is_quantity(value):
-        target_units = units or value.units
-        value = value.to(target_units).magnitude
-        units = target_units
-    coordinates = np.asarray(value, dtype=float)
+    system, frame = _coordinate_frame(system, frame)
+    coordinates, units = _split_coordinate_quantities(
+        value, units, _frame_of(system, frame)
+    )
     if coordinates.ndim == 2 and len(coordinates) == 1:
         coordinates = coordinates[0]
     if coordinates.ndim != 1 or coordinates.size == 0:
@@ -553,12 +825,10 @@ def _source_coordinate_matrix(
             )
         if target_units is not None:
             try:
-                coordinates = (
-                    (coordinates * ureg(unit_expression(units)))
-                    .to(target_units)
-                    .magnitude
+                coordinates = _convert_coordinate_units(
+                    coordinates, units, target_units
                 )
-            except (AttributeError, TypeError, ValueError) as exc:
+            except Exception as exc:
                 raise ValueError(
                     "Source points must use compatible coordinate units before "
                     "an encoded-field reference can be computed"
@@ -837,6 +1107,15 @@ class PointSource(UnitInputs, ExtraFieldsMixin):
             [self.kind], physics=physics, name=name, units=units
         )
 
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        for name, units, value in super()._unitless_inputs(defaults):
+            # A CoordinateValue reports its components itself.
+            if name != "coordinates" or not isinstance(
+                self.coordinates, CoordinateValue
+            ):
+                yield name, units, value
+        yield from _bare_mechanism_angles("mechanism", self.mechanism, defaults)
+
     def to_fs(
         self,
         ctx: Optional[ExportContext] = None,
@@ -894,6 +1173,24 @@ class _BulkSourceGeometry:
     units: Optional[Any] = None
     system: Optional[str] = None
     coordinate_extra: Dict[str, Any] = field(default_factory=dict)
+    # The coordinate system the points were made in, when it was given.
+    frame: Any = field(default=None, repr=False, compare=False)
+
+    def coordinate_value(self, row: np.ndarray) -> Any:
+        """Return one stored point with its units, system and extra fields."""
+
+        coordinates: Any = row.tolist()
+        if self.units is None and self.system is None and not self.coordinate_extra:
+            return coordinates
+        return _framed(
+            CoordinateValue(
+                coordinates,
+                units=copy.copy(self.units),
+                system=self.system,
+                extra=copy.deepcopy(self.coordinate_extra),
+            ),
+            self.frame,
+        )
 
 
 @dataclass
@@ -936,12 +1233,18 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
     def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
         defaults = _as_unit_defaults(defaults)
         storage = self._storage
-        if (
-            isinstance(storage, _BulkSourceGeometry)
-            and storage.units is None
-            and _is_unitless(storage.coordinates)
-        ):
-            yield "coordinates", defaults.unit_for("length"), storage.coordinates
+        if isinstance(storage, _BulkSourceGeometry):
+            yield from _bare_coordinate_inputs(
+                "coordinates",
+                storage.coordinates,
+                storage.units,
+                storage.system,
+                defaults,
+                storage.frame,
+            )
+        yield from _bare_mechanism_angles(
+            "defaults.mechanism", self.defaults.get("mechanism"), defaults
+        )
 
     def _unit_children(self) -> Iterator[Tuple[str, Any]]:
         if isinstance(self._storage, _InlineSourceGeometry):
@@ -1058,24 +1361,16 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
         """Create inline point-source geometry from coordinate rows."""
 
         coordinate_extra: Dict[str, Any] = {}
+        frame = None
         if isinstance(coords, CoordinateValue):
             units = coords.units if units is None else units
             system = coords.system if system is None else system
             coordinate_extra = copy.deepcopy(coords.extra)
+            frame = coords.__dict__.get("_frame")
             coords = coords.value
-        if is_quantity(coords):
-            target_units = units or coords.units
-            raw_coordinates = coords.to(target_units).magnitude
-            units = target_units
-        else:
-            raw_coordinates = coords
-        try:
-            matrix = np.asarray(raw_coordinates, dtype=np.float64)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("source coordinates must have shape (n, dim)") from exc
-        if matrix.ndim == 1:
-            matrix = matrix.reshape(1, -1)
-        if matrix.ndim != 2 or matrix.shape[0] == 0 or matrix.shape[1] == 0:
+        system, frame = _coordinate_frame(system, frame)
+        matrix, units = _coordinate_matrix(coords, units, _frame_of(system, frame))
+        if matrix.shape[0] == 0 or matrix.shape[1] == 0:
             raise ValueError("source coordinates must have shape (n, dim)")
         if not np.all(np.isfinite(matrix)):
             raise ValueError("source coordinates must be finite")
@@ -1111,6 +1406,7 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
             units=units,
             system=system,
             coordinate_extra=coordinate_extra,
+            frame=frame,
         )
         if support is not None:
             if not isinstance(support, GaussianSupport):
@@ -1283,22 +1579,10 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
         names = storage.names
         sources = []
         for index, row in enumerate(storage.coordinates):
-            coordinates: Any = row.tolist()
-            if (
-                storage.units is not None
-                or storage.system is not None
-                or storage.coordinate_extra
-            ):
-                coordinates = CoordinateValue(
-                    coordinates,
-                    units=storage.units,
-                    system=storage.system,
-                    extra=copy.deepcopy(storage.coordinate_extra),
-                )
             sources.append(
                 PointSource(
                     name=(names[index] if names is not None else None),
-                    coordinates=coordinates,
+                    coordinates=storage.coordinate_value(row),
                     direction=(
                         storage.directions[index].tolist()
                         if storage.directions is not None
@@ -1376,9 +1660,12 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
             if self.system is not None:
                 payload["system"] = self.system
             if self.units is not None:
-                payload["units"] = unit_expression(self.units)
+                payload["units"] = _one_coordinate_unit(
+                    self.units, self.system, what="HDF5 source geometry"
+                )
             elif _hdf5_dataset_has_units(self.file, self.dataset) is False:
-                # Bare file coordinates are read in the default length.
+                # Bare file coordinates are read in the default length; angles
+                # in the coordinate system's angle_units.
                 payload["units"] = default_units("length")
             if self.count is not None:
                 payload["count"] = self.count
@@ -1386,8 +1673,10 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
             payload["source_file"] = _path_to_fs(self.source_file, ctx)
             if self.system is not None:
                 payload["system"] = self.system
-            payload["units"] = unit_expression(
-                self.units if self.units is not None else default_units("length")
+            payload["units"] = _one_coordinate_unit(
+                self.units if self.units is not None else default_units("length"),
+                self.system,
+                what="SPS source geometry",
             )
             if self.count is not None:
                 payload["count"] = self.count
@@ -1410,6 +1699,7 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
             matrix = storage.coordinates
             units = storage.units
             system = storage.system
+            frame = storage.frame
             names = storage.names
         else:
             for source in self.sources:
@@ -1429,7 +1719,16 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
                     or (isinstance(coordinates, CoordinateValue) and coordinates.extra)
                 ):
                     return None
-            matrix, units, system = _source_coordinate_matrix(self.coordinate_values())
+            values = self.coordinate_values()
+            matrix, units, system = _source_coordinate_matrix(values)
+            frame = next(
+                (
+                    value.__dict__["_frame"]
+                    for value in values
+                    if isinstance(value, CoordinateValue) and "_frame" in value.__dict__
+                ),
+                None,
+            )
             explicit_names = [source.name for source in self.sources]
             names = (
                 self.point_names()
@@ -1445,11 +1744,10 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
                 else list(range(matrix.shape[1]))
             )
         )
-        if units is None:
-            units = default_units("length")
-        attrs = {"fs_kind": "source_geometry_coordinates"}
-        if units is not None:
-            attrs["units"] = unit_expression(units)
+        # The HDF5 geometry reader takes one unit: write lengths in one unit
+        # and angles in the coordinate system's angle_units.
+        matrix, units = _in_one_length_unit(matrix, units, system, frame)
+        attrs = {"fs_kind": "source_geometry_coordinates", "units": units}
         if system is not None:
             attrs["system"] = system
         ref = store.put_dataarray(
@@ -1468,7 +1766,7 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
             "_type": "HDF5",
             "count": len(matrix),
             **ref.to_fs(),
-            **({"units": unit_expression(units)} if units is not None else {}),
+            "units": units,
             **({"system": system} if system is not None else {}),
         }
         default_names = [f"source_{index:06d}" for index in range(1, len(matrix) + 1)]
@@ -1587,21 +1885,9 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
         if not isinstance(self._storage, _BulkSourceGeometry):
             raise ValueError("Source-point metadata is stored externally")
         storage = self._storage
-        coordinates: Any = storage.coordinates[index].tolist()
-        if (
-            storage.units is not None
-            or storage.system is not None
-            or storage.coordinate_extra
-        ):
-            coordinates = CoordinateValue(
-                coordinates,
-                units=storage.units,
-                system=storage.system,
-                extra=copy.deepcopy(storage.coordinate_extra),
-            )
         return PointSource(
             name=(storage.names[index] if storage.names is not None else None),
-            coordinates=coordinates,
+            coordinates=storage.coordinate_value(storage.coordinates[index]),
             direction=(
                 storage.directions[index].tolist()
                 if storage.directions is not None
@@ -1737,21 +2023,9 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
             return []
         rows = []
         for index, coordinates in enumerate(storage.coordinates):
-            coordinate_value: Any = coordinates.tolist()
-            if (
-                storage.units is not None
-                or storage.system is not None
-                or storage.coordinate_extra
-            ):
-                coordinate_value = CoordinateValue(
-                    coordinate_value,
-                    units=storage.units,
-                    system=storage.system,
-                    extra=copy.deepcopy(storage.coordinate_extra),
-                )
             source = PointSource(
                 name=(storage.names[index] if storage.names is not None else None),
-                coordinates=coordinate_value,
+                coordinates=storage.coordinate_value(coordinates),
                 direction=(
                     storage.directions[index].tolist()
                     if storage.directions is not None
@@ -1795,15 +2069,7 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
                 and not storage.coordinate_extra
             ):
                 return [row.copy() for row in storage.coordinates]
-            return [
-                CoordinateValue(
-                    row.tolist(),
-                    units=storage.units,
-                    system=storage.system,
-                    extra=copy.deepcopy(storage.coordinate_extra),
-                )
-                for row in storage.coordinates
-            ]
+            return [storage.coordinate_value(row) for row in storage.coordinates]
         return [copy.deepcopy(source.coordinates) for source in self.sources]
 
 
@@ -2934,8 +3200,17 @@ class SourceEncoding(ExtraFieldsMixin):
         )
         source_values: List[Any] = []
         index_by_name: Dict[str, int] = {}
+        frame = bulk_storage.frame if bulk_storage is not None else None
         if needs_computed_reference and bulk_storage is None:
             source_values = geometry.coordinate_values()
+            frame = next(
+                (
+                    value.__dict__["_frame"]
+                    for value in source_values
+                    if isinstance(value, CoordinateValue) and "_frame" in value.__dict__
+                ),
+                None,
+            )
             source_names = geometry.point_names()
             index_by_name = {name: index for index, name in enumerate(source_names)}
         elif needs_computed_reference and self.encoding_type == "Named":
@@ -3034,10 +3309,13 @@ class SourceEncoding(ExtraFieldsMixin):
             )
             if source_units is not None or source_system is not None:
                 refs.append(
-                    CoordinateValue(
-                        reference.tolist(),
-                        units=source_units,
-                        system=source_system,
+                    _framed(
+                        CoordinateValue(
+                            reference.tolist(),
+                            units=copy.copy(source_units),
+                            system=source_system,
+                        ),
+                        frame,
                     )
                 )
             else:

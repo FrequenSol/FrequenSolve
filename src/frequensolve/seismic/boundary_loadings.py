@@ -8,12 +8,18 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import xarray as xr
 
+from frequensolve.geometry.frame import (
+    _axis_dimension,
+    _axis_units,
+    _resolve_frame,
+)
 from frequensolve.units import (
     UnitInputs,
     _as_unit_defaults,
     _units_or_default,
     contract_quantity,
     default_units,
+    unit_expression,
     ureg,
 )
 from frequensolve.util.mixins import ExportContext
@@ -114,49 +120,87 @@ def _spatial_dimensions(data: xr.DataArray, selection_dim: str) -> Tuple[str, ..
     return dims
 
 
+def _loading_system(data: xr.DataArray) -> str:
+    return str(data.attrs.get("system", data.attrs.get("coord_system", "global")))
+
+
+def _coordinate_axis_units(data: xr.DataArray, dim: str, system: str) -> str:
+    """Return the units of spatial coordinate ``dim``, checked against its axis.
+
+    Bare coordinates are in the axis default: the system's ``angle_units`` or
+    the default angle on angle axes, the default length elsewhere.
+
+    Raises:
+        ValueError: The coordinate's units do not fit its axis.
+    """
+
+    units = str(data.coords[dim].attrs.get("units", "")).strip() or None
+    return unit_expression(
+        _axis_units(system, dim, units, what=f"Surface-pressure coordinate {dim!r}")
+    )
+
+
+def _component_slot(frame: Any, dim: str, dimension: int) -> Optional[int]:
+    """Return the point component a named spatial axis fills, if known."""
+
+    if frame is None:
+        return {"x": 0, "y": 1, "z": 2}.get(dim.lower())
+    slot = frame.storage_axis_slot(dim)
+    if slot is None:
+        return None
+    slots = frame._component_slots(dimension) or list(range(dimension))
+    return slots.index(slot) if slot in slots else None
+
+
 def _reference_coordinate(
     data: xr.DataArray, spatial_dims: Sequence[str]
 ) -> Dict[str, Any]:
+    """Return the field's reference point, at the centre of its spatial axes.
+
+    The solver reads one coordinate unit for this point: lengths are written
+    in one length unit and angles in the coordinate system's ``angle_units``.
+    """
+
     dimension = len(spatial_dims) + 1
     values = np.zeros(dimension, dtype=float)
-    coordinate_units = []
+    system = _loading_system(data)
+    frame = _resolve_frame(system)
+    angle = frame.bare_angle_units() if frame is not None else default_units("angle")
+    lengths = [
+        _coordinate_axis_units(data, dim, system)
+        for dim in spatial_dims
+        if _axis_dimension(system, dim) == "length"
+    ]
+    length = lengths[0] if lengths else default_units("length")
     used_slots = set()
-    axis_slots = {"x": 0, "y": 1, "z": 2}
     for dim in spatial_dims:
-        units = str(data.coords[dim].attrs.get("units", "")).strip()
-        coordinate_units.append(units)
-        slot = axis_slots.get(dim.lower())
+        units = _coordinate_axis_units(data, dim, system)
+        target = angle if _axis_dimension(system, dim) == "angle" else length
+        slot = _component_slot(frame, dim, dimension)
         if slot is None or slot >= dimension or slot in used_slots:
             slot = next(index for index in range(dimension) if index not in used_slots)
         used_slots.add(slot)
         coordinate = np.asarray(data.coords[dim].values, dtype=float)
-        values[slot] = 0.5 * (float(coordinate[0]) + float(coordinate[-1]))
-
-    nonempty_units = {unit for unit in coordinate_units if unit}
-    if len(nonempty_units) > 1:
-        raise ValueError(
-            "Surface-pressure spatial coordinates must use one common length unit"
-        )
-    system = str(data.attrs.get("system", data.attrs.get("coord_system", "global")))
-    payload: Dict[str, Any] = {"value": values.tolist(), "system": system}
-    # Bare spatial coordinates are in the simulation's default length.
-    payload["units"] = (
-        nonempty_units.pop() if nonempty_units else default_units("length")
-    )
-    return payload
+        centre = 0.5 * (float(coordinate[0]) + float(coordinate[-1]))
+        values[slot] = ureg.Quantity(centre, units).m_as(target)
+    return {"value": values.tolist(), "system": system, "units": length}
 
 
 def _with_coordinate_units(
-    packed: xr.DataArray, spatial_dims: Sequence[str]
+    packed: xr.DataArray, spatial_dims: Sequence[str], system: str
 ) -> xr.DataArray:
-    """Give bare spatial coordinates the default length for the HDF5 axis units."""
+    """Write the units of every spatial coordinate for the HDF5 axis units.
 
-    length = default_units("length")
+    Bare coordinates take their axis default (see
+    :func:`_coordinate_axis_units`); given units are checked against the axis.
+    """
+
     for dim in spatial_dims:
         coordinate = packed.coords[dim]
-        if not str(coordinate.attrs.get("units", "")).strip():
+        units = _coordinate_axis_units(packed, dim, system)
+        if coordinate.attrs.get("units") != units:
             coordinate = coordinate.copy()
-            coordinate.attrs["units"] = length
+            coordinate.attrs["units"] = units
             packed = packed.assign_coords({dim: coordinate})
     return packed
 
@@ -219,7 +263,9 @@ class SurfacePressureLoading(UnitInputs):
     one ``frequency`` or ``time`` dimension. Values without a ``units``
     attribute are in the simulation's default pressure and spatial coordinates
     without one in its default length (Pa and m unless the project or
-    simulation sets others); frequencies are in Hz and times in s.
+    simulation sets others), or on the angle axes of a cylindrical, spherical
+    or geographic ``system`` attribute in that system's ``angle_units`` or the
+    default angle (degrees); frequencies are in Hz and times in s.
     """
 
     pressure: Any
@@ -249,16 +295,22 @@ class SurfacePressureLoading(UnitInputs):
             if not str(data.attrs.get("units", "")).strip():
                 yield f"pressure[{name!r}]", defaults.unit_for("pressure"), data.values
             selection = "frequency" if "frequency" in data.dims else "time"
+            system = _loading_system(data)
+            frame = _resolve_frame(system)
             for dim in data.dims:
                 if dim == selection or dim not in data.coords:
                     continue
                 coordinate = data.coords[dim]
-                if not str(coordinate.attrs.get("units", "")).strip():
-                    yield (
-                        f"pressure[{name!r}].coords[{dim!r}]",
-                        defaults.unit_for("length"),
-                        coordinate.values,
-                    )
+                if str(coordinate.attrs.get("units", "")).strip():
+                    continue
+                dimension = _axis_dimension(system, str(dim))
+                if dimension == "angle" and frame is not None and frame.angle_units:
+                    continue  # the system states the unit of its bare angles
+                yield (
+                    f"pressure[{name!r}].coords[{dim!r}]",
+                    defaults.unit_for(dimension),
+                    coordinate.values,
+                )
 
     def source_names(self) -> List[str]:
         """Return the ordered logical RHS/source labels."""
@@ -321,9 +373,7 @@ class SurfacePressureLoading(UnitInputs):
                 raise ValueError(
                     f"Surface-pressure units {units!r} are not pressure units"
                 ) from exc
-            system = str(
-                data.attrs.get("system", data.attrs.get("coord_system", "global"))
-            )
+            system = _loading_system(data)
 
             field_payload: Dict[str, Any] = {
                 "source": source_name,
@@ -348,7 +398,7 @@ class SurfacePressureLoading(UnitInputs):
                         "detrend": self.detrend,
                     }
                 )
-            packed = _with_coordinate_units(packed, spatial_dims)
+            packed = _with_coordinate_units(packed, spatial_dims, system)
             rhs_normalization = float(np.max(np.abs(np.asarray(data.values))))
             if not np.isfinite(rhs_normalization) or rhs_normalization <= 0.0:
                 raise ValueError(

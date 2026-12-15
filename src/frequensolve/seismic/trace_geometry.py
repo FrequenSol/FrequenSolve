@@ -500,6 +500,8 @@ def _source_coordinate_in(
         values = np.asarray(values, dtype=float).reshape(-1)
         if axis >= values.size:
             return None
+        if isinstance(source_units, (list, tuple)):
+            source_units = source_units[axis]
         return float(Q_(values[axis], str(source_units or "km")).to(units).magnitude)
     except Exception:
         return None
@@ -803,8 +805,13 @@ def _coord_payload_units(payload: Mapping[str, Any], dim: str) -> str:
     coord = payload.get("coords", {}).get(dim)
     if isinstance(coord, Mapping) and coord.get("units"):
         return str(coord["units"])
-    if payload.get("units"):
-        return str(payload["units"])
+    units = payload.get("units")
+    if isinstance(units, (list, tuple)):
+        dims = list(payload.get("dims") or [])
+        index = dims.index(dim) if dim in dims else -1
+        return str(units[index]) if 0 <= index < len(units) and units[index] else ""
+    if units:
+        return str(units)
     return ""
 
 
@@ -817,14 +824,18 @@ def _coords_uniform(values: np.ndarray) -> bool:
 
 def _cartesian_grid_from_xarray_payload(payload: Mapping[str, Any]) -> CartesianGrid:
     dims = list(payload["dims"])
-    coords = {dim: _coord_payload_values(payload, dim) for dim in dims}
-    xarr = xr.DataArray(dims=dims, coords=coords)
-    grid = CartesianGrid.from_xarray(xarr)
-    if payload.get("units"):
-        grid.units = str(payload["units"])
-    if payload.get("system"):
-        grid.system = str(payload["system"])
-    return grid
+    coords = {}
+    for dim in dims:
+        units = _coord_payload_units(payload, dim)
+        coords[dim] = (
+            dim,
+            _coord_payload_values(payload, dim),
+            {"units": units} if units else {},
+        )
+    attrs = {"system": str(payload["system"])} if payload.get("system") else {}
+    return CartesianGrid.from_xarray(
+        xr.DataArray(dims=dims, coords=coords, attrs=attrs)
+    )
 
 
 def wavefield_grid_display(

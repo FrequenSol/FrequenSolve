@@ -103,12 +103,34 @@ def _segy_output_unit(units_out: str, ureg: Any) -> tuple[int, Any]:
     return 2, ureg.foot
 
 
+def _trace_coordinate_units(units: Any) -> Any:
+    """Return the one length unit of trace coordinates.
+
+    Trace stores hold Cartesian coordinates in one length unit; per-component
+    units are accepted only when they all agree.
+
+    Raises:
+        ValueError: The components have different units.
+    """
+
+    if isinstance(units, (list, tuple)):
+        distinct = {unit_expression(unit) for unit in units if unit is not None}
+        if len(distinct) > 1 or (distinct and None in units):
+            raise ValueError(
+                "Trace coordinates must be Cartesian lengths in one unit; got "
+                f"per-component units {list(units)}"
+            )
+        return distinct.pop() if distinct else None
+    return units
+
+
 def _coordinate_scale(
     units: Any,
     default_units: str,
     output_unit: Any,
     ureg: Any,
 ) -> float:
+    units = _trace_coordinate_units(units)
     if units is None and default_units is None:
         from frequensolve.units import default_units as _default_units
 
@@ -251,6 +273,7 @@ class TraceAccessor:
         values, units, _ = coordinate_array_metadata(
             _source_coordinates(self._trace, preserve_metadata=True)
         )
+        units = _trace_coordinate_units(units)
         return ureg.Quantity(values, str(units) if units else default_units("length"))
 
     @property
