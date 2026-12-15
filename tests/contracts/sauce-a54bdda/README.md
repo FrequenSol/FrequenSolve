@@ -33,3 +33,8 @@ On 2026-11-05 `trunk/contracts/inputs/fs-acquisition-2/schema.json` and
 from Sauce `rez` `ea58e6eaf66a814936831e2b1992451dbcd9084d`, matching the
 `sauce-f533e6f` mirror (adds `higher_frequency_derivative_datasets` and the
 `convolutionFilters` definition the acquisition schema references).
+
+On 2026-12-14 `trunk/contracts/inputs/fs-coordinate-system-1/schema.json` was
+refreshed verbatim from Sauce `00fd662096e4686eb46eb108df252a178185a216`
+(branch `angular-control-units`; adds the `angle_units` key of angular
+coordinate systems).

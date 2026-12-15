@@ -14,6 +14,7 @@ from frequensolve.geometry.frame import (
     Axis,
     CoordinateSystem,
     CoordinateValue,
+    _frames_in_scope,
     complete_axis_alignment,
     coordinate_value_to_fs,
 )
@@ -714,7 +715,10 @@ def _validate_units(
 
 def _infer_domain_bounds(ctx: _ValidationContext) -> Optional[_DomainBounds]:
     # Bare model and mesh lengths resolve in the simulation's default units.
-    with using_unit_defaults(_simulation_unit_defaults(ctx)):
+    with (
+        using_unit_defaults(_simulation_unit_defaults(ctx)),
+        _frames_in_scope(ctx.simulation),
+    ):
         return _infer_domain_bounds_in_scope(ctx)
 
 

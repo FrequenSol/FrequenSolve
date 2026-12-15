@@ -457,8 +457,10 @@ def _weighted_direction(direction: Any, coefficient: Any) -> np.ndarray:
 
 def _coordinate_rows(coords: Any) -> Any:
     extra = {}
+    frame = None
     if isinstance(coords, CoordinateValue):
         extra = copy.deepcopy(coords.extra)
+        frame = coords.__dict__.get("_frame")
 
     values, units, system = coordinate_array_metadata(coords)
     if values.ndim == 1:
@@ -467,13 +469,16 @@ def _coordinate_rows(coords: Any) -> Any:
         raise ValueError("source coordinates must be a 2D array")
 
     if units is not None or system is not None:
-        return [
-            CoordinateValue(
+        rows = []
+        for row in values:
+            value = CoordinateValue(
                 row.tolist(),
-                units=units,
+                units=copy.copy(units),
                 system=system,
                 extra=copy.deepcopy(extra),
             )
-            for row in values
-        ]
+            if frame is not None:
+                value.__dict__["_frame"] = frame
+            rows.append(value)
+        return rows
     return values

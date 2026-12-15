@@ -2859,7 +2859,10 @@ def test_simulation_export_includes_units_coordinates_and_extra_without_mutating
         "type": "cartesian",
         "name": "global",
     }
-    assert payload["coordinate_systems"] == [{"type": "cylindrical", "name": "well"}]
+    # Saved input without angle_units keeps the solver's reading: radians.
+    assert payload["coordinate_systems"] == [
+        {"type": "cylindrical", "name": "well", "angle_units": "rad"}
+    ]
     assert payload["advanced_solver_flag"] is True
     assert payload["Model"]["subdomains"][0]["properties"]["vp"] == {
         "value": 1.5,

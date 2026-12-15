@@ -7,7 +7,7 @@ from typing import Any, Dict, Generator, List, Mapping, Optional, Tuple, Union, 
 import numpy as np
 import xarray as xr
 
-from frequensolve.geometry.frame import _has_angular_axes, _is_angle_axis
+from frequensolve.geometry.frame import _axis_dimension, _frame_of, _unit_dimension
 from frequensolve.units import UnitInputs, default_units, is_quantity, unit_expression
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.mixins import TypeTaggedMixin
@@ -73,13 +73,8 @@ class Grid(TypeTaggedMixin, ABC):
         return cls.dispatch_from_fs(data, class_registry)
 
 
-def _same_dimensionality(units: List[str]) -> bool:
-    """Return whether unit expressions are mutually convertible."""
-
-    from frequensolve.units import ureg
-
-    dimensions = {ureg.Unit(item).dimensionality for item in units}
-    return len(dimensions) == 1
+def _default_dims(count: int) -> List[str]:
+    return {1: ["x"], 2: ["x", "z"], 3: ["x", "y", "z"]}.get(count, [])
 
 
 def _quantity_items(values: Any) -> List[Any]:
@@ -113,13 +108,17 @@ class CartesianGrid(UnitInputs, Grid):
         dims: Optional xarray dimension names. Defaults to ``["x"]``,
             ``["x", "z"]``, or ``["x", "y", "z"]``.
         units: Optional coordinate units for plain ``x0``/``x1``/``dx``
-            values, either one unit or one per dimension. Pint quantities are
-            converted to these units; without ``units``, each dimension keeps
-            the units of its first quantity and they are recorded here. A grid
-            with neither is written in the simulation's default length (metres
-            unless the project or simulation sets another), and in cylindrical,
-            spherical or geographic systems in the default angle on its
-            angular axes.
+            values, either one unit or one per dimension (``None`` entries are
+            bare). One unit applies to the dimensions it fits: angle axes of
+            a cylindrical, spherical or geographic ``system`` (``theta``,
+            ``lon``, ...) take angle units, every other axis length units.
+            Pint quantities are converted to these units; without them, each
+            dimension keeps the units of its first quantity and they are
+            recorded here, and plain values beside a quantity of the same
+            dimension share its units. Bare dimensions are written in the
+            simulation's default length (metres unless the project or
+            simulation sets another), or on angle axes in the system's
+            ``angle_units`` or the default angle (degrees).
         system: Optional coordinate-system name.
     """
 
@@ -130,7 +129,7 @@ class CartesianGrid(UnitInputs, Grid):
     x1: List[float] = field(default_factory=list)
     dx: List[float] = field(default_factory=list)
     dims: List[str] = field(default_factory=list)
-    units: Optional[Union[str, List[str]]] = None
+    units: Optional[Union[str, List[Optional[str]]]] = None
     system: Optional[str] = None
 
     def __post_init__(self) -> None:
@@ -156,11 +155,25 @@ class CartesianGrid(UnitInputs, Grid):
             elif len(self.n) == 3:
                 self.dims = ["x", "y", "z"]
 
+    def _axis_names(self, count: int) -> List[str]:
+        return list(self.dims) if len(self.dims) == count else _default_dims(count)
+
+    def _axis_dimensions(self, count: int) -> List[str]:
+        """Return ``"angle"``/``"length"`` per axis, from the grid's system."""
+
+        names = self._axis_names(count)
+        if len(names) != count:
+            return ["length"] * count
+        return [_axis_dimension(self.system, name) for name in names]
+
     def _absorb_quantities(self) -> None:
         """Store Pint bounds and spacing as plain values with recorded units."""
 
         if isinstance(self.units, (list, tuple)):
-            self.units = [unit_expression(units) for units in self.units]
+            self.units = [
+                None if units is None else unit_expression(units)
+                for units in self.units
+            ]
         elif self.units is not None:
             self.units = unit_expression(self.units)
         columns = {
@@ -169,6 +182,8 @@ class CartesianGrid(UnitInputs, Grid):
         if not any(is_quantity(item) for items in columns.values() for item in items):
             return
         count = max(len(items) for items in columns.values())
+        dimensions = self._axis_dimensions(count)
+        names = self._axis_names(count) or [str(k) for k in range(count)]
         if isinstance(self.units, list):
             if len(self.units) != count:
                 raise ValueError(
@@ -177,7 +192,11 @@ class CartesianGrid(UnitInputs, Grid):
                 )
             axis_units: List[Optional[str]] = list(self.units)
         else:
-            axis_units = [self.units] * count
+            # One unit applies to the axes of its dimension.
+            fits = _unit_dimension(self.units) if self.units is not None else None
+            axis_units = [
+                self.units if fits == dimension else None for dimension in dimensions
+            ]
         for axis in range(count):
             if axis_units[axis] is not None:
                 continue
@@ -185,15 +204,23 @@ class CartesianGrid(UnitInputs, Grid):
                 if axis < len(items) and is_quantity(items[axis]):
                     axis_units[axis] = unit_expression(items[axis].units)
                     break
-        known = [units for units in axis_units if units is not None]
-        if self.units is None and _same_dimensionality(known):
-            # One unit for every axis keeps ``units`` a plain expression.
-            axis_units = [known[0]] * count
-        elif None in axis_units:
-            raise ValueError(
-                "CartesianGrid mixes plain values with quantities of different "
-                "dimensionality; pass units= for the plain dimensions"
-            )
+        for axis in range(count):
+            # Plain values beside a quantity of their dimension share its units.
+            if axis_units[axis] is None:
+                axis_units[axis] = next(
+                    (
+                        units
+                        for units, dimension in zip(axis_units, dimensions)
+                        if units is not None and dimension == dimensions[axis]
+                    ),
+                    None,
+                )
+        for axis, units in enumerate(axis_units):
+            if units is not None and _unit_dimension(units) != dimensions[axis]:
+                raise ValueError(
+                    f"CartesianGrid units {units!r} do not fit {dimensions[axis]} "
+                    f"axis {names[axis]!r}"
+                )
         for name, items in columns.items():
             if items:
                 setattr(
@@ -208,8 +235,38 @@ class CartesianGrid(UnitInputs, Grid):
                         for axis, item in enumerate(items)
                     ],
                 )
-        resolved = cast(List[str], axis_units)
-        self.units = resolved[0] if len(set(resolved)) == 1 else resolved
+        self.units = (
+            axis_units[0]
+            if len(set(axis_units)) == 1 and axis_units[0] is not None
+            else axis_units
+        )
+
+    def _unitless_inputs(self, defaults: Any) -> Any:
+        """Report bare bounds, angle axes apart in the default angle."""
+
+        from frequensolve.units import _as_unit_defaults, _is_unitless
+
+        defaults = _as_unit_defaults(defaults)
+        count = len(self.n) or len(self.x0)
+        dimensions = self._axis_dimensions(count)
+        given = (
+            list(self.units) if isinstance(self.units, list) else [self.units] * count
+        )
+        frame = _frame_of(self.system)
+        for name in ("x0", "x1"):
+            values = list(getattr(self, name) or [])
+            for dimension in ("length", "angle"):
+                bare = [
+                    value
+                    for value, units, dim in zip(values, given, dimensions)
+                    if dim == dimension and units is None
+                ]
+                if not bare or not _is_unitless(bare):
+                    continue
+                if dimension == "angle" and frame is not None and frame.angle_units:
+                    continue
+                label = name if dimension == "length" else f"{name} (angles)"
+                yield label, defaults.unit_for(dimension), bare
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, CartesianGrid):
@@ -276,11 +333,26 @@ class CartesianGrid(UnitInputs, Grid):
             else:
                 raise ValueError("Grid must have 1, 2, or 3 dimensions")
 
+        given: List[Optional[str]]
+        if isinstance(self.units, (list, tuple)):
+            given = list(self.units)
+        else:
+            # One unit labels the axes of its dimension.
+            fits = _unit_dimension(self.units) if self.units is not None else None
+            given = [
+                self.units if fits == dimension else None
+                for dimension in self._axis_dimensions(len(dims))
+            ]
         coords = {
-            dim: np.linspace(self.x0[i], self.x1[i], self.n[i])
+            dim: (
+                dim,
+                np.linspace(self.x0[i], self.x1[i], self.n[i]),
+                {"units": given[i]} if i < len(given) and given[i] else {},
+            )
             for i, dim in enumerate(dims)
         }
-        return DataArray(dims=dims[::-1], coords=coords)
+        attrs = {"system": self.system} if self.system is not None else {}
+        return DataArray(dims=dims[::-1], coords=coords, attrs=attrs)
 
     @classmethod
     def from_xarray(cls, xarr: "xr.DataArray") -> "CartesianGrid":
@@ -302,8 +374,14 @@ class CartesianGrid(UnitInputs, Grid):
         n = [coords[dim].size for dim in dims]
         x0 = [float(coords[dim].values.min()) for dim in dims]
         x1 = [float(coords[dim].values.max()) for dim in dims]
+        # Coordinate units and the system travel with the grid.
+        axis_units = [coords[dim].attrs.get("units") or None for dim in dims]
+        units: Any = None
+        if any(axis_units):
+            units = axis_units[0] if len(set(axis_units)) == 1 else list(axis_units)
+        system = xarr.attrs.get("system") or xarr.attrs.get("coord_system")
 
-        grid = cls(n=n, x0=x0, x1=x1, dims=dims)
+        grid = cls(n=n, x0=x0, x1=x1, dims=dims, units=units, system=system)
 
         for i, dim in enumerate(dims):
             if len(coords[dim]) > 1:
@@ -393,21 +471,50 @@ class CartesianGrid(UnitInputs, Grid):
         }
 
     def _export_units(self) -> Any:
+        """Return the units written for the grid axes.
+
+        Bare axes take their default (the system's ``angle_units`` or the
+        default angle on angle axes, the default length elsewhere). A grid
+        with angle axes writes one unit per axis.
+        """
+
+        count = len(self.dims) or len(self.n)
+        dimensions = self._axis_dimensions(count)
+        names = self._axis_names(count)
+        frame = _frame_of(self.system)
+        given: List[Optional[str]]
         if isinstance(self.units, (list, tuple)):
-            return [unit_expression(units) for units in self.units]
-        if self.units is not None:
-            return unit_expression(self.units)
-        if _has_angular_axes(self.system):
-            # One unit per axis: the default angle on angle axes.
-            return [
-                (
-                    default_units("angle")
-                    if _is_angle_axis(dim)
-                    else default_units("length")
+            given = list(self.units)
+            if len(given) != count:
+                raise ValueError(
+                    f"CartesianGrid units has {len(given)} entries for {count} "
+                    "dimensions"
                 )
-                for dim in self.dims
+        else:
+            fits = _unit_dimension(self.units) if self.units is not None else None
+            given = [
+                self.units if fits == dimension else None for dimension in dimensions
             ]
-        return default_units("length")
+            if self.units is not None and fits not in dimensions:
+                raise ValueError(
+                    f"CartesianGrid units {self.units!r} fit no axis of {names}"
+                )
+        out = []
+        for units, dimension, name in zip(given, dimensions, names):
+            if units is None:
+                if dimension == "angle" and frame is not None:
+                    units = frame.bare_angle_units()
+                else:
+                    units = default_units(dimension)
+            elif _unit_dimension(units) != dimension:
+                raise ValueError(
+                    f"CartesianGrid units {units!r} do not fit {dimension} axis "
+                    f"{name!r}"
+                )
+            out.append(unit_expression(units))
+        if isinstance(self.units, (list, tuple)) or "angle" in dimensions:
+            return out
+        return out[0]
 
     @classmethod
     def from_fs(cls, data: Mapping[Any, Any]) -> "CartesianGrid":

@@ -26,8 +26,9 @@ from typing import (
 import numpy as np
 import xarray as xr
 
+from frequensolve.geometry.frame import CoordinateSystem
 from frequensolve.model.model import ModelSubdomain
-from frequensolve.model.property import Property, _bare_axes, _with_axis_units
+from frequensolve.model.property import Property, _bare_axis_inputs, _with_axis_units
 from frequensolve.units import (
     Q_,
     UnitInputs,
@@ -37,6 +38,7 @@ from frequensolve.units import (
     _with_units,
     contract_quantity,
     contract_value,
+    default_units,
     is_quantity,
     tagged_quantities_enabled,
     unit_expression,
@@ -205,6 +207,18 @@ def _borehole_surface_ref(value: Any) -> Union[int, Dict[str, Any]]:
     )
 
 
+# The solver reads radius profiles in the borehole's profile chart: ``r``,
+# ``theta`` (an angle about the borehole axis) and ``z`` (a length along it).
+_PROFILE_CHART = CoordinateSystem(type="cylindrical", name="borehole profile")
+_PROFILE_DIMS = {
+    "theta": "theta",
+    "azimuth": "theta",
+    "angle": "theta",
+    "z": "z",
+    "depth": "z",
+}
+
+
 def _validate_borehole_radius_profile(radius: Property) -> None:
     value = radius.darr
     if value is None or radius.is_constant or radius.file_path is not None:
@@ -214,11 +228,8 @@ def _validate_borehole_radius_profile(radius: Property) -> None:
         if dims[0] not in {"z", "depth"}:
             raise ValueError("Borehole radius profile dimension must be 'z' or 'depth'")
     elif value.ndim == 2:
-        theta_dims = {"theta", "azimuth", "angle"}
-        depth_dims = {"z", "depth"}
-        if not any(dim in theta_dims for dim in dims) or not any(
-            dim in depth_dims for dim in dims
-        ):
+        canonical = sorted(_PROFILE_DIMS.get(dim, dim) for dim in dims)
+        if canonical != ["theta", "z"]:
             raise ValueError(
                 "2D borehole radius profiles must include theta/azimuth and z/depth dimensions"
             )
@@ -231,6 +242,54 @@ def _validate_borehole_radius_profile(radius: Property) -> None:
             )
 
 
+def _profile_dataarray(value: xr.DataArray) -> xr.DataArray:
+    """Return a radius profile with the chart's ``theta``/``z`` dimension names."""
+
+    rename = {
+        dim: _PROFILE_DIMS[str(dim)]
+        for dim in value.dims
+        if str(dim) in _PROFILE_DIMS and _PROFILE_DIMS[str(dim)] != str(dim)
+    }
+    return value.rename(rename) if rename else value
+
+
+def _radius_profile_for_export(radius: Property) -> Property:
+    """Return ``radius`` in the profile chart, with units on both coordinates.
+
+    ``azimuth``/``angle`` become ``theta`` and ``depth`` becomes ``z``.
+    Bare ``theta`` is in the default angle and bare ``z`` in the default
+    length; given units must fit their axis.
+
+    Raises:
+        ValueError: A coordinate's units do not fit its axis.
+    """
+
+    value = radius.darr
+    if value is None or radius.is_constant or radius.file_path is not None:
+        return radius
+    profile = _profile_dataarray(
+        _with_axis_units(
+            value, _PROFILE_CHART, what="Borehole radius profile", axes=_PROFILE_DIMS
+        )
+    )
+    if profile is value:
+        return radius
+    out = copy.copy(radius)
+    out.darr = profile
+    return out
+
+
+def _bare_profile_inputs(
+    path: str, radius: Any, defaults: Any
+) -> Iterator[Tuple[str, str, Any]]:
+    """Yield ``check_units`` entries for a radius profile's bare coordinates."""
+
+    if isinstance(radius, Property) and radius.darr is not None:
+        yield from _bare_axis_inputs(
+            path, radius.darr, _PROFILE_CHART, defaults, axes=_PROFILE_DIMS
+        )
+
+
 def _borehole_radius_to_fs(
     radius: Property,
     ctx: Optional[ExportContext] = None,
@@ -240,6 +299,7 @@ def _borehole_radius_to_fs(
     radius_group: str = "surfaces",
 ) -> Any:
     _validate_borehole_radius_profile(radius)
+    radius = _radius_profile_for_export(radius)
     if (
         ctx is not None
         and getattr(ctx, "store", None) is not None
@@ -274,7 +334,7 @@ def _borehole_radius_to_fs(
     if radius.darr is None or radius.is_constant or radius.file_path is not None:
         return _with_default_length(radius.to_fs(ctx=ctx))
 
-    data = _with_axis_units(_dataarray_with_property_metadata(radius))
+    data = _dataarray_with_property_metadata(radius)
     return _with_default_length(_inline_dataarray_to_fs(data))
 
 
@@ -1521,8 +1581,7 @@ class Borehole(UnitInputs):
             if isinstance(prop, Property):
                 if prop.units is None and _is_unitless(prop.darr):
                     yield path, length, prop.darr
-                for dim, values in _bare_axes(prop.darr):
-                    yield f"{path}.coords[{dim!r}]", length, values
+                yield from _bare_profile_inputs(path, prop, defaults)
 
         for key, value in self.axis.items():
             if bare(value):
@@ -2404,7 +2463,7 @@ class Borehole(UnitInputs):
         )
         if radius.darr is None or radius.is_constant or radius.file_path is not None:
             r_value = radius.get()
-            source_units = radius.units
+            source_units = radius.units or default_units("length")
             r_value = float(
                 _convert_units(
                     float(np.asarray(r_value).item()), source_units, target_units
@@ -2427,20 +2486,17 @@ class Borehole(UnitInputs):
             )
         dim = values.dims[0]
         coord = values.coords[dim]
-        z_values = np.asarray(coord.values, dtype=float)
-        r_values = np.asarray(values.values, dtype=float)
-        if coord.attrs.get("units"):
-            z_values = _convert_units(
-                z_values,
-                coord.attrs.get("units"),
-                target_depth_units,
-            )
-        if radius.units or values.attrs.get("units"):
-            r_values = _convert_units(
-                r_values,
-                radius.units or values.attrs.get("units"),
-                target_units,
-            )
+        # Bare depths and radii are in the default length, as exported.
+        z_values = _convert_units(
+            np.asarray(coord.values, dtype=float),
+            coord.attrs.get("units") or default_units("length"),
+            target_depth_units,
+        )
+        r_values = _convert_units(
+            np.asarray(values.values, dtype=float),
+            radius.units or values.attrs.get("units") or default_units("length"),
+            target_units,
+        )
         return z_values, r_values
 
     def radius_at(

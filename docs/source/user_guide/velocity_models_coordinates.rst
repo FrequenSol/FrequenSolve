@@ -129,6 +129,14 @@ so they read bare angles in the defaults in scope at the call; to use a
 project's, call them inside ``with fs.using_unit_defaults(project):``.
 Exporting such a surface or acquisition in a simulation that reads bare
 angles in another unit raises ``ValueError``.
+Cylindrical, spherical and geographic systems always write ``angle_units``
+(``CoordinateSystem.cylindrical("well", angle_units="rad")`` fixes it; by
+default it is the default angle), and every coordinate in them is written
+with the unit of each component. A unit given once applies to the axes of its
+dimension; a unit of the wrong dimension, such as ``"m"`` on ``theta``,
+raises and names the axis. Systems loaded from saved solver input without
+``angle_units`` keep radians. Running such a system needs a solver that lists
+``units.tagged_quantities``; older solvers are refused before the run.
 Time and frequency defaults cannot be changed, because those inputs are
 used as soon as they are given (time steps, wavelets, sweeps); pass a
 quantity such as ``2 * u.ms`` instead.

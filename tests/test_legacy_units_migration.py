@@ -200,9 +200,10 @@ def test_legacy_job_loads_with_its_legacy_simulation(tmp_path):
     job = BaseJob.load(root / "jobs" / "sim" / "freq" / "freq.json")
     with writing_tagged_quantities(True):
         payload = job.to_fs()
-    # Saved output requests are passed to the solver as written.
+    # Saved output requests keep their meaning: the bare plane offset was read
+    # by the solver in km, and is now written with that unit.
     planes = payload["Outputs"]["ParaView"][0]["target"]["selection"]
-    assert planes[0]["value"] == 0.3
+    assert planes[0]["value"] == {"value": 0.3, "units": "km"}
     _check(_acoustic_geometry(_payload(job.simulation)), ACOUSTIC_METRES)
 
 

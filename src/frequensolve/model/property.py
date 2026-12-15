@@ -6,7 +6,18 @@ import copy
 import shlex
 from collections.abc import MutableMapping, Sequence
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+    Union,
+    cast,
+)
 
 import numpy as np
 import xarray as xr
@@ -21,13 +32,13 @@ from frequensolve._property_names import (
 from frequensolve._property_names import (
     property_default_units,
 )
+from frequensolve.geometry.frame import _ANGLE_AXES, _axis_units, _resolve_frame
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.model.dispersion import DispersionScaling
 from frequensolve.units import (
     UnitInputs,
     _as_unit_defaults,
     _is_unitless,
-    default_units,
     is_quantity,
     quantity_to_fs,
     unit_expression,
@@ -887,35 +898,125 @@ def _expression_operand(value: Any) -> Any:
 
 
 _LENGTH_AXES = ("x", "y", "z")
+# Length axis names of cylindrical, spherical and geographic frames, used when
+# the frame a property names cannot be resolved.
+_FRAME_LENGTH_AXES = ("r", "radius", "axial", "depth")
 
 
-def _bare_axes(data: Optional[xr.DataArray]) -> Iterator[Tuple[str, Any]]:
-    """Yield ``(dim, values)`` for x/y/z coordinates given as bare numbers."""
+def _spatial_dimension(system: Any, dim: Any) -> Optional[str]:
+    """Return ``"angle"``/``"length"`` when ``dim`` is a coordinate axis of ``system``.
+
+    The frame decides when it is in scope (a simulation exporting or checking
+    its inputs): its axes and their aliases are coordinates, angle axes by the
+    frame kind. ``x``/``y``/``z`` are lengths in every system. When a named
+    system cannot be resolved, the usual angle (``theta``, ``lon``, ...) and
+    radial names count too. Other dimensions (``time``, components) are not
+    coordinates.
+    """
+
+    frame = _resolve_frame(system if system is not None else "global")
+    name = str(dim).strip().lower()
+    if frame is not None and frame.storage_axis_slot(name) is not None:
+        return frame.axis_dimension(name)
+    if name in _LENGTH_AXES:
+        return "length"
+    if frame is not None:
+        return None
+    if system is None or str(system) == "global":
+        return None
+    if name in _ANGLE_AXES:
+        return "angle"
+    if name in _FRAME_LENGTH_AXES:
+        return "length"
+    return None
+
+
+def _bare_axes(
+    data: Optional[xr.DataArray],
+    system: Any = None,
+    axes: Optional[Mapping[str, str]] = None,
+) -> Iterator[Tuple[str, str, Any]]:
+    """Yield ``(dim, dimension, values)`` for coordinate axes given as bare numbers.
+
+    ``dimension`` is ``"angle"`` on angle axes of ``system``, else ``"length"``.
+    ``axes`` maps dimensions to the axes they follow, as for
+    :func:`_with_axis_units`.
+    """
 
     if data is None:
         return
     for dim in data.dims:
-        if dim in _LENGTH_AXES and dim in data.coords:
-            coord = data.coords[dim]
-            if not coord.attrs.get("units") and _is_unitless(coord.values):
-                yield dim, coord.values
+        dimension = _spatial_dimension(system, (axes or {}).get(str(dim), str(dim)))
+        if dimension is None or dim not in data.coords:
+            continue
+        coord = data.coords[dim]
+        if not coord.attrs.get("units") and _is_unitless(coord.values):
+            yield str(dim), dimension, coord.values
 
 
-def _with_axis_units(data: xr.DataArray) -> xr.DataArray:
-    """Return ``data`` with the default length on x/y/z coordinates lacking units."""
+def _bare_axis_inputs(
+    path: str,
+    data: Optional[xr.DataArray],
+    system: Any,
+    defaults: Any,
+    axes: Optional[Mapping[str, str]] = None,
+) -> Iterator[Tuple[str, str, Any]]:
+    """Yield ``check_units`` entries for the bare coordinates of ``data``.
 
-    bare = [
-        dim
-        for dim in data.dims
-        if dim in _LENGTH_AXES
-        and dim in data.coords
-        and not data.coords[dim].attrs.get("units")
-    ]
-    if not bare:
-        return data
-    out = data.copy()
-    units = default_units("length")
-    for dim in bare:
+    Angles are read in the system's ``angle_units`` when it states them (not
+    reported), else in the default angle.
+    """
+
+    frame = _resolve_frame(system) if system is not None else None
+    for dim, dimension, values in _bare_axes(data, system, axes):
+        if dimension == "angle" and frame is not None and frame.angle_units:
+            continue
+        yield f"{path}.coords[{dim!r}]", defaults.unit_for(dimension), values
+
+
+def _with_axis_units(
+    data: xr.DataArray,
+    system: Any = None,
+    *,
+    what: str = "Property",
+    axes: Optional[Mapping[str, str]] = None,
+) -> xr.DataArray:
+    """Return ``data`` with units on every coordinate axis of ``system``.
+
+    Coordinate units must fit their axis: angle units on the angle axes of a
+    cylindrical, spherical or geographic system (``theta``, ``lon``, ...),
+    length units elsewhere. Bare coordinates take the axis default: the
+    system's ``angle_units`` or the default angle on angle axes, the default
+    length on the others.
+
+    Args:
+        data: Array whose dimension coordinates are checked and completed.
+        system: Coordinate system (object or name) of the coordinates;
+            defaults to the array's ``system`` attribute.
+        what: Name of the value in error messages.
+        axes: Axis of ``system`` each dimension follows, when its name
+            differs from the dimension's.
+
+    Raises:
+        ValueError: A coordinate's units do not fit its axis.
+    """
+
+    if system is None:
+        system = data.attrs.get("system") or data.attrs.get("coordinate_system")
+    frame_name = system if system is not None else "global"
+    out = data
+    for dim in data.dims:
+        axis = (axes or {}).get(str(dim), str(dim))
+        if dim not in data.coords or _spatial_dimension(system, axis) is None:
+            continue
+        given = data.coords[dim].attrs.get("units") or None
+        units = _axis_units(
+            frame_name, axis, given, what=f"{what} coordinate {str(dim)!r}"
+        )
+        if given is not None and unit_expression(given) == units:
+            continue
+        if out is data:
+            out = data.copy()
         coord = out.coords[dim].copy()
         coord.attrs = {**coord.attrs, "units": units}
         out = out.assign_coords({dim: coord})
@@ -1738,8 +1839,9 @@ class PropertyMap(UnitInputs, MutableMapping):
         defaults = _as_unit_defaults(defaults)
         length = defaults.unit_for("length")
         for name, prop in self.items():
-            for dim, values in _bare_axes(prop.darr):
-                yield f"[{name!r}].coords[{dim!r}]", length, values
+            yield from _bare_axis_inputs(
+                f"[{name!r}]", prop.darr, prop.system, defaults
+            )
             width = getattr(prop, "width", None)
             if _is_unitless(width) and not isinstance(width, Mapping):
                 yield f"[{name!r}].width", length, width
@@ -2555,7 +2657,9 @@ class Property:
                 raise ValueError(
                     "Property time coordinates must be finite and strictly increasing"
                 )
-            payload = _inline_dataarray_coordinates_to_fs(_with_axis_units(self.darr))
+            payload = _inline_dataarray_coordinates_to_fs(
+                _with_axis_units(self.darr, self.system)
+            )
             payload["data"] = np.asarray(self.darr.values).ravel(order="F").tolist()
         elif self.is_constant:
             value = self.get()
@@ -2572,14 +2676,18 @@ class Property:
                 if self.system is not None:
                     attrs["system"] = self.system
                 ref = ctx.store.put_dataarray(
-                    dataset, _with_axis_units(self.darr), attrs=attrs
+                    dataset,
+                    _with_axis_units(cast(xr.DataArray, self.darr), self.system),
+                    attrs=attrs,
                 )
                 payload = ref.to_fs()
             elif file is None:
                 payload = {"value": self.darr.values.tolist()}
                 if preserve_inline_coordinates:
                     payload.update(
-                        _inline_dataarray_coordinates_to_fs(_with_axis_units(self.darr))
+                        _inline_dataarray_coordinates_to_fs(
+                            _with_axis_units(cast(xr.DataArray, self.darr), self.system)
+                        )
                     )
             else:
                 path = Path(file)
@@ -2587,11 +2695,13 @@ class Property:
                 self.write(path)
                 rel = ctx.relative_to_project(path) if ctx else path
                 payload = {"file": rel}
-                payload["grid"] = (
-                    self.grid.to_fs()
-                    if hasattr(self.grid, "to_fs")
-                    else self.grid.to_fs()
-                )
+                if self.file_grid is None:
+                    grid = CartesianGrid.from_xarray(
+                        _with_axis_units(cast(xr.DataArray, self.darr), self.system)
+                    )
+                else:
+                    grid = self.grid
+                payload["grid"] = self._grid_payload(grid)
 
         if self.units is not None:
             payload["units"] = self.units
@@ -2637,10 +2747,21 @@ class Property:
             payload["scale"] = self.scale
         try:
             grid = self.grid
-            payload["grid"] = grid.to_fs()
         except ValueError:
-            pass
+            return payload
+        payload["grid"] = self._grid_payload(grid)
         return payload
+
+    def _grid_payload(self, grid: CartesianGrid) -> Dict[str, Any]:
+        """Serialize a binary file's grid in the property's system.
+
+        The solver reads a binary property's axes in its grid's ``system``.
+        """
+
+        if grid.system is None and self.system is not None:
+            grid = copy.copy(grid)
+            grid.system = self.system
+        return grid.to_fs()
 
     def _dimension_error(self, coords: Mapping[str, Any]) -> ValueError:
         return ValueError(

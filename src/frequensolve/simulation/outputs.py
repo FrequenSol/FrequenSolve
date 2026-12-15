@@ -25,7 +25,11 @@ from typing import (
 import numpy as np
 import xarray as xr
 
-from frequensolve.geometry.frame import _has_angular_axes, _is_angle_axis
+from frequensolve.geometry.frame import (
+    _axis_default_units,
+    _axis_dimension,
+    _axis_units,
+)
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.seismic.receivers import (
     ReceiverComponent,
@@ -37,7 +41,6 @@ from frequensolve.units import (
     _frequencies_in_hz,
     _is_unitless,
     _with_units,
-    default_units,
     is_quantity,
     unit_expression,
 )
@@ -223,10 +226,6 @@ def _paraview_upscale(value: Any) -> int:
     return upscale
 
 
-def _plane_dimension(axis: Any) -> str:
-    return "angle" if _is_angle_axis(axis) else "length"
-
-
 def _plane_payload(
     system: Any,
     axis: Any,
@@ -235,18 +234,41 @@ def _plane_payload(
     tolerance: Any = None,
     tolerance_units: Any = None,
 ) -> Dict[str, Any]:
-    """Return a plane selection with its value and tolerance given units."""
+    """Return a plane selection with its value and tolerance given units.
 
-    dimension = _plane_dimension(axis)
+    The axis of ``system`` decides the dimension: angle axes of a
+    cylindrical, spherical or geographic system take angles.
+    """
+
+    dimension = _axis_dimension(system, axis)
+    what = f"Plane {axis!r}"
     payload = {
         "kind": "plane",
         "system": system,
         "axis": axis,
-        "value": _with_units(value, dimension, units),
+        "value": _with_units(
+            _checked_plane_value(value, system, axis, what),
+            dimension,
+            _axis_units(system, axis, units, what=what),
+        ),
     }
     if tolerance is not None:
-        payload["tolerance"] = _with_units(tolerance, dimension, tolerance_units)
+        payload["tolerance"] = _with_units(
+            _checked_plane_value(tolerance, system, axis, what),
+            dimension,
+            _axis_units(system, axis, tolerance_units, what=what),
+        )
     return payload
+
+
+def _checked_plane_value(value: Any, system: Any, axis: Any, what: str) -> Any:
+    """Return ``value``, after checking a quantity fits the plane axis."""
+
+    if is_quantity(value):
+        _axis_units(system, axis, value.units, what=what)
+    elif isinstance(value, Mapping) and value.get("units"):
+        _axis_units(system, axis, value["units"], what=what)
+    return value
 
 
 @dataclass(frozen=True, init=False)
@@ -299,7 +321,10 @@ class AxisAlignedPlane(UnitInputs):
     def _unitless_inputs(self, defaults: Any) -> Any:
         """Report a bare value or tolerance without their units."""
 
-        units = _as_unit_defaults(defaults).unit_for(_plane_dimension(self.axis))
+        dimension = _axis_dimension(self.system, self.axis)
+        units = _as_unit_defaults(defaults).unit_for(dimension)
+        if dimension == "angle":
+            units = _axis_default_units(self.system, self.axis)
         if self.units is None and _is_unitless(self.value):
             yield "value", units, self.value
         if self.tolerance_units is None and _is_unitless(self.tolerance):
@@ -1214,7 +1239,21 @@ class VtkOutput(Output):
 
     def _target_payload(self, ctx=None) -> Optional[Dict[str, Any]]:
         if isinstance(self.target, Mapping):
-            return copy.deepcopy(dict(self.target))
+            # Grids and plane selections in a mapping get units like the
+            # keyword forms.
+            mapped = copy.deepcopy(dict(self.target))
+            if isinstance(mapped.get("grid"), Mapping):
+                mapped["grid"] = _vtk_grid_payload(mapped["grid"], ctx)
+            if isinstance(mapped.get("selection"), list):
+                mapped["selection"] = [
+                    (
+                        self._plane_selection(item)
+                        if isinstance(item, Mapping) and item.get("kind") == "plane"
+                        else item
+                    )
+                    for item in mapped["selection"]
+                ]
+            return mapped
 
         target = self._inferred_target()
         payload: Dict[str, Any] = {"kind": target}
@@ -1238,6 +1277,8 @@ class VtkOutput(Output):
             if self.grid_spec is None:
                 raise ValueError("grid is required for ParaView grid output")
             payload["grid"] = fs_serialize(self.grid_spec, ctx)
+            if isinstance(payload["grid"], Mapping):
+                payload["grid"] = _vtk_grid_payload(payload["grid"], ctx)
         if target == "surface":
             selections = self._surface_selections()
             if selections:
@@ -1437,7 +1478,12 @@ class WavefieldOutput(UnitInputs, Output):
         dims: xarray-style dimension names when ``coords`` is provided directly.
         coords: Coordinate arrays keyed by dimension name, or ordered to match
             ``dims``.
-        units: Default coordinate units for the grid.
+        units: Units of grid coordinates that carry none: one unit, applied
+            to the coordinates of its dimension, or one per dim. Angle axes
+            of a cylindrical, spherical or geographic ``system`` (``theta``,
+            ``lon``, ...) take angle units and bare angles are in the
+            system's ``angle_units`` or the default angle (degrees); other
+            bare coordinates are in the default length.
         system: Coordinate-system name for the grid coordinates.
         sources: Optional one-based source ids to sample.
         **kwargs: Additional solver-facing wavefield output fields.
@@ -1473,7 +1519,7 @@ class WavefieldOutput(UnitInputs, Output):
         ] = None,
         dims: Optional[Iterable[str]] = None,
         coords: Optional[Union[Mapping[str, Any], Sequence[Any]]] = None,
-        units: Optional[str] = None,
+        units: Optional[Union[str, Sequence[Optional[str]]]] = None,
         system: Optional[str] = None,
         sources: Optional[Iterable[int]] = None,
         schedule: TimeOutput | None = None,
@@ -1520,10 +1566,16 @@ class WavefieldOutput(UnitInputs, Output):
         if self.grid is None:
             return
         defaults = _as_unit_defaults(defaults)
+        system = self.grid.get("system")
         for dim in _bare_grid_axes(self.grid):
+            dimension = _axis_dimension(system, dim)
             yield (
                 f"grid.coords[{dim!r}]",
-                defaults.unit_for(_plane_dimension(dim)),
+                (
+                    _axis_default_units(system, dim)
+                    if dimension == "angle"
+                    else defaults.unit_for(dimension)
+                ),
                 self.grid["coords"][dim].get("data"),
             )
 
@@ -1633,31 +1685,64 @@ class WavefieldOutput(UnitInputs, Output):
         )
 
 
-def _bare_grid_axes(grid: Mapping[str, Any]) -> List[str]:
-    """Return the axes of a grid payload that carry no units.
+def _vtk_grid_payload(grid: Mapping[str, Any], ctx: Any = None) -> Dict[str, Any]:
+    """Return a ParaView grid payload with the units of every axis written."""
 
-    Angle axes count only in a system with angles; elsewhere the solver reads
-    such names as lengths.
+    if "dims" in grid and "coords" in grid:
+        return _grid_with_default_units(grid)
+    if grid.get("_type") == "CartesianGrid" or {"n", "x0", "x1"} <= set(grid):
+        payload = CartesianGrid.from_fs(dict(grid)).to_fs(ctx)
+        return {**dict(grid), **payload}
+    return copy.deepcopy(dict(grid))
+
+
+def _bare_grid_axes(grid: Mapping[str, Any]) -> List[str]:
+    """Return the axes of a grid payload whose coordinates carry no units.
+
+    A grid-wide ``units`` gives units to the axes of its dimension (angle or
+    length, from the grid's system).
     """
 
-    if grid.get("units"):
-        return []
-    angular = _has_angular_axes(grid.get("system"))
-    return [
-        dim
-        for dim, coord in (grid.get("coords") or {}).items()
-        if isinstance(coord, Mapping)
-        and not coord.get("units")
-        and (angular or not _is_angle_axis(dim))
-    ]
+    system = grid.get("system")
+    shared = grid.get("units")
+    bare = []
+    for dim, coord in (grid.get("coords") or {}).items():
+        if not isinstance(coord, Mapping) or coord.get("units"):
+            continue
+        if shared and _axis_units(
+            system, dim, shared, shared=True, what="WavefieldOutput grid"
+        ):
+            continue
+        bare.append(dim)
+    return bare
 
 
 def _grid_with_default_units(grid: Mapping[str, Any]) -> Dict[str, Any]:
-    """Copy a grid payload, giving bare axes the default length or angle."""
+    """Copy a grid payload, giving every coordinate the units of its axis.
+
+    Coordinate units must fit their axis; a grid-wide ``units`` applies to
+    the axes of its dimension and the rest take their default (the system's
+    ``angle_units`` or the default angle on angle axes, the default length
+    elsewhere). ``units`` stays only when every coordinate shares it.
+    """
 
     payload = copy.deepcopy(dict(grid))
-    for dim in _bare_grid_axes(payload):
-        payload["coords"][dim]["units"] = default_units(_plane_dimension(dim))
+    system = payload.get("system")
+    shared = payload.pop("units", None)
+    what = "WavefieldOutput grid"
+    written = []
+    for dim, coord in (payload.get("coords") or {}).items():
+        if not isinstance(coord, dict):
+            continue
+        units = None
+        if coord.get("units"):
+            units = _axis_units(system, dim, coord["units"], what=what)
+        elif shared:
+            units = _axis_units(system, dim, shared, shared=True, what=what)
+        coord["units"] = units or _axis_default_units(system, dim)
+        written.append(coord["units"])
+    if written and len(set(written)) == 1:
+        payload["units"] = written[0]
     return payload
 
 
@@ -1685,7 +1770,7 @@ def _wavefield_grid_payload(
     grid: Optional[Union[CartesianGrid, xr.DataArray, xr.Dataset, Mapping[str, Any]]],
     dims: Optional[Iterable[str]],
     coords: Optional[Union[Mapping[str, Any], Sequence[Any]]],
-    units: Optional[str],
+    units: Optional[Union[str, Sequence[Optional[str]]]],
     system: Optional[str],
 ) -> Optional[Dict[str, Any]]:
     if grid is not None and (coords is not None or dims is not None):
@@ -1694,8 +1779,9 @@ def _wavefield_grid_payload(
         return None
 
     if isinstance(grid, CartesianGrid):
+        # The grid's units and system label its coordinates.
         return _xarray_grid_payload_from_dataarray(
-            grid.as_xarray(), units=units or grid.units, system=system or grid.system
+            grid.as_xarray(), units=units, system=system or grid.system
         )
     if isinstance(grid, (xr.DataArray, xr.Dataset)):
         return _xarray_grid_payload_from_dataarray(grid, units=units, system=system)
@@ -1706,9 +1792,7 @@ def _wavefield_grid_payload(
         if payload.get("_type") == "CartesianGrid" or {"n", "x0", "x1"} <= set(payload):
             cart = CartesianGrid.from_fs(payload)
             return _xarray_grid_payload_from_dataarray(
-                cart.as_xarray(),
-                units=units or cart.units,
-                system=system or cart.system,
+                cart.as_xarray(), units=units, system=system or cart.system
             )
         raise ValueError("WavefieldOutput grid mapping requires dims/coords")
 
@@ -1742,7 +1826,7 @@ def _xarray_grid_payload_from_coords(
     *,
     dims: Sequence[str],
     coords: Union[Mapping[str, Any], Sequence[Any]],
-    units: Optional[str],
+    units: Optional[Union[str, Sequence[Optional[str]]]],
     system: Optional[str],
 ) -> Dict[str, Any]:
     if isinstance(coords, Mapping):
@@ -1758,16 +1842,18 @@ def _xarray_grid_payload_from_coords(
         "dims": list(dims),
         "coords": {},
     }
-    coord_units = []
     for dim in dims:
-        coord_payload = _coord_payload(dim, coord_map[dim], units=units)
-        payload["coords"][dim] = coord_payload
-        if coord_payload.get("units"):
-            coord_units.append(coord_payload["units"])
-    if units is not None:
+        # The grid-wide units stay grid-wide: they apply to the coordinates of
+        # their dimension when the grid is written.
+        payload["coords"][dim] = _coord_payload(dim, coord_map[dim])
+    if isinstance(units, (list, tuple)):
+        if len(units) != len(dims):
+            raise ValueError("WavefieldOutput units list must give one unit per dim")
+        for dim, entry in zip(dims, units):
+            if entry is not None and not payload["coords"][dim].get("units"):
+                payload["coords"][dim]["units"] = unit_expression(entry)
+    elif units is not None:
         payload["units"] = unit_expression(units)
-    elif coord_units and all(unit == coord_units[0] for unit in coord_units):
-        payload["units"] = coord_units[0]
     if system is not None:
         payload["system"] = system
     return payload
@@ -1776,7 +1862,7 @@ def _xarray_grid_payload_from_coords(
 def _xarray_grid_payload_from_dataarray(
     grid: Union[xr.DataArray, xr.Dataset],
     *,
-    units: Optional[str],
+    units: Optional[Union[str, Sequence[Optional[str]]]],
     system: Optional[str],
 ) -> Dict[str, Any]:
     dims = list(grid.sizes)
@@ -1799,7 +1885,7 @@ def _xarray_grid_payload_from_dataarray(
 def _normalize_xarray_grid_payload(
     payload: Mapping[str, Any],
     *,
-    units: Optional[str],
+    units: Optional[Union[str, Sequence[Optional[str]]]],
     system: Optional[str],
 ) -> Dict[str, Any]:
     dims = [str(dim) for dim in payload["dims"]]
@@ -1816,16 +1902,13 @@ def _normalize_xarray_grid_payload(
         system=system or payload.get("system"),
     )
     if units is None and payload.get("units") is not None:
-        default_units = unit_expression(payload["units"])
-        normalized["units"] = default_units
-        for coord_payload in normalized["coords"].values():
-            coord_payload.setdefault("units", default_units)
+        normalized["units"] = payload["units"]
     normalized["_type"] = payload.get("_type", "XArrayGrid")
     return normalized
 
 
-def _coord_payload(dim: str, coord: Any, *, units: Optional[str]) -> Dict[str, Any]:
-    coord_units = units
+def _coord_payload(dim: str, coord: Any) -> Dict[str, Any]:
+    coord_units = None
     if isinstance(coord, Mapping):
         if coord_units is None and coord.get("units") is not None:
             coord_units = coord["units"]

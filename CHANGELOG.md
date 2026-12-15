@@ -5,6 +5,31 @@ prepared.
 
 ## Unreleased
 
+- **Angles in cylindrical, spherical and geographic systems always carry
+  units.** Every angular `CoordinateSystem` now writes `angle_units` (the
+  default angle, degrees unless the project or simulation changes it, or the
+  new `angle_units=` argument). Points, receivers, sources, grids, xarray
+  property coordinates, wavefield output grids and planes, VTK grid targets,
+  surface loadings, borehole radius profiles, source mechanisms and fiber
+  angles write the unit of each component: a shared unit applies only to the
+  axes of its dimension, a Pint quantity keeps its own unit, and a unit of the
+  wrong dimension (`"m"` on `theta`, `"deg"` on `z`) raises naming the axis.
+  The frame is taken from the coordinate system object, not its name, so
+  renamed systems and reduced 2-D points work. `check_units` reports bare
+  angle components under the default angle. Systems loaded from saved input
+  without `angle_units` keep radians. Borehole radius profiles are written
+  with `theta` and `z` dimensions (`azimuth`/`angle` and `depth` are renamed),
+  `CartesianGrid` stores one unit per axis when axes differ in dimension and
+  round-trips units and system through `as_xarray`/`from_xarray`, frame
+  previews read angles in their units, and mesh generators reject angular
+  systems, whose bounds the solver reads as lengths.
+- **Jobs check that the solver reads per-axis units.** Before a run, a job
+  whose inputs use an angular coordinate system needs a solver listing
+  `units.tagged_quantities`, and a job with a `tensor_hat` units list or
+  per-axis `tensor_bspline` units needs one listing
+  `physics.control_map.axis_units`. Older solvers ignore those units, so the
+  job now fails with `SolverFeatureError` instead of running with misplaced
+  angles.
 - **Material controls on angle axes write their units.** Hat, B-spline and
   tensor controls on `theta`, `phi`, `lon`, `lat` and the other angle axes
   now write an angle unit, so bare positions there are degrees (the default
