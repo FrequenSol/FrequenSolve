@@ -52,6 +52,24 @@ The example uses an earth-only box with fixed exterior data. For conductive
 earth a representative ``sim.extra["em_reference_conductivity"]`` in S/m
 can improve scaling. Recheck element conditioning when including air.
 
+For a conductive survey with a known spatial scale, choose the physical
+length represented by one solver unit. This example uses half a 432 m
+minimum transmitter offset at 10 Hz. It keeps the DPG graph weight at one
+and leaves mesh sizing to adaptivity.
+
+.. code-block:: python
+
+   sim.extra.update(em.conductive_scaling(
+       conductivity_s_m=0.01, length_m=216.0, scale_frequency_hz=10.0
+   ))
+
+Use the larger of the absolute solve frequency and the adaptation frequency
+for ``scale_frequency_hz``. For a sweep with ``f_adapt`` fixed at the band
+maximum, use that maximum throughout. A single ``time_scale`` cannot hold
+the physical length fixed if the scaling frequency varies across the band.
+Freeze the reference during inversion. Recheck conditioning and accuracy
+when changing offsets, conductivity contrast or frequency band.
+
 Point electric current, impressed magnetic current and physical magnetic
 dipole moments use A m, V m and A m² in 3D. Divide by one metre in 2D.
 Specify three direction components even in 2D. Solver components in a 2D

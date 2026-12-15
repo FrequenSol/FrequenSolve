@@ -25,6 +25,31 @@ _MOMENTS = {
 _CHANNELS = ("e1", "e2", "e3", "h1", "h2", "h3")
 
 
+def conductive_scaling(
+    *, conductivity_s_m: float, length_m: float, scale_frequency_hz: float
+) -> dict[str, float]:
+    """Return simulation extras that map a physical length to one solver unit.
+
+    Use a representative host conductivity and a length on the scale of
+    the resolved features. The frequency must match the backend scaling
+    frequency. For a sweep with fixed adaptation at the highest frequency,
+    use that frequency. Keep these references fixed during differentiation.
+    """
+    for name, value in (
+        ("conductivity_s_m", conductivity_s_m),
+        ("length_m", length_m),
+        ("scale_frequency_hz", scale_frequency_hz),
+    ):
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+    # Conductive units use epsilon_ref = sigma_ref / omega_ref and mu_ref = mu0.
+    speed = np.sqrt(2 * np.pi * scale_frequency_hz / (MU0 * conductivity_s_m))
+    return {
+        "em_reference_conductivity": float(conductivity_s_m),
+        "time_scale": float(speed / length_m),
+    }
+
+
 def _points(points: Any) -> np.ndarray:
     array = np.asarray(points, dtype=float)
     if (
