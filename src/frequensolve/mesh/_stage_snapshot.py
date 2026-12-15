@@ -267,7 +267,7 @@ class PatchStageSnapshot:
                 for path in sorted(root.rglob("*"))
                 if path.is_file()
             ]
-            descriptor = {
+            descriptor: dict[str, object] = {
                 "schema": _FULL_SCHEMA if prepared is None else _SCHEMA,
                 "name": name,
                 "frequencies": [[value.real, value.imag] for value in band],
