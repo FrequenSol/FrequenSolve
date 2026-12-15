@@ -137,6 +137,13 @@ generic optimizer toolkit (:mod:`frequensolve.inversion`: L-BFGS, Newton-CG,
 continuation schedules, history, derivative checks) is reused underneath and
 remains available on its own.
 
+Full-domain acoustic FWI with mesh controls uses the physical boundary velocity
+of the accepted stage-entry model for the generated PML on compatible Sauce
+builds. The exterior stays fixed during that stage and its snapshot is carried
+in the restart checkpoint. Explicit exterior material remaps continue to apply.
+Use ``ImagingProblem.freeze_pml()`` to pin the same exterior for individual
+frequency-domain operator jobs.
+
 Root patch FWI
 --------------
 

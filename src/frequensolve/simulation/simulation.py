@@ -7,6 +7,7 @@ import logging
 import pickle
 import types
 from dataclasses import dataclass, field
+from numbers import Number
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple, Union
 
@@ -1184,7 +1185,7 @@ def _relocate_owned_file_references(
     seen = set()
 
     def visit(value: Any) -> None:
-        if value is None or isinstance(value, (str, bytes, Path)):
+        if value is None or isinstance(value, (str, bytes, Path, Number)):
             return
         value_id = id(value)
         if value_id in seen:

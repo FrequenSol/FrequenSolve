@@ -94,6 +94,7 @@ from frequensolve.imaging.controls import (
     ControlSpace,
     ControlState,
     ControlVector,
+    MeshParameters,
     _BlockSpec,
 )
 from frequensolve.imaging.data import DataVector, TraceStoreRef
@@ -2351,6 +2352,7 @@ class FWI:
         self._views: Dict[str, ImagingProblem] = {}
         self._problems: Dict[int, ImagingProblem] = {}
         self._stage_inputs: Dict[str, str] = {}
+        self._pml_stages: Dict[str, Dict[str, str]] = {}
         # Objective views (e.g. WRI) reject settings they cannot run before any job.
         check = getattr(problem, "_check_workflow", None)
         if callable(check):
@@ -2553,6 +2555,7 @@ class FWI:
         return {
             "schema": CHECKPOINT_SCHEMA,
             "stage_inputs": json.dumps(self._stage_inputs, sort_keys=True),
+            "pml_stages": json.dumps(self._pml_stages, sort_keys=True),
             "native_regularization": json.dumps(
                 getattr(self, "_native_checkpoint", None)
             ),
@@ -2963,6 +2966,7 @@ class FWI:
         # Rebuild the control layout the checkpointed stage ran on (stage
         # ``controls`` of every stage up to it) before comparing layouts.
         self._stage_inputs = json.loads(meta.get("stage_inputs", "{}"))
+        self._pml_stages = json.loads(meta.get("pml_stages", "{}"))
         problem = self._problem_for(index)
         if self._curvature_output:
             from .statistics import UncertaintyResult
@@ -3214,6 +3218,46 @@ class FWI:
             self._history = self._open_history(resume=False)
         return self._solve_stage(index, stage, start_iteration)
 
+    def _match_stage_pml(
+        self, index: int, view: ImagingProblem, *, resuming: bool
+    ) -> ImagingProblem:
+        """Pin the accepted stage-entry material across candidate evaluations."""
+        from frequensolve.mesh._stage_snapshot import PatchStageSnapshot
+
+        if not isinstance(view, ImagingProblem) or view.patches is not None:
+            return view
+        if view._pml_stage is not None:
+            return view
+        record = self._pml_stages.get(str(index))
+        if record is not None:
+            manifest = Path(record["manifest"])
+            snapshot = PatchStageSnapshot.read(manifest, identity=record["identity"])
+            return view.freeze_pml(manifest.parent, stage=snapshot)
+        if resuming or view.simulation.physics != "acoustic":
+            return view
+        if any(block.kind == "interface" for block in view.full_space.resolved_blocks):
+            return view
+        if not any(
+            isinstance(spec, MeshParameters) for spec in view.full_space.specs.values()
+        ):
+            return view
+        if not any(
+            any(condition.split(":", 1)[0] == "pml" for condition in bc.conditions)
+            for bc in view.simulation.BCs
+        ):
+            return view
+        if not view._solver_supports(
+            "imaging.pml.stage_boundary", require_catalog=True
+        ):
+            return view
+
+        label = f"stage_{index:03d}_{uuid.uuid4().hex[:12]}"
+        directory = view.workdir / "pml_stages" / label
+        matched = view.freeze_pml(directory)
+        assert matched._pml_stage is not None
+        self._pml_stages[str(index)] = matched._pml_stage.to_fs()
+        return matched
+
     def _solve_stage(
         self,
         index: int,
@@ -3236,6 +3280,8 @@ class FWI:
                 smoothing=None if self.smoothing is False else self.smoothing
             )
             self._views[label] = view
+        view = self._match_stage_pml(index, view, resuming=start_iteration > 0)
+        self._views[label] = view
         optimizer = self.optimizer if stage.optimizer is None else stage.optimizer
         gauss_newton = getattr(optimizer, "kind", None) == "gauss_newton"
         regularization = (
@@ -4028,6 +4074,7 @@ class FWI:
         assert history is not None and problem.state is not None
         label = stage.label(index)
         view = self._smoothed_view(stage.view(problem), stage)
+        view = self._match_stage_pml(index, view, resuming=True)
         view._adopt_masks(
             {
                 name: mask
@@ -4266,6 +4313,7 @@ class FWI:
         self._views = {}
         self._problems = {}
         self._stage_inputs = {}
+        self._pml_stages = {}
         self._curvature_source = None
         self._curvature_output = None
         self._curvature_archive = None

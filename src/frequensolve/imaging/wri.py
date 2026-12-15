@@ -562,6 +562,8 @@ class WRIProblem:
                 "problem.wri() needs an ImagingProblem; "
                 f"{type(problem).__name__} has its own objective"
             )
+        if problem._pml_stage is not None:
+            raise ValueError("problem.wri() cannot use an FWI PML stage snapshot")
         self._problem = problem
         self.penalty = _positive(penalty, "problem.wri(): penalty")
         formulation = str(formulation).strip().lower()
