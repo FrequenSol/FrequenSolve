@@ -188,10 +188,26 @@ def test_lsqr_matches_scipy_and_reports_every_iterate(damp, iterations):
     )
     expected = lsqr(A, b, damp=damp, atol=1e-10, btol=1e-10, iter_lim=iterations)
     np.testing.assert_allclose(x, expected[0], rtol=0, atol=1e-8 * np.abs(x).max())
-    assert (info["status"], info["iterations"]) == (expected[1], expected[2])
+    assert info["status"] == expected[1]
+    # Roundoff in the matrix products can shift the convergence iteration.
+    # Only the iteration limit fixes the exact number of steps across solvers.
+    if expected[1] == 7:
+        assert info["iterations"] == expected[2] == iterations
+    else:
+        assert info["converged"] and 0 < info["iterations"] < iterations
     assert info["residual_norm"] == pytest.approx(expected[3], rel=1e-8)
     assert info["damped_residual_norm"] == pytest.approx(expected[4], rel=1e-8)
     assert len(iterates) == info["iterations"]
+    assert len(info["relative_residual_history"]) == len(iterates) + 1
+    np.testing.assert_allclose(
+        info["relative_misfit_history"][1:],
+        [
+            np.hypot(np.linalg.norm(b - A @ value), damp * np.linalg.norm(value))
+            / np.linalg.norm(b)
+            for value in iterates
+        ],
+        rtol=1e-8,
+    )
     np.testing.assert_array_equal(iterates[-1], x)
     # The normal-equation residual history is exact for this small system.
     normal = A.T @ (b - A @ x) - damp**2 * x
