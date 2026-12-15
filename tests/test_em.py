@@ -8,6 +8,27 @@ from frequensolve import em
 from frequensolve.seismic import Acquisition
 
 
+@pytest.mark.parametrize("frequency", [0.1, 10.0, 20.0])
+def test_conductive_length_in_metres(frequency):
+    reference = em.conductive_scaling(
+        conductivity_s_m=0.01, length_m=215.92822881689185, scale_frequency_hz=frequency
+    )
+    epsilon = reference["em_reference_conductivity"] / (2 * np.pi * frequency)
+    multiplier = 1000 * reference["time_scale"] * np.sqrt(em.MU0 * epsilon)
+    assert multiplier * 0.21592822881689185 == pytest.approx(1.0)
+    if frequency == 10:
+        assert reference["time_scale"] == pytest.approx(327.4730613319565)
+
+
+@pytest.mark.parametrize("key", ["conductivity_s_m", "length_m", "scale_frequency_hz"])
+@pytest.mark.parametrize("value", [0, -1, np.inf, np.nan])
+def test_invalid_conductive_reference(key, value):
+    args = dict(conductivity_s_m=0.01, length_m=100, scale_frequency_hz=1)
+    args[key] = value
+    with pytest.raises(ValueError, match=key):
+        em.conductive_scaling(**args)
+
+
 def test_masked_heterogeneous_errors():
     data = np.array([[0j, 3 + 4j], [np.nan, 1j]])
     op = em.DataWhitening(data, floor=[2, 3], relative=0.8, mask=np.isfinite(data))
