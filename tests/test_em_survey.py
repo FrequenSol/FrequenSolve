@@ -44,7 +44,7 @@ def test_stage_em_survey(tmp_path, mode, dim):
     assert solver["forms_precision"] == "fast"
     assert solver["forms_contraction_precision"] == "fp32"
     assert solver["schur_precision"] == "fp32"
-    assert solver["iterative_refinement"] is False
+    assert solver["iterative_refinement"] is True
     assert (
         not {"patch_precision", "coarse_precision", "solve_precision"} & solver.keys()
     )
@@ -100,7 +100,14 @@ def test_residency_checks(tmp_path):
     }
     check = demo["verify_residency"]
     check(task, 2)
-    for key in ["forms/host_sampled", "patches/cpu", "solve/resident_failures"]:
+    with pytest.raises(RuntimeError, match="refinement"):
+        check(task, 2, require_refinement=True)
+    for key in [
+        "forms/host_sampled",
+        "patches/cpu",
+        "recover/cpu_macros",
+        "solve/resident_failures",
+    ]:
         counters[key] = {"sum": 1}
         with pytest.raises(RuntimeError, match="fallback"):
             check(task, 2)
@@ -111,7 +118,8 @@ def test_residency_checks(tmp_path):
         refinement_device_peak_bytes_rank0=4096,
         refinement_device_nanoseconds_rank0=6400,
     )
-    check(task, 2)
+    counters["solve/resident_calls"] = {"max": 2, "sum": 4}
+    check(task, 2, require_refinement=True)
     task["solver"]["convergence"]["solves"][0]["residual"] = 2.0e-3
     with pytest.raises(RuntimeError, match="refinement"):
         check(task, 2)

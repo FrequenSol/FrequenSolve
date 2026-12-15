@@ -144,7 +144,7 @@ def build(
             precision="single",
             mode="fast",
             schur_precision="fp32",
-            iterative_refinement=False,
+            iterative_refinement=True,
             grids=3,
             coarse_solver="pcg",
             tolerance=tolerance,
@@ -168,7 +168,7 @@ def build(
     return sim, job
 
 
-def verify_residency(task, ranks):
+def verify_residency(task, ranks, *, require_refinement=False):
     """Require a completed resident Krylov iteration on every participating rank."""
     if task["status"]["state"] != "success" or task["resources"]["mpi_ranks"] != ranks:
         raise RuntimeError("Failed task or unexpected MPI rank count")
@@ -188,6 +188,7 @@ def verify_residency(task, ranks):
         "forms/host_sampled",
         "patches/cpu",
         "patches/cpu_retry",
+        "recover/cpu_macros",
         "macro/coarse_device_failed",
         "macro/device_failed",
     ):
@@ -209,7 +210,7 @@ def verify_residency(task, ranks):
     # global acceptance threshold. Only a resident wide correction with
     # a verified final residual can accept these inner exits.
     rejected = counters.get("solve/resident_failures", {}).get("sum", 0)
-    if rejected:
+    if require_refinement or rejected:
         misc = task.get("misc", {})
         if (
             misc.get("refinement_resident_rank0") != 1
@@ -219,7 +220,7 @@ def verify_residency(task, ranks):
             or not all(0 <= s["residual"] <= s["tolerance"] for s in solves)
         ):
             raise RuntimeError(
-                "Resident inner failure without verified device refinement (fallback risk)"
+                "Missing or unsuccessful resident iterative refinement (fallback risk)"
             )
     if (
         not solves
@@ -286,7 +287,7 @@ def solve(solver, job, dest, *, threads=4, ranks=1, mesh=False, index=1, gpu=Fal
         ):
             raise RuntimeError(f"Solver did not converge, see {log}")
         if gpu:
-            verify_residency(task, ranks)
+            verify_residency(task, ranks, require_refinement=True)
             check_log(log, ranks)
 
 
@@ -621,7 +622,7 @@ def retrieve(dest, index, f, ranks, group="field"):
     task = json.loads(
         (dest / f"_fs_run/tasks/task_{index:06d}/result.json").read_text()
     )
-    verify_residency(task, ranks)
+    verify_residency(task, ranks, require_refinement=True)
     route = check_log(dest / "task.log", ranks)
     (shard,) = (dest / "traces/shards").glob("*.h5")
     fields = em.read_fields(shard, frequency_hz=f, group=group)
