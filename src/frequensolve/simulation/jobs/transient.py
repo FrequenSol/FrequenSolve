@@ -42,7 +42,12 @@ from frequensolve.simulation.time import (
     _path,
     _schedule_quanta,
 )
-from frequensolve.units import contract_quantity, contract_value, contract_values
+from frequensolve.units import (
+    _known,
+    contract_quantity,
+    contract_value,
+    contract_values,
+)
 from frequensolve.util.class_registry import register_class
 
 if TYPE_CHECKING:
@@ -778,7 +783,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         if not quanta["preferred"]:
             return self.time
         dt = _aligned_timestep(cap, quanta, self.time.end - self.time.start)
-        return self.time if dt is None else self.time.with_dt(dt)
+        return self.time if dt is None else self.time.with_dt(_known(dt))
 
     @property
     def resolved_time(self) -> TimeIntegration:
@@ -820,7 +825,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             or grid.get("method") != time.method_name
         ):
             raise ValueError("Transient time grid does not match the requested method")
-        resolved = time.with_dt(grid["time_step"])
+        # The solver records seconds. Preserve that unit when another job
+        # reuses the grid, for example during transient inversion.
+        resolved = time.with_dt(_known(grid["time_step"]))
         assert resolved.dt is not None
         bound = float(grid["stability_bound"])
         macro_step = float(grid.get("initial_macro_step", grid["time_step"]))

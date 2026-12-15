@@ -342,6 +342,8 @@ def test_exact_output_times_align_at_nonzero_start(tmp_path, start):
     job.save()
     restored = fs.TransientJob.load(job.job_file)
     assert restored.resolved_time.dt == job.resolved_time.dt
+    job.time = job.resolved_time
+    assert "time.dt" not in {item.path for item in job.check_units()}
 
 
 def test_device_schedule_fallback_and_disabled_outputs(tmp_path):
@@ -966,7 +968,9 @@ def test_resolved_adaptive_regional_clock_checks_macro_cfl(tmp_path, macro_step,
         with pytest.raises(ValueError, match=error):
             job.result_time()
     else:
-        assert job.result_time().dt == pytest.approx(0.1)
+        job.time = job.result_time()
+        assert job.time.dt == pytest.approx(0.1)
+        assert "time.dt" not in {item.path for item in job.check_units()}
 
 
 @pytest.mark.parametrize("block", [None, 1, 3])
