@@ -3,7 +3,7 @@
 Notable changes to FrequenSolve should be documented here when a release is
 prepared.
 
-## Unreleased
+## 0.9.2 (unreleased)
 
 - **Mesh generator bounds are global.** The solver meshes `l_bound`/`u_bound`
   as a box in the global frame and ignores a generator `system`, so a
