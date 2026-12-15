@@ -16,7 +16,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
-    ClassVar,
     Dict,
     Mapping,
     Optional,
@@ -114,7 +113,7 @@ class JobSerializationMixin:
 
         def _project_path(self) -> Path: ...
 
-        frequency_independent: ClassVar[bool]
+        frequency_independent: bool
         _simulation_overrides_payload: Callable[[], dict[str, Any]]
 
         def export_context(self) -> ExportContext: ...

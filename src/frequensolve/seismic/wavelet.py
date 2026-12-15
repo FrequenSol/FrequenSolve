@@ -158,7 +158,9 @@ def _window_in_seconds(window: Any) -> Any:
     return window
 
 
-def _apply_taper(signal: np.ndarray, taper: Optional[Callable[[int], np.ndarray]]):
+def _apply_taper(
+    signal: np.ndarray, taper: Optional[Callable[[int], np.ndarray]]
+) -> np.ndarray:
     if taper is None:
         return signal
     window = np.asarray(taper(len(signal)))
@@ -963,6 +965,8 @@ class OrmsbyWavelet(Wavelet):
                 "OrmsbyWavelet has no damped spectrum (laplace != 0); compose a "
                 "sampled copy instead, wavelet.sample(times) * response"
             )
+        if isinstance(self.f, float):
+            raise ValueError("OrmsbyWavelet requires four corner frequencies")
         f1, f2, f3, f4 = [float(value) for value in self.f]
         f = z.real
         norm = self.scale / (f4 + f3 - f2 - f1)
@@ -1067,6 +1071,8 @@ class KlauderWavelet(Wavelet):
             raise ValueError("KlauderWavelet.sweep requires sweep_length")
         t = np.asarray(times, dtype=float)
         length, ramp = self.sweep_length, float(self.taper or 0.0)
+        if isinstance(self.f, float):
+            raise ValueError("KlauderWavelet requires two frequencies")
         f0, f1 = (float(value) for value in self.f)
         phase = 2.0 * np.pi * (f0 * t + 0.5 * (f1 - f0) / length * t**2)
         weight = ((t >= 0) & (t <= length)).astype(float)

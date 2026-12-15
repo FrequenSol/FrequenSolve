@@ -621,7 +621,11 @@ def _material_bounds(
             f"{subdomain!r} at the control nodes, but it cannot be evaluated "
             f"there: {exc}"
         ) from exc
-    extrema = tuple(np.asarray(v, dtype=np.float64) * factor for v in extrema)
+    low, high = extrema
+    extrema = (
+        np.asarray(low, dtype=np.float64) * factor,
+        np.asarray(high, dtype=np.float64) * factor,
+    )
     return _node_bounds(block, transform, limits, extrema, units)
 
 
@@ -667,7 +671,8 @@ def _limit_in(
     if value is None or units is None or is_quantity(value):
         return _limit_value(value, units)
     source = property_default_units(prop, defaults)
-    return _limit_value(value, None) * _unit_factor(source, units)
+    limit = _limit_value(value, None)
+    return None if limit is None else limit * _unit_factor(source, units)
 
 
 def _coefficient_units(

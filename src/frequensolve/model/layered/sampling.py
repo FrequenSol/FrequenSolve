@@ -1048,7 +1048,7 @@ class LayeredSamplingMixin:
     ) -> Tuple[np.ndarray, float]:
         """Return a frame's global origin and surface-normal origin in ``work``."""
 
-        origin = np.zeros(3)
+        origin: np.ndarray = np.zeros(3)
         if frame.origin is not None:
             payload = coordinate_value_to_fs(frame.origin)
             if isinstance(payload, Mapping):
@@ -1135,7 +1135,7 @@ class LayeredSamplingMixin:
         }
         if getattr(system, "type", None) == "surface" and "up" not in coords:
             coords["up"] = self._surface_relative_coordinate(system, samples)
-        return samples.assign_coords(**coords)
+        return samples.assign_coords(coords)
 
     def _data_coordinate_units(
         self, prop: Property, system: Optional[Any]
@@ -1643,7 +1643,7 @@ class LayeredSamplingMixin:
         )
         if upper is None or lower is None:
             raise ValueError(f"Layer '{layer.name}' is missing upper/lower surfaces")
-        limits = {}
+        limits: dict[str, Any] = {}
         limits["x_min"] = float(xgrid.min())
         limits["x_max"] = float(xgrid.max())
 

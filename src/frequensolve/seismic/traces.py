@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Union
 
 import numpy as np
+from xarray import DataArray
 
 from frequensolve.seismic.spectra import TransferFunction
 from frequensolve.seismic.trace_store import TraceStore, TraceSummary
@@ -537,7 +538,7 @@ class TraceDataset:
 
         return self.store.source_names(group)
 
-    def receivers(self, group: str):
+    def receivers(self, group: str) -> list[str]:
         """Return receiver coordinate metadata for a group."""
 
         return self.store.receivers(group)
@@ -585,7 +586,7 @@ class TraceDataset:
 
         self.store.print_summary(colorize=colorize, file=file)
 
-    def open_frequency_domain(self, group: str):
+    def open_frequency_domain(self, group: str) -> DataArray:
         """Open a raw frequency-domain xarray object for ``group``.
 
         Receiver groups have the dimensions ``("frequency", "source",

@@ -173,6 +173,7 @@ def _quantity_positions(
     if first is None:
         return values, units
     units = _axis_units(units or first.units, axis, what)
+    assert units is not None
     return _magnitude_in(values, units, f"{what} {name}"), units
 
 
@@ -214,11 +215,14 @@ class HatControl:
         self.coordinate_system = str(self.coordinate_system).strip()
         self.units = _axis_units(self.units, self.axis, "hat control")
         self.extrapolate = _validate_extrapolate(self.extrapolate)
-        quantities = [v for v in (self.origin, self.spacing) if is_quantity(v)]
+        quantities: list[Any] = [
+            v for v in (self.origin, self.spacing) if is_quantity(v)
+        ]
         if quantities:
             self.units = _axis_units(
                 self.units or quantities[0].units, self.axis, "hat control"
             )
+            assert self.units is not None
             self.origin, self.spacing = (
                 _magnitude_in(v, self.units, "hat control position")
                 for v in (self.origin, self.spacing)

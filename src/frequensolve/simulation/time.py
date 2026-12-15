@@ -227,7 +227,7 @@ def _pade_exp(z: np.ndarray, m: int, n: int) -> np.ndarray:
 
     numerator = sum(coefficient(j, m) * z**j for j in range(m + 1))
     denominator = sum(coefficient(j, n) * (-z) ** j for j in range(n + 1))
-    return numerator / denominator
+    return np.asarray(numerator / denominator)
 
 
 def _newmark_root(
@@ -1515,8 +1515,8 @@ class TimeFunction(UnitInputs):
     kind: str
     amplitude: float = 1.0
     delay: float | Quantity = 0.0
-    frequency: float | None = None
-    width: float | None = None
+    frequency: float | Quantity | None = None
+    width: float | Quantity | None = None
     wavelet: SampledWavelet | None = None
 
     def __post_init__(self) -> None:

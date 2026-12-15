@@ -224,7 +224,7 @@ def _lsqr(
     """
 
     b = _real_vector(rhs, name="right-hand side")
-    x = np.zeros(int(columns))
+    x: np.ndarray = np.zeros(int(columns))
     damp = float(damp)
     dampsq = damp * damp
     ctol = 1.0 / conlim if conlim > 0 else 0.0

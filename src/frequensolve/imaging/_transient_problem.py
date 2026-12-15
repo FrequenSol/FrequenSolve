@@ -72,6 +72,7 @@ from frequensolve.inversion.validation import gradient_taylor_test
 from frequensolve.simulation._acquisition_motion import source_points
 from frequensolve.simulation.jobs._transient_fwi import transient_fwi_support
 from frequensolve.simulation.jobs.transient import TransientJob
+from frequensolve.simulation.simulation import SeismicSimulation
 from frequensolve.simulation.time import TimeFunction, TimeIntegration
 from frequensolve.units import _scalar_in_units
 
@@ -466,7 +467,7 @@ class TransientImagingProblem(ImagingProblem):
 
     # -- views ----------------------------------------------------------------
 
-    def restrict(  # type: ignore[override]
+    def restrict(
         self,
         frequencies: Any = None,
         active: Any = None,
@@ -935,7 +936,14 @@ class TransientImagingProblem(ImagingProblem):
             return {}
         template = context.template
         steps = _steps(template.resolved_time)
-        sources = max(1, len(source_points(template.effective_simulation.acquisition)))
+        sources = max(
+            1,
+            len(
+                source_points(
+                    cast(SeismicSimulation, template.effective_simulation).acquisition
+                )
+            ),
+        )
         state = float(context.dofs) * sources * 8.0 * _STATE_PLANES
         slots = int(min(steps + 1, max(1, context.replay_memory // state)))
         budget = {"slots": slots, "ram_slots": slots}
@@ -985,7 +993,7 @@ class TransientImagingProblem(ImagingProblem):
         )
         return payload
 
-    def check(  # type: ignore[override]
+    def check(
         self,
         v: Any = None,
         *,
@@ -1399,7 +1407,7 @@ def _template_errors(template: TransientJob) -> List[str]:
         has_source_motion,
     )
 
-    acquisition = template.effective_simulation.acquisition
+    acquisition = cast(SeismicSimulation, template.effective_simulation).acquisition
     if has_source_motion(acquisition) or has_receiver_motion(acquisition):
         errors.append(
             "transient FWI needs stationary sources and receivers; remove the "
@@ -1583,7 +1591,9 @@ def _store_from_job(job: TransientJob, time: TimeIntegration, workdir: Path) -> 
         ) from exc
     group_names = [
         str(group.name)
-        for group in job.effective_simulation.acquisition.receiver_groups
+        for group in cast(
+            SeismicSimulation, job.effective_simulation
+        ).acquisition.receiver_groups
     ]
     arrays = []
     offset = 0

@@ -1523,8 +1523,7 @@ def _split_coordinate_quantities(
                 out[index, k] = float(item.to(targets[k]).magnitude)
             else:
                 out[index, k] = float(item)
-    out = out.reshape(shape)
-    return out, (targets[0] if one_unit else targets)
+    return out.reshape(shape), (targets[0] if one_unit else targets)
 
 
 def _coordinate_payload(

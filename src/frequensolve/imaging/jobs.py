@@ -279,7 +279,7 @@ def _window_lengths(
     units = None if units is None else unit_expression(units).strip()
     if units == "":
         raise ValueError(f"{label} units must be non-empty")
-    lengths = [value.get(key) for key in keys]
+    lengths: List[Any] = [value.get(key) for key in keys]
     if units is None:
         units = next(
             (unit_expression(v.units) for v in lengths if is_quantity(v)), None
@@ -1942,7 +1942,7 @@ class FWIOperatorJob(_ImagingJobBase):
                 raise ValueError("vjp requires an objective_vector input")
             if self.direction is not None:
                 raise ValueError("vjp does not take a direction")
-            if has_extension:
+            if self.extension is not None:
                 if (
                     self.extension.get("covector") is None
                     and self.extension.get("image") is None
@@ -1959,7 +1959,7 @@ class FWIOperatorJob(_ImagingJobBase):
         elif action == "normal":
             if self.objective_vector is not None:
                 raise ValueError("normal does not take an objective_vector")
-            if has_extension:
+            if self.extension is not None:
                 missing = [
                     key
                     for key in ("direction", "covector")

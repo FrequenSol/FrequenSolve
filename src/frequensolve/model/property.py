@@ -2029,6 +2029,8 @@ class Property:
             coordinate-system aliases are supplied.
     """
 
+    _project_root: Path
+
     def __init__(
         self,
         data: Union[

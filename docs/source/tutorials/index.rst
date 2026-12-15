@@ -172,8 +172,8 @@ Meshing
      - ``visual`` plus a configured site.
      - :download:`04_borehole_mesh.ipynb <../../../tutorials/04_meshing/04_borehole_mesh.ipynb>`
 
-Acquisition
------------
+Acquisition tutorials
+---------------------
 
 .. list-table::
    :header-rows: 1
@@ -252,8 +252,8 @@ Interfaces and Boreholes
      - ``visual`` plus a configured site.
      - :download:`03_cased_borehole.ipynb <../../../tutorials/07_interfaces_and_boreholes/03_cased_borehole.ipynb>`
 
-Outputs
--------
+Output tutorials
+----------------
 
 .. list-table::
    :header-rows: 1

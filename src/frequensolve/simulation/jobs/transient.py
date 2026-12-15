@@ -71,6 +71,8 @@ def _control_window(request: Mapping[str, Any]) -> dict[str, Any]:
     """Validate one fixed interval on the shared or receiver-specific clock."""
     window = _fields(request, {"start", "end", "taper", "receiver_ids"}, "time window")
     taper = _number(window.get("taper", 0), "time window taper")
+    start: float | np.ndarray
+    end: float | np.ndarray
     if "receiver_ids" in window:
         ids = window["receiver_ids"]
         if not isinstance(ids, (tuple, list, np.ndarray)) or np.ndim(ids) != 1:

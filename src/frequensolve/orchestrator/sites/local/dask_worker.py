@@ -38,4 +38,5 @@ class LocalSiteNanny(Nanny):
     """Keep Dask's normal worker process supervision with safe heartbeat teardown."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, worker_class=_LocalWorker, **kwargs)
+        kwargs["worker_class"] = _LocalWorker
+        super().__init__(*args, **kwargs)

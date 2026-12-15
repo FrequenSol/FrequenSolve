@@ -155,6 +155,7 @@ class Acquisition(ExtraFieldsMixin):
         extra: Optional[Mapping[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
+        self._bare_angle_units: str
         if source_geometry is not None and sources is not None:
             raise TypeError("Use either source_geometry or sources, not both")
         if source_groups is not None and (

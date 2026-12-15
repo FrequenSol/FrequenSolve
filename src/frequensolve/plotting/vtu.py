@@ -7,11 +7,14 @@ import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from frequensolve._optional import optional_dependency_error
+
+if TYPE_CHECKING:
+    import pyvista as pv
 
 __all__ = [
     "read_vtu",
@@ -54,7 +57,7 @@ def _pyvista():
 _VTK_SUFFIXES = (".vtu", ".pvtu", ".vtr", ".pvtr")
 
 
-def read_vtu(path: str | Path):
+def read_vtu(path: str | Path) -> pv.DataSet:
     """Read a solver VTK output file with PyVista.
 
     Accepts the unstructured meshes of domain, surface and line outputs
@@ -80,7 +83,7 @@ def _as_vtu_mesh(vtu):
     return vtu
 
 
-def _x_depth_copy(mesh):
+def _x_depth_copy(mesh: pv.DataSet) -> pv.DataSet:
     """Return a deep copy of ``mesh`` with 2D data in the (x, depth) plane.
 
     2D domain outputs put depth in the second coordinate, and so do 2D grid
@@ -104,7 +107,9 @@ def _x_depth_copy(mesh):
     return _attach_vtu_metadata(copy, metadata)
 
 
-def _rasterize_planar_field(mesh, scalar: str, resolution: int = 600):
+def _rasterize_planar_field(
+    mesh: pv.DataSet, scalar: str, resolution: int = 600
+) -> pv.DataSet:
     """Sample cell shape functions at pixel centres before applying a colormap.
 
     Rendering a quad directly triangulates it, changing a bilinear scalar into
@@ -137,7 +142,9 @@ def _rasterize_planar_field(mesh, scalar: str, resolution: int = 600):
 _VTU_METADATA_FIELD = "_frequensolve_vtu_metadata"
 
 
-def _attach_vtu_metadata(mesh, metadata: Mapping[str, Any] | None):
+def _attach_vtu_metadata(
+    mesh: pv.DataSet, metadata: Mapping[str, Any] | None
+) -> pv.DataSet:
     # Field data follows the mesh through VTK filters such as clip_box and
     # slice; the attribute keeps the parsed copy for the mesh itself.
     metadata = dict(metadata or {})
@@ -276,7 +283,7 @@ def _format_vtu_display_name(name: str) -> str:
     return name[:1].upper() + name[1:]
 
 
-def _vtu_metadata(mesh) -> Mapping[str, Mapping[str, Mapping[str, Any]]]:
+def _vtu_metadata(mesh: pv.DataSet) -> Mapping[str, Mapping[str, Mapping[str, Any]]]:
     metadata = getattr(mesh, "_frequensolve_vtu_metadata", None)
     if metadata:
         return metadata
@@ -575,7 +582,7 @@ def _strip_vtu_part_annotation(label: str) -> str:
 
 
 def _vtu_part_is_meaningful(
-    mesh,
+    mesh: pv.DataSet,
     resolved_field: str,
     association: str,
     part: str,
@@ -711,7 +718,7 @@ def _ambiguous_source_indexed_field_error(
 _VTU_FIELD_ALIASES = {"rank": {"rank", "subdomain"}, "subdomain": {"rank", "subdomain"}}
 
 
-def _matched_vtu_field(mesh, field: str, association: str) -> str:
+def _matched_vtu_field(mesh: pv.DataSet, field: str, association: str) -> str:
     """Return the array a field name means, ignoring case for unique matches.
 
     Property arrays are ``Vp`` in frequency-domain outputs and may be ``vp``
@@ -727,7 +734,7 @@ def _matched_vtu_field(mesh, field: str, association: str) -> str:
 
 
 def _resolve_vtu_scalar(
-    mesh,
+    mesh: pv.DataSet,
     field: str,
     *,
     association: str,
@@ -939,7 +946,7 @@ def _apply_vtu_slice(mesh, slice_: str | Mapping[str, Any] | bool | None):
     return mesh.slice(normal=normal, origin=origin)
 
 
-def _vtu_length_units(mesh) -> str:
+def _vtu_length_units(mesh: pv.DataSet) -> str:
     """Return the length units of the mesh coordinates (metres if unrecorded)."""
 
     coordinates = _vtu_metadata(mesh).get("coordinates") or {}
@@ -959,7 +966,9 @@ def _in_mesh_units(value: Any, units: str) -> np.ndarray:
 _POINT_COLORS = ("red", "deepskyblue", "orange", "limegreen", "magenta")
 
 
-def _add_vtu_points(plotter, points: Any, point_size: float, units: str) -> None:
+def _add_vtu_points(
+    plotter: pv.Plotter, points: Any, point_size: float, units: str
+) -> None:
     """Overlay labelled point sets given in the mesh's units or as Pint values."""
 
     groups = points if isinstance(points, Mapping) else {None: points}
@@ -979,7 +988,7 @@ def _add_vtu_points(plotter, points: Any, point_size: float, units: str) -> None
         plotter.add_points(coords, **style)
 
 
-def _set_vtu_view(plotter, view: str | None) -> None:
+def _set_vtu_view(plotter: pv.Plotter, view: str | None) -> None:
     if view is None:
         return
     normalized = view.lower()
@@ -1012,7 +1021,7 @@ def _scalar_bar_args(
     return True, args
 
 
-def _vtu_box(mesh, bounds: Sequence[float]) -> tuple[float, ...]:
+def _vtu_box(mesh: pv.DataSet, bounds: Sequence[float]) -> tuple[float, ...]:
     """Return a six-value box from ``bounds`` in the mesh's coordinates."""
 
     values = tuple(
@@ -1037,7 +1046,7 @@ def _vtu_box(mesh, bounds: Sequence[float]) -> tuple[float, ...]:
     return values
 
 
-def _crop_to_box(mesh, box: Sequence[float]):
+def _crop_to_box(mesh: pv.DataSet, box: Sequence[float]) -> pv.DataSet:
     """Keep the whole cells that reach into ``box``.
 
     Whole cells keep their element type, so higher-order cells still render
@@ -1071,7 +1080,7 @@ def _inside_box(points: np.ndarray, box: Sequence[float] | None) -> np.ndarray:
 
 
 def _area_weighted_clim(
-    mesh,
+    mesh: pv.DataSet,
     scalar_name: str,
     percentile: float,
     box: Sequence[float] | None = None,
@@ -1129,7 +1138,7 @@ def _area_weighted_clim(
 
 
 def vtu_clim(
-    vtu,
+    vtu: Any,
     field: str | None = None,
     *,
     percentile: float = 98.0,
@@ -1197,7 +1206,7 @@ def vtu_clim(
 _NONLINEAR_SUBDIVISION = 3
 
 
-def _tessellated(mesh):
+def _tessellated(mesh: pv.DataSet) -> pv.DataSet:
     """Return the drawn surface of ``mesh``, curved cells split finely.
 
     VTK draws a quadratic cell edge as two straight pieces by default. Where a
@@ -1207,12 +1216,12 @@ def _tessellated(mesh):
     error 16 times smaller, below a pixel at ordinary sizes.
     """
 
-    from vtkmodules.vtkCommonDataModel import vtkCellTypes
+    import vtkmodules.vtkCommonDataModel as vtk  # type: ignore[import-not-found]
 
     types = getattr(mesh, "celltypes", None)
     if types is None or not len(types):
         return mesh
-    if all(vtkCellTypes.IsLinear(int(kind)) for kind in np.unique(types)):
+    if all(vtk.vtkCellTypes.IsLinear(int(kind)) for kind in np.unique(types)):
         return mesh
     return mesh.extract_surface(nonlinear_subdivision=_NONLINEAR_SUBDIVISION)
 
@@ -1244,7 +1253,7 @@ def _clip_actors_to_box(actors, box: Sequence[float], scale: Sequence[float]) ->
 
 
 def _frame_box(
-    plotter,
+    plotter: pv.Plotter,
     box: Sequence[float],
     *,
     exaggeration: float,

@@ -372,7 +372,7 @@ def _length_to_fs(value: Any) -> Any:
 
     payload = _with_units(copy.deepcopy(value), "length")
     if isinstance(payload, Mapping) and payload.get("units"):
-        payload["units"] = unit_expression(payload["units"])
+        return {**payload, "units": unit_expression(payload["units"])}
     return payload
 
 
@@ -448,8 +448,8 @@ def _checked_crack_angle(theta: float) -> float:
 def _crack_overlaps(cracks: Any, layer: str, theta: float) -> bool:
     return any(
         crack["layer"] == layer
-        and _known_degrees(crack["angle"]) is not None
-        and np.isclose(_known_degrees(crack["angle"]), theta)
+        and (angle := _known_degrees(crack["angle"])) is not None
+        and np.isclose(angle, theta)
         for crack in cracks
     )
 
@@ -1553,7 +1553,7 @@ class Borehole(UnitInputs):
         }
         extra = copy.deepcopy(self.extra)
         if "radial_cracks" in extra:
-            cracks = []
+            cracks: List[Dict[str, Any]] = []
             for crack in _with_resolved_angles(extra["radial_cracks"], ("angle",)):
                 theta = _checked_crack_angle(crack["angle"])
                 if _crack_overlaps(cracks, crack["layer"], theta):
@@ -2249,8 +2249,12 @@ class Borehole(UnitInputs):
         else:
             occupied = _sector_quadrants(start, end)
             for sector in sectors:
-                bounds = [_known_degrees(sector[key]) for key in _SECTOR_ANGLES]
-                if None not in bounds and np.any(occupied & _sector_quadrants(*bounds)):
+                lo, hi = (_known_degrees(sector[key]) for key in _SECTOR_ANGLES)
+                if (
+                    lo is not None
+                    and hi is not None
+                    and np.any(occupied & _sector_quadrants(lo, hi))
+                ):
                     raise ValueError("Borehole material sectors must not overlap")
         domain = ModelSubdomain(
             name=f"{self.name}_{name}",

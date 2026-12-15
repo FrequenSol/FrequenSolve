@@ -254,16 +254,16 @@ def migrate_legacy_simulation(data: Mapping[str, Any]) -> Dict[str, Any]:
         LegacyUnitsError: If a bare value's units cannot be determined.
     """
 
-    data = copy.deepcopy(dict(data))
-    for system in _coordinate_systems(data):
+    migrated = copy.deepcopy(dict(data))
+    for system in _coordinate_systems(migrated):
         _migrate_coordinate_system(system)
-    _check_receiver_coordinates(data)
-    model = data.get("Model")
+    _check_receiver_coordinates(migrated)
+    model = migrated.get("Model")
     if isinstance(model, dict):
         for borehole in model.get("boreholes") or []:
             if isinstance(borehole, dict):
                 _migrate_borehole(borehole)
-    return data
+    return migrated
 
 
 def legacy_unit_defaults() -> Dict[str, str]:

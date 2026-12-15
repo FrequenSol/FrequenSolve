@@ -121,7 +121,7 @@ class TablulatedDispersion(DispersionRelation):
 
     def __init__(
         self,
-        frequencies: List[float],
+        frequencies: Any,
         values: List[float],
         interpolation: str = "linear",
         extrapolation: str = "nearest",

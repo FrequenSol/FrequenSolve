@@ -126,7 +126,7 @@ def _trace_coordinate_units(units: Any) -> Any:
 
 def _coordinate_scale(
     units: Any,
-    default_units: str,
+    default_units: Optional[str],
     output_unit: Any,
     ureg: Any,
 ) -> float:
@@ -143,7 +143,7 @@ def _coordinates_in_output_units(
     values: Any,
     *,
     units: Any = None,
-    default_units: str,
+    default_units: Optional[str],
     output_unit: Any,
     ureg: Any,
 ) -> np.ndarray:
@@ -154,7 +154,7 @@ def _coordinates_in_output_units(
 def _source_coordinates_in_output_units(
     coordinates: Any,
     *,
-    default_units: str,
+    default_units: Optional[str],
     output_unit: Any,
     ureg: Any,
 ) -> np.ndarray:
@@ -194,7 +194,7 @@ def _gather_receiver_coordinates(
     td: DataArray,
     accessor: "TraceAccessor",
     *,
-    units_in: str,
+    units_in: Optional[str],
     output_unit: Any,
     ureg: Any,
 ) -> np.ndarray:

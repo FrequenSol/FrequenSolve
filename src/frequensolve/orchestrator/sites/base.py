@@ -1539,7 +1539,7 @@ class BaseSite:
                 if report is not None and getattr(report, "operations", ()) is not None:
                     errors, _ = transient_fwi_support(simulation, job.time, report)
                     errors += transient_misfit_support(
-                        job.control_sensitivities.get("misfit"), report
+                        (job.control_sensitivities or {}).get("misfit"), report
                     )
                     if errors:
                         raise SolverFeatureError(

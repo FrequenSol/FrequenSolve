@@ -742,6 +742,8 @@ def _fiber_path_and_channels(
     if radius is not None and (device.pitch is not None or device.angle is not None):
         if device.pitch is not None:
             pitch = _fiber_length_m(device.pitch)
+            if pitch is None:
+                raise ValueError("Fiber pitch must be a length")
         else:
             angle = np.deg2rad(_receiver_fiber_angle_degrees(device.angle))
             pitch = 2.0 * np.pi * radius / np.tan(angle)

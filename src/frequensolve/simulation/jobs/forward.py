@@ -513,18 +513,10 @@ class TimeDomainJob(BaseJob):
             with ``damping_factor``.
         df: Frequency spacing. Mutually exclusive with ``T_max``.
         T_max: Time-domain period used to derive ``df`` as ``1 / T_max``.
-
-        Frequencies (``f_max``, ``f_min``, ``df``, ``laplace``,
-        ``high_frequency_taper``) and times (``T_max``,
-        ``interpolation_time_shift``) may be Pint quantities; bare numbers are
-        hertz and seconds. The generated ``f_list`` counts as having units when
-        every nonzero sweep input (``f_max``, ``f_min``, ``df`` or ``T_max``,
-        ``laplace``) had units; otherwise ``check_units`` reports it.
         outputs: Optional output request or output collection.
         k_list: Optional signed physical Fourier wavenumbers for 2.5D jobs.
         k_weights: Optional quadrature weights paired with ``k_list``.
         k_units: Optional units for ``k_list`` and ``k_weights``.
-
         reconstruction: Frequency-to-time reconstruction method. ``"standard"``
             preserves the uniform forward sweep. ``"hermite"`` requests
             ``forward_df`` and keeps every ``sample_every``-th frequency.
@@ -541,6 +533,12 @@ class TimeDomainJob(BaseJob):
             from zero through four. Hermite reconstruction and a nonzero
             ``high_frequency_taper`` require at least first order and enable it
             automatically.
+
+    Frequencies (``f_max``, ``f_min``, ``df``, ``laplace`` and
+    ``high_frequency_taper``) and times (``T_max`` and ``interpolation_time_shift``)
+    accept Pint quantities. Bare numbers use hertz and seconds. If any
+    nonzero sweep input lacks units, ``check_units`` reports the generated
+    ``f_list``.
 
     Raises:
         ValueError: If damping options conflict, neither ``df`` nor ``T_max``

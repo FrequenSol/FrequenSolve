@@ -10,7 +10,7 @@ import functools
 from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Union
+from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Union, cast
 
 import numpy as np
 
@@ -466,7 +466,7 @@ class BaseJob(
     supports_trace_packing: ClassVar[bool] = True
     """Whether execution sites should run Sauce's trace-packing phase."""
 
-    frequency_independent: ClassVar[bool] = False
+    frequency_independent = False
     """Whether the solver contract omits a physical frequency list."""
 
     postprocess_only: ClassVar[bool] = False
@@ -879,7 +879,9 @@ class BaseJob(
         file = getattr(self.simulation, "_file", None)
         if file is not None:
             return Path(file).resolve()
-        return self.simulation._save_path()
+        from frequensolve.simulation.simulation import SeismicSimulation
+
+        return cast(SeismicSimulation, self.simulation)._save_path()
 
     @property
     def result_path(self) -> Path:

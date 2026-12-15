@@ -457,7 +457,7 @@ def _read_signature_scales(
         ) from exc
     return _SignatureScales(
         scales=per_definition[ids - 1],
-        encoded=acquisition.get("source_encoding") is not None,
+        encoded=(acquisition or {}).get("source_encoding") is not None,
     )
 
 

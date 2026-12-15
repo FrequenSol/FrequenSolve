@@ -692,13 +692,16 @@ class Stage:
                 raise ValueError(
                     f"continuation stage {stage.name!r} has no iteration budget"
                 )
+            options: Dict[str, Any] = {}
+            if stage.band_hz is not None:
+                options["band"] = stage.band_hz
             out.append(
                 cls(
                     stage.frequencies,
                     budget,
                     name=stage.name,
                     metadata={**dict(stage.metadata), **shared_metadata},
-                    **({"band": stage.band_hz} if stage.band_hz is not None else {}),
+                    **options,
                     **common,
                 )
             )
@@ -792,7 +795,9 @@ class Stage:
                     "frequencies, but this problem compares time traces; use "
                     "Stage(band=(low, high) * u.Hz) for a passband"
                 )
-            return problem.restrict(
+            from ._transient_problem import TransientImagingProblem
+
+            return cast(TransientImagingProblem, problem).restrict(
                 active=None if self.active is None else list(self.active),
                 support="refresh",
                 band=self.band,
@@ -3298,7 +3303,9 @@ class FWI:
         proximal = None
         transient = getattr(view, "propagation_domain", "frequency") == "time"
         if transient:
-            view = view.regularized(
+            from ._transient_problem import TransientImagingProblem
+
+            view = cast(TransientImagingProblem, view).regularized(
                 view.smoothing if regularization is None else regularization
             )
             in_job = view.regularization

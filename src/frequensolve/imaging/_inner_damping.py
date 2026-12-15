@@ -86,7 +86,7 @@ class Lanczos:
         max_steps: int = LANCZOS_STEPS,
         tolerance: float = LANCZOS_TOLERANCE,
     ) -> None:
-        v = np.asarray(start, dtype=np.float64).reshape(-1).copy()
+        v: np.ndarray = np.asarray(start, dtype=np.float64).reshape(-1).copy()
         norm = float(np.linalg.norm(v))
         if norm == 0.0 or not math.isfinite(norm):
             v = np.ones_like(v)
@@ -103,7 +103,7 @@ class Lanczos:
         last = 0.0
         self.products = 0
         for step in range(1, int(max_steps) + 1):
-            w = np.asarray(apply(v), dtype=np.float64).reshape(-1)
+            w: np.ndarray = np.asarray(apply(v), dtype=np.float64).reshape(-1)
             self.products += 1
             if w.shape != v.shape or not np.all(np.isfinite(w)):
                 raise ValueError("Lanczos normal product must be finite")

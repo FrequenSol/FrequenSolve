@@ -51,7 +51,7 @@ from .controls import ControlState, ControlVector
 from .jobs import FWIOperatorJob
 from .misfit import Comparison, Loss, Normalization
 from .operators import Normal
-from .problem import _vector_from_file
+from .problem import ImagingProblem, _vector_from_file
 
 __all__ = ["WRIBalance", "WRILinearization", "WRIProblem", "WRIReport"]
 
@@ -541,6 +541,7 @@ class WRIProblem:
     """
 
     _accepts_stage_penalty = True
+    _problem: ImagingProblem
 
     def __init__(
         self,
@@ -555,7 +556,6 @@ class WRIProblem:
     ) -> None:
         if isinstance(problem, WRIProblem):
             problem = problem._problem
-        from .problem import ImagingProblem
 
         if not isinstance(problem, ImagingProblem):
             raise TypeError(
@@ -1116,6 +1116,7 @@ class WRIProblem:
         if self._store.calibration is None:
             root = self._store.root if self._store.root is not None else self
             root._calibrate_scale()
+        assert self._store.calibration is not None
         return float(self._store.calibration["scale"])
 
     @property
@@ -1131,6 +1132,7 @@ class WRIProblem:
         if self._scale is not None:
             return {"scale": self._scale, "source": "explicit"}
         _ = self.scale  # calibrates on first access
+        assert self._store.calibration is not None
         return dict(self._store.calibration)
 
     def _scale_key(self, state: ControlState) -> str:
@@ -1266,6 +1268,7 @@ class WRIProblem:
             dict(zip(frequencies, (float(e) for e in record["energies"]))),
         )
         if self._scale is None:
+            assert recorded_scale is not None
             self._store.calibration = {
                 "scale": float(recorded_scale),
                 "source": "checkpoint",

@@ -90,7 +90,7 @@ class Motion(UnitInputs):
         if is_quantity(positions):
             if not positions.check("[length]"):
                 raise ValueError("SourceMotion positions must be lengths")
-            self.position_units = unit_expression(positions.units)
+            self.position_units: str | None = unit_expression(positions.units)
             x = np.array(positions.magnitude, dtype=float, copy=True)
         else:
             self.position_units = None
