@@ -132,3 +132,9 @@ spherical and geographic systems state the unit of their bare angles, and the
 SDK always writes it. Solvers that list `units.tagged_quantities` read it;
 the SDK refuses to run angular systems on older solvers. Other contracts
 retain their existing provenance.
+
+## 2026-12-15 extension packing overlay
+
+The job schema includes the two optional Sauce extension keys `stack_weights`
+and `cache_solution` from the coupled-half-offsets worktree. The remaining
+definitions keep their existing provenance.

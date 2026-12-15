@@ -1,0 +1,220 @@
+"""Independent component and time-domain checks for energy imaging."""
+
+import numpy as np
+import pytest
+import xarray as xr
+
+from frequensolve import imaging as im
+
+
+def test_named_coordinate_products_and_offset_pairs():
+    s = xr.DataArray(
+        np.arange(20).reshape(5, 4),
+        dims=("line", "frequency"),
+        coords={"line": np.arange(5) * 10, "frequency": [1.0, 3.0, 4.0, 7.0]},
+    )
+    shifts = im.HalfShifts(
+        {"line": [-10, 10], "time": xr.DataArray([2, 4], attrs={"units": "ms"})}
+    )
+    dense = im.eiv(s, s, shifts)
+    assert dense.dims == ("line", "offset_line", "offset_time")
+    np.testing.assert_allclose(dense.offset_time, [0.002, 0.004])
+    coords = xr.Coordinates(
+        {"line": ("offset", [-10, 10]), "time": ("offset", [2, 4], {"units": "ms"})}
+    )
+    paired = im.HalfShifts(coords)
+    assert paired == im.HalfShifts.offsets(
+        [(-10, 0.002), (10, 0.004)], dims=("line", "time")
+    )
+    result = im.eiv(s, s, paired)
+    assert result.dims == ("line", "offset")
+    for i in range(2):
+        np.testing.assert_allclose(
+            result.isel(offset=i), dense.isel(offset_line=i, offset_time=i)
+        )
+    assert im.HalfShifts(paired.coords) == paired
+
+
+def dataset(
+    seed, components=("x", "z"), stress=("xx", "zz", "xz"), domain="time", dim="x"
+):
+    rng = np.random.default_rng(seed)
+    x = np.arange(6)
+    coords = {
+        dim: x,
+        domain: np.arange(7) * 0.01 if domain == "time" else np.arange(7),
+        "component": list(components),
+        "stress_component": list(stress),
+    }
+
+    def values(*shape):
+        real = rng.normal(size=(6, 7, *shape))
+        return real if domain == "time" else real + 1j * rng.normal(size=real.shape)
+
+    return xr.Dataset(
+        dict(
+            pressure=((dim, domain), values()),
+            velocity=((dim, domain, "component"), values(len(components))),
+            stress=((dim, domain, "stress_component"), values(len(stress))),
+        ),
+        coords=coords,
+    )
+
+
+def test_acoustic_midpoint_impedance_and_component_alignment():
+    s, r = dataset(3), dataset(4)
+    vp = xr.DataArray([2, 4, 7, 8, 11, 14], dims="x", coords={"x": s.x})
+    v = im.eiv(
+        s,
+        r.sel(component=["z", "x"]),
+        im.HalfShifts(x=[-1, 1], time=[0.005, -0.005]),
+        condition="energy:acoustic",
+        material={"vp": vp, "rho": 2.0},
+        midpoints={"x": [4, 2]},
+    )
+    for x in [4, 2]:
+        for h in [-1, 1]:
+            expected = 0.0
+            for t in range(6):
+                a = s.isel(x=x - h, time=t)
+                b = r.isel(x=x + h, time=t + 1)
+                expected += a.pressure.item() * b.pressure.item() + (
+                    2 * vp[x].item()
+                ) ** 2 * (a.velocity.values @ b.velocity.values)
+            assert v.sel(x=x, offset_x=h, offset_time=0.005).item() == pytest.approx(
+                expected
+            )
+
+
+@pytest.mark.parametrize(
+    "components,stress,dim",
+    [
+        (["x", "z"], ["xz", "xx", "zz"], "x"),
+        (["x", "y", "z"], ["xz", "xx", "yy", "yz", "zz", "xy"], "x"),
+        (["r", "z"], ["zz", "rr", "rz", "tt"], "r"),
+    ],
+)
+def test_elastic_full_tensor_against_inverse_stiffness(components, stress, dim):
+    s, r = [dataset(seed, components, stress, "frequency", dim) for seed in [21, 22]]
+    shifts = im.HalfShifts.offsets([(1, 0.005), (-1, -0.005)], dims=[dim, "time"])
+    mat = {"rho": 2.2, "vs": 1.4, "vp": 3.0}
+    v = im.eiv(
+        s,
+        r.sel(stress_component=stress[::-1]),
+        shifts,
+        condition="energy:elastic",
+        material=mat,
+        midpoints={dim: 2},
+    )
+    rho = mat["rho"]
+    mu = rho * mat["vs"] ** 2
+    lam = rho * mat["vp"] ** 2 - 2 * mu
+    C = np.zeros((len(stress), len(stress)))
+    for i, u in enumerate(stress):
+        for j, w in enumerate(stress):
+            if u[0] == u[1] and w[0] == w[1]:
+                C[i, j] = lam + 2 * mu * (i == j)
+            elif i == j:
+                C[i, j] = mu
+    for j, h in enumerate([1, -1]):
+        expected = 0.0
+        for f in range(7):
+            a = s.isel({dim: 2 - h, "frequency": f})
+            b = r.isel({dim: 2 + h, "frequency": f})
+            term = rho * np.vdot(a.velocity.values, b.velocity.values) + np.vdot(
+                a.stress.values, np.linalg.solve(C, b.stress.values)
+            )
+            expected -= np.real(term * np.exp(4j * np.pi * f * h * 0.005))
+        assert v.values[0, j] == pytest.approx(expected)
+
+
+def test_elastic_water_midpoints_and_donors():
+    s = dataset(45)
+    vs = xr.DataArray([0.0, 0.0, 1.0, 1.0, 1.0, 1.0], dims="x", coords={"x": s.x})
+    v = im.eiv(
+        s,
+        s,
+        im.HalfShifts(x=[0, 1]),
+        condition="energy:elastic",
+        material={"rho": 2.0, "vp": 2.0, "vs": vs},
+    )
+    assert v.sel(x=1).max().item() == 0
+    assert v.sel(x=2, offset_x=1).item() == 0
+    assert v.sel(x=2, offset_x=0).item() < 0
+    assert np.isnan(v.sel(x=0, offset_x=1).item())
+
+
+@pytest.mark.parametrize("kind", ["energy:acoustic", "energy:elastic"])
+def test_transient_correlation_matches_padded_spectral_energy(kind):
+    s, r = dataset(42), dataset(43)
+
+    def fourier(ds):
+        return xr.Dataset(
+            {
+                name: (
+                    tuple("frequency" if d == "time" else d for d in var.dims),
+                    np.fft.rfft(var, n=32, axis=1),
+                )
+                for name, var in ds.data_vars.items()
+            },
+            coords=dict(
+                x=ds.x,
+                component=ds.component,
+                stress_component=ds.stress_component,
+                frequency=np.fft.rfftfreq(32, 0.01),
+            ),
+        )
+
+    w = np.ones(17) / 16
+    w[[0, -1]] *= 0.5
+    spec = im.HalfShifts(x=[0, -1], time=[-0.005, 0, 0.01])
+    options = dict(condition=kind, material=dict(rho=2.2, vp=2.4, vs=1.2))
+    direct = im.eiv(s, r, spec, **options)
+    transformed = im.eiv(fourier(s), fourier(r), spec, weights=w, **options)
+    xr.testing.assert_allclose(direct, transformed, atol=1e-12)
+
+
+def test_energy_rejects_missing_and_inconsistent_fields():
+    s = dataset(22)
+    opt = dict(condition="energy:elastic", material={"rho": 2.0, "vp": 2.0, "vs": 1.0})
+    zero = im.HalfShifts(x=0)
+    with pytest.raises(ValueError, match="stress"):
+        im.eiv(s, s.drop_vars("stress"), zero, **opt)
+    with pytest.raises(ValueError, match="components"):
+        im.eiv(s, s.assign_coords(component=["x", "y"]), zero, **opt)
+    with pytest.raises(ValueError, match="Missing"):
+        im.eiv(s, s, zero, condition="energy:elastic", material={})
+    with pytest.raises(ValueError, match="must match"):
+        im.eiv(
+            s,
+            s,
+            zero,
+            condition="energy:acoustic",
+            material={
+                "rho": 2.0,
+                "vp": xr.DataArray([2] * 6, dims="x", coords={"x": s.x + 1}),
+            },
+        )
+
+
+@pytest.mark.parametrize("condition", ["energy:acoustic", "energy:elastic"])
+@pytest.mark.parametrize("domain", ["frequency", "time"])
+def test_optimized_slice_and_irregular_midpoints_match(condition, domain):
+    s, r = dataset(23, domain=domain), dataset(61, domain=domain)
+    props = dict(vp=2.4, vs=1.2, rho=2.0)
+    opts = dict(condition=condition, material=props)
+    offsets = im.HalfShifts.offsets(
+        [(1, 0), (0, 0.01), (-1, 0), (0, -0.005)], dims=("x", "time")
+    )
+    regular = im.eiv(s, r, offsets, **opts)
+    sparse = im.eiv(s, r, offsets, midpoints={"x": [3, 1, 5]}, **opts)
+    xr.testing.assert_allclose(regular.sel(x=[3, 1, 5]), sparse)
+    # Zero lag embedded in a time axis must equal the direct strided reduction.
+    mixed = im.eiv(s, r, im.HalfShifts(time=[0, 0.005], x=[-1, 1]), **opts)
+    for j, x in [(0, 1), (2, -1)]:
+        np.testing.assert_allclose(
+            regular.isel(offset=j),
+            mixed.sel(offset_time=0, offset_x=x),
+            rtol=1.0e-12,
+            atol=1.0e-12,
+        )

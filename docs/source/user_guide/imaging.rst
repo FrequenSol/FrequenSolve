@@ -2696,6 +2696,234 @@ Both softenings bias the kinematics: an off-center node source is rewarded
 for mimicking the real source, so the point focus is the unbiased objective
 and the aperture is best kept small compared with the wavelength.
 
+Extended migration from a forward template
+-------------------------------------------
+
+Create the sampling grid once. Named coordinate vectors determine the grid
+shape and spacing. The same grid works with multiple jobs. Axes must be
+uniform and increasing. Use length quantities, or set ``units`` for plain
+arrays. The grid stores a compact description and exposes its axes through
+``grid.coords``.
+
+.. code-block:: python
+
+   import numpy as np
+   import frequensolve as fs
+   from frequensolve import imaging as im
+
+   grid = fs.CartesianGrid(
+       x=np.arange(0, 7001, 25),
+       z=np.arange(0, 1501, 25),
+       units="m",
+   )
+   shifts = im.HalfShifts.cuts(
+       x=np.arange(-500, 501, 25),
+       z=np.arange(-500, 501, 25),
+       time=np.arange(-60, 61) * 0.004,
+   )
+
+For an existing xarray model use ``fs.CartesianGrid(coords=model.vp.coords)``
+with one coordinate vector per spatial axis. The original
+``CartesianGrid(n=..., x0=..., x1=...)`` form is also supported.
+
+Use the modeling job as a template. It need not have run. The migration
+runs both propagations with the template's effective simulation, or with
+an explicit replacement ``simulation=``. No material controls are needed.
+
+.. code-block:: python
+
+   forward = fs.FrequencyDomainJob("forward", simulation, frequencies)
+   migration = im.ExtendedImageJob.from_forward(
+       forward,
+       name="energy",
+       grid=grid,
+       shifts=shifts,
+       images={"acoustic": "energy:acoustic", "elastic": "energy:elastic"},
+       observed=recorded,
+       backpropagate="data",
+       midpoints={"x": [2500, 3500, 4500]},
+   )
+   site.run(migration, check=True)
+   image = migration.images.open().elastic.sel(x=3500)
+   horizontal = image.isel(
+       offset=(image.offset_z == 0) & (image.offset_time == 0)
+   ).swap_dims({"offset": "offset_x"})
+   horizontal.plot(x="offset_x", y="z", yincrease=False)
+
+Omit ``observed`` to backpropagate the migration model's synthetic data.
+Passing observations defaults to the modeled-minus-observed residual.
+Use ``backpropagate="data"`` for the observations themselves. Explicit
+``"residual"`` requires observations. Supply compatible recorded traces
+or a completed modeling job for the observations.
+
+For fixed-step acoustic transient RTM use the same grid and shifts. The
+clock must sample each full delay (twice the time half-shift) exactly.
+
+.. code-block:: python
+
+   forward = fs.TransientJob("pulse", acoustic_sim, time=clock, source=wavelet)
+   migration = im.ExtendedImageJob.from_forward(
+       forward, name="pressure", grid=grid, shifts=shifts,
+       images={"pressure": "pressure_correlation"},
+   )
+   site.run(migration, check=True)
+   pressure = migration.images.open().pressure
+
+Use a Sauce build with native extended imaging. Each frequency task samples
+the incident and receiver fields once per source batch, evaluates all requested
+shifts and conditions, and writes a signed partial image. After all tasks
+succeed, the solver's pack operation sums these images in frequency order.
+Leave packing enabled. The SDK reads the finished image on
+``migration.images.open()``. On a remote site only the final image payload
+and its metadata are needed. No wavefield output is required.
+
+Use ``midpoints`` to restrict accumulation and storage to selected image
+locations. The grid still covers both shifted endpoints. Cuts and explicit
+tuples avoid computing unwanted combinations. The returned dataset occupies
+memory proportional to the requested image. Use ``dataset.to_netcdf(...)``
+to export a labeled copy.
+
+* Frequency migration uses one rank per frequency. It supports pressure
+  correlation and acoustic energy on acoustic and coupled models, and
+  elastic energy on elastic and coupled models. It averages
+  shots and sums frequencies with optional real ``weights``. Put the
+  source spectrum in the acquisition. Nonzero time shifts require real
+  frequencies.
+* Transient migration supports one CPU rank and one receiver group.
+  It uses native pressure in acoustic models or
+  ``displacement_correlation`` on a solid-only grid in coupled models.
+  It sums shots and weights samples by the step length. Full storage
+  retains the forward trajectory for the reverse sweep. The solver
+  accumulates the image during that sweep, keeping sampled frames only
+  for the requested lag window. Transient energy conditions are unavailable.
+
+.. _pressure-eiv:
+
+Extended images from sampled wavefields
+---------------------------------------
+
+Choose the pairs of points with ``HalfShifts`` and the imaging condition
+with ``im.eiv``. For example, to image one reflection, supply the incident
+and backpropagated receiver fields for one shot. Backpropagate the recorded
+reflection itself. Using an observed-minus-predicted residual changes the
+meaning of the image.
+
+Coordinate selection
+~~~~~~~~~~~~~~~~~~~~
+
+Name the coordinates as they appear on the fields. Independent coordinate
+vectors request all combinations. Omitted components are zero.
+
+.. code-block:: python
+
+   import numpy as np
+   from frequensolve import imaging as im
+
+   dx = np.arange(-400, 400, 10)
+   dt = np.arange(-80, 80) * 0.0025
+   shifts = im.HalfShifts(x=dx, time=dt)
+   point = im.eiv(source, receiver, shifts, midpoints={"x": 2250, "z": 400})
+
+The returned xarray has midpoint dimensions ``x``, ``z`` and offset dimensions
+``offset_x``, ``offset_time``. A scalar midpoint selection retains a length-one
+dimension. Omit ``midpoints`` for the full image, or use label arrays and
+inclusive slices. Midpoint labels follow the field's native coordinate units.
+
+Use a mapping for coordinate names known only at run time. The same
+constructor accepts Cartesian, meridional and other uniformly sampled length
+axes. The spatial half-shifts must land on grid points. Pairs outside the
+grid, including negative radii, return NaN.
+
+.. code-block:: python
+
+   cartesian = im.HalfShifts(x=dx, y=[-20, 0, 20], z=[-10, 0, 10], time=dt)
+   meridional = im.HalfShifts({"r": dx, "z": [-10, 0, 10], "time": dt})
+
+For specified tuples only, share an ``offset`` dimension across the coordinates.
+Both forms below request the same three pairs. The output retains the row order
+and carries the coordinates ``offset_x`` and ``offset_time`` on ``offset``.
+
+.. code-block:: python
+
+   selected = im.HalfShifts.offsets(
+       [(0, 0), (50, 0.005), (-50, -0.005)], dims=("x", "time")
+   )
+   paired = im.HalfShifts(
+       x=("offset", [0, 50, -50]),
+       time=("offset", [0, 5, -5], {"units": "ms"}),
+   )
+   assert selected == paired
+
+For orthogonal cuts use ``cuts``. This example evaluates 239 distinct shifts,
+counting the origin once. The product of the two axes would have 12,800 pairs.
+
+.. code-block:: python
+
+   cuts = im.HalfShifts.cuts(x=dx, time=dt)
+   image = im.eiv(source, receiver, cuts, midpoints={"x": 2250})
+   space = image.isel(offset=image.offset_time == 0).sortby("offset_x")
+   time = image.isel(offset=image.offset_x == 0).sortby("offset_time")
+
+Use ``.mean("x")`` over a chosen common aperture to average midpoints.
+For large images select the desired region before evaluation. The SDK loads
+the corresponding wavefield window plus the shift margin and allocates the
+requested output. Shots and frequency batches can be summed after imaging.
+
+Field conventions and conditions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use matching spatial coordinates and one ``frequency`` or ``time`` dimension.
+Bare shift values use metres and seconds. Field coordinates default to
+metres, seconds and Hz. At a midpoint **m**, pair the source at
+**m** − **h**, *t* − τ with the receiver at **m** + **h**, *t* + τ.
+This convention follows ``HalfLags``. Negate the requested time coordinates
+to reproduce the opposite convention. Transient fields are real with zero
+outside the record. The full delay 2τ must be an integer sample count.
+
+Supply receiver fields in forward physical time. For retained reciprocal
+frequency solutions, restore the RHS scales and conjugate the reciprocal
+field once. For a simple field pair the spectral stack sums the real part of
+``conj(source) * receiver * exp(4j * pi * frequency * tau)``. Optional
+``weights`` multiply the frequency bins. No additional wavelet, Fourier
+normalization or illumination compensation is applied.
+
+* ``pressure_correlation`` (default) accepts scalar pressure DataArrays or
+  Datasets containing ``pressure``. This is the undifferentiated pressure
+  product. Sauce's native frequency-domain ``pressure`` kernel includes an
+  additional angular-frequency factor with its reciprocal adjoint field.
+* ``energy:acoustic`` uses pressure and particle velocity. The sum is the
+  pressure product plus the velocity dot product weighted by squared
+  midpoint impedance, (ρ Vp)². For a coupled field use the all-media channels.
+* ``energy:elastic`` uses solid particle velocity and raw symmetric stress.
+  Following Sauce's sign, it returns the negative sum of the
+  density-weighted velocity dot product and the stress–strain contraction. Compliance uses real, isotropic midpoint properties. Zero Vs
+  marks fluid. An elastic pair with a fluid midpoint or endpoint gives zero.
+
+.. code-block:: python
+
+   acoustic = im.eiv(
+       incident, backpropagated, cuts,
+       condition="energy:acoustic", material={"rho": rho, "vp": vp},
+   )
+   elastic = im.eiv(
+       incident_solid, backpropagated_solid, cuts,
+       condition="energy:elastic", material={"rho": rho, "vp": vp, "vs": vs},
+   )
+
+Energy inputs are xarray Datasets with ``velocity`` on a labeled ``component``
+axis and either scalar ``pressure`` or ``stress`` on ``stress_component``.
+For 2D plane strain use components x, z and stresses xx, zz, xz.
+In 3D include all three normals and three distinct shears. For an
+axisymmetric meridional section, reconstruct the fields at a fixed azimuth
+first. Use velocities r, z and stresses rr, tt, zz, rz, including hoop
+stress tt. For torsional motion include t velocity and rt and tz shears.
+
+Supply material as a mapping or Dataset of scalars or spatially aligned
+DataArrays. Use consistent numerical units for fields and material values,
+for example Pa, m/s and kg/m³. Only coordinates are converted automatically.
+These operations run on sampled fields in Python and return the signed image
+channel. They do not launch a solver or form a material-control gradient.
+
 .. _imaging-extension:
 
 Extension and reflectivity
@@ -2787,6 +3015,21 @@ of separately fitted taps. The reduced background gradient uses those same
 shared taps and frequency weights. ``solve_all`` returns per-task copies with
 their individual saved-state identities; ``solve`` returns the common taps and
 aggregate report.
+
+For meshed time-lag and space-offset controls, each Sauce frequency task
+forms its own covector. A final Sauce pack operation combines the columns
+in frequency order. Use a solver with native extension packing. The SDK
+reads one packed result for each extended residual gradient, adjoint,
+tap normal, reduced model gradient or reduced normal action. The raw
+adjoint uses unit weights. The other sums apply the objective weights
+once. A forward Jacobian action returns data at each frequency.
+
+Reading ``lin.value``, ``lin.solve_reports`` or ``lin.gradient`` does
+not download the fitted models. Access ``lin.taps`` or ``xp.solve_all()``
+to retrieve them while the job cache is available. Independent fits keep
+their frequency identities. The pack step never averages fitted models.
+On remote sites the task covectors remain in the job cache, and the
+aggregate is a durable pack artifact.
 
 For progress images during an L2 fit, set
 ``gradient_checkpoints="iterations/gradient"`` on ``Extension``. Set

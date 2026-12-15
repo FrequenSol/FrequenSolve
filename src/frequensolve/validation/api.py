@@ -115,6 +115,12 @@ def _unit_defaults(simulation: Any) -> Any:
 
 
 def _validate_job(job: Any, ctx: _ValidationContext) -> None:
+    check_controls = getattr(job, "_check_inversion_controls", None)
+    if callable(check_controls):
+        try:
+            check_controls()
+        except ValueError as exc:
+            ctx.report.error("job.config.invalid", str(exc), path="controls")
     if getattr(job, "frequency_independent", False):
         try:
             job.validate_outputs()

@@ -22,7 +22,12 @@ from types import SimpleNamespace
 from typing import Any, Optional
 from uuid import uuid4
 
-from frequensolve.orchestrator.sites.base import BaseSite, JobStatus, RunHandle
+from frequensolve.orchestrator.sites.base import (
+    BaseSite,
+    JobStatus,
+    RunHandle,
+    _pack_enabled,
+)
 from frequensolve.orchestrator.sites.curvature import (
     FILE_KEYS,
     positive_count,
@@ -1408,9 +1413,7 @@ class AllocationSession(BaseSite):
             )
             fresh = fresh or skip.force
             rank_override = options.pop("ranks_per_task", None)
-            pack = bool(options.pop("pack", True)) and bool(
-                getattr(job, "supports_trace_packing", True)
-            )
+            pack = _pack_enabled(job, bool(options.pop("pack", True)))
             if options:
                 raise TypeError(
                     "Unsupported session submission option(s): "

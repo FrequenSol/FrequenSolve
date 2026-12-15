@@ -1625,6 +1625,17 @@
               "$ref": "../../fragments/fs-common-defs.schema.json#/$defs/path",
               "description": "Input fs-extension-vector-1 tangent; required for extension JVP and normal. With several f_list entries the task-suffixed sibling is tried before the exact path."
             },
+            "stack_weights": {
+              "type": "array",
+              "minItems": 1,
+              "items": {"type": "number"},
+              "description": "One finite multiplier per f_list entry. Pack the extension covector (or the physical covector for solve) in task order as fs-extension-stack-1. Requires the pack operation."
+            },
+            "cache_solution": {
+              "type": "boolean",
+              "default": false,
+              "description": "Keep the task-specific fitted extension solution as a cache artifact for explicit retrieval."
+            },
             "covector": {
               "$ref": "../../fragments/fs-common-defs.schema.json#/$defs/path",
               "description": "Output fs-extension-vector-1 auxiliary covector; required for VJP and normal, optional for linearize."

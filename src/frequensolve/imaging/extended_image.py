@@ -1,0 +1,495 @@
+"""Extended images from sampled wavefields on named rectilinear coordinates."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from itertools import product
+from math import isclose
+from typing import Any, Iterator, Mapping, Sequence
+
+import numpy as np
+import xarray as xr
+
+from frequensolve.imaging._eiv_energy import Energy
+from frequensolve.units import is_quantity, ureg
+
+
+def _numbers(values: Any, unit: str) -> np.ndarray:
+    if isinstance(values, xr.DataArray):
+        unit_name = values.attrs.get("units")
+        values = values.data
+        if unit_name and not is_quantity(values):
+            values = ureg.Quantity(values, unit_name)
+    if is_quantity(values):
+        values = values.to(unit).magnitude
+    if np.iscomplexobj(values):
+        raise ValueError("Coordinates and shifts must be real")
+    out = np.asarray(values, dtype=float)
+    if not out.size or not np.isfinite(out).all():
+        raise ValueError("Coordinates and shifts must be nonempty and finite")
+    return out
+
+
+def _unit(axis: str) -> str:
+    return "s" if axis == "time" else "m"
+
+
+@dataclass(frozen=True, init=False)
+class HalfShifts:
+    """Specify half-shifts by field dimension, in metres and seconds.
+
+    Independent coordinates give a product. Coordinates on a shared
+    'offset' dimension give paired samples. Omitted shifts are zero.
+    Arrays with unit metadata are converted to SI.
+    """
+
+    dims: tuple[str, ...]
+    _columns: tuple[tuple[float, ...], ...]
+    _paired: bool
+
+    def __init__(self, coords: Mapping[str, Any] | None = None, **kwargs: Any):
+        if coords is not None and kwargs:
+            raise ValueError("Supply a coordinate mapping or named coordinates")
+        axes = kwargs if coords is None else coords
+        if not axes:
+            raise ValueError("Specify at least one half-shift coordinate")
+        columns = []
+        paired = []
+        for name, value in axes.items():
+            if (
+                not isinstance(name, str)
+                or not name
+                or name in {"frequency", "offset"}
+                or name.startswith("offset_")
+            ):
+                raise ValueError(f"Invalid half-shift dimension {name!r}")
+            if isinstance(value, tuple) and value and isinstance(value[0], str):
+                if len(value) not in (2, 3) or value[0] not in {name, "offset"}:
+                    raise ValueError(f"Use dimension {name!r} or 'offset' for {name}")
+                value = xr.DataArray(xr.Variable(*value))
+            vector = isinstance(value, xr.DataArray) and value.dims == ("offset",)
+            axis = np.atleast_1d(_numbers(value, _unit(name)))
+            if axis.ndim != 1:
+                raise ValueError(f"{name} must be a one-dimensional axis")
+            if not vector and len(np.unique(axis)) != len(axis):
+                raise ValueError(f"Grid coordinates on {name} must be unique")
+            columns.append(tuple(axis.tolist()))
+            paired.append(vector)
+        if any(paired) and (not all(paired) or len(set(map(len, columns))) != 1):
+            raise ValueError(
+                "Paired coordinates must all share one offset dimension of equal length"
+            )
+        object.__setattr__(self, "dims", tuple(axes))
+        object.__setattr__(self, "_columns", tuple(columns))
+        object.__setattr__(self, "_paired", all(paired))
+
+    @classmethod
+    def offsets(cls, values: Any, *, dims: Sequence[str]) -> HalfShifts:
+        """Evaluate only the given tuples in order, including repeated rows."""
+        a = _numbers(values, "")
+        if (
+            isinstance(dims, str)
+            or len(set(dims)) != len(dims)
+            or a.ndim != 2
+            or a.shape[1] != len(dims)
+        ):
+            raise ValueError(
+                "Supply an (n, len(dims)) table with distinct dimension names"
+            )
+        return cls({d: ("offset", col) for d, col in zip(dims, a.T)})
+
+    @classmethod
+    def cuts(cls, coords: Mapping[str, Any] | None = None, **kwargs: Any) -> HalfShifts:
+        """Vary one component at a time and include a shared origin only once."""
+        grid = cls(coords, **kwargs)
+        if grid._paired:
+            raise ValueError("Specify independent coordinate vectors for cuts")
+        rows: dict[tuple[float, ...], None] = {}
+        for i, col in enumerate(grid._columns):
+            for v in col:
+                row = tuple(v if j == i else 0.0 for j in range(len(grid.dims)))
+                rows[row] = None
+        return cls.offsets(list(rows), dims=grid.dims)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Trailing dimensions of the image, excluding midpoint coordinates."""
+        return tuple(map(len, self._columns[:1] if self._paired else self._columns))
+
+    @property
+    def coords(self) -> xr.Coordinates:
+        """A copy of the half-shift coordinates in SI units."""
+        return xr.Coordinates(
+            {
+                d: ("offset" if self._paired else d, np.array(c), {"units": _unit(d)})
+                for d, c in zip(self.dims, self._columns)
+            }
+        )
+
+    def _groups(self) -> Iterator[tuple[dict[str, float], np.ndarray, Any]]:
+        # Group lags by spatial displacement. Never expand a dense shift grid
+        # into a tuple table, or sparse tuples into a Cartesian product.
+        if self._paired:
+            groups: dict[tuple[float, ...], list[int]] = {}
+            for j, row in enumerate(zip(*self._columns)):
+                key = tuple(v for n, v in zip(self.dims, row) if n != "time")
+                groups.setdefault(key, []).append(j)
+            spatial = [n for n in self.dims if n != "time"]
+            tau = (
+                np.asarray(self._columns[self.dims.index("time")])
+                if "time" in self.dims
+                else np.zeros(self.shape[0])
+            )
+            for key, indices in groups.items():
+                yield dict(zip(spatial, key)), tau[indices], indices
+            return
+        axes = dict(zip(self.dims, self._columns))
+        tau = np.asarray(axes.pop("time", (0.0,)))
+        for multi in product(*(range(len(col)) for col in axes.values())):
+            cells = dict(zip(axes, multi))
+            space = {n: axes[n][j] for n, j in cells.items()}
+            idx = tuple(cells.get(n, slice(None)) for n in self.dims)
+            yield space, tau, idx
+
+
+def _coordinate(field: xr.DataArray, name: str) -> np.ndarray:
+    """Convert physical coordinates to SI without changing output midpoint labels."""
+    if name not in field.coords:
+        raise ValueError(f"Missing coordinate values for {name}")
+    coord = field.coords[name]
+    unit = {"time": "s", "frequency": "Hz"}.get(name, "m")
+    scale = ureg.Quantity(1, coord.attrs.get("units") or unit).to(unit).magnitude
+    return _numbers(coord.values, unit) * scale
+
+
+def _step(x: np.ndarray, name: str) -> float:
+    if len(x) == 1:
+        return 0.0
+    step = x[1] - x[0]
+    if not step or not np.allclose(np.diff(x), step, rtol=1e-5, atol=1e-12):
+        raise ValueError(f"{name} must be uniformly sampled")
+    return float(step)
+
+
+def _index(value: float, step: float, name: str) -> int:
+    if not value:
+        return 0
+    if step:
+        k = int(round(value / step))
+        if isclose(k, value / step, rel_tol=0, abs_tol=1e-5):
+            return k
+    raise ValueError(f"{name}={value} does not lie on the sample grid")
+
+
+def _pairs(
+    centers: list[np.ndarray], offsets: list[int], shape: tuple[int, ...], block: int
+) -> Iterator[tuple[np.ndarray, tuple, tuple]]:
+    lengths = tuple(map(len, centers))
+    total = int(np.prod(lengths))
+    for start in range(0, total, block):
+        rows = np.arange(start, min(start + block, total))
+        pos = [c[i] for c, i in zip(centers, np.unravel_index(rows, lengths))]
+        valid = np.ones(len(rows), bool)
+        for p, off, n in zip(pos, offsets, shape):
+            valid &= (p >= abs(off)) & (p < n - abs(off))
+        if valid.any():
+            left = tuple(p[valid] - off for p, off in zip(pos, offsets))
+            right = tuple(p[valid] + off for p, off in zip(pos, offsets))
+            yield rows[valid], left, right
+
+
+def _regions(
+    centers: list[np.ndarray],
+    offsets: list[int],
+    shape: tuple[int, ...],
+    block: int,
+    contiguous: bool,
+) -> Iterator[tuple[tuple, tuple, tuple, tuple]]:
+    """Yield output, midpoint and donor indices. Regular windows are views."""
+    if not contiguous:
+        for rows, left, right in _pairs(centers, offsets, shape, block):
+            mid = tuple(p + h for p, h in zip(left, offsets))
+            yield (rows,), mid, left, right
+        return
+    low, high = [], []
+    for c, h, n in zip(centers, offsets, shape):
+        lo, hi = max(int(c[0]), abs(h)), min(int(c[-1]) + 1, n - abs(h))
+        if lo >= hi:
+            return
+        low.append(lo)
+        high.append(hi)
+    # Split only where necessary, keeping the innermost axis continuous.
+    tile = [1] * len(low)
+    for d in reversed(range(len(low))):
+        tile[d] = min(high[d] - low[d], block)
+        block = max(1, block // tile[d])
+    for start in product(*(range(l, u, t) for l, u, t in zip(low, high, tile))):
+        region = [(k, min(k + t, u)) for k, u, t in zip(start, high, tile)]
+        target = tuple(slice(i - c[0], j - c[0]) for (i, j), c in zip(region, centers))
+        mid = tuple(slice(i, j) for i, j in region)
+        left = tuple(slice(i - h, j - h) for (i, j), h in zip(region, offsets))
+        right = tuple(slice(i + h, j + h) for (i, j), h in zip(region, offsets))
+        yield target, mid, left, right
+
+
+def _pressure_product(a: np.ndarray, b: np.ndarray, delay: int = 0) -> np.ndarray:
+    if delay:
+        n = max(0, a.shape[-1] - abs(delay))
+        i, j = max(-delay, 0), max(delay, 0)
+        a, b = a[..., i : i + n], b[..., j : j + n]
+    v = np.einsum("...f,...f->...", a.real, b.real, dtype=float)
+    if np.iscomplexobj(a) and np.iscomplexobj(b):
+        v += np.einsum("...f,...f->...", a.imag, b.imag, dtype=float)
+    return v
+
+
+def eiv(
+    source: xr.DataArray | xr.Dataset,
+    receiver: xr.DataArray | xr.Dataset,
+    shifts: HalfShifts,
+    *,
+    condition: str = "pressure_correlation",
+    material: xr.Dataset | Mapping[str, Any] | None = None,
+    midpoints: Mapping[str, Any] | None = None,
+    weights: Any = None,
+) -> xr.DataArray:
+    """Compute an extended image from a shot's co-located sampled fields.
+
+    Select pressure_correlation, energy:acoustic or energy:elastic. Pressure
+    accepts DataArrays or a Dataset variable named pressure. Energy requires
+    Datasets with velocity on a labeled component axis, plus pressure or
+    stress on a stress_component axis. Use consistent units for all fields
+    and midpoint material values (rho, vp and for isotropic solids vs).
+
+    Fields share spatial coordinates and one time or frequency axis.
+    Supply the receiver field in forward physical time. Conjugate spectra
+    from a reciprocal time-reversed solve once before passing them here.
+    Correlate source(m-h,t-tau) with receiver(m+h,t+tau). The pressure
+    product has no derivative factor. Optional real weights multiply
+    frequency bins without implicit Fourier normalization.
+
+    Midpoints select labels or inclusive slices before evaluation. Spatial
+    half-shifts must land on grid points. Both endpoints must be in bounds,
+    otherwise the image contains NaN. For transient fields the full delay
+    must be an integer sample count. Time records are zero outside support.
+    """
+    if condition not in ("pressure_correlation", "energy:acoustic", "energy:elastic"):
+        raise ValueError(
+            "Choose pressure_correlation, energy:acoustic or energy:elastic"
+        )
+    if condition == "pressure_correlation":
+        if material is not None:
+            raise ValueError("Pressure correlation takes no material")
+        for item in (source, receiver):
+            if isinstance(item, xr.Dataset) and "pressure" not in item:
+                raise ValueError(
+                    "A pressure correlation needs pressure in both Datasets"
+                )
+            if isinstance(item, xr.DataArray) and "component" in item.dims:
+                raise ValueError("Select scalar pressure before correlation")
+        a0, b0 = (
+            f["pressure"] if isinstance(f, xr.Dataset) else f
+            for f in (source, receiver)
+        )
+    else:
+        if (
+            not isinstance(source, xr.Dataset)
+            or not isinstance(receiver, xr.Dataset)
+            or material is None
+        ):
+            raise ValueError("Energy requires wavefield Datasets and midpoint material")
+        if "velocity" not in source or "velocity" not in receiver:
+            raise ValueError("Both fields require velocity")
+        a0, b0 = source.velocity, receiver.velocity
+        if "component" not in a0.dims or "component" not in b0.dims:
+            raise ValueError("Velocity requires a component axis")
+    if set(a0.dims) != set(b0.dims):
+        raise ValueError("Fields must have the same dimensions")
+    spectral = "frequency" in a0.dims
+    sample = "frequency" if spectral else "time"
+    dims = tuple(str(d) for d in a0.dims if d not in (sample, "component"))
+    if (
+        not dims
+        or sample not in a0.dims
+        or set(dims).intersection(
+            {
+                "time",
+                "frequency",
+                "offset",
+                "shot",
+                "source",
+                "mode",
+                "stress_component",
+            }
+        )
+        or any(d.startswith("offset_") for d in dims)
+    ):
+        raise ValueError(
+            "Supply a single shot on spatial dimensions and one time or frequency axis"
+        )
+    if "r" in dims and set(dims).intersection({"x", "y"}):
+        raise ValueError("Use a meridional r and z grid without Cartesian x and y")
+    if set(shifts.dims) - {"time", *dims}:
+        raise ValueError(f"Shift axes {shifts.dims} do not match field axes {dims}")
+    select = dict(midpoints or {})
+    if set(select) - set(dims):
+        raise ValueError(f"Midpoints must select spatial axes {dims}")
+    coords: dict[str, Any] = {}
+    steps = {}
+    centers = []
+    for d in dims:
+        x = _coordinate(a0, d)
+        if not np.array_equal(x, _coordinate(b0, d)):
+            raise ValueError(f"Fields differ on {d}")
+        if d == "r" and x.min() < 0:
+            raise ValueError("Radial coordinates must be nonnegative")
+        steps[d] = _step(x, d)
+        labels = select.get(d, slice(None))
+        indices = xr.DataArray(np.arange(len(x)), dims=d, coords={d: a0[d]})
+        chosen = indices.sel(
+            {d: labels if isinstance(labels, slice) else np.atleast_1d(labels)}
+        )
+        if not chosen.size:
+            raise ValueError(f"Empty midpoint selection on {d}")
+        centers.append(chosen.values)
+        coords[d] = chosen[d]
+    samples = _coordinate(a0, sample)
+    if not np.array_equal(samples, _coordinate(b0, sample)):
+        raise ValueError(f"Fields differ on {sample}")
+    if spectral:
+        w = np.ones(len(samples)) if weights is None else _numbers(weights, "")
+        if w.shape != samples.shape:
+            raise ValueError("Supply one real weight per frequency")
+    else:
+        if weights is not None or np.iscomplexobj(a0) or np.iscomplexobj(b0):
+            raise ValueError(
+                "Transient images require real fields and no spectral weights"
+            )
+        dt = _step(samples, sample)
+    halo = dict.fromkeys(dims, 0)
+    for name, col in zip(shifts.dims, shifts._columns):
+        coords["offset_" + name] = (
+            "offset" if shifts._paired else "offset_" + name,
+            np.array(col),
+            {"units": _unit(name)},
+        )
+        if name != "time":
+            halo[name] = max(abs(_index(h, steps[name], name)) for h in col)
+        elif not spectral:
+            for lag in col:
+                _index(2 * lag, dt, "2*tau")
+    trailing = (
+        ("offset",) if shifts._paired else tuple("offset_" + d for d in shifts.dims)
+    )
+    shape = tuple(map(len, centers))
+    out = np.full((int(np.prod(shape)), *shifts.shape), np.nan)
+    # Slice before loading lazy arrays. Keep only the selected region plus
+    # the donor halo, including both signs at the radial boundary.
+    window = {}
+    for j, d in enumerate(dims):
+        lo = max(0, int(centers[j].min()) - halo[d])
+        hi = int(centers[j].max()) + halo[d] + 1
+        window[d] = slice(lo, hi)
+        centers[j] = centers[j] - lo
+    energy = None
+    if condition == "pressure_correlation":
+        a = a0.isel(window).transpose(*dims, sample).values
+        b = b0.isel(window).transpose(*dims, sample).values
+        field_shape = a.shape[:-1]
+    else:
+        assert (
+            isinstance(source, xr.Dataset)
+            and isinstance(receiver, xr.Dataset)
+            and material is not None
+        )
+        energy = Energy(
+            source,
+            receiver,
+            material,
+            dims,
+            sample,
+            window,
+            condition == "energy:elastic",
+        )
+        field_shape = energy.velocity[0].shape[:-2]
+    contiguous = all(np.all(np.diff(c) == 1) for c in centers)
+    view = out.reshape(*shape, *shifts.shape) if contiguous else out
+    last_tau = None
+    for hvec, tau, index in shifts._groups():
+        offsets = [_index(hvec.get(d, 0), steps[d], d) for d in dims]
+        direct = len(tau) == 1 and tau[0] == 0 and weights is None
+        if spectral and not direct:
+            if last_tau is None or not np.array_equal(tau, last_tau):
+                phase = np.exp(4j * np.pi * samples[:, None] * tau) * w[:, None]
+                last_tau = tau
+        elif not spectral:
+            delays = [_index(2 * lag, dt, "2*time") for lag in tau]
+        block = (
+            262144
+            if contiguous and direct
+            else max(1, 262144 // max(len(samples), len(tau)))
+        )
+        for target, mid, left, right in _regions(
+            centers, offsets, field_shape, block, contiguous
+        ):
+            if direct:
+                values = (
+                    _pressure_product(a[left], b[right])
+                    if energy is None
+                    else energy.correlate(left, right, mid)
+                )[..., None]
+            elif spectral:
+                cross = (
+                    a[left].conj() * b[right]
+                    if energy is None
+                    else energy.correlate(left, right, mid, spectra=True)
+                )
+                if len(tau) == 1:
+                    values = np.einsum("...j,j->...", cross, phase[:, 0]).real[
+                        ..., None
+                    ]
+                else:
+                    values = (cross @ phase).real
+            else:
+                values = np.stack(
+                    [
+                        (
+                            _pressure_product(a[left], b[right], delay)
+                            if energy is None
+                            else energy.correlate(left, right, mid, delay=delay)
+                        )
+                        for delay in delays
+                    ],
+                    axis=-1,
+                )
+            if shifts._paired:
+                if len(index) == 1:
+                    view[(*target, index[0])] = values[..., 0]
+                elif contiguous:
+                    view[(*target, index)] = values
+                else:
+                    view[np.ix_(target[0], index)] = values
+            else:
+                view[(*target, *index)] = (
+                    values if "time" in shifts.dims else values[..., 0]
+                )
+    return xr.DataArray(
+        out.reshape(*shape, *shifts.shape),
+        dims=(*dims, *trailing),
+        coords=coords,
+        name=condition,
+    )
+
+
+def pressure_eiv(
+    source: xr.DataArray,
+    receiver: xr.DataArray,
+    shifts: HalfShifts,
+    *,
+    midpoints: Mapping[str, Any] | None = None,
+    weights: Any = None,
+) -> xr.DataArray:
+    """Correlate pressure fields without frequency differentiation."""
+    return eiv(source, receiver, shifts, midpoints=midpoints, weights=weights).rename(
+        "pressure_eiv"
+    )

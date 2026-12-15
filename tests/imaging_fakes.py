@@ -810,6 +810,8 @@ class FakeImagingSite(BaseSite):
         # registry block, so the surrogate treats them as ordinary controls.
         if job.extension is not None:
             self._execute_extension(job)
+            if job.requires_pack:
+                self._pack_extension(job)
             return
         if job.action == "solve":
             raise ValueError("solve requires an extension")
@@ -867,6 +869,96 @@ class FakeImagingSite(BaseSite):
     def _registry_sizes(self, job: FWIOperatorJob) -> Dict[str, int]:
         baseline = self._baseline(job)
         return {name: int(baseline[name].size) for name in baseline.names}
+
+    def _pack_extension(self, job: FWIOperatorJob) -> None:
+        """Emulate remote pack and expose only its durable covector to the SDK."""
+        assert job.extension is not None
+        model = job.action == "solve"
+        root = "controls" if model else "fields"
+        role = "joint_control_covector" if model else "model_extension_covector"
+        baseline = "state_fingerprint" if model else "baseline"
+        part = job.covector_file if model else job.extension_covector_file
+        weights = job.extension["stack_weights"]
+        output = job._result_path / "extension/aggregate.h5"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        lin, _ = self._load_state(job, 1)
+        tasks = []
+        with h5py.File(output, "w") as out:
+            out["control_identity"] = self.control_identity(lin)
+            for task, weight in enumerate(weights, 1):
+                file = part(task)
+                with h5py.File(file, "r") as h:
+                    tasks.append({"baseline": h[baseline].asstr()[()]})
+                    if model:
+                        tasks[-1]["registry"] = h[
+                            "control_registry_fingerprint"
+                        ].asstr()[()]
+                    if task == 1:
+                        for key in (
+                            ("control_spaces",)
+                            if model
+                            else ("fingerprint", "schema", "role")
+                        ):
+                            if key in h:
+                                h.copy(key, out)
+                        h.copy(root, out)
+                    if "support" in h:
+                        for name, data in h["support"].items():
+                            key = f"support/{name}"
+                            out.require_group("support")
+                            if key in out:
+                                out[key][...] = np.bitwise_and(out[key][()], data[()])
+                            else:
+                                out[key] = data[()]
+
+                    def add(name, dataset):
+                        if isinstance(dataset, h5py.Dataset):
+                            target = out[root][name]
+                            target[...] = (
+                                0 if task == 1 else target[()]
+                            ) + weight * dataset[()]
+
+                    h[root].visititems(add)
+                file.unlink()
+            freqs = np.asarray(job.f_list)
+            out["band"] = json.dumps(
+                dict(
+                    schema="fs-extension-stack-1",
+                    action=job.action,
+                    frequency=freqs.real.tolist(),
+                    laplace=freqs.imag.tolist(),
+                    weights=weights,
+                    tasks=tasks,
+                )
+            )
+        result = job._result_path / "_fs_run/operations/pack/result.json"
+        result.parent.mkdir(parents=True, exist_ok=True)
+        result.write_text(
+            json.dumps(
+                {
+                    "schema": "fs-operation-result-1",
+                    "operation": {"name": "pack", "generation": "generation-7"},
+                    "fingerprints": {
+                        "job": "a" * 64,
+                        "simulation": "b" * 64,
+                        "outputs": "c" * 64,
+                    },
+                    "status": {"state": "success", "code": 0},
+                    "timings": {},
+                    "artifacts": [
+                        dict(
+                            id="extension:stack",
+                            role=role,
+                            schema="fs-extension-stack-1",
+                            representation="hdf5",
+                            path=output.relative_to(job._result_path).as_posix(),
+                            retention="durable",
+                            bytes=output.stat().st_size,
+                        )
+                    ],
+                }
+            )
+        )
 
     def _execute_extension(self, job: FWIOperatorJob) -> None:
         assert job.extension is not None

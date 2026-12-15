@@ -27,6 +27,10 @@ from frequensolve.imaging.curvature import __all__ as _curvature_all
 from frequensolve.imaging.data import *  # noqa: F403
 from frequensolve.imaging.data import __all__ as _data_all
 from frequensolve.imaging.energy import SourceEnergy as SourceEnergy
+from frequensolve.imaging.extended_image import HalfShifts as HalfShifts
+from frequensolve.imaging.extended_image import eiv as eiv
+from frequensolve.imaging.extended_image import pressure_eiv as pressure_eiv
+from frequensolve.imaging.extended_job import ExtendedImageJob as ExtendedImageJob
 from frequensolve.imaging.extension import *  # noqa: F403
 from frequensolve.imaging.extension import __all__ as _extension_all
 from frequensolve.imaging.focusing import *  # noqa: F403
@@ -76,6 +80,10 @@ __all__ = unique_exports(
         "NativeMass",
         "NativeRegularization",
         "SourceEnergy",
+        "ExtendedImageJob",
+        "HalfShifts",
+        "eiv",
+        "pressure_eiv",
         "ReceiverPool",
         "SyntheticArray",
         "SpectralAttribute",

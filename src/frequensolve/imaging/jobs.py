@@ -25,6 +25,7 @@ import functools
 import inspect
 import json
 import math
+import os
 import warnings
 from dataclasses import replace
 from pathlib import Path
@@ -684,6 +685,53 @@ def _kernel_window_fingerprint(
 class _ImagingJobBase(BaseJob):
     """Shared serialization behavior for the imaging job family."""
 
+    def _check_inversion_controls(self) -> None:
+        """Keep active tensor bases out of solver jobs, including older solvers."""
+        if isinstance(self, FWIOperatorJob):
+            selected = {
+                k.removeprefix("model.")
+                for k in self.active or ()
+                if k.startswith("model.")
+            }
+            selected.update(self.control_active or ())
+            # An extension can borrow a material basis absent from the active view.
+            for field in (self.extension or {}).get("fields", ()):
+                selected.add(field["control"].removeprefix("model."))
+            all_materials = False
+        elif isinstance(self, ControlGradientJob):
+            selected = set(self.active or ())
+            all_materials = self.active is None
+        else:
+            return
+        if os.environ.get("FS_INTERNAL_GRID_CONTROLS") == "1":
+            return
+        from frequensolve.model.parameterization import (
+            ParameterizedProperty,
+            TensorBSplineControl,
+            TensorHatControl,
+        )
+
+        model = getattr(self.effective_simulation, "model", None)
+        for layer in getattr(model, "subdomains", ()):
+            for prop in layer.properties.values():
+                if (
+                    isinstance(prop, ParameterizedProperty)
+                    and (all_materials or prop.id in selected)
+                    and isinstance(
+                        prop.control, (TensorHatControl, TensorBSplineControl)
+                    )
+                ):
+                    raise ValueError(
+                        "GridParameters are disabled for extended imaging and inversion. "
+                        "Use Cartesian RTM (ImageKernelJob) for sampled images or "
+                        f"MeshParameters for derivatives. Control {prop.id!r}."
+                    )
+
+    def save(self) -> Path:
+        """Validate active material bases even when optional preflight is skipped."""
+        self._check_inversion_controls()
+        return super().save()
+
     def _external_input_fingerprint(self) -> Optional[Dict[str, str]]:
         """Refresh mutable window inputs even when the job has been saved."""
         selection = getattr(self, "kernel_derivative", None)
@@ -1085,7 +1133,16 @@ def _validate_extension(
 ) -> Dict[str, Any]:
     if not isinstance(value, Mapping):
         raise TypeError("extension must be a mapping")
-    allowed = {"fields", "direction", "covector", "manifest", "image", "solver"}
+    allowed = {
+        "fields",
+        "direction",
+        "covector",
+        "manifest",
+        "image",
+        "solver",
+        "stack_weights",
+        "cache_solution",
+    }
     unknown = sorted(set(value).difference(allowed))
     if unknown:
         raise ValueError(f"unsupported extension option(s): {', '.join(unknown)}")
@@ -1154,6 +1211,22 @@ def _validate_extension(
             entry["offsets"] = entry_offsets
         payload_fields.append(entry)
     payload: Dict[str, Any] = {"fields": payload_fields}
+    if "stack_weights" in value:
+        weights = np.asarray(value["stack_weights"])
+        if (
+            weights.ndim != 1
+            or not weights.size
+            or weights.dtype.kind not in "iuf"
+            or not np.isfinite(weights).all()
+        ):
+            raise ValueError(
+                "extension.stack_weights requires finite real frequency weights"
+            )
+        payload["stack_weights"] = weights.astype(float).tolist()
+    if "cache_solution" in value:
+        if not isinstance(value["cache_solution"], bool):
+            raise TypeError("extension.cache_solution must be boolean")
+        payload["cache_solution"] = value["cache_solution"]
     if value.get("direction") is not None:
         payload["direction"] = _input_path(value["direction"], simulation)
     if value.get("covector") is not None:
@@ -1798,6 +1871,20 @@ class FWIOperatorJob(_ImagingJobBase):
         ):
             if path is not None and Path(path).suffix != ".h5":
                 raise ValueError("curvature diagonal output must have .h5 extension")
+        if self.extension is not None:
+            if self.extension.get("cache_solution") and action != "solve":
+                raise ValueError("extension.cache_solution requires a solve")
+            if "stack_weights" in self.extension:
+                if len(self.extension["stack_weights"]) != self.n_tasks:
+                    raise ValueError("Expected one stack weight per frequency")
+                if action == "solve":
+                    if not self.model_gradient and self.reduced_normal is None:
+                        raise ValueError("Fitted extension models cannot be stacked")
+                elif (
+                    action not in {"linearize", "normal", "vjp"}
+                    or self.extension.get("covector") is None
+                ):
+                    raise ValueError("Extension stacking requires a covector output")
         if has_extension and self.reflectivity is not None:
             raise ValueError("extension and reflectivity are mutually exclusive")
         if self.reduced_normal is not None and not has_extension:
@@ -2385,6 +2472,43 @@ class FWIOperatorJob(_ImagingJobBase):
         return result
 
     @property
+    def requires_pack(self) -> bool:
+        """The extension pack step reduces covectors, even on jobs without traces."""
+        return self.extension is not None and "stack_weights" in self.extension
+
+    def extension_stack_file(self) -> Path:
+        """Resolve the committed band output without consulting the per-task files."""
+        from frequensolve.simulation.artifact_contract import load_operation_result
+
+        if not self.requires_pack:
+            raise ValueError("This job did not request an extension stack")
+        try:
+            result = load_operation_result(self._result_read_path, "pack")
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                "Missing completed extension pack result. Use Sauce with native extension packing."
+            ) from exc
+        if not result.successful:
+            raise ValueError("Extension pack operation did not succeed")
+        role = (
+            "joint_control_covector"
+            if self.action == "solve"
+            else "model_extension_covector"
+        )
+        records = [
+            r
+            for r in result.artifacts
+            if r.id == "extension:stack"
+            and r.role == role
+            and r.schema == "fs-extension-stack-1"
+            and r.retention == "durable"
+            and r.representation == "hdf5"
+        ]
+        if len(records) != 1 or records[0].path.stat().st_size != records[0].bytes:
+            raise ValueError("Expected a single intact packed extension covector")
+        return records[0].path
+
+    @property
     def frequency_groups(self) -> int:
         """Number of retained frequency workers participating in one shared fit."""
         weights = (
@@ -2573,6 +2697,11 @@ class FWIOperatorJob(_ImagingJobBase):
         """Return whether the run and, when smoothed, the aggregate are current."""
 
         current = super().is_run_current()
+        if current and self.requires_pack:
+            try:
+                self.extension_stack_file()
+            except (OSError, ValueError):
+                return False
         if current and self.requires_postprocess():
             return self.postprocess_output_exists()
         return current
@@ -3893,14 +4022,19 @@ class ImageKernelJob(_ImagingJobBase):
         from frequensolve.simulation.artifact_catalog import load_artifact_catalog
         from frequensolve.simulation.artifact_contract import ArtifactRequest
 
+        extended = "extended_image" in self.extra
+        operation = "pack" if extended else "smooth"
         catalog = load_artifact_catalog(
             self._result_path,
             tasks=() if task is None else (task,),
-            operations=("smooth",) if task is None else (),
+            operations=(operation,) if task is None else (),
         )
-        request = ArtifactRequest(role="image", retention="durable")
+        request = ArtifactRequest(
+            role="image",
+            retention="cache" if extended and task is not None else "durable",
+        )
         records = catalog.select(
-            request, **({"operation": "smooth"} if task is None else {"task": task})
+            request, **({"operation": operation} if task is None else {"task": task})
         )
         if len(records) != 1:
             raise FileNotFoundError(
@@ -3960,9 +4094,9 @@ class ImageKernelJob(_ImagingJobBase):
     # -- postprocess ----------------------------------------------------------
 
     def requires_postprocess(self) -> bool:
-        """Return true because images are stacked and smoothed after tasks."""
+        """Ordinary kernels use smoothing. Extended images are reduced during pack."""
 
-        return True
+        return "extended_image" not in self.extra
 
     def postprocess_file(self, part: Optional[int] = None) -> Path:
         """Return the aggregate or task-local image path."""

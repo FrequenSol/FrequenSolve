@@ -56,6 +56,7 @@ from typing import (
     Union,
 )
 
+import h5py
 import numpy as np
 
 from frequensolve.imaging._artifacts import (
@@ -75,7 +76,6 @@ from frequensolve.imaging._backend import (
     read_report,
     read_state_output,
     read_task_objective_vectors,
-    reduce_covectors,
     task_inputs,
     total_value,
 )
@@ -224,6 +224,46 @@ def _weights(view: Any, count: int) -> np.ndarray:
     if array.size != count:
         raise ValueError(f"expected {count} frequency weights, received {array.size}")
     return array
+
+
+def _packed_covector(
+    job: FWIOperatorJob,
+    manifests: Sequence[ExtensionManifest],
+    *,
+    registries: Optional[Sequence[str]] = None,
+) -> Path:
+    """Check the frequency-to-state bindings before exposing the aggregate."""
+    path = job.extension_stack_file()
+    assert job.extension is not None
+    with h5py.File(path, "r") as h:
+        band = json.loads(np.asarray(h["band"][()]).item())
+        frequencies = np.asarray(band["frequency"]) + 1j * np.asarray(band["laplace"])
+        if (
+            band["schema"] != "fs-extension-stack-1"
+            or band["action"] != job.action
+            or not np.array_equal(frequencies, job.f_list)
+            or not np.array_equal(band["weights"], job.extension["stack_weights"])
+            or [entry["baseline"] for entry in band["tasks"]]
+            != [m.baseline for m in manifests]
+        ):
+            raise ValueError(
+                "Packed extension does not match the requested action, frequencies, weights or saved states"
+            )
+        if registries is not None and [
+            task["registry"] for task in band["tasks"]
+        ] != list(registries):
+            raise ValueError("Packed extension has different control registries")
+        identity = h["control_identity"].asstr()[()]
+        if any(
+            m.control_identity is not None and m.control_identity != identity
+            for m in manifests
+        ):
+            raise ValueError("Packed extension has a different control identity")
+        if job.action != "solve":
+            fp = h["fingerprint"].asstr()[()]
+            if any(m.fingerprint != fp for m in manifests):
+                raise ValueError("Packed extension has different controls or shifts")
+    return path
 
 
 def _control_vector_from_file(
@@ -1406,9 +1446,9 @@ class ExtensionLinearization:
         self.covector = covector
         self._objective_states: Optional[List[ObjectiveState]] = None
         self._data_space: Optional[DataSpace] = None
-        self._solutions: Optional[
-            List[Tuple[ExtensionVector, ExtensionSolveReport]]
-        ] = None
+        self._solution_vectors: Dict[int, ExtensionVector] = {}
+        self._solution_job: Optional[FWIOperatorJob] = None
+        self._solve_reports: Optional[List[ExtensionSolveReport]] = None
         self._gradient: Optional[ControlVector] = None
         self._jacobian: Optional[ExtensionJacobian] = None
         self._tap_normal: Optional[ExtensionNormal] = None
@@ -1469,6 +1509,7 @@ class ExtensionLinearization:
             "fields": self.extension_space.fields_fs(
                 legacy_lags=self.problem._uses_legacy_lags()
             ),
+            "cache_solution": True,
             "solver": {
                 **self.extension.solver_fs(
                     legacy_lags=self.problem._uses_legacy_lags(),
@@ -1511,12 +1552,17 @@ class ExtensionLinearization:
             },
         )
 
-    def _read_solutions(
-        self, job: FWIOperatorJob
-    ) -> List[Tuple[ExtensionVector, ExtensionSolveReport]]:
-        out = []
+    def _remember_fit(self, job: FWIOperatorJob) -> None:
+        """Keep reports available without downloading the fitted models."""
+        reports = []
         for task in range(1, job.n_tasks + 1):
             report = ExtensionSolveReport.load(job.extension_report_file(task))
+            if (report.fingerprint, report.baseline) != self.extension_fingerprints[
+                task - 1
+            ]:
+                raise ValueError(
+                    f"Extension solve report for task {task} has different shifts or saved state"
+                )
             if (
                 self.shared_frequency_fit
                 and report.raw.get("scope") != "frequency_band"
@@ -1524,9 +1570,6 @@ class ExtensionLinearization:
                 raise RuntimeError(
                     "Solver did not produce the requested shared-frequency fit"
                 )
-            taps = ExtensionVector.from_file(
-                job.extension_solution_file(task), self.extension_space
-            )
             if not report.converged:
                 message = (
                     f"extension inner solve of task {task} "
@@ -1542,19 +1585,19 @@ class ExtensionLinearization:
                     RuntimeWarning,
                     stacklevel=4,
                 )
-            out.append((taps, report))
-        return out
+            reports.append(report)
+        self._solution_job = job
+        self._solve_reports = reports
+        self._solution_vectors.clear()
 
     def _ensure_solved(self, *, gradient: bool) -> None:
         if gradient:
-            if self._gradient is not None:
-                return
-            job = self._solve(model_gradient=True, covector="gradient.h5")
-            self._solutions = self._read_solutions(job)
-            self._gradient = self._reduce(job, weighted=True)
-            return
-        if self._solutions is None:
-            self._solutions = self._read_solutions(self._solve())
+            if self._gradient is None:
+                job = self._solve(model_gradient=True, covector="gradient.h5")
+                self._remember_fit(job)
+                self._gradient = self._model_result(job)
+        elif self._solve_reports is None:
+            self._remember_fit(self._solve())
 
     @property
     def shared_frequency_fit(self) -> bool:
@@ -1563,13 +1606,43 @@ class ExtensionLinearization:
             len(self.frequencies) > 1 or np.any(self.frequency_weights != 1.0)
         )
 
+    def _fitted_taps(self, task: int) -> ExtensionVector:
+        """Read a requested fit once. Shared solves only need one copy."""
+        from frequensolve.simulation.artifact_contract import ArtifactRequest
+
+        job = self._solution_job
+        assert job is not None
+        if task in self._solution_vectors:
+            return self._solution_vectors[task]
+        site = self.view.site
+        if not self._solution_vectors and hasattr(site, "fetch_artifacts"):
+            site.fetch_artifacts(
+                job,
+                requests=(
+                    ArtifactRequest(role="model_extension_solution", retention="cache"),
+                ),
+                include_defaults=False,
+            )
+        stored = ExtensionVectorFile.read(job.extension_solution_file(task))
+        if (
+            stored.role != "tangent"
+            or (stored.fingerprint, stored.baseline)
+            != self.extension_fingerprints[task - 1]
+        ):
+            raise ValueError(
+                f"Fitted extension for task {task} has a different role, shifts or saved state"
+            )
+        vector = ExtensionVector.from_file(stored, self.extension_space)
+        self._solution_vectors[task] = vector
+        return vector
+
     @property
     def solutions(self) -> List[Tuple[ExtensionVector, ExtensionSolveReport]]:
-        """Return ``(taps, report)`` per frequency task (runs ``solve`` once)."""
-
-        self._ensure_solved(gradient=False)
-        assert self._solutions is not None
-        return list(self._solutions)
+        """Return the fitted taps and report for each task, in frequency order."""
+        return [
+            (self._fitted_taps(task), report)
+            for task, report in enumerate(self.solve_reports, 1)
+        ]
 
     @property
     def taps(self) -> List[ExtensionVector]:
@@ -1577,7 +1650,9 @@ class ExtensionLinearization:
 
     @property
     def solve_reports(self) -> List[ExtensionSolveReport]:
-        return [report for _, report in self.solutions]
+        self._ensure_solved(gradient=False)
+        assert self._solve_reports is not None
+        return list(self._solve_reports)
 
     @property
     def converged(self) -> bool:
@@ -1719,6 +1794,13 @@ class ExtensionLinearization:
 
         view = self.view
         view._sync_simulation(self.state)
+        if action in {"vjp", "normal"} or options.get("covector") is not None:
+            weights = (
+                np.ones(len(self.frequencies))
+                if action == "vjp"
+                else self.frequency_weights
+            )
+            options["extension"]["stack_weights"] = weights.tolist()
         state = (
             self.job.state_file(1)
             if len(self.frequencies) == 1
@@ -1773,20 +1855,20 @@ class ExtensionLinearization:
             ).write(path)
         return stem
 
-    def _reduce(self, job: FWIOperatorJob, *, weighted: bool) -> ControlVector:
-        weights = self.frequency_weights.tolist() if weighted else [1.0] * job.n_tasks
-        return _control_vector_from_file(reduce_covectors(job, weights), self.space)
+    def _model_result(self, job: FWIOperatorJob) -> ControlVector:
+        path = _packed_covector(
+            job,
+            self.manifests,
+            registries=[registry for _, registry in self.task_fingerprints],
+        )
+        return _control_vector_from_file(
+            ControlVectorFile.read(path, native=True), self.space
+        )
 
-    def _reduce_taps(self, job: FWIOperatorJob, *, weighted: bool) -> ExtensionVector:
-        total = self.extension_space.zeros()
-        for task in range(1, job.n_tasks + 1):
-            part = ExtensionVector.from_file(
-                job.extension_covector_file(task), self.extension_space
-            )
-            if weighted:
-                part = part * float(self.frequency_weights[task - 1])
-            total = total + part
-        return total
+    def _tap_result(self, job: FWIOperatorJob) -> ExtensionVector:
+        return ExtensionVector.from_file(
+            _packed_covector(job, self.manifests), self.extension_space
+        )
 
     def weight_data(self, r: Any) -> DataVector:
         """Return ``W r`` (the per-frequency objective weights applied)."""
@@ -1854,7 +1936,7 @@ class ExtensionLinearization:
                 objective_vector=stem,
             )
             self.view._run_job(job)
-            return self._reduce_taps(job, weighted=False)
+            return self._tap_result(job)
 
         return self._memo("vjp", _digest(dual.values), compute)
 
@@ -1876,7 +1958,7 @@ class ExtensionLinearization:
                 },
             )
             self.view._run_job(job)
-            return self._reduce_taps(job, weighted=True)
+            return self._tap_result(job)
 
         return self._memo("normal", _digest(taps.values), compute)
 
@@ -1905,9 +1987,9 @@ class ExtensionLinearization:
                         f"reduced normal action of task {task} "
                         f"({self.frequencies[task - 1]} Hz) did not converge"
                     )
-            if self._solutions is None:
-                self._solutions = self._read_solutions(job)
-            return self._reduce(job, weighted=True)
+            if self._solution_job is None:
+                self._remember_fit(job)
+            return self._model_result(job)
 
         return self._memo("reduced_normal", _digest(direction.values), compute)
 
@@ -2294,6 +2376,7 @@ class ExtendedProblem:
                 ),
                 "manifest": "extension.json",
                 "covector": "residual.h5",
+                "stack_weights": _weights(self, len(problem.frequencies)).tolist(),
             },
         )
 
@@ -2341,10 +2424,7 @@ class ExtendedProblem:
 
         reports = read_report(job)
         manifest_stem = job.extension_manifest_file()
-        covector_stem = job.extension_covector_file()
         manifests: List[ExtensionManifest] = []
-        weights = _weights(self, len(reports))
-        covector = self.extension_space.zeros()
         for task in range(1, len(reports) + 1):
             path = _task_file(manifest_stem, task)
             if len(reports) == 1 and not path.is_file():
@@ -2356,10 +2436,9 @@ class ExtendedProblem:
             manifest = ExtensionManifest.load(path)
             manifest.check(self.extension_space, path)
             manifests.append(manifest)
-            part_path = _task_file(covector_stem, task)
-            if part_path.is_file():
-                part = ExtensionVector.from_file(part_path, self.extension_space)
-                covector = covector + part * float(weights[task - 1])
+        covector = ExtensionVector.from_file(
+            _packed_covector(job, manifests), self.extension_space
+        )
         assert shared.manifest is not None
         state_fp = next(
             (r.state_fingerprint for r in reports if r.state_fingerprint), None
@@ -2434,21 +2513,23 @@ class ExtendedProblem:
         :meth:`solve_all` or restrict the view to one frequency.
         """
 
-        solutions = self.solve_all(v)
+        if (
+            self.extension.frequency_coupling == "independent"
+            and len(self.frequencies) != 1
+        ):
+            raise ValueError(
+                f"solve() needs a single-frequency view ({len(self.frequencies)} tasks); "
+                "use solve_all() or restrict(frequencies=[...])"
+            )
+        linearization = self.linearize(v)
+        report = linearization.solve_reports[0]
         if self.extension.frequency_coupling == "shared":
-            linearization = self.linearize(v)
             report = dataclasses.replace(
-                solutions[0][1],
+                report,
                 reduced_objective=linearization.value,
                 data_objective=linearization.report.get("data_objective"),
             )
-            return solutions[0][0], report
-        if len(solutions) != 1:
-            raise ValueError(
-                f"solve() needs a single-frequency view ({len(solutions)} tasks); "
-                "use solve_all() or restrict(frequencies=[...])"
-            )
-        return solutions[0]
+        return linearization._fitted_taps(1), report
 
     def value(self, v: Any = None) -> float:
         """Return the reduced objective at ``v``."""

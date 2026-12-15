@@ -69,6 +69,7 @@ from frequensolve.orchestrator.sites.base import (
     _background_layout,
     _check_if_notebook,
     _merge_task_status_with_plan,
+    _pack_enabled,
     _result_relative_paths,
 )
 from frequensolve.orchestrator.sites.config import BaseSiteConfig
@@ -1034,7 +1035,7 @@ class SlurmSite(BaseSite):
                 raise ValueError("Enterprise HPC requires an explicit known-hosts file")
         self.solver = solver
         if storage is not None and storage not in _STORAGE_VARIABLES:
-            raise ValueError("storage must be 'work' or 'scratch', got " f"{storage!r}")
+            raise ValueError(f"storage must be 'work' or 'scratch', got {storage!r}")
         if storage is not None and work_dir not in {None, ""}:
             raise ValueError(
                 "storage selects the default work_dir; remove work_dir, or set "
@@ -1402,7 +1403,7 @@ class SlurmSite(BaseSite):
                 self.fetch_outputs(job)
             return handle
 
-        if not getattr(job, "supports_trace_packing", True):
+        if not _pack_enabled(job, bool(extra_kwargs.get("pack", True))):
             extra_kwargs["pack"] = False
         max_ranks = getattr(job, "max_ranks_per_task", None)
         if (

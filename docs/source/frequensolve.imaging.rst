@@ -6,6 +6,17 @@ the Sauce imaging contracts. Import it as ``from frequensolve import imaging
 as im``; every public name is also re-exported at the package root. The
 conceptual guide is :doc:`user_guide/imaging`.
 
+Extended Imaging Functions
+--------------------------
+
+.. autoclass:: frequensolve.imaging.ExtendedImageJob
+   :members: from_forward
+   :noindex:
+
+.. automodule:: frequensolve.imaging.extended_image
+   :members:
+   :noindex:
+
 Control Space Classes
 ---------------------
 

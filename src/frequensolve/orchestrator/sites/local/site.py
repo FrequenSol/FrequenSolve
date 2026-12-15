@@ -40,6 +40,7 @@ from frequensolve.orchestrator.sites.base import (
     RunResult,
     _background_layout,
     _merge_task_status_with_plan,
+    _pack_enabled,
     _remove_emptied_directories,
     _result_relative_paths,
     _wait_for_path,
@@ -1197,9 +1198,7 @@ class LocalSite(BaseSite):
         if retry:
             _require_retry_target(job, reuse=reuse)
         validate = kwargs.pop("validate", True)
-        pack = bool(kwargs.pop("pack", True)) and bool(
-            getattr(job, "supports_trace_packing", True)
-        )
+        pack = _pack_enabled(job, bool(kwargs.pop("pack", True)))
         tolerate_failures = _normalize_failure_tolerance(
             kwargs.pop(
                 "tolerate_failures",

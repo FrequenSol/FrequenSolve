@@ -94,11 +94,15 @@ def _quantity_items(values: Any) -> List[Any]:
 # Cartesian Grid
 # ----------------------------------------------------------------------
 @register_class
-@dataclass
+@dataclass(init=False)
 class CartesianGrid(UnitInputs, Grid):
     """Uniform Cartesian grid for receivers, wavefields, and inversion images.
 
     Args:
+        coords: Named one-dimensional coordinate vectors, e.g.
+            ``CartesianGrid(coords={"x": x, "z": z})`` or ``CartesianGrid(x=x, z=z)``.
+            Vectors must increase uniformly. Pass xarray coordinates directly
+            to reuse their labels and units. Plain values use ``units``.
         n: Number of points along each grid dimension.
         x0: Lower coordinate bound for each dimension.
         x1: Upper coordinate bound for each dimension. If omitted, it is
@@ -131,6 +135,117 @@ class CartesianGrid(UnitInputs, Grid):
     dims: List[str] = field(default_factory=list)
     units: Optional[Union[str, List[Optional[str]]]] = None
     system: Optional[str] = None
+
+    def __init__(
+        self,
+        n: Optional[List[int]] = None,
+        x0: Optional[List[float]] = None,
+        x1: Optional[List[float]] = None,
+        dx: Optional[List[float]] = None,
+        dims: Optional[List[str]] = None,
+        units: Optional[Union[str, List[Optional[str]]]] = None,
+        system: Optional[str] = None,
+        *,
+        coords: Optional[Mapping[str, Any]] = None,
+        **axes: Any,
+    ) -> None:
+        self.system = system
+        self.units = units
+        self.dims = [] if dims is None else list(dims)
+        if coords is not None or axes:
+            if coords is not None and axes:
+                raise ValueError("Use either coords or named coordinate vectors")
+            if any(arg is not None for arg in (n, x0, x1, dx)):
+                raise ValueError("Coordinate vectors already define n, x0, x1 and dx")
+            self._init_coords(axes if coords is None else coords)
+        else:
+            self.n = [] if n is None else list(n)
+            self.x0 = [] if x0 is None else list(x0)
+            self.x1 = [] if x1 is None else list(x1)
+            self.dx = [] if dx is None else list(dx)
+        self.__post_init__()
+
+    def _init_coords(self, coords: Mapping[str, Any]) -> None:
+        """Reduce named vectors to a compact grid without allocating an image."""
+        from frequensolve.units import is_quantity, unit_expression, ureg
+
+        if not 1 <= len(coords) <= 3 or any(
+            not isinstance(d, str) or not d for d in coords
+        ):
+            raise ValueError("Supply one to three named grid axes")
+        if not self.dims:
+            self.dims = list(coords)
+            for order in (("x", "z"), ("x", "y", "z"), ("r", "z")):
+                if set(order) == set(coords):
+                    self.dims = list(order)
+        if len(self.dims) != len(coords) or set(self.dims) != set(coords):
+            raise ValueError("Grid dimensions must match the coordinate names")
+        self.n, self.x0, self.x1, self.dx = [], [], [], []
+        # Plain axes inherit the common grid unit, even if the first labeled
+        # coordinate follows them in the mapping.
+        common: Dict[str, str] = {}
+        for d in self.dims:
+            a = coords[d]
+            if isinstance(a, tuple) and a and isinstance(a[0], str):
+                a = xr.DataArray(xr.Variable(*a))
+            if isinstance(a, xr.DataArray):
+                if a.dims != (d,):
+                    raise ValueError(f"Expected a one-dimensional coordinate on {d}")
+                unit = a.attrs.get("units")
+                a = a.data
+                if unit and not is_quantity(a):
+                    a = ureg.Quantity(a, unit)
+            # Keep angular and length axes separate. Let _absorb_quantities
+            # handle explicit per-axis units for both construction paths.
+            unit = None
+            if is_quantity(a):
+                key = _axis_dimension(self.system, d)
+                unit = common.setdefault(key, unit_expression(a.units))
+                a = a.to(unit).magnitude
+            if np.iscomplexobj(a):
+                raise ValueError(f"Grid axis {d} must be real")
+            x = np.asarray(a, dtype=float)
+            if x.ndim != 1 or x.size < 2 or not np.all(np.isfinite(x)):
+                raise ValueError(f"Grid axis {d} requires at least two finite values")
+            step = (x[-1] - x[0]) / (len(x) - 1)
+            if step <= 0 or not np.allclose(np.diff(x), step, rtol=1e-5, atol=0.0):
+                raise ValueError(
+                    f"Grid axis {d} must be increasing and uniformly spaced"
+                )
+            self.n.append(len(x))
+            self.x0.append(
+                float(x[0]) if unit is None else ureg.Quantity(float(x[0]), unit)
+            )
+            self.x1.append(
+                float(x[-1]) if unit is None else ureg.Quantity(float(x[-1]), unit)
+            )
+            self.dx.append(
+                float(step) if unit is None else ureg.Quantity(float(step), unit)
+            )
+
+    @property
+    def coords(self) -> xr.Coordinates:
+        """Named one-dimensional coordinates, without a dense data variable."""
+        dims = self._axis_names(len(self.n))
+        given: List[Optional[str]]
+        if isinstance(self.units, (list, tuple)):
+            given = list(self.units)
+        else:
+            fits = _unit_dimension(self.units) if self.units is not None else None
+            given = [
+                self.units if fits == dimension else None
+                for dimension in self._axis_dimensions(len(dims))
+            ]
+        return xr.Coordinates(
+            {
+                dim: (
+                    dim,
+                    np.linspace(self.x0[i], self.x1[i], self.n[i]),
+                    {"units": given[i]} if i < len(given) and given[i] else {},
+                )
+                for i, dim in enumerate(dims)
+            }
+        )
 
     def __post_init__(self) -> None:
         """Derive missing spacing, endpoint, count, and default dimension names."""
@@ -319,40 +434,13 @@ class CartesianGrid(UnitInputs, Grid):
         Raises:
             ValueError: If the grid dimension is not 1, 2, or 3.
         """
-        from xarray import DataArray
-
-        if len(self.dims) == len(self.n):
-            dims = self.dims
-        else:
-            if len(self.n) == 1:
-                dims = ["x"]
-            elif len(self.n) == 2:
-                dims = ["x", "z"]
-            elif len(self.n) == 3:
-                dims = ["x", "y", "z"]
-            else:
-                raise ValueError("Grid must have 1, 2, or 3 dimensions")
-
-        given: List[Optional[str]]
-        if isinstance(self.units, (list, tuple)):
-            given = list(self.units)
-        else:
-            # One unit labels the axes of its dimension.
-            fits = _unit_dimension(self.units) if self.units is not None else None
-            given = [
-                self.units if fits == dimension else None
-                for dimension in self._axis_dimensions(len(dims))
-            ]
-        coords = {
-            dim: (
-                dim,
-                np.linspace(self.x0[i], self.x1[i], self.n[i]),
-                {"units": given[i]} if i < len(given) and given[i] else {},
-            )
-            for i, dim in enumerate(dims)
-        }
-        attrs = {"system": self.system} if self.system is not None else {}
-        return DataArray(dims=dims[::-1], coords=coords, attrs=attrs)
+        if not 1 <= len(self.n) <= 3:
+            raise ValueError("Grid must have 1, 2, or 3 dimensions")
+        return xr.DataArray(
+            dims=self._axis_names(len(self.n))[::-1],
+            coords=self.coords,
+            attrs={"system": self.system} if self.system else None,
+        )
 
     @classmethod
     def from_xarray(cls, xarr: "xr.DataArray") -> "CartesianGrid":

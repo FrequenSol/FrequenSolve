@@ -140,21 +140,18 @@ def test_shared_frequency_objective_counts_regularization_once(tmp_path, fake):
     _, problem = _problem(tmp_path, fake)
     lin = problem.extend(_extension(frequency_coupling="shared")).linearize()
     lin.frequency_weights = np.array([0.7, 1.3])
-    lin._solutions = [
-        (
-            lin.extension_space.zeros(),
-            ExtensionSolveReport(
-                baseline="baseline",
-                fingerprint="fingerprint",
-                damping=1.0,
-                method="cg",
-                iterations=2,
-                converged=True,
-                regularization=3.0,
-                data_objective=value,
-                reduced_objective=value + 3.0,
-                raw={"scope": "frequency_band"},
-            ),
+    lin._solve_reports = [
+        ExtensionSolveReport(
+            baseline="baseline",
+            fingerprint="fingerprint",
+            damping=1.0,
+            method="cg",
+            iterations=2,
+            converged=True,
+            regularization=3.0,
+            data_objective=value,
+            reduced_objective=value + 3.0,
+            raw={"scope": "frequency_band"},
         )
         for value in (2.0, 4.0)
     ]
@@ -585,7 +582,7 @@ def test_extension_jobs_validate_against_the_pinned_schema(tmp_path, fake, frequ
             assert solver["solution"].endswith("taps.h5")
             assert solver["report"].endswith("inner_solve.json")
             if job.reduced_normal is not None:
-                # One direction set (a single row) serves every task; its covector stays per task.
+                # One direction set serves every task. Pack combines the resulting covectors.
                 assert (
                     "direction_set" in op and "direction" not in op and "covector" in op
                 )
@@ -648,6 +645,81 @@ def test_multi_frequency_actions_submit_one_job_each(setup, fake):
     assert len(solutions) == 2
     with pytest.raises(ValueError, match="single-frequency"):
         xp.solve()
+
+
+def test_extension_pack_uses_operator_weights_and_requires_a_result(setup, fake):
+    from frequensolve.orchestrator.sites.base import _pack_enabled
+
+    _, _, xp = setup
+    lin = xp.restrict(weights=[2.0, 0.5]).linearize()
+    dual = lin.data_space.random(3)
+    direction = lin.extension_space.random(2)
+    forward = lin.jvp(direction)
+    adjoint = lin.vjp(dual)
+    normal = lin.apply_tap_normal(direction)
+    np.testing.assert_allclose(
+        adjoint.values @ direction.values, np.vdot(dual.values, forward.values).real
+    )
+    np.testing.assert_allclose(normal.values, lin.vjp(lin.weight_data(forward)).values)
+    for job in _extension_jobs(fake):
+        if job.action == "jvp":
+            assert not job.requires_pack and not _pack_enabled(job, True)
+            continue
+        assert _pack_enabled(job, True)
+        with pytest.raises(ValueError, match="requires the solver pack"):
+            _pack_enabled(job, False)
+        expected = [1.0, 1.0] if job.action == "vjp" else [2.0, 0.5]
+        assert job.extension["stack_weights"] == expected
+        assert job.extension_stack_file().is_file()
+        assert all(not job.extension_covector_file(i).exists() for i in (1, 2))
+    job = lin.job
+    job.extension["stack_weights"].reverse()
+    with pytest.raises(ValueError, match="frequencies, weights or saved states"):
+        lin._tap_result(job)
+    job.extension["stack_weights"].reverse()
+    (job._result_path / "_fs_run/operations/pack/result.json").unlink()
+    with pytest.raises(FileNotFoundError, match="Missing completed extension pack"):
+        lin._tap_result(job)
+
+
+def test_fit_retrieval_is_explicit_and_cached(setup, fake, monkeypatch):
+    _, _, xp = setup
+    fetched = []
+
+    def fetch(job, *, requests, include_defaults):
+        assert not include_defaults
+        assert [(r.role, r.retention) for r in requests] == [
+            ("model_extension_solution", "cache")
+        ]
+        fetched.append(job)
+
+    monkeypatch.setattr(fake, "fetch_artifacts", fetch, raising=False)
+    lin = xp.restrict(weights=[0.25, 1.75]).linearize()
+    assert np.isfinite(lin.gradient.values).all()
+    assert np.isfinite(lin.value) and len(lin.solve_reports) == 2
+    job = fake.jobs[-1]
+    assert job.extension["cache_solution"]
+    assert job.extension["stack_weights"] == [0.25, 1.75]
+    assert all(not job.covector_file(i).exists() for i in (1, 2))
+    assert not fetched
+    assert len(lin.taps) == len(lin.solutions) == 2
+    assert fetched == [job]
+    lin.task_fingerprints[1] = (lin.task_fingerprints[1][0], "stale-registry")
+    with pytest.raises(ValueError, match="control registries"):
+        lin._model_result(job)
+
+
+def test_extension_pack_validation(setup):
+    _, _, xp = setup
+    lin = xp.linearize()
+    for weights in ([1.0], [0.0, np.inf], [1.0, 2j], [True, False], ["one", "two"]):
+        with pytest.raises(ValueError, match="stack weight|stack_weights"):
+            lin.view._operator_job(
+                lin.space,
+                "linearize",
+                frequencies=lin.frequencies,
+                extension={**lin.job.extension, "stack_weights": weights},
+            )
 
 
 def test_dry_run_describes_the_extension_linearize(setup):

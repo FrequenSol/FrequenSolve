@@ -79,6 +79,15 @@ STATUS_PREFIX_COLOR = "\033[38;5;244m"
 STATUS_RESET = "\033[0m"
 
 
+def _pack_enabled(job: Any, requested: bool) -> bool:
+    """Schedule solver reductions independently of optional trace packaging."""
+    if getattr(type(job), "requires_pack", None) is not None and job.requires_pack:
+        if not requested:
+            raise ValueError("This job requires the solver pack operation")
+        return True
+    return requested and bool(getattr(job, "supports_trace_packing", True))
+
+
 class _TraceFetchingSite(Protocol):
     """Optional receiver-trace capability implemented by concrete sites."""
 
@@ -699,6 +708,8 @@ class RunResult:
         """Open imaging outputs for this run."""
 
         self.raise_for_status()
+        if hasattr(type(self.job), "_run_workflow"):
+            return self.job.images.open()
         if self.site is not None:
             site = cast(_ImageFetchingSite, self.site)
             return site.fetch_image(self.job)
@@ -1983,6 +1994,14 @@ class BaseSite:
         Returns:
             Final ``RunResult``.
         """
+        if hasattr(type(job), "_run_workflow"):
+            return job._run_workflow(
+                self,
+                timeout=timeout,
+                poll_interval=poll_interval,
+                check=check,
+                **submit_kwargs,
+            )
         if getattr(job, "patches", None) is not None:
             return job._run_composite(
                 self,
