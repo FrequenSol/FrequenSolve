@@ -1248,6 +1248,29 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                     )
         return kinds
 
+    def _validate_window_layout(self, acquisition: Any) -> None:
+        """Match receiver-specific windows to the receivers and sources the solver numbers."""
+
+        misfit = (self.control_sensitivities or {}).get("misfit") or {}
+        windows = [w for w in misfit.get("windows", ()) if "receiver_ids" in w]
+        if not windows:
+            return
+        receivers = acquisition.known_receiver_count()
+        sources = acquisition.known_source_field_count()
+        for window in windows:
+            count = len(window["receiver_ids"])
+            if receivers is not None and count != receivers:
+                raise ValueError(
+                    f"Time window receiver_ids list {count} receivers; the acquisition "
+                    f"has {receivers} and each must appear once"
+                )
+            rows = np.shape(window["start"])
+            if sources is not None and len(rows) == 2 and rows[0] != sources:
+                raise ValueError(
+                    f"Shot-specific time window bounds have {rows[0]} rows; the "
+                    f"acquisition has {sources} sources"
+                )
+
     def validate_outputs(self) -> None:
         """Validate the supported physical and output boundary before export."""
         sim: Any = self.effective_simulation
@@ -1275,6 +1298,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 raise ValueError(
                     "Transient material sensitivities write a control covector and scalar objective"
                 )
+            self._validate_window_layout(sim.acquisition)
         schedules = self._request_schedules(sim.acquisition)
         time = self._resolved_time_for(sim.acquisition)
         self._output_schedule.validate(time, legacy=True)

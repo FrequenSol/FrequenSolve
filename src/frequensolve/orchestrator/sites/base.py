@@ -1521,6 +1521,7 @@ class BaseSite:
         if getattr(job, "control_sensitivities", None) is not None:
             from frequensolve.simulation.jobs._transient_fwi import (
                 transient_fwi_support,
+                transient_misfit_support,
             )
             from frequensolve.simulation.jobs.transient import TransientJob
 
@@ -1531,6 +1532,9 @@ class BaseSite:
                 # An unknown or unqueried catalog leaves the checks to the solver.
                 if report is not None and getattr(report, "operations", ()) is not None:
                     errors, _ = transient_fwi_support(simulation, job.time, report)
+                    errors += transient_misfit_support(
+                        job.control_sensitivities.get("misfit"), report
+                    )
                     if errors:
                         raise SolverFeatureError(
                             "Transient material sensitivities are not supported by "

@@ -17,6 +17,15 @@ from __future__ import annotations
 from typing import Any, List, Optional, Tuple
 
 FWI_CAPABILITY = "imaging.transient.fwi"
+#: Catalog IDs of native misfit settings beyond the waveform comparison.
+MISFIT_CAPABILITIES = {
+    ("comparison", "wasserstein"): "imaging.transient.wasserstein",
+    ("comparison", "focusing"): "imaging.transient.focusing",
+    (
+        "transport_density",
+        "signed_energy",
+    ): "imaging.transient.wasserstein.signed_energy",
+}
 ROUTES = ("implicit", "explicit")
 PHYSICS = ("acoustic", "elastic", "coupled")
 _WALLS = "'fixed' walls far enough away that their reflections miss the record"
@@ -79,6 +88,19 @@ def transient_fwi_support(
             f"{fwi_capability(route, physics, pml)}"
         )
     return errors, warnings
+
+
+def transient_misfit_support(misfit: Any, report: Any) -> List[str]:
+    """Return why the solver catalog ``report`` cannot evaluate ``misfit``."""
+
+    if report is None or not misfit:
+        return []
+    return [
+        f"misfit {key}={value!r} needs a Sauce build that advertises "
+        f"{capability}; update Sauce"
+        for (key, value), capability in MISFIT_CAPABILITIES.items()
+        if misfit.get(key) == value and not report.supports(capability)
+    ]
 
 
 def _entries(simulation: Any) -> List[Tuple[str, List[str]]]:

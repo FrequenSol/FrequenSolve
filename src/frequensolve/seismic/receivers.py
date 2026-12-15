@@ -666,6 +666,11 @@ class ReceiverDevice(UnitInputs, TypeTaggedMixin, ABC):
 
         return int(point_count)
 
+    def known_output_receiver_count(self, point_count: int) -> Optional[int]:
+        """Return ``output_receiver_count``, or ``None`` when only the solver can count rows."""
+
+        return self.output_receiver_count(point_count)
+
     @classmethod
     def from_fs(cls, data: dict) -> "ReceiverDevice":
         """Deserialize a registered receiver-device payload."""
@@ -1410,6 +1415,13 @@ class ReceiverFiber(ReceiverDevice):
         self.pitch = pitch
         self.angle = angle
         self._validate_helical_geometry()
+
+    def known_output_receiver_count(self, point_count: int) -> Optional[int]:
+        """Gauge centers are channels; the solver places path-mode channels on its cable curve."""
+
+        if self.coordinate_mode == "path":
+            return None
+        return super().known_output_receiver_count(point_count)
 
     def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
         for name, units, value in super()._unitless_inputs(defaults):
@@ -2578,6 +2590,18 @@ class ReceiverGroup(ExtraFieldsMixin):
         """Return the receiver-row count written by this group's device."""
 
         return self.device.output_receiver_count(self.size)
+
+    @property
+    def known_output_size(self) -> Optional[int]:
+        """Return the solver's logical receiver count, or ``None`` when only it can count them."""
+
+        if self.extra.get("n_avg", 1) != 1:
+            return None
+        sampling = self.extra.get("motion_sampling")
+        if isinstance(sampling, Mapping) and sampling.get("transient"):
+            # Expanded transient motion records one trace per logical receiver.
+            return int(sampling["receiver_count"])
+        return self.device.known_output_receiver_count(self.size)
 
     @property
     def grid(self) -> Optional[CartesianGrid]:

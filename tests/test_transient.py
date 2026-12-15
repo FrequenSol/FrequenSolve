@@ -14,12 +14,14 @@ from frequensolve.imaging.misfit import Loss
 from frequensolve.orchestrator.sites.local.site import _read_task_result
 
 
-def job_at(tmp_path, scheme=None, **kwargs):
+def job_at(tmp_path, scheme=None, setup=None, **kwargs):
     project = fs.Project(name="p", path=tmp_path / "p")
     sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
     sim.discretization = fs.Discretization(method="Galerkin")
     sim.model.attenuation_model = "none"
     sim.mesh.set_adapt(elems_per_wave=1, f_adapt=20)
+    if setup is not None:
+        setup(sim)
     legacy = {
         "output_schedule",
         "trace_schedule",
@@ -111,6 +113,25 @@ def test_native_transient_focusing_roundtrip(tmp_path):
     assert restored.to_fs()["control_sensitivities"]["misfit"] == misfit
 
 
+def acquisition(sources, receivers):
+    """Return a setup hook giving the simulation point sources and pressure receivers."""
+
+    def setup(sim):
+        sim.acquisition.source_geometry = fs.SourceGeometry(
+            kind="pressure_monopole",
+            sources=[fs.PointSource([0.1 * (i + 1), 0.5]) for i in range(sources)],
+        )
+        sim.acquisition.add_receiver_group(
+            "pressure",
+            fs.ReceiverNode(
+                components=[fs.ReceiverComponent(name="p", field="pressure")]
+            ),
+            coords=[[0.1 * (i + 1), 0.2] for i in range(receivers)],
+        )
+
+    return setup
+
+
 @pytest.mark.parametrize("per_source", [False, True])
 def test_native_transient_receiver_window_roundtrip(tmp_path, per_source):
     window = {
@@ -121,6 +142,7 @@ def test_native_transient_receiver_window_roundtrip(tmp_path, per_source):
     }
     job = job_at(
         tmp_path,
+        setup=acquisition(sources=2, receivers=2),
         point_source="dirac",
         control_sensitivities={
             "observed": "observed.h5",
@@ -158,6 +180,33 @@ def test_native_transient_receiver_windows_reject_invalid_bounds(override):
     }
     with pytest.raises(ValueError, match="[Tt]ime window"):
         fs.TransientJob._control_misfit({"windows": [{**window, **override}]})
+
+
+@pytest.mark.parametrize(
+    ("sources", "receivers", "message"),
+    [
+        (2, 5, "list 2 receivers; the acquisition has 5"),
+        (3, 2, "have 2 rows; the acquisition has 3 sources"),
+    ],
+)
+def test_native_transient_receiver_windows_match_the_acquisition(
+    tmp_path, sources, receivers, message
+):
+    window = {
+        "receiver_ids": [1, 2],
+        "start": [[0.1, 0.2]] * 2,
+        "end": [[0.5, 0.8]] * 2,
+    }
+    with pytest.raises(ValueError, match=message):
+        job_at(
+            tmp_path,
+            setup=acquisition(sources=sources, receivers=receivers),
+            point_source="dirac",
+            control_sensitivities={
+                "observed": "observed.h5",
+                "misfit": {"windows": [window]},
+            },
+        )
 
 
 @pytest.mark.parametrize(

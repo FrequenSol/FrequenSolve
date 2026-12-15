@@ -36,8 +36,13 @@ prepared.
   `comparison="focusing"` with `focus_half_width` (seconds around zero lag),
   and time windows may name one-based `receiver_ids` with start and end
   vectors shared by all shots, or source-by-receiver matrices. The IDs list
-  every acquisition receiver once, in any order. Wasserstein comparison takes
-  `transport_density="softplus"` (default) or `"signed_energy"`.
+  every acquisition receiver once, in any order; the job checks them against
+  the acquisition's receiver count and the matrix rows against its source
+  count when it is saved (fibers whose channels the solver places along the
+  cable path are checked by the solver). Wasserstein comparison takes
+  `transport_density="softplus"` (default) or `"signed_energy"`. Sites with
+  a known solver catalog reject focusing, Wasserstein and `signed_energy`
+  misfits that the solver does not list before the run.
 - **Receiver components take `time_derivative`.** `ReceiverComponent` and
   `add_component` accept an integer power of the time derivative from -2 to
   2, which the solver already reads; the component's `units` then describe the

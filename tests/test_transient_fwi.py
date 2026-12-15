@@ -28,6 +28,7 @@ from frequensolve.simulation.jobs import BaseJob
 from frequensolve.simulation.jobs._transient_fwi import (
     fwi_capability,
     transient_fwi_support,
+    transient_misfit_support,
 )
 from frequensolve.solver import SolverCapabilities
 from tests.imaging_fakes import layered_simulation
@@ -983,6 +984,33 @@ def test_pml_clocks_follow_the_solver_catalog(physics, scheme, rho, fix):
     else:
         (error,) = errors
         assert fix in error
+
+
+@pytest.mark.parametrize(
+    ("misfit", "capability"),
+    [
+        ({"comparison": "focusing"}, "imaging.transient.focusing"),
+        ({"comparison": "wasserstein"}, "imaging.transient.wasserstein"),
+        (
+            {"comparison": "wasserstein", "transport_density": "signed_energy"},
+            "imaging.transient.wasserstein.signed_energy",
+        ),
+    ],
+)
+def test_misfit_settings_follow_the_solver_catalog(misfit, capability):
+    without = SolverCapabilities("fs2d_s", NEW)
+    assert capability in transient_misfit_support(misfit, without)[-1]
+    listed = SolverCapabilities(
+        "fs2d_s",
+        NEW
+        | {
+            "imaging.transient.wasserstein",
+            "imaging.transient.wasserstein.signed_energy",
+            "imaging.transient.focusing",
+        },
+    )
+    assert transient_misfit_support(misfit, listed) == []
+    assert transient_misfit_support({"comparison": "waveform"}, without) == []
 
 
 def test_old_solvers_keep_the_earlier_physics_and_pml_limits():

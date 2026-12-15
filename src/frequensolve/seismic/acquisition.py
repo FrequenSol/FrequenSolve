@@ -726,6 +726,17 @@ class Acquisition(ExtraFieldsMixin):
 
         return int(self.known_source_point_count() or 0)
 
+    def known_receiver_count(self) -> Optional[int]:
+        """Return the solver's global receiver count, or ``None`` when a group's is solver-defined."""
+
+        total = 0
+        for group in self.receiver_groups:
+            count = group.known_output_size
+            if count is None:
+                return None
+            total += count
+        return total
+
     def known_source_field_count(self) -> Optional[int]:
         """Return the logical RHS/source-field count when locally known."""
 
