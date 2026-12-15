@@ -100,7 +100,10 @@ and transmitter order in the script.
 
 The survey starts with four physical root elements. Changing ``--nx``
 changes the maximum adapted cell size while keeping the same roots.
-For a 3D test use ``--dimension 3 --nx 32 --order 2`` with a 3D executable.
+The 3D default runs GPU-resident SYCL. Use ``--dimension 3 --nx 32 --order 2``
+with a SYCL build of ``fs3d_s``. The survey selects fast single-precision
+assembly and solves, FP32 Schur storage and no FP64 iterative refinement.
+Collection checks device assembly and every rank's resident iterations.
 For 3D CSEM subtraction start with ``--mode csem --fixed-grid --nx 16``.
 This sets a common adaptation frequency and caps element size at half
 the shortest skin depth in the model family. Both models retain automatic
@@ -108,7 +111,9 @@ Maxwell sizing. It can produce more cells than the nominal target count
 suggests. Verify mesh consistency before
 interpreting small differences near a source. A conductivity-dependent
 mesh can produce a large spurious secondary signal there.
-Use ``--backend mg`` for CPU multigrid. For a small secondary field,
+Use ``--backend mg`` with ``fs2d_s`` or ``fs3d_s`` for single-precision CPU
+multigrid, or ``--backend direct`` for the double-precision reference.
+For a small secondary field,
 repeat both solves with ``--tolerance 1e-5`` and compare the difference
 against the measurement uncertainty. A small residual for the total
 field can still dominate a subtraction. For SYCL select ``--backend sycl``
