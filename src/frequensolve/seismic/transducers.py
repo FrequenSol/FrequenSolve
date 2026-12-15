@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from frequensolve.units import Q_
+from frequensolve.units import Q_, _angle_in, _is_unitless, default_units
 from frequensolve.util.mixins import ExportContext
 
 if TYPE_CHECKING:
@@ -41,6 +41,11 @@ class CircularTransducerArray:
 
     Pressure is a reference incident amplitude, not a piezoelectric calibration.
     A 2D aperture represents an infinitely extended axial strip.
+    ``start_angle`` is the first element's center angle, as an angular
+    quantity or a bare number in the default angle unit in scope when the
+    angles are used: degrees, or a project's inside
+    ``with fs.using_unit_defaults(project):``. :meth:`acquisition` places the
+    apertures when called, so wrap that call to use a project's angle unit.
     """
 
     radius: Any
@@ -48,7 +53,7 @@ class CircularTransducerArray:
     count: int
     sound_speed: Any
     center: Any = None
-    start_angle: float = -90.0
+    start_angle: Any = Q_(-90.0, "deg")
     pressure: Any = None
     taper_fraction: float = 0.2
 
@@ -68,8 +73,8 @@ class CircularTransducerArray:
             raise ValueError(
                 "Aperture width must be below a semicircle and cannot exceed element pitch"
             )
-        if not np.isfinite(self.start_angle):
-            raise ValueError("start_angle must be finite (degrees)")
+        if not np.isfinite(self._start_angle_deg):
+            raise ValueError("start_angle must be finite")
         if not 0 < self.taper_fraction <= 1:
             raise ValueError("taper_fraction must lie in (0, 1]")
         center = Q_([0.0, 0.0], "m") if self.center is None else self.center
@@ -82,9 +87,13 @@ class CircularTransducerArray:
         object.__setattr__(self, "pressure", pressure)
 
     @property
+    def _start_angle_deg(self) -> float:
+        return _angle_in(self.start_angle, "deg", "start_angle")
+
+    @property
     def angles_deg(self) -> np.ndarray:
-        """Element-center angles measured from the first coordinate axis."""
-        return self.start_angle + np.arange(self.count) * 360.0 / self.count
+        """Element-center angles in degrees, measured from the first coordinate axis."""
+        return self._start_angle_deg + np.arange(self.count) * 360.0 / self.count
 
     @property
     def centers(self) -> Quantity:
@@ -121,6 +130,9 @@ class CircularTransducerArray:
         acquisition = Acquisition(
             max_batch=int(self.count), extra={"equivalent_sources": self.to_fs()}
         )
+        if _is_unitless(self.start_angle):
+            # The apertures are placed now; export checks the angle unit.
+            acquisition._bare_angle_units = default_units("angle")
         # Zero-strength catalog points provide stable RHS identities, not point loads.
         catalog = self.center + 0.99 * (self.centers - self.center)
         acquisition.add_sources(

@@ -27,6 +27,15 @@ def _scalar(h5: Any, key: Any) -> Any:
     return value.item()
 
 
+def _job_receiver_group(job: Any, group: Any) -> Any:
+    """Return the job's definition of receiver ``group``, or ``None``."""
+    try:
+        groups = job.effective_simulation.acquisition.receiver_groups
+    except Exception:
+        return None
+    return next((g for g in groups if g.name == group), None)
+
+
 # Per-sample shards (fs-time-step-1) and held block shards (fs-time-steps-1),
 # whose payloads carry a leading sample axis matching the time_step vector.
 _TIME_SCHEMAS = ("fs-time-step-1", "fs-time-steps-1")
@@ -52,6 +61,7 @@ class TransientDataset:
         self.result = job.operation_result(result_path=result_path, task=task)
         self._time = job._result_time(self.result)
         self._groups: dict[str, Any] = {}
+        self._schedules: dict[str, Any] = {}
         metadata = {
             a.id: a
             for a in self.result.artifacts
@@ -164,6 +174,7 @@ class TransientDataset:
                     if name in self._groups:
                         raise ValueError(f"Ambiguous time-output group: {name}")
                     self._groups[name] = (family, path)
+                    self._schedules[name] = schedule
         for name, schedule in requests.items():
             if name not in self._groups and np.any(
                 schedule.steps(self._time) >= first_step
@@ -183,7 +194,10 @@ class TransientDataset:
         """Read one group and optional completed steps as a physical xarray."""
         import xarray as xr
 
-        from frequensolve.seismic.trace_store import TraceStore
+        from frequensolve.seismic.trace_store import (
+            TraceStore,
+            _receiver_position_coords,
+        )
 
         family, path = self._groups[group]
         selected = (
@@ -254,15 +268,22 @@ class TransientDataset:
                 TraceStore._trace_coordinates(meta, meta[path], group, dims, shape)
             )
             coords.update(
-                time=self._time.start + selected * self._time.dt,
+                time=_schedule_times(self._schedules.get(group), self._time, selected),
                 step=("time", selected.astype(np.int64)),
             )
             output = xr.DataArray(
                 np.stack(arrays), dims=["time", *dims], coords=coords, name=group
             )
             for key in ("units", "dimension"):
-                if key in attrs:
-                    values = _strings(attrs[key])
+                source_key = key
+                if key == "units" and key not in attrs:
+                    source_key = "value_convention_primal_units"
+                if source_key in attrs:
+                    values = _strings(attrs[source_key])
+                    if key == "units" and values and len(set(values)) == 1:
+                        # One unit for every component, as frequency traces report it.
+                        output.attrs["units"] = values[0]
+                        continue
                     if "component" in dims and len(values) == output.sizes["component"]:
                         output = output.assign_coords({key: ("component", values)})
                     else:
@@ -277,15 +298,15 @@ class TransientDataset:
                                 "Sparse trace table does not match payload"
                             )
                         output = output.assign_coords({key: ("trace", values)})
-            receiver_path = f"survey/receiver_groups/{group}/receivers/coordinates"
-            if "receiver" in dims and receiver_path in meta:
-                xyz = np.asarray(meta[receiver_path][()]).T
-                if xyz.ndim == 2 and xyz.shape[0] == output.sizes["receiver"]:
-                    axes = ("x", "z") if xyz.shape[1] == 2 else ("x", "y", "z")
-                    output = output.assign_coords(
-                        {axis: ("receiver", xyz[:, i]) for i, axis in enumerate(axes)}
-                    )
             if "receiver" in dims:
+                output = output.assign_coords(
+                    _receiver_position_coords(
+                        meta,
+                        group,
+                        output.sizes["receiver"],
+                        _job_receiver_group(self.job, group),
+                    )
+                )
                 from frequensolve.simulation._acquisition_motion import (
                     receiver_trace_coordinates,
                 )
@@ -294,7 +315,18 @@ class TransientDataset:
                     receiver_trace_coordinates(self.job, group, output.time)
                 )
             output.attrs.update(sample_axis="time", time_units="s")
+            output["time"].attrs.update(units="s", long_name="Time")
             return output
+
+    def resolve_source(self, group: Any, source: Any) -> int:
+        """Return the source id selected by a source name or id."""
+        if not isinstance(source, (str, bytes, np.bytes_)):
+            return source
+        from frequensolve.seismic.trace_store import _source_names
+
+        family, _ = self._groups[group]
+        with h5py.File(family["metadata"].path, "r") as meta:
+            return _source_names(meta).resolve(source, group)
 
     def time_domain(
         self,
@@ -304,14 +336,57 @@ class TransientDataset:
         *,
         steps: Any = None,
     ) -> Any:
-        """Read native time samples, optionally selecting dense labels."""
+        """Read native time samples, optionally selecting dense labels.
+
+        ``source`` may be a source name given to the acquisition or a source id.
+        """
         data = self.read(group, steps=steps)
+        if not _is_source_label(data, source):
+            source = self.resolve_source(group, source)
         selectors = {
             key: value
             for key, value in (("component", component), ("source", source))
             if value is not None
         }
         return data.sel(**selectors)
+
+
+def _schedule_times(schedule: Any, time: Any, steps: NDArray[Any]) -> NDArray[Any]:
+    """Return time labels from the output schedule, not from accumulated steps.
+
+    Steps on an interval grid are labelled ``start + index * interval`` and
+    steps of explicit output times take those times, so equal schedules give
+    identical labels whatever the integration step. Other steps (stride
+    schedules, end points off the grid) are ``start + step * dt``.
+    """
+    from frequensolve.simulation.time import _grid_integer
+
+    steps = np.asarray(steps, dtype=np.int64)
+    labels = time.start + steps * time.dt
+    if schedule is None or time.dt is None:
+        return labels
+    if schedule.times is not None:
+        for value in schedule.times:
+            ratio = (value - time.start) / time.dt
+            if _grid_integer(ratio):
+                labels[steps == round(ratio)] = value
+    elif schedule.interval is not None:
+        ratio = schedule.interval / time.dt
+        if _grid_integer(ratio) and round(ratio) >= 1:
+            stride = round(ratio)
+            on_grid = steps % stride == 0
+            labels[on_grid] = (
+                time.start + (steps[on_grid] // stride) * schedule.interval
+            )
+    return labels
+
+
+def _is_source_label(data: Any, source: Any) -> bool:
+    """Whether ``source`` is already one of the gather's dense source labels."""
+
+    if not isinstance(source, str) or "source" not in getattr(data, "coords", {}):
+        return False
+    return source in np.asarray(data.coords["source"].values).tolist()
 
 
 @dataclass(frozen=True)
@@ -415,6 +490,8 @@ class ModalTransientDataset:
         delta_theta: Any = 0.0,
     ) -> Any:
         data = self.read(group, steps=steps, delta_theta=delta_theta)
+        if not _is_source_label(data, source):
+            source = self.datasets[0].resolve_source(group, source)
         return data.sel(
             **{
                 k: v

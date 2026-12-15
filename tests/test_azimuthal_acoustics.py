@@ -181,7 +181,7 @@ def test_mode_loading_reconstruction_and_partial_retry(tmp_path):
     assert job.task_manifest_file(1).exists() and job.task_manifest_file(3).exists()
 
 
-def test_modal_restart_selects_and_checks_each_checkpoint(tmp_path):
+def test_modal_restart_selects_each_mode_checkpoint(tmp_path):
     import h5py
 
     job = modal_job(tmp_path)
@@ -190,15 +190,11 @@ def test_modal_restart_selects_and_checks_each_checkpoint(tmp_path):
     for task in range(1, 4):
         path = tmp_path / "restart" / "modes" / f"mode_{task-1:06d}"
         path.mkdir(parents=True)
-        (path / "azimuthal_mode_R00000.txt").write_text(str(task - 1))
         with h5py.File(path / "newmark_manifest_R00000.h5", "w") as h:
             h["layout"] = [2, 0, 2, task]
             h["scheme"] = [task * 0.1, 0, 1, 0.1, 0.25, 0.5]
     assert [job.restart_step(i) for i in (1, 2, 3)] == [1, 2, 3]
     job._input_fingerprint_payload()
-    (path / "azimuthal_mode_R00000.txt").write_text("0")
-    with pytest.raises(ValueError, match="azimuthal_mode"):
-        job._input_fingerprint_payload()
 
 
 @pytest.mark.parametrize("backend", ["slurm", "aws"])

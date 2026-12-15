@@ -3,10 +3,11 @@
 import copy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Literal, Mapping, Optional, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Union
 
 import xarray as xr
 
+from frequensolve._property_names import PROPERTY_UNITS
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.model.attenuation import AttenuationConfig
 from frequensolve.model.implicit_geometry import (
@@ -16,8 +17,14 @@ from frequensolve.model.implicit_geometry import (
     split_surface_payloads,
 )
 from frequensolve.model.parameterization import MeshPropertySpace
-from frequensolve.model.property import Property, PropertyMap
+from frequensolve.model.property import (
+    Property,
+    PropertyMap,
+    _write_default_units,
+    canonical_property_name,
+)
 from frequensolve.model.regions import ModelRegion
+from frequensolve.units import UnitInputs, default_units
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.mixins import (
     ExportContext,
@@ -28,6 +35,30 @@ from frequensolve.util.named_list import NamedList
 from frequensolve.util.physics import model_dimension
 
 __all__ = ["ModelSubdomain", "ModelBase"]
+
+
+def _saved_property_payload(name: str, value: Any) -> Any:
+    """Give a property saved before default units its registered unit.
+
+    Simulations saved before bare numbers used the default-units table wrote
+    bare properties in the solver's registered units: ``vp`` km/s, ``rho``
+    g/cm^3, anisotropy ``phi`` and ``theta`` radians, ``kappa`` darcy.
+    Properties saved since always carry their units.
+    """
+
+    from frequensolve.simulation._legacy_units import _reading_legacy_input
+
+    if not _reading_legacy_input() or not isinstance(value, Mapping):
+        return value
+    try:
+        units = PROPERTY_UNITS.get(canonical_property_name(name))
+    except Exception:
+        units = None
+    if units is None or "units" in value:
+        return value
+    value = copy.deepcopy(dict(value))
+    _write_default_units(value, units)
+    return value
 
 
 @dataclass(kw_only=True)
@@ -122,6 +153,25 @@ class ModelSubdomain(ExtraFieldsMixin):
         """
 
         self.properties[key] = value
+
+    def remove_property(self, key: str) -> Property:
+        """Remove a material property and return it.
+
+        Args:
+            key: Property name or alias.
+
+        Raises:
+            KeyError: If the subdomain has no such property.
+        """
+
+        if key not in self.properties:
+            raise KeyError(
+                f"Subdomain {self.name!r} has no property {key!r}; it has "
+                f"{sorted(self.properties)}"
+            )
+        removed = self.properties[key]
+        del self.properties[key]
+        return removed
 
     def set_field(self, key: str, value: Union[float, xr.DataArray]) -> None:
         """Set or replace named data used by property expressions.
@@ -221,7 +271,7 @@ class ModelSubdomain(ExtraFieldsMixin):
                     grid = CartesianGrid.from_fs(value["grid"]).as_xarray()
                 except Exception:
                     grid = None
-            props[prop] = value
+            props[prop] = _saved_property_payload(prop, value)
 
         data.pop("frame", None)
         return cls(
@@ -267,7 +317,7 @@ class ModelSubdomain(ExtraFieldsMixin):
 
 @register_class
 @dataclass(kw_only=True)
-class ModelBase(ExtraFieldsMixin):
+class ModelBase(UnitInputs, ExtraFieldsMixin):
     """Base class for serializable simulation models.
 
     Args:
@@ -292,6 +342,8 @@ class ModelBase(ExtraFieldsMixin):
         Concrete model types are registered in ``class_registry`` and are
         dispatched by ``from_fs`` when the payload ``_type`` names a subclass.
     """
+
+    _unit_inputs = {"reference_frequency": "frequency"}
 
     name: str = "model"
     dimension: Union[Literal[0], int, float, str] = 0  # 0 is used as an invalid value.
@@ -432,6 +484,9 @@ class ModelBase(ExtraFieldsMixin):
             **({"surfaces": surfaces} if surfaces else {}),
             **({"regions": [r.to_fs() for r in self.regions]} if self.regions else {}),
         }
+        # Sauce reads implicit-surface and blend lengths without their own
+        # units in Model/units; a loaded payload keeps the units it was saved in.
+        payload["units"] = extra.pop("units", None) or default_units("length")
         return merge_extra(payload, extra, "Model")
 
     @classmethod
@@ -504,6 +559,28 @@ class ModelBase(ExtraFieldsMixin):
         if subdomain.name is None:
             subdomain.name = f"unlabeled_{len(self.subdomains)}"
         self.subdomains.append(subdomain)
+
+    def remove_property(self, key: str) -> List[str]:
+        """Remove a material property from every subdomain that defines it.
+
+        For one subdomain use ``model.layers[name].remove_property(key)``.
+
+        Args:
+            key: Property name or alias.
+
+        Returns:
+            Names of the subdomains the property was removed from.
+
+        Raises:
+            KeyError: If no subdomain defines the property.
+        """
+
+        holders = [item for item in self.subdomains if key in item.properties]
+        if not holders:
+            raise KeyError(f"No subdomain of the model has property {key!r}")
+        for subdomain in holders:
+            subdomain.remove_property(key)
+        return [str(subdomain.name) for subdomain in holders]
 
     def __iadd__(
         self, other: Union[ModelSubdomain, RBFSurface, ImplicitSurface, ModelRegion]

@@ -40,6 +40,7 @@ from frequensolve.seismic.sparse_survey import (
     SparseSurvey,
     SparseTrace,
 )
+from frequensolve.units import _check_bare_angle_units
 from frequensolve.util.mixins import (
     ExportContext,
     ExtraFieldsMixin,
@@ -118,7 +119,14 @@ def _loading_boundary_name(loading: Any) -> Optional[str]:
 
 @dataclass(init=False)
 class Acquisition(ExtraFieldsMixin):
-    """Physical sources, optional RHS encoding, receivers, and surveys."""
+    """Physical sources, optional RHS encoding, receivers, and surveys.
+
+    ``write_vtk`` controls the source and receiver schematic the solver writes
+    to ``results/ParaView/Acquisition`` during the first task, independent of
+    ``VtkOutput`` requests. When omitted, the solver writes it for surveys with
+    fewer than one million source and receiver points; pass ``write_vtk=False``
+    to skip it.
+    """
 
     source_geometry: Optional[SourceGeometry] = None
     source_signature: Optional[Any] = None
@@ -296,6 +304,11 @@ class Acquisition(ExtraFieldsMixin):
             JSON-compatible acquisition block.
         """
 
+        _check_bare_angle_units(
+            getattr(self, "_bare_angle_units", None),
+            "This acquisition",
+            "call CircularTransducerArray.acquisition()",
+        )
         all_boundary_loadings = [
             *self.boundary_loadings,
             *_coerce_boundary_loadings(boundary_loadings),
@@ -381,10 +394,11 @@ class Acquisition(ExtraFieldsMixin):
         loadings = list(
             self.boundary_loadings if boundary_loadings is None else boundary_loadings
         )
+        impedance = self.extra.get("impedance_sources")
         selected = self.extra.get("active_sources")
         if selected is not None:
             count = self.known_source_field_count()
-            if self.source_encoding is not None or loadings:
+            if self.source_encoding is not None or loadings or impedance is not None:
                 raise ValueError(
                     "Active source selection requires physical point shots"
                 )
@@ -419,9 +433,9 @@ class Acquisition(ExtraFieldsMixin):
         if geometry is None:
             if self.source_encoding is not None:
                 raise ValueError("source_encoding requires source_geometry")
-            if not loadings:
+            if not loadings and impedance is None:
                 raise ValueError(
-                    "fs-acquisition-2 requires source_geometry or boundary_loadings"
+                    "fs-acquisition-2 requires source_geometry, boundary_loadings, or impedance_sources"
                 )
             return
         if geometry.kind not in _SOURCE_KINDS:
@@ -712,6 +726,17 @@ class Acquisition(ExtraFieldsMixin):
 
         return int(self.known_source_point_count() or 0)
 
+    def known_receiver_count(self) -> Optional[int]:
+        """Return the solver's global receiver count, or ``None`` when a group's is solver-defined."""
+
+        total = 0
+        for group in self.receiver_groups:
+            count = group.known_output_size
+            if count is None:
+                return None
+            total += count
+        return total
+
     def known_source_field_count(self) -> Optional[int]:
         """Return the logical RHS/source-field count when locally known."""
 
@@ -732,6 +757,31 @@ class Acquisition(ExtraFieldsMixin):
             return None
         if names or loading_names:
             return len(set(names) | loading_names)
+        if self.source_geometry is None and not self.boundary_loadings:
+            impedance = self.extra.get("impedance_sources")
+            if isinstance(impedance, Mapping) and impedance.get("_type") in (
+                "MaxwellPlaneWave",
+                "PoroelasticPlaneWave",
+                "MTLayered",
+            ):
+                waves = impedance.get("waves")
+                if not isinstance(waves, (list, tuple)) or not waves:
+                    return None
+                rhs_ids = set()
+                for index, wave in enumerate(waves, 1):
+                    if not isinstance(wave, Mapping):
+                        return None
+                    rhs = wave.get("rhs", index)
+                    if (
+                        isinstance(rhs, bool)
+                        or not isinstance(rhs, Integral)
+                        or rhs < 1
+                    ):
+                        return None
+                    rhs_ids.add(int(rhs))
+                if max(rhs_ids) == len(rhs_ids):
+                    return len(rhs_ids)
+                return None
         return count
 
     def source_field_count(self) -> int:

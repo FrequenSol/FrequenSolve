@@ -61,6 +61,13 @@ from frequensolve.simulation.jobs.artifacts import TraceOutputSpec
 from frequensolve.simulation.jobs.base import BaseJob
 from frequensolve.simulation.outputs import JobOutputs, Output
 from frequensolve.simulation.simulation import BaseSimulation
+from frequensolve.units import (
+    Q_,
+    _solver_frequencies_in_hz,
+    default_units,
+    is_quantity,
+    unit_expression,
+)
 from frequensolve.util.atomic import atomic_output_path
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import ExportContext
@@ -113,14 +120,15 @@ _DEFAULT_MISFIT: Dict[str, Any] = {"objective": {"kind": "l2"}}
 def _normalized_frequencies(
     values: Union[Sequence[Union[float, complex]], np.ndarray],
 ) -> list:
-    """Normalize Laplace samples to the solver's negative-imaginary convention."""
+    """Normalize Laplace samples to the solver's negative-imaginary convention.
 
-    frequencies = np.asarray(values)
-    if frequencies.size == 0:
+    Values may be Pint quantities; bare numbers are hertz.
+    """
+
+    frequencies = _solver_frequencies_in_hz(values)
+    if not frequencies:
         raise ValueError("imaging jobs require at least one frequency")
-    if np.iscomplexobj(frequencies):
-        return [complex(value.real, -abs(value.imag)) for value in frequencies]
-    return frequencies.astype(float).tolist()
+    return frequencies
 
 
 def _job_path(
@@ -257,28 +265,68 @@ def _qualified_active(values: Sequence[str]) -> List[str]:
     return active
 
 
+def _window_lengths(
+    value: Mapping[str, Any], keys: Sequence[str], label: str
+) -> Tuple[List[float], Optional[str]]:
+    """Return lengths ``value[key]`` in one unit and that unit.
+
+    Quantities share the first quantity's units, else ``value["units"]``;
+    ``None`` units mean the simulation's default length, written with the
+    job (see :func:`_with_window_units`).
+    """
+
+    units = value.get("units")
+    units = None if units is None else unit_expression(units).strip()
+    if units == "":
+        raise ValueError(f"{label} units must be non-empty")
+    lengths = [value.get(key) for key in keys]
+    if units is None:
+        units = next(
+            (unit_expression(v.units) for v in lengths if is_quantity(v)), None
+        )
+    out: List[float] = []
+    for key, length in zip(keys, lengths):
+        if is_quantity(length):
+            try:
+                length = length.to(units).magnitude
+            except Exception as exc:
+                raise ValueError(f"{label} {key} must be a length") from exc
+        out.append(float(length))
+    return out, units
+
+
+def _with_window_units(value: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return a taper or window request with its units, the default if unset."""
+
+    return {**value, "units": value.get("units") or default_units("length")}
+
+
 def _source_taper(value: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Validate one physical source-proximity sensitivity taper."""
+    """Validate one physical source-proximity sensitivity taper.
+
+    ``d0`` and ``d1`` are length quantities or numbers in ``units`` (the
+    simulation's default length when omitted).
+    """
 
     if value is None:
         return None
     missing = {"d0", "d1"}.difference(value)
     if missing:
         raise ValueError("source taper requires d0 and d1")
-    d0 = float(value["d0"])
-    d1 = float(value["d1"])
-    units = str(value.get("units", "m")).strip()
+    (d0, d1), units = _window_lengths(value, ("d0", "d1"), "source taper")
     if not np.isfinite(d0) or d0 < 0.0:
         raise ValueError("source taper d0 must be finite and nonnegative")
     if not np.isfinite(d1) or d1 <= d0:
         raise ValueError("source taper d1 must be finite and greater than d0")
-    if not units:
-        raise ValueError("source taper units must be non-empty")
     return {"d0": d0, "d1": d1, "units": units}
 
 
 def _spatial_window(value: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Validate one axis-aligned physical sensitivity window."""
+    """Validate one axis-aligned physical sensitivity window.
+
+    ``minimum``, ``maximum`` and ``taper`` are length quantities or numbers in
+    ``units`` (the simulation's default length when omitted).
+    """
 
     if value is None:
         return None
@@ -286,10 +334,9 @@ def _spatial_window(value: Optional[Mapping[str, Any]]) -> Optional[Dict[str, An
     if missing:
         raise ValueError("spatial window requires axis, minimum, and maximum")
     axis = str(value["axis"]).strip().lower()
-    minimum = float(value["minimum"])
-    maximum = float(value["maximum"])
-    taper = float(value.get("taper", 0.0))
-    units = str(value.get("units", "m")).strip()
+    (minimum, maximum, taper), units = _window_lengths(
+        {"taper": 0.0, **value}, ("minimum", "maximum", "taper"), "spatial window"
+    )
     if axis not in {"x", "y", "z"}:
         raise ValueError("spatial window axis must be x, y, or z")
     if not np.isfinite(minimum) or not np.isfinite(maximum) or maximum <= minimum:
@@ -301,8 +348,6 @@ def _spatial_window(value: Optional[Mapping[str, Any]]) -> Optional[Dict[str, An
             "spatial window taper must be finite, nonnegative, and no greater "
             "than half the window width"
         )
-    if not units:
-        raise ValueError("spatial window units must be non-empty")
     return {
         "axis": axis,
         "minimum": minimum,
@@ -771,6 +816,8 @@ def _validate_wri(value: Mapping[str, Any]) -> Dict[str, Any]:
         "data_scale",
         "objective_normalization",
         "normalization_only",
+        "correction_split",
+        "local_correction_weight",
         "formulation",
         "receiver_group",
         "receiver_groups",
@@ -810,6 +857,17 @@ def _validate_wri(value: Mapping[str, Any]) -> Dict[str, Any]:
         payload["normalization_only"] = value["normalization_only"]
         if value["normalization_only"] and "curvature" in value:
             raise ValueError("WRI normalization_only does not compute curvature")
+    if "local_correction_weight" in value:
+        weight = float(value["local_correction_weight"])
+        if not np.isfinite(weight) or weight < 1.0:
+            raise ValueError(
+                "wri local_correction_weight must be finite and at least one"
+            )
+        payload["local_correction_weight"] = weight
+    if "correction_split" in value:
+        if not isinstance(value["correction_split"], bool):
+            raise ValueError("wri correction_split must be boolean")
+        payload["correction_split"] = value["correction_split"]
     if "data_scale" in value:
         scale = value["data_scale"]
         if isinstance(scale, str):
@@ -903,6 +961,7 @@ def _validate_extension_solver(
         raise TypeError("extension solver must be a mapping")
     allowed = {
         "damping",
+        "relative_damping",
         "lag_penalty",
         "lag_scale",
         "field_scales",
@@ -929,14 +988,22 @@ def _validate_extension_solver(
         raise ValueError(
             f"unsupported extension solver option(s): {', '.join(unknown)}"
         )
-    missing = sorted({"damping", "solution", "report"}.difference(value))
+    missing = sorted({"solution", "report"}.difference(value))
     if missing:
         raise ValueError(f"extension solver requires {', '.join(missing)}")
+    if ("damping" in value) == ("relative_damping" in value):
+        raise ValueError("extension solver requires damping or relative_damping")
     payload: Dict[str, Any] = {}
-    damping = float(value["damping"])
-    if not np.isfinite(damping) or damping <= 0.0:
-        raise ValueError("extension solver damping must be finite and positive")
-    payload["damping"] = damping
+    key = "damping" if "damping" in value else "relative_damping"
+    damping = np.asarray(value[key], dtype=float)
+    if (
+        damping.ndim > (1 if key == "damping" else 0)
+        or not damping.size
+        or not np.all(np.isfinite(damping))
+        or np.any(damping <= 0.0)
+    ):
+        raise ValueError(f"extension solver {key} must be finite and positive")
+    payload[key] = damping.tolist()
     if "frequency_weights" in value:
         weights = np.asarray(value["frequency_weights"], dtype=float)
         if (
@@ -1018,7 +1085,7 @@ def _validate_extension(
 ) -> Dict[str, Any]:
     if not isinstance(value, Mapping):
         raise TypeError("extension must be a mapping")
-    allowed = {"fields", "direction", "covector", "manifest", "solver"}
+    allowed = {"fields", "direction", "covector", "manifest", "image", "solver"}
     unknown = sorted(set(value).difference(allowed))
     if unknown:
         raise ValueError(f"unsupported extension option(s): {', '.join(unknown)}")
@@ -1034,24 +1101,27 @@ def _validate_extension(
         if control in seen:
             raise ValueError(f"duplicate extension control {control!r}")
         seen.add(control)
-        has_lags = "lags" in field
-        has_offsets = "offsets" in field
-        if has_lags == has_offsets:
-            raise ValueError("extension fields need exactly one of lags or offsets")
+        # ``lags`` (full source delays) is only written for solvers without
+        # ``imaging.extension.half_lags``; see HalfLags.to_fs.
+        axes = [key for key in ("half_lags", "lags", "offsets") if key in field]
+        if len(axes) != 1:
+            raise ValueError(
+                "extension fields need exactly one of half_lags or offsets"
+            )
         entry: Dict[str, Any] = {"control": control}
-        if has_lags:
-            lags = field["lags"]
+        if axes[0] != "offsets":
+            lags = field[axes[0]]
             missing = sorted({"count", "origin", "spacing", "units"}.difference(lags))
             if missing:
-                raise ValueError(f"extension lags require {', '.join(missing)}")
+                raise ValueError(f"extension {axes[0]} require {', '.join(missing)}")
             count = int(lags["count"])
             spacing = float(lags["spacing"])
             units = str(lags["units"]).strip()
             if count < 1 or not np.isfinite(spacing) or spacing <= 0.0 or not units:
                 raise ValueError(
-                    "extension lags need count >= 1, positive spacing, units"
+                    f"extension {axes[0]} need count >= 1, positive spacing, units"
                 )
-            entry["lags"] = {
+            entry[axes[0]] = {
                 "count": count,
                 "origin": float(lags["origin"]),
                 "spacing": spacing,
@@ -1090,6 +1160,19 @@ def _validate_extension(
         payload["covector"] = _output_path(value["covector"], result_dir)
     if value.get("manifest") is not None:
         payload["manifest"] = _output_path(value["manifest"], result_dir)
+    if value.get("image") is not None:
+        image = value["image"]
+        if not isinstance(image, Mapping) or set(image).difference(
+            {"path", "paraview"}
+        ):
+            raise ValueError("extension.image accepts path and paraview")
+        path = image.get("path")
+        if not isinstance(path, (str, Path)) or Path(path).suffix != ".h5":
+            raise ValueError("extension.image.path must end in .h5")
+        para = image.get("paraview", False)
+        if not isinstance(para, bool):
+            raise ValueError("extension.image.paraview must be a boolean")
+        payload["image"] = {"path": _output_path(path, result_dir), "paraview": para}
     if value.get("solver") is not None:
         payload["solver"] = _validate_extension_solver(value["solver"], result_dir)
     return payload
@@ -1161,9 +1244,9 @@ def _validate_reflectivity(
     if "workspace_mb" in value:
         warnings.warn(WORKSPACE_DEPRECATION, DeprecationWarning, stacklevel=3)
     if "solver" in value:
-        from .rwi import _solver_options
+        from .rwi import _solver_options, _wire_solver
 
-        payload["solver"] = _solver_options(value["solver"])
+        payload["solver"] = _wire_solver(_solver_options(value["solver"]))
         for key, suffix in (("solution", ".h5"), ("report", ".json")):
             output = _output_path(payload["solver"][key], result_dir)
             if output is None or output.suffix != suffix:
@@ -1277,8 +1360,15 @@ class FWIOperatorJob(_ImagingJobBase):
             postprocess to the covector task parts.
         weights: Optional per-frequency weights for that postprocess.
         control_active: Unqualified names for ``control_sensitivities.active``.
-        sensitivity_quadrature: Defaults to ``"auto"``: unweighted tensor-node sensitivities for pullbacks.
-            Explicit ``"material_intersections"`` selects approximate continuous pullbacks.
+        sensitivity_quadrature: Defaults to ``"wavefield"``: gradients, VJPs
+            and receiver VJPs integrate with the quadrature of the JVP and
+            normal actions, so pullbacks are the exact coefficient covectors of
+            the discrete objective (``vjp`` is the transpose of ``jvp``).
+            ``"auto"`` is equivalent: it keeps native quadrature for every
+            ``fwi_operator`` action. Explicit ``"tensor_points"`` samples
+            tensor-hat controls at their nodes without cell-volume weights;
+            explicit ``"material_intersections"`` selects approximate
+            continuous pullbacks.
         gram_derivative: Optional ``control_sensitivities.gram_derivative``.
         outputs: Optional output requests.
     """
@@ -1538,9 +1628,12 @@ class FWIOperatorJob(_ImagingJobBase):
         if gram_derivative is not None and gram_derivative not in {"frozen", "total"}:
             raise ValueError("gram_derivative must be 'frozen' or 'total'")
         self.gram_derivative = gram_derivative
-        self._sensitivity_quadrature_explicit = sensitivity_quadrature is not None
+        # Sauce's own default ("auto") samples degree-one tensor lattices at
+        # their nodes for pullbacks only, which is not the transpose of the JVP;
+        # operator jobs request the shared discrete rule explicitly.
+        self._sensitivity_quadrature_explicit = True
         if sensitivity_quadrature is None:
-            sensitivity_quadrature = "auto"
+            sensitivity_quadrature = "wavefield"
         if sensitivity_quadrature not in {
             "auto",
             "wavefield",
@@ -1786,8 +1879,6 @@ class FWIOperatorJob(_ImagingJobBase):
         elif action == "wri":
             if self.wri is None:
                 raise ValueError("action wri requires wri options with a penalty")
-            if self.covector is None and not self.wri.get("normalization_only", False):
-                raise ValueError("wri requires a covector (model_covector) output")
             if self.wri.get("normalization_only", False) and self.smoothing is not None:
                 raise ValueError("WRI normalization_only has no covector to smooth")
             if "curvature" in self.wri:
@@ -1805,6 +1896,14 @@ class FWIOperatorJob(_ImagingJobBase):
                     if self.wri.get("formulation", "centered") == "centered"
                     else "joint_schur"
                 )
+            if "curvature" in self.wri and self.covector is None:
+                raise ValueError(
+                    "wri curvature requires a covector (model_covector) output"
+                )
+            if "diagonal" in self.wri and self.covector is None:
+                raise ValueError(
+                    "wri diagonal requires a covector (model_covector) output"
+                )
             if self.balance is not None:
                 raise ValueError("balance is only written by calibrate")
         elif action == "linearize":
@@ -1818,6 +1917,10 @@ class FWIOperatorJob(_ImagingJobBase):
                     "covector requires solve with model_gradient or reduced_normal"
                 )
         elif action == "jvp":
+            if self.extension is not None and self.extension.get("image") is not None:
+                raise ValueError(
+                    "extension.image requires linearize, vjp, normal or solve"
+                )
             if self.objective_vector is None:
                 raise ValueError("jvp requires an objective_vector output")
             if self.covector is not None:
@@ -1840,8 +1943,13 @@ class FWIOperatorJob(_ImagingJobBase):
             if self.direction is not None:
                 raise ValueError("vjp does not take a direction")
             if has_extension:
-                if self.extension.get("covector") is None:  # type: ignore[union-attr]
-                    raise ValueError("extension vjp requires extension.covector")
+                if (
+                    self.extension.get("covector") is None
+                    and self.extension.get("image") is None
+                ):
+                    raise ValueError(
+                        "extension vjp requires extension.covector or extension.image"
+                    )
                 if self.covector is not None:
                     raise ValueError(
                         "extension vjp writes extension.covector, not covector"
@@ -1855,7 +1963,8 @@ class FWIOperatorJob(_ImagingJobBase):
                 missing = [
                     key
                     for key in ("direction", "covector")
-                    if self.extension.get(key) is None  # type: ignore[union-attr]
+                    if self.extension.get(key) is None
+                    and (key != "covector" or self.extension.get("image") is None)
                 ]
                 if missing:
                     raise ValueError(
@@ -2107,9 +2216,13 @@ class FWIOperatorJob(_ImagingJobBase):
         return _task_path(self.receiver_vector, task)
 
     def _uses_control_sensitivities(self) -> bool:
+        pullbacks = {"linearize", "vjp", "receiver_vjp"}
+        if self.sensitivity_quadrature != "wavefield":
+            # WRI gradients follow an explicitly selected approximate rule too.
+            pullbacks.add("wri")
         return (
             self._sensitivity_quadrature_explicit
-            and self.action in {"linearize", "vjp", "receiver_vjp", "wri"}
+            and self.action in pullbacks
             and self.extension is None
         ) or any(
             value is not None
@@ -2592,9 +2705,9 @@ class FWIOperatorJob(_ImagingJobBase):
             op["reduced_normal"] = dict(self.reduced_normal)
         payload["fwi_operator"] = op
 
-        if self._uses_control_sensitivities() or self.action == "wri":
-            # WRI always carries control_sensitivities: Sauce reads its material
-            # subspace there and rejects curvature requests without the block.
+        if self._uses_control_sensitivities() or (
+            self.action == "wri" and self.covector is not None
+        ):
             sensitivities: Dict[str, Any] = {}
             if self.control_active is not None:
                 sensitivities["active"] = list(self.control_active)
@@ -2627,6 +2740,9 @@ class FWIOperatorJob(_ImagingJobBase):
         for key in ("direction", "covector", "manifest"):
             if extension.get(key) is not None:
                 extension[key] = _job_path(extension[key], ctx, False)
+        image = extension.get("image")
+        if image:
+            image["path"] = _job_path(image["path"], ctx, False)
         solver = extension.get("solver")
         if solver:
             solver["solution"] = _job_path(solver["solution"], ctx, False)
@@ -2861,6 +2977,10 @@ class FWIOperatorJob(_ImagingJobBase):
             k_weights=data.get("k_weights"),
             k_units=data.get("k_units"),
         )
+        if "quadrature" not in sensitivities and job._uses_control_sensitivities():
+            # A pullback saved without a rule ran Sauce's default; keep it implicit.
+            job.sensitivity_quadrature = "auto"
+            job._sensitivity_quadrature_explicit = False
         cls._finish_load(job, data)
         return job
 
@@ -2889,14 +3009,22 @@ class ControlGradientJob(_ImagingJobBase):
         objective_file: Scalar objective output
             (``control_sensitivities.objective``; ``rtm`` and
             ``lsrtm_gradient``, where it is the linearized objective).
-        sensitivity_quadrature: Defaults to ``"auto"`` for tensor-node RTM sensitivities,
-            including receiver-probe diagonals. Explicit ``"material_intersections"``
+        sensitivity_quadrature: Defaults to ``"auto"``: ``rtm`` images sample
+            tensor-hat controls at their nodes without cell-volume weights
+            (including receiver-probe diagonals); other kinds keep native
+            quadrature. Explicit ``"wavefield"`` keeps exact coefficient
+            derivatives for ``rtm``; explicit ``"material_intersections"``
             selects approximate continuous RTM pullbacks.
         gram_derivative: ``"frozen"`` or ``"total"`` DPG Gram dependence.
         current: Optional control-coefficient override file.
         active: Optional ordered unqualified control subspace.
-        source_taper: Optional radial source-proximity taper.
-        spatial_window: Optional axis-aligned sensitivity window.
+        source_taper: Optional radial source-proximity taper
+            ``{"d0", "d1", "units"}``.
+        spatial_window: Optional axis-aligned sensitivity window
+            ``{"axis", "minimum", "maximum", "taper", "units"}``. Lengths of
+            both are quantities or numbers in ``units``, else in the
+            simulation's default length (``m`` unless ``Project(units=...)``
+            says otherwise).
         misfit: ``Imaging.misfit`` mapping or object with ``to_fs``; receiver
             groups are completed from ``observed``.
         weights: Optional per-frequency postprocess weights.
@@ -3389,9 +3517,9 @@ class ControlGradientJob(_ImagingJobBase):
         if self.active is not None:
             sensitivities["active"] = list(self.active)
         if self.source_taper is not None:
-            sensitivities["source_taper"] = dict(self.source_taper)
+            sensitivities["source_taper"] = _with_window_units(self.source_taper)
         if self.spatial_window is not None:
-            sensitivities["spatial_window"] = dict(self.spatial_window)
+            sensitivities["spatial_window"] = _with_window_units(self.spatial_window)
         if self.current is not None:
             sensitivities["current"] = _job_path(self.current, ctx, False)
         if self.weights is not None:
@@ -3798,9 +3926,25 @@ class ImageKernelJob(_ImagingJobBase):
             shape=self.grid.shape,
             artifact_files=files,
             frequencies=tuple(self.f_list),
+            length_units=self._image_length_units(),
         )
         images.require_aggregate()
         return images
+
+    def _image_length_units(self) -> Optional[str]:
+        """Return the coordinate units images are returned in.
+
+        Those of the requested grid, else the simulation's default length
+        (bare grid coordinates are read in it), as for
+        :meth:`ControlVector.to_grid`, so images and control renderings on the
+        same grid overlay without conversion.
+        """
+
+        if self.grid.units:
+            return str(self.grid.units)
+        from frequensolve.units import simulation_default_units
+
+        return simulation_default_units(self.simulation, "length")
 
     @property
     def trace_outputs(self) -> TraceOutputSpec:
@@ -3872,6 +4016,13 @@ class ImageKernelJob(_ImagingJobBase):
                 group["observed"] = self._export_path(
                     path, project_relative=project_relative
                 )
+            elif isinstance(group["observed"], Mapping):
+                ref = dict(group["observed"])
+                if ref.get("file") is not None:
+                    ref["file"] = self._export_path(
+                        ref["file"], project_relative=project_relative
+                    )
+                group["observed"] = ref
             ordered.append(group)
         ordered.extend(by_name.values())
         misfit["receiver_groups"] = ordered
@@ -3982,13 +4133,17 @@ class ImageKernelJob(_ImagingJobBase):
             raise KeyError("ImageKernelJob data must include an 'Imaging' section")
         misfit = imaging.pop("misfit", None) or {}
         groups = misfit.get("receiver_groups") or []
-        observed = {
-            str(group["name"]): path
-            for group in groups
-            if (path := resolve(group.get("observed"))) is not None
-        }
+        observed = {}
         for group in groups:
-            group.pop("observed", None)
+            ref = group.get("observed")
+            if isinstance(ref, Mapping):
+                path = resolve(ref["file"])
+                group["observed"] = {**ref, "file": str(path)}
+            else:
+                group.pop("observed", None)
+                path = resolve(ref)
+            if path is not None:
+                observed[str(group["name"])] = path
         images = {
             image["name"]: ImageSpec(
                 image.get("IC", "up_down"), image.get("property"), image.get("sources")
@@ -4057,7 +4212,8 @@ class SmoothJob(_ImagingJobBase):
 
     Args:
         source_job: :class:`FWIOperatorJob`, :class:`ControlGradientJob` or
-            :class:`ImageKernelJob` whose parts are smoothed.
+            :class:`ImageKernelJob` whose parts are smoothed
+            (:class:`RegularizationJob` also takes a transient job).
         smoothing: :class:`SmoothingConfig` or Sauce smoothing mapping.
         weights: Optional per-frequency weights (parts aggregation only).
         input_vector: Optional ``fs-control-vector-1`` (or native) file or
@@ -4069,6 +4225,8 @@ class SmoothJob(_ImagingJobBase):
 
     postprocess_only: ClassVar[bool] = True
     supports_trace_packing: ClassVar[bool] = False
+    #: Whether a :class:`~frequensolve.TransientJob` may be the source.
+    _transient_sources: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -4080,13 +4238,26 @@ class SmoothJob(_ImagingJobBase):
         gradient: Optional[Union[str, Path]] = None,
         name: Optional[str] = None,
     ) -> None:
+        from frequensolve.simulation.jobs.transient import TransientJob
+
+        transient = isinstance(source_job, TransientJob)
+        if transient and not self._transient_sources:
+            raise TypeError(
+                "a TransientJob source takes native regularization callbacks only "
+                "(RegularizationJob)"
+            )
         if isinstance(source_job, ImageKernelJob):
             mode = "image"
-        elif isinstance(source_job, (FWIOperatorJob, ControlGradientJob)):
+        elif transient or isinstance(source_job, (FWIOperatorJob, ControlGradientJob)):
             mode = "control"
         else:
             raise TypeError(
-                "SmoothJob requires an FWIOperatorJob, ControlGradientJob or ImageKernelJob"
+                "SmoothJob requires an FWIOperatorJob, ControlGradientJob, "
+                "ImageKernelJob or TransientJob"
+            )
+        if transient and input_vector is None:
+            raise ValueError(
+                "a transient source job writes one covector; smooth it with input_vector"
             )
         if smoothing is None:
             raise ValueError("SmoothJob requires a smoothing configuration")
@@ -4105,11 +4276,15 @@ class SmoothJob(_ImagingJobBase):
             raise ValueError(
                 "weights are ignored when input_vector is given; omit them"
             )
+        if transient:
+            # No frequency tasks: Sauce weights wavelengths at the source job's
+            # trace passband top (else Mesh/adapt/f_adapt) instead of f_list.
+            self.frequency_independent = True
         super().__init__(
             name or f"{source_job.name}_smooth",
             source_job.simulation,
             source_job.workflow,
-            _normalized_frequencies(list(source_job.f_list)),
+            [] if transient else _normalized_frequencies(list(source_job.f_list)),
             source_job.outputs,
             k_list=source_job.k_list,
             k_weights=source_job.k_weights,
@@ -4196,6 +4371,12 @@ class SmoothJob(_ImagingJobBase):
         if isinstance(source, ControlGradientJob):
             return source.gradient_file(task, raw=raw)
         raise ValueError("image smoothing has no control-gradient file")
+
+    @property
+    def n_tasks(self) -> int:
+        """Return the source's frequency tasks (none for a transient source)."""
+
+        return 0 if self.frequency_independent else len(self.f_list)
 
     # -- postprocess ----------------------------------------------------------
 
@@ -4358,7 +4539,10 @@ class MeshAdaptationJob(SmoothJob):
     This is a single-rank setup operation; subsequent stage solves may use MPI.
     """
 
-    max_ranks_per_task: ClassVar[int] = 1
+    @property
+    def max_ranks_per_task(self) -> Optional[int]:
+        """Build control meshes on one rank."""
+        return 1
 
     def __init__(
         self,
@@ -4398,11 +4582,14 @@ class MeshAdaptationJob(SmoothJob):
             )
         from .transfer import Transfer
 
+        # A bare smoothing length is in metres, the request's contract unit.
+        if not is_quantity(smoothing_length):
+            smoothing_length = Q_(float(smoothing_length), "m")
         policy = Transfer(
             transfer, smoothing_length, smoothing_wavelengths, smoothing_frequency
         )
         self.transfer = policy.method
-        self.smoothing_length = policy.smoothing_length
+        self.smoothing_length = policy.smoothing_length_m()
         self.smoothing_wavelengths = policy.smoothing_wavelengths
         self.smoothing_frequency = policy.frequency
         self.result = self._result_path / "mesh_adaptation.json"
@@ -4504,8 +4691,12 @@ class RegularizationJob(SmoothJob):
     A prepared context freezes native weights and amplitude scales for a stage.
     Stage-invariant ``metric``/``lower``/``upper`` files written once with
     :meth:`stage_input` are referenced in place by every job of the stage and
-    hashed only when staged.
+    hashed only when staged. A :class:`~frequensolve.TransientJob` source has
+    no frequencies: Sauce weights wavelengths at the top of its trace passband,
+    else at the simulation's fixed ``Mesh/adapt/f_adapt``.
     """
+
+    _transient_sources: ClassVar[bool] = True
 
     def __init__(
         self,

@@ -7,6 +7,8 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 import numpy as np
 
+from frequensolve.units import _frequencies_in_hz, _magnitude_in
+
 __all__ = [
     "ContinuationResult",
     "ContinuationSchedule",
@@ -16,9 +18,12 @@ __all__ = [
 
 
 def _frequencies(values: Sequence[complex]) -> tuple[complex, ...]:
-    """Normalize one ordered, non-empty complex-frequency collection."""
+    """Normalize one ordered, non-empty complex-frequency collection.
 
-    frequencies = tuple(complex(value) for value in values)
+    Values may be Pint quantities; bare numbers are hertz.
+    """
+
+    frequencies = tuple(complex(value) for value in _frequencies_in_hz(values))
     if not frequencies:
         raise ValueError("a continuation stage requires at least one frequency")
     for value in frequencies:
@@ -33,19 +38,49 @@ def _frequencies(values: Sequence[complex]) -> tuple[complex, ...]:
 
 @dataclass(frozen=True)
 class ContinuationStage:
-    """One fixed objective in a frequency/Laplace continuation sequence."""
+    """One fixed objective in a frequency/Laplace or time-domain continuation sequence.
+
+    A time-domain stage (``domain="time"``) solves no frequencies; its
+    optional ``band_hz`` is the trace passband of the stage objective.
+    """
 
     name: str
     frequencies: tuple[complex, ...]
     max_iterations: Optional[int] = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    domain: str = "frequency"
+    band_hz: Optional[tuple[float, float]] = None
 
     def __post_init__(self) -> None:
         name = str(self.name).strip()
         if not name:
             raise ValueError("continuation stage name cannot be empty")
         object.__setattr__(self, "name", name)
-        object.__setattr__(self, "frequencies", _frequencies(self.frequencies))
+        if self.domain == "frequency":
+            if self.band_hz is not None:
+                raise ValueError(
+                    "a frequency-domain continuation stage has no trace passband"
+                )
+            object.__setattr__(self, "frequencies", _frequencies(self.frequencies))
+        elif self.domain == "time":
+            if tuple(self.frequencies):
+                raise ValueError(
+                    "a time-domain continuation stage solves no frequencies"
+                )
+            object.__setattr__(self, "frequencies", ())
+            if self.band_hz is not None:
+                band = tuple(float(value) for value in self.band_hz)
+                if (
+                    len(band) != 2
+                    or not np.all(np.isfinite(band))
+                    or not 0.0 <= band[0] < band[1]
+                ):
+                    raise ValueError(
+                        "band_hz must be an ordered, finite, nonnegative pair"
+                    )
+                object.__setattr__(self, "band_hz", band)
+        else:
+            raise ValueError("continuation stage domain must be 'frequency' or 'time'")
         if self.max_iterations is not None and int(self.max_iterations) < 1:
             raise ValueError("stage max_iterations must be positive")
         object.__setattr__(
@@ -59,13 +94,15 @@ class ContinuationStage:
     def maximum_real_frequency(self) -> float:
         """Return the highest ordinary frequency in the stage."""
 
+        if self.domain == "time":
+            return 0.0 if self.band_hz is None else self.band_hz[1]
         return max(value.real for value in self.frequencies)
 
     @property
     def maximum_laplace_damping(self) -> float:
         """Return the largest absolute imaginary frequency in the stage."""
 
-        return max(abs(value.imag) for value in self.frequencies)
+        return max((abs(value.imag) for value in self.frequencies), default=0.0)
 
     def to_fs(self) -> dict[str, Any]:
         """Serialize the stage without relying on complex JSON values."""
@@ -74,6 +111,10 @@ class ContinuationStage:
             "name": self.name,
             "frequencies_hz": [[value.real, value.imag] for value in self.frequencies],
         }
+        if self.domain == "time":
+            payload["domain"] = "time"
+            if self.band_hz is not None:
+                payload["band_hz"] = list(self.band_hz)
         if self.max_iterations is not None:
             payload["max_iterations"] = self.max_iterations
         if self.metadata:
@@ -85,6 +126,9 @@ class ContinuationStage:
         """Deserialize one explicit continuation stage."""
 
         values = data.get("frequencies_hz", data.get("frequencies"))
+        domain = data.get("domain", "frequency")
+        if values is None and domain == "time":
+            values = ()
         if values is None:
             raise ValueError("continuation stage requires frequencies_hz")
         frequencies = []
@@ -103,6 +147,8 @@ class ContinuationStage:
             frequencies=tuple(frequencies),
             max_iterations=data.get("max_iterations"),
             metadata=data.get("metadata", {}),
+            domain=domain,
+            band_hz=data.get("band_hz"),
         )
 
 
@@ -169,7 +215,8 @@ class ContinuationSchedule:
         nondecreasing ``frequency_counts`` sequence selects progressively
         longer frequency prefixes for a cheaper triangular schedule. A
         terminal damping of zero is an ordinary final continuation sample
-        rather than a separate real-data phase.
+        rather than a separate real-data phase. Frequencies and damping values
+        may be Pint quantities; bare numbers are hertz.
         """
 
         authored_bands = tuple(bands)
@@ -184,7 +231,12 @@ class ContinuationSchedule:
             if not name:
                 raise ValueError("continuation band name cannot be empty")
             band_names.append(name)
-            frequencies = tuple(float(value) for value in band["frequencies_hz"])
+            frequencies = tuple(
+                float(value)
+                for value in _magnitude_in(
+                    band["frequencies_hz"], "Hz", "frequencies_hz"
+                )
+            )
             if not frequencies:
                 raise ValueError(f"continuation band {name!r} requires frequencies")
             if len(set(frequencies)) != len(frequencies):
@@ -196,7 +248,12 @@ class ContinuationSchedule:
                     f"continuation band {name!r} frequencies must be finite and "
                     "nonnegative"
                 )
-            damping = tuple(float(value) for value in band["laplace_damping_hz"])
+            damping = tuple(
+                float(value)
+                for value in _magnitude_in(
+                    band["laplace_damping_hz"], "Hz", "laplace_damping_hz"
+                )
+            )
             if not damping:
                 raise ValueError(
                     f"continuation band {name!r} requires Laplace damping values"
@@ -315,13 +372,21 @@ class ContinuationSchedule:
         ``frequency_bands_hz[i]`` defines the complete real-frequency set for
         stage ``i``. The corresponding nonnegative damping magnitude is placed
         on the imaginary axis using ``damping_sign``; Sauce's current transform
-        convention uses ``damping_sign=-1``.
+        convention uses ``damping_sign=-1``. Frequencies and damping values may
+        be Pint quantities; bare numbers are hertz.
         """
 
         bands = tuple(
-            tuple(float(value) for value in band) for band in frequency_bands_hz
+            tuple(
+                float(value)
+                for value in _magnitude_in(band, "Hz", "frequency_bands_hz")
+            )
+            for band in frequency_bands_hz
         )
-        damping = tuple(float(value) for value in laplace_damping_hz)
+        damping = tuple(
+            float(value)
+            for value in _magnitude_in(laplace_damping_hz, "Hz", "laplace_damping_hz")
+        )
         if not bands or len(bands) != len(damping):
             raise ValueError(
                 "frequency bands and Laplace damping must have equal length"

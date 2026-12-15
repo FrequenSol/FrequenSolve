@@ -7,7 +7,7 @@ from math import isfinite
 from numbers import Real
 from typing import Any, Optional
 
-from frequensolve.units import is_quantity
+from frequensolve.units import Q_, is_quantity, simulation_default_units
 
 from ._artifacts import validate_mesh_transfer
 
@@ -20,25 +20,30 @@ class Transfer:
 
     Use :meth:`l2` for integral projection with optional variational smoothing,
     or :meth:`nodal` for interpolation. Smoothing lengths accept physical length
-    quantities; bare numbers are meters. These policies act on model coefficients
-    (log updates for log controls), not gradient covectors.
+    quantities; bare numbers are in the simulation's default length (``m``
+    unless ``Project(units=...)`` says otherwise), resolved by
+    :meth:`smoothing_length_m` when a problem adapts its meshes. These
+    policies act on model coefficients (log updates for log controls), not
+    gradient covectors.
     """
 
     method: str
-    smoothing_length: float = 0.0
+    smoothing_length: Any = 0.0
     smoothing_wavelengths: Optional[float] = None
     frequency: Optional[float] = None
 
     def __post_init__(self) -> None:
         length: Any = self.smoothing_length
         if is_quantity(length):
-            length = length.to("m").magnitude
-        if not isinstance(length, Real):
-            raise TypeError(
-                "smooth must be a scalar length quantity or a number in meters"
-            )
-        length = float(length)
-        validate_mesh_transfer(self.method, length)
+            magnitude = length.to("m").magnitude  # rejects other dimensions
+            if not isinstance(magnitude, Real):
+                raise TypeError("smooth must be a scalar length quantity or a number")
+            magnitude = float(magnitude)
+        elif isinstance(length, Real):
+            length = magnitude = float(length)
+        else:
+            raise TypeError("smooth must be a scalar length quantity or a number")
+        validate_mesh_transfer(self.method, magnitude)
         object.__setattr__(self, "smoothing_length", length)
         if self.smoothing_wavelengths is not None:
             fraction = self.smoothing_wavelengths
@@ -65,6 +70,21 @@ class Transfer:
                 raise ValueError("frequency must be a finite positive scalar in Hz")
             object.__setattr__(self, "frequency", float(frequency))
 
+    def smoothing_length_m(self, simulation: Any = None) -> float:
+        """Return the smoothing length in metres.
+
+        Args:
+            simulation: Simulation whose default length a bare length is in;
+                ``None`` uses the defaults in effect.
+        """
+
+        length = self.smoothing_length
+        if not is_quantity(length):
+            if length == 0.0:
+                return 0.0
+            length = Q_(length, simulation_default_units(simulation, "length"))
+        return float(length.to("m").magnitude)
+
     @classmethod
     def l2(
         cls,
@@ -76,7 +96,8 @@ class Transfer:
         """Project onto a finer or coarser mesh; optionally smooth by a length.
 
         ``Transfer.l2(smooth=100 * u.m)`` and ``Transfer.l2(smooth=100)``
-        are equivalent. Alternatively, ``smooth_wavelengths=0.1`` uses a local
+        are equivalent under the built-in SI defaults; under
+        ``Project(units={"length": "km"})`` the bare form means 100 km. Alternatively, ``smooth_wavelengths=0.1`` uses a local
         length of 0.1 * accepted wavespeed / frequency. The frequency accepts Hz
         or a frequency quantity and defaults to the target mesh sizing frequency.
         The wavespeed field is frozen for the transfer. Omitting both smoothing
@@ -97,7 +118,7 @@ class Transfer:
 def resolve_transfer(
     transfer: Optional[Transfer],
     mesh_transfer: Optional[str],
-    mesh_smoothing_length: Optional[float],
+    mesh_smoothing_length: Optional[Any],
 ) -> Transfer:
     """Normalize either public spelling without silently discarding options."""
     if transfer is not None:

@@ -1718,6 +1718,8 @@ class ExtensionSolveReport:
 
     The CG (``method == "cg"``) and robust IRLS (``method == "irls_gn_armijo"``)
     solvers write different diagnostic fields; absent fields are ``None``.
+    ``damping`` is ``lambda`` of the fit, ``(B^H W B + lambda I) x = B^H W d``
+    (the solver's ``damping_weight``; ``raw["damping"]`` is its square root).
     """
 
     baseline: str
@@ -1764,7 +1766,8 @@ class ExtensionSolveReport:
         return cls(
             baseline=str(data["baseline"]),
             fingerprint=str(data["fingerprint"]),
-            damping=float(data["damping"]),
+            # Sauce reports the amplitude; the SDK convention is lambda in B^H B + lambda I.
+            damping=float(data.get("damping_weight", float(data["damping"]) ** 2)),
             method=str(data.get("method", "cg")),
             iterations=int(data.get("iterations", 0)),
             converged=bool(data.get("converged", False)),
@@ -1853,6 +1856,9 @@ class ImageSet:
         artifact_files: Optional explicit ``{None: aggregate, task: part}``
             file mapping resolved from the artifact catalog.
         frequencies: Optional per-part frequencies.
+        length_units: Optional units of the returned image coordinates.
+            Sauce writes image axes in metres; axes in other length units
+            are converted. ``None`` keeps the units written in the file.
     """
 
     path: Path
@@ -1860,6 +1866,7 @@ class ImageSet:
     shape: Tuple[int, ...] = ()
     artifact_files: Optional[Dict[Optional[int], Path]] = None
     frequencies: Optional[Tuple[Any, ...]] = None
+    length_units: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.path = Path(self.path)
@@ -1983,6 +1990,12 @@ class ImageSet:
                 coords = {
                     dim: np.linspace(x0[i], x1[i], n[i]) for i, dim in enumerate(dims)
                 }
+                if self.length_units:
+                    for i, dim in enumerate(dims):
+                        factor = _length_factor(axis_units[i], self.length_units)
+                        if factor is not None:
+                            coords[dim] = coords[dim] * factor
+                            axis_units[i] = self.length_units
                 values = h5data[:]
                 channel = None
                 if values.size != int(np.prod(n)):
@@ -2028,6 +2041,23 @@ class ImageSet:
         if isinstance(units, str):
             return [units] * len(dims)
         return list(units)[::-1]
+
+
+def _length_factor(units: Optional[str], target: str) -> Optional[float]:
+    """Return the factor converting lengths in ``units`` to ``target``.
+
+    ``None`` when ``units`` is unknown or not a length (the axis is left as
+    written, e.g. an angle or an offset index).
+    """
+
+    if not units:
+        return None
+    from frequensolve.units import ureg
+
+    try:
+        return float((1.0 * ureg(str(units))).to(str(target)).magnitude)
+    except Exception:
+        return None
 
 
 def _decode_attr(value: Any) -> Any:
@@ -2329,8 +2359,6 @@ def validate_mesh_transfer(method: str, length: float) -> None:
     if method not in {"nodal", "l2"}:
         raise ValueError("mesh_transfer must be 'nodal' or 'l2'")
     if not np.isfinite(length) or length < 0:
-        raise ValueError(
-            "mesh_smoothing_length must be finite and nonnegative (meters)"
-        )
+        raise ValueError("mesh_smoothing_length must be finite and nonnegative")
     if method != "l2" and length != 0:
         raise ValueError("mesh_smoothing_length requires mesh_transfer='l2'")

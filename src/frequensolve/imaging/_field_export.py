@@ -16,7 +16,7 @@ import numpy as np
 import xarray as xr
 
 from frequensolve.geometry.grids import CartesianGrid
-from frequensolve.units import ureg
+from frequensolve.units import simulation_default_units, ureg
 
 from ._artifacts import ControlVectorFile, unqualified_block_name
 
@@ -137,7 +137,7 @@ class NativeControlField:
             control_spaces={name: block.basis_identity},
         ).write(input_path)
         output = work / "map.h5"
-        km = float((1 * ureg(grid.units or "m")).to("km").magnitude)
+        km = float((1 * ureg(self._grid_units(grid))).to("km").magnitude)
         payload["control_sensitivities"] = dict(
             active=[name],
             input=str(input_path),
@@ -242,8 +242,16 @@ class NativeControlField:
             else "primal_control_field"
         )
         for dim in grid.dims:
-            field.coords[dim].attrs["units"] = grid.units or "m"
+            field.coords[dim].attrs["units"] = self._grid_units(grid)
         return field
+
+    def _grid_units(self, grid: Any) -> str:
+        """Return a grid's length units; bare grids use the default length."""
+
+        if grid.units:
+            return str(grid.units)
+        simulation = getattr(self.linearization.problem, "simulation", None)
+        return simulation_default_units(simulation, "length")
 
     def to_mesh(
         self,
@@ -251,9 +259,13 @@ class NativeControlField:
         key: Any = None,
         *,
         material: Any = None,
-        units: Any = "m",
+        units: Any = None,
     ) -> Any:
         from .property_mesh import PropertyMesh
+
+        if units is None:
+            simulation = getattr(self.linearization.problem, "simulation", None)
+            units = simulation_default_units(simulation, "length")
 
         if key is None:
             if len(self.vector.space.blocks) != 1:

@@ -165,6 +165,12 @@ from frequensolve.solver import (
     resolve_solver_policy,
     solver_backend_name,
 )
+from frequensolve.solver_warnings import (
+    SolverWarning,
+    read_solver_warnings,
+    select_warning_files,
+)
+from frequensolve.units import contract_value
 from frequensolve.util.atomic import atomic_output_path
 from frequensolve.util.setup_logger import init_logger
 
@@ -2770,11 +2776,37 @@ class SlurmSite(BaseSite):
             return None
         return job._result_path / "_fs_run"
 
+    def _solver_warnings(self, job: BaseJob) -> tuple[SolverWarning, ...]:
+        """List and fetch the run's warning files, then read them locally.
+
+        One login command lists the candidates and one exact transfer fetches
+        them into a temporary directory, so the local result directory is
+        never mixed with metadata from a different run.
+        """
+
+        remote_root = self._remote_result_dir(job)
+        listing = self.run_login(
+            f"cd {shlex.quote(str(remote_root))} && "
+            "find _fs_run/operations _fs_run/tasks -mindepth 2 -maxdepth 2 -type f "
+            "\\( -name 'warnings*.json' -o -name result.json \\) 2>/dev/null || true"
+        )
+        files = select_warning_files(listing.splitlines())
+        if not files:
+            return ()
+        with tempfile.TemporaryDirectory(prefix=".fs-warnings-") as temporary:
+            stage = Path(temporary)
+            self._transfer.get_files(remote_root, stage, files)
+            return read_solver_warnings(stage)
+
     def fetch_vtk(self, job: BaseJob):
         """Get configured VTK/visualization files from the remote site.
 
         Args:
             job: A BaseJob object.
+
+        Returns:
+            ``job.vtk_outputs``: each request name mapped to its local output
+            folder. Requests can share a folder; their files start with the name.
         """
 
         fetched = self.fetch_artifacts(
@@ -3203,7 +3235,7 @@ class SlurmSite(BaseSite):
         if frequencies is None:
             return None
         try:
-            return len(frequencies)
+            return len(contract_value(frequencies, "Hz", "f_list"))
         except TypeError:
             return None
 

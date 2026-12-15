@@ -30,6 +30,7 @@ from frequensolve.imaging.workflows import (
     Stage,
     block_curvatures,
     curvature_scaling,
+    relative_step_limit,
     rms_step_limit,
     rtm,
     sensitivity_kernel,
@@ -161,6 +162,31 @@ def problem(tmp_path, fake):
 # ---------------------------------------------------------------------------
 # stages
 # ---------------------------------------------------------------------------
+
+
+def test_stage_and_continuation_frequencies_accept_quantities():
+    from frequensolve.units import ureg as u
+
+    stages = Stage.bands([[3] * u.Hz, [3 * u.Hz, 5000 * u.mHz]], 2)
+    assert [s.frequencies for s in stages] == [(3.0,), (3.0, 5.0)]
+    assert Stage([4 + 1j] * u.Hz, 1).frequencies == (4 - 1j,)
+
+    laplace = Stage.frequency_laplace_bands(
+        [
+            {
+                "name": "low",
+                "frequencies_hz": [3, 4] * u.Hz,
+                "laplace_damping_hz": [1 * u.Hz, 0 * u.Hz],
+            }
+        ],
+        iterations=1,
+    )
+    assert laplace[0].frequencies == (complex(3.0, -1.0), complex(4.0, -1.0))
+    joint = ContinuationSchedule.joint_frequency_laplace(
+        [[3] * u.Hz, [3, 5] * u.Hz], [500, 0] * u.mHz
+    )
+    assert joint.stages[0].frequencies == (complex(3.0, -0.5),)
+    assert ContinuationStage("s", [2, 3] * u.Hz).frequencies == (2 + 0j, 3 + 0j)
 
 
 def test_stage_constructors_and_validation():
@@ -310,6 +336,41 @@ def test_optimizer_configs_forward_absolute_relative_tolerances(config):
     result = optimizer.solve(quadratic, [2.0], initial_objective=12.0)
     # The restored threshold is 2.06, not 0.36 from the current F=2.
     assert result.success and result.iterations == 0
+
+
+@pytest.mark.parametrize("config", [LBFGS, NewtonCG])
+def test_first_trial_is_relative_to_the_model_without_a_step_limit(config):
+    # Wave speeds near 2 (km/s) with a misfit of order 1e8: the unit gradient
+    # step would move vp by about -4e8 and make the model unphysical.
+    A = 1.0e8 * np.diag([1.0, 2.0, 3.0, 4.0])
+    target = np.array([2.2, 2.1, 2.3, 2.05])
+    quadratic = _Quadratic(A, A @ target)
+    x0 = np.array([2.0, 2.0, 2.5, 2.0])
+    slices = (slice(0, 2), slice(2, 4))
+    trials = []
+    value = quadratic.value
+    quadratic.value = lambda x: trials.append(np.array(x)) or value(x)
+
+    result = config().solve(quadratic, x0, block_slices=slices, max_iterations=6)
+
+    first = trials[1] - x0  # trials[0] is the starting model
+    for block in slices:
+        assert np.max(np.abs(first[block])) <= 0.05 * np.max(np.abs(x0[block])) + 1e-12
+    assert np.all(np.isfinite(result.model)) and result.objective < value(x0)
+
+    # The explicit RMS cap replaces the default, and None restores the unit step.
+    trials.clear()
+    config(step_limit=1.0e-3).solve(
+        quadratic, x0, block_slices=slices, max_iterations=1
+    )
+    assert np.linalg.norm(trials[1][:2] - x0[:2]) / np.sqrt(2) <= 1.0e-3 + 1e-15
+    if config is LBFGS:
+        trials.clear()
+        config(initial_step_fraction=None).solve(quadratic, x0, max_iterations=1)
+        assert np.max(np.abs(trials[1] - x0)) > 1.0e6
+    with pytest.raises(ValueError, match="initial_step_fraction"):
+        config(initial_step_fraction=0.0)
+    assert relative_step_limit([0.0, 2.0], [1.0, 1.0], [slice(0, 2)], 0.1) == 0.2
 
 
 def test_optimizer_configs_wrap_the_generic_minimizers_with_scaling_and_step_limit():
@@ -1038,7 +1099,16 @@ def test_lsrtm_cg_and_lsqr_recover_the_surrogate_image(problem, fake):
     )
     image = lsqr.run()
     np.testing.assert_allclose(image.values, solution, atol=1e-6)
-    assert lsqr.info["converged"] and seen and seen[0] is image
+    assert lsqr.info["converged"]
+    # Every iteration reports its image and residuals, like CG.
+    iterations = lsqr.info["iterations"]
+    assert iterations > 1 and len(seen) == iterations
+    np.testing.assert_array_equal(seen[-1].values, image.values)
+    assert len(lsqr.info["relative_residual_history"]) == iterations + 1
+    misfit = lsqr.info["relative_misfit_history"]
+    assert len(misfit) == iterations + 1 and misfit[0] == 1.0
+    assert np.all(np.diff(misfit) <= 1e-12)
+    assert lsqr.info["relative_residual_history"][-1] < 1e-10
 
     # damping and a quadratic regularization (operator rows) agree between the two solvers
     damped = _least_squares(J, d, 2.0 + 3.0)

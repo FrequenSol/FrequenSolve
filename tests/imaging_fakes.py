@@ -270,18 +270,22 @@ def extension_descriptor(
     """Return the fake's per-field descriptor of ``fwi_operator.extension.fields``.
 
     ``sizes`` maps qualified block names to spatial DOF counts.  Lag
-    coordinates are seconds, half-offsets meters (one vector per offset).
+    coordinates are half lags in seconds (a legacy full-delay ``lags`` request
+    is halved and flagged, so both requests describe the same taps),
+    half-offsets meters (one vector per offset).
     """
 
     out = []
     for field in fields:
         control = unqualified_block_name(str(field["control"]))
         count = int(sizes[qualified_block_name(control)])
-        if "lags" in field:
-            lags = field["lags"]
+        legacy = "lags" in field
+        if legacy or "half_lags" in field:
+            lags = field["lags" if legacy else "half_lags"]
             units = str(lags["units"])
             coordinates = [
                 _seconds(float(lags["origin"]) + k * float(lags["spacing"]), units)
+                * (0.5 if legacy else 1.0)
                 for k in range(int(lags["count"]))
             ]
             axis = "lag"
@@ -295,6 +299,7 @@ def extension_descriptor(
             {
                 "control": control,
                 "axis": axis,
+                "legacy_lags": legacy,
                 "spatial_count": count,
                 "coordinates": coordinates,
             }
@@ -348,9 +353,11 @@ class FakeExtension:
                 scale = solver.get("lag_scale")
                 if penalty > 0.0 and scale is not None:
                     seconds = _seconds(scale["value"], scale["units"])
-                    weights = (
-                        penalty * np.abs(np.asarray(field["coordinates"])) / seconds
-                    ) ** 2
+                    # Legacy solvers penalize the full delay 2*tau.
+                    delays = np.asarray(field["coordinates"]) * (
+                        2.0 if field.get("legacy_lags") else 1.0
+                    )
+                    weights = (penalty * np.abs(delays) / seconds) ** 2
                 else:
                     weights = np.zeros(n_axis)
             else:
@@ -484,6 +491,8 @@ class FakeImagingSite(BaseSite):
             for name, size in dict(block_sizes or {}).items()
         }
         self.seed = int(seed)
+        # Extension solves that resolved relative_damping (Lanczos estimates).
+        self.extension_scale_estimates = 0
         self.n_ranks = int(n_ranks)
         if state_schema not in _VECTOR_SCHEMAS:
             raise ValueError(f"unsupported fake state schema {state_schema!r}")
@@ -828,16 +837,18 @@ class FakeImagingSite(BaseSite):
         """
 
         descriptor = extension_descriptor(fields, sizes)
+        # The request convention does not change the taps (or the surrogate).
+        taps = [{k: v for k, v in f.items() if k != "legacy_lags"} for f in descriptor]
         fingerprint = _sha256(
             {
                 "kind": "extension",
                 "registry": lin.control_registry_fingerprint,
-                "fields": descriptor,
+                "fields": taps,
             }
         )
         n = int(sum(f["spatial_count"] * len(f["coordinates"]) for f in descriptor))
         B = np.zeros((lin.space.size, n), dtype=np.complex128)
-        key = [self.seed, "extension", list(lin.active), dict(lin.sizes), descriptor]
+        key = [self.seed, "extension", list(lin.active), dict(lin.sizes), taps]
         for frequency in lin.space.frequencies:
             f = complex(frequency)
             for layout in lin.space.term_layouts(frequency=frequency):
@@ -932,8 +943,24 @@ class FakeImagingSite(BaseSite):
         ext: FakeExtension,
     ) -> None:
         assert job.extension is not None
-        solver = job.extension["solver"]
+        solver = dict(job.extension["solver"])
         rows = lin.rows(frequency)
+        scale_report: Dict[str, Any] = {}
+        if "relative_damping" in solver:
+            # Sauce's Lanczos estimate, here exact: the largest eigenvalue of B_S^H B_S.
+            Bs = ext.B[rows] * ext.field_scales(solver)[None, :]
+            rho = float(np.linalg.eigvalsh(np.real(Bs.conj().T @ Bs))[-1])
+            epsilon = float(solver.pop("relative_damping"))
+            solver["damping"] = float(np.sqrt(epsilon * rho))
+            scale_report = {
+                "relative_damping": epsilon,
+                "normal_scale": rho,
+                "normal_scale_steps": 4,
+                "normal_scale_actions": 4,
+            }
+            self.extension_scale_estimates += 1
+        elif np.ndim(solver["damping"]):
+            solver["damping"] = float(solver["damping"][task - 1])
         G = lin.J[rows]
         residual = G @ lin.m - lin.d[rows]
         target: Optional[np.ndarray] = None
@@ -958,6 +985,8 @@ class FakeImagingSite(BaseSite):
             "baseline": ext.baseline,
             "fingerprint": ext.fingerprint,
             "damping": float(solver["damping"]),
+            "damping_weight": float(solver["damping"]) ** 2,
+            **scale_report,
             "lag_penalty": float(solver.get("lag_penalty", 0.0)),
             "lag_scale_seconds": (
                 0.0
@@ -1079,8 +1108,10 @@ class FakeImagingSite(BaseSite):
                 "property": field["control"],
                 "spatial_count": int(field["spatial_count"]),
             }
-            if field["axis"] == "lag":
-                entry["seconds"] = list(field["coordinates"])
+            if field["axis"] == "lag" and field.get("legacy_lags"):
+                entry["seconds"] = [2.0 * c for c in field["coordinates"]]
+            elif field["axis"] == "lag":
+                entry["half_lag_seconds"] = list(field["coordinates"])
             else:
                 entry["half_offsets_meters"] = [list(v) for v in field["coordinates"]]
             fields.append(entry)
@@ -2241,7 +2272,7 @@ def layered_simulation(
     subdomains for :class:`~frequensolve.imaging.controls.DepthProfile`), an
     rbf ``salt_top`` surface, ``sources`` scalar point sources and one
     hydrophone receiver group per name in ``groups``.  The source points
-    declare ``source_units`` (``None``: Sauce's default ``km``).
+    declare ``source_units`` (``None``: the default length).
     """
 
     from frequensolve.model import LayeredModel

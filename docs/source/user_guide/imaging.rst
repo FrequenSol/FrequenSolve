@@ -100,9 +100,9 @@ Basic authoring
 
 The same names are also available at the package root (``fs.ImagingProblem``,
 ``fs.DepthProfile``, ``fs.Misfit`` ...); the examples below use the ``im``
-alias so that imaging objects stand out. The tutorial notebook
-:download:`03_imaging.ipynb <../../../tutorials/06_outputs/03_imaging.ipynb>`
-runs the complete workflow on a small model.
+alias so that imaging objects stand out. The tutorial notebooks in ``tutorials/09_imaging``, starting with
+:download:`01_objectives_and_gradients.ipynb <../../../tutorials/09_imaging/01_objectives_and_gradients.ipynb>`,
+run the complete workflow on small models.
 
 Overview
 --------
@@ -503,7 +503,8 @@ Source control coordinates
 ``source.<i>.position`` is in metres, as Sauce exports it, whatever units the
 simulation authors its source points in: FrequenSolve converts to and from
 the points' coordinate units (a point's own units, else the simulation's
-default length units, else Sauce's default ``km``) when it builds placeholder
+default length: ``m`` unless ``Project(units=...)`` or ``units.defaults``
+say otherwise) when it builds placeholder
 baselines and when :meth:`~frequensolve.imaging.ImagingProblem.simulation_at`
 moves a source. Signatures are dimensionless multipliers.
 
@@ -1149,26 +1150,6 @@ orders/objectives is not yet fused. The result exposes value, gradient, JVP,
 VJP and Gauss--Newton actions, rather than a serialized ``Misfit`` kind or a
 drop-in workflow problem.
 
-Centered WRI also accepts the raw derivative/window selection through ``FWIOperatorJob``:
-
-.. code-block:: python
-
-   job = im.FWIOperatorJob(
-       "windowed_wri", simulation, [1.0-0.2j, 2.0-0.2j, 3.0-0.2j],
-       action="wri", observed=observed, covector="gradient.h5",
-       objective="objective.h5", wri={"penalty": 10.0},
-       kernel_derivative={"residual": "window", "window": [0, 0, 0, 0, 1 / 3**4]},
-   )
-
-This reconstructs the windowed reference prediction against equally windowed
-observations while keeping the base-frequency PDE-energy metric. An identity
-window gives ordinary centered WRI. Degree ``n`` costs ``n+2`` solves for the
-objective/reconstruction, or ``2*(n+1)`` including its gradient, per source batch.
-It requires fixed frequency/material-independent receiver rows. Material gradients
-accept ``gram_derivative="total"``; the default ``"frozen"`` omits material Gram
-terms. Neither option differentiates the Gram matrix in frequency. The original
-formulation and spectral WRI normals/diagonals are not supported.
-
 The default source policy is ``frozen``; supported total source spectra can be
 included for gradients, but Born/GN actions currently require frozen sources.
 The time-window interpretation applies to the complete signal only when the
@@ -1326,7 +1307,12 @@ Derivative validation
 = \langle dv, J^{\mathsf H} r\rangle` on random vectors, the normal consistency
 test :math:`H\,dv = J^{\mathsf H} W J\,dv`, and a Taylor test of
 ``value``/``gradient`` (:func:`~frequensolve.inversion.validation.gradient_taylor_test`)
-that reports the first- and second-order remainders. A fully reassembled
+that reports the first- and second-order remainders. The adjoint and normal
+tests pass at a relative ``tolerance`` that defaults to
+:func:`~frequensolve.imaging.operators.adjoint_test_tolerance`: ``1e-2`` for
+the default single-precision solver (FP32 solves to ``1e-4`` agree to a few
+``1e-4``; a wrong transpose misses by order one), ``max(1e-8, 10 tol)`` in
+double precision. Pass ``tolerance=`` to tighten it. A fully reassembled
 Taylor curve reaches a quadratic regime before flattening at the frozen
 test-map discretization error; refining the mesh lowers that floor. For
 finite-difference checks keep the mesh, element orders and quadrature fixed,
@@ -1334,10 +1320,14 @@ use a tight solver tolerance and the raw ``gradient``. Configured smoothing
 and optimizer preconditioning do not alter this derivative. PML elements are excluded from sensitivities; the PML
 uses the outward extension of the boundary model, which is held fixed.
 
-For meshed materials, low-level ``FWIOperatorJob`` and ``ControlGradientJob``
-default to ``sensitivity_quadrature="auto"``, which retains wavefield quadrature
-for meshed materials and consistent discrete Jacobian actions. Tensor volume
-pullbacks instead default to nodal sensitivities (see below). Explicit
+``FWIOperatorJob``, and with it every ``ImagingProblem`` gradient, JVP, VJP and
+normal action, defaults to ``sensitivity_quadrature="wavefield"``: pullbacks
+integrate with the quadrature of the JVP, so ``J.H`` is the exact transpose of
+``J`` for every control basis, including degree-one ``GridParameters``
+lattices. ``"auto"`` is equivalent for every ``FWIOperatorJob`` action, which
+keeps native quadrature. ``ControlGradientJob`` defaults to ``"auto"``, which
+retains wavefield quadrature for meshed materials; only RTM images default to
+nodal tensor sensitivities (see below). Explicit
 ``"material_intersections"`` evaluates volume pullbacks on wavefield/material-cell
 intersections. This experimental option leaves forward
 assembly, JVPs, face quadrature and wavefield DOFs unchanged, so its covector is
@@ -1357,6 +1347,209 @@ geometry is cached with bounded per-worker storage; uncut elements keep the
 ordinary rule. Coarse material meshes generally incur only the tree lookup,
 while cut-element work grows with the number of intersected leaves.
 
+Transient FWI
+-------------
+
+Time-domain FWI uses the same objects as frequency-domain FWI. When the
+observed data are time traces, :class:`~frequensolve.imaging.ImagingProblem`
+builds a time-domain problem
+(:class:`~frequensolve.imaging.TransientImagingProblem`); each objective
+evaluation is one :class:`~frequensolve.TransientJob` that steps the wave
+equation, compares the traces and replays the adjoint from checkpoints.
+Stages select a trace passband with ``band=`` instead of frequencies:
+
+.. code-block:: python
+
+   observed_job = fs.TransientJob(
+       "observed", true_sim, time=time, source=wavelet, point_source="dirac"
+   )
+   site.submit(observed_job).wait()
+
+   problem = im.ImagingProblem(
+       start_sim,
+       controls=im.DepthProfile("vp", "sediment", count=8),
+       observed=im.ObservedData(observed_job),
+       misfit=im.Misfit.wasserstein(
+           windows=[im.TimeWindow(0.2 * u.s, 1.8 * u.s, taper=50 * u.ms)]
+       ),
+       site=site,
+       name="tfwi",
+   )
+   gradient = problem.restrict(band=(2, 8) * u.Hz).gradient()
+
+   stages = im.Stage.passbands([(2, 5), (2, 8)] * u.Hz, iterations=8) + [
+       im.Stage(band=(2, 12) * u.Hz, iterations=6, misfit=im.Misfit.l2())
+   ]
+   result = im.FWI(problem, stages, optimizer=im.LBFGS(memory=5)).run()
+
+The observed job supplies the clock, the wavelet and the point-source
+treatment, and its traces are written once to a trace store in the problem's
+work directory. Every evaluation keeps that clock. With an explicit scheme
+(``fs.TimeIntegration.explicit(start, end, cfl=...)``) the solver picks the
+step from the true model; evaluations check the recorded step against the
+stability bound at the solver's default CFL number 0.9, so recording with a
+smaller ``cfl`` (e.g. 0.6) leaves room for faster trial models. Keep the
+controls' ``limits`` inside that room: a trial model beyond it fails with
+"exceeds the explicit CFL cap". Recorded data instead come from a store written by
+:func:`~frequensolve.convert_traces` on the simulation clock; pass the clock
+and wavelet yourself:
+
+.. code-block:: python
+
+   fs.convert_traces(traces, "observed.h5", dt=0.002, t0=0.0, component="p")
+   problem = im.ImagingProblem(
+       start_sim, controls=controls, observed="observed.h5",
+       time=time, source=wavelet,
+   )
+
+:meth:`ImagingProblem.from_forward(job, controls=..., observed=...)
+<frequensolve.imaging.ImagingProblem.from_forward>` is the explicit form: it
+takes the clock, wavelet and job settings from a ``TransientJob`` template
+(and frequencies from a ``FrequencyDomainJob``).
+
+Misfits are the usual :class:`~frequensolve.imaging.Misfit` objects:
+``im.Misfit.l2()`` (the default), robust losses such as
+``im.Misfit.huber(delta=...)``, or ``im.Misfit.wasserstein()``, a 1D
+optimal-transport distance between each predicted trace and its observed
+trace (see :class:`~frequensolve.imaging.TraceWasserstein` for a NumPy
+reference). All of them take ``windows=`` with
+:class:`~frequensolve.imaging.TimeWindow` intervals. Stages may switch the
+misfit, and ``problem.restrict(band=..., misfit=...)`` gives the same views
+outside ``FWI``. Checkpoints record each stage's band; resuming with a
+different band raises.
+
+Transient FWI computes objective values and gradients only, so it runs with
+:class:`~frequensolve.imaging.LBFGS`. ``problem.capabilities()`` and
+``problem.dry_run()`` report every unsupported setting before any job runs,
+naming the object and the fix. The current scope is:
+
+- Lossless Cartesian acoustic, elastic or coupled acoustic–elastic media
+  (``attenuation_model="gsls"`` is rejected), fixed mesh and fixed ``dt``,
+  stationary unfiltered receivers, Dirac point sources.
+- Newmark, implicit generalized-alpha, Gauss, Radau, centered differences of
+  orders two and four, RK4 and IMEX4.
+- Boundaries: ``"fixed"`` and ``"free"`` everywhere, one condition per
+  boundary entry, and PML layers with a fixed outer termination,
+  ``fs.BoundaryCondition(boundaries=[...], conditions=["pml:fixed"])``
+  (``fs.PML`` terminates with an impedance condition; sponges are rejected).
+  The material controls do not act in the PML.
+- Material controls (``DepthProfile``, ``GridParameters``; ``MeshParameters``
+  needs a solver that advertises ``imaging.transient.waveform``).
+- Tikhonov model regularization (``regularization=im.Tikhonov(...)`` on
+  ``FWI`` or ``Stage``, or ``smoothing=`` of kind ``"tikhonov"`` on the
+  problem or a stage) needs a solver that advertises
+  ``imaging.transient.regularization``. TV and TGV (``im.TV``, ``im.TGV`` or
+  ``smoothing=`` of kind ``"tv"``/``"tgv"``) need a solver that advertises
+  ``imaging.transient.proximal_regularization``. One native term per stage;
+  sums and scaled terms are not supported.
+- One CPU rank: the problem sets ``procs_per_job=1`` and logs it; an explicit
+  ``procs_per_job`` above one raises.
+- Every receiver group uses the same misfit, without weights, normalization,
+  projection or preprocessing hooks; ``band=`` must stay below the Nyquist
+  frequency of the clock.
+
+Physics and PML support follow the solver catalog entries
+``imaging.transient.fwi.<route>.<physics>`` (fixed and free boundaries) and
+``imaging.transient.fwi.<route>.<physics>.pml``, with route ``implicit`` or
+``explicit`` and physics ``acoustic``, ``elastic`` or ``coupled``. Solvers that
+list them take a PML on these clocks:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 16 28 28 28
+
+   * - Route
+     - Acoustic
+     - Elastic
+     - Coupled
+   * - Explicit
+     - ``central_difference``, ``rk4``
+     - ``central_difference``, ``rk4``
+     - ``central_difference``
+   * - Implicit
+     - ``newmark``, ``gauss``, ``radau``
+     - ``newmark``
+     - ``newmark``
+
+Implicit ``generalized_alpha`` takes a PML with ``rho_infinity=1``;
+``central_difference4`` and ``imex4`` take none. Solvers without these entries take acoustic or elastic media and a
+PML only on implicit acoustic Newmark, Gauss or Radau clocks; elsewhere use
+fixed walls far enough away that their reflections arrive after the record.
+A missing entry raises before any job runs and names what works instead;
+an unknown catalog adds a warning to ``capabilities()``.
+
+The problem queries the solver catalog. Solvers that list
+``imaging.transient.waveform`` evaluate line-search trials without the
+adjoint sweep (``value_only``). Older solvers compute the gradient on every
+evaluation, and the optimizer reuses a trial's gradient when it accepts the
+step. ``capabilities()["route"]`` reports ``"native"`` or ``"full"``.
+
+Model regularization is evaluated by Sauce inside every transient job, with
+the material callback and the stage context of the frequency route's
+regularization jobs: the objective becomes misfit plus regularization
+(line-search trials included) and the gradient includes the Tikhonov term.
+Each stage's first job prepares the weights and amplitude scales at the
+stage's first model; the later jobs of the stage reuse them, and
+wavelength-relative weights use that model's sizing wavespeed and the top of
+the stage passband (the mesh adaptation frequency without ``band=``). The
+history records the data and regularization terms separately.
+``problem.regularized(im.Tikhonov(...))`` returns the regularized view for
+gradient checks or custom loops:
+
+.. code-block:: python
+
+   stages = [
+       im.Stage(band=(2, 5) * u.Hz, iterations=8, regularization=im.Tikhonov(1e-2)),
+       im.Stage(band=(2, 8) * u.Hz, iterations=8, regularization=im.Tikhonov(1e-3)),
+   ]
+   result = im.FWI(problem, stages, optimizer=im.LBFGS(memory=5)).run()
+   problem.restrict(band=(2, 5) * u.Hz).regularized(im.Tikhonov(1e-2)).check()
+
+TV and TGV are not differentiable, so transient jobs evaluate the data misfit
+only and FWI takes proximal gradient steps, as in the frequency domain: Sauce
+evaluates the energy and solves each constrained proximal step in
+``--smooth`` regularization jobs on the stage's transient job, with one
+stage context prepared at the stage's first model. Their wavelength-relative
+weights use the top of the stage passband, else the simulation's fixed
+``Mesh/adapt/f_adapt``; without either, use explicit weights (``alpha``).
+``problem.regularized(im.TV(...)).proximal_regularization`` returns the term.
+
+The adjoint sweep reads the forward states back from a checkpoint history.
+By default the problem keeps every state in memory when the history fits in
+``replay_memory`` (25 % of the site's memory, or 2 GiB when the site does not
+report it), so no forward step is recomputed; larger histories keep as many
+states as fit and recompute the rest. The state size is learned from the
+observed job or the previous evaluation. ``slots=`` and ``ram_slots=`` set
+the budget explicitly.
+
+.. note::
+
+   The low-level form is a single job with ``control_sensitivities``. It
+   returns the scalar objective and a covector in the control coordinates:
+
+   .. code-block:: python
+
+      job = fs.TransientJob(
+          "transient_gradient", simulation, time=time, source=source,
+          point_source="dirac",
+          control_sensitivities={
+              "observed": "pressure.h5", "active": ["vp", "rho"],
+              "misfit": {"comparison": "waveform", "band_hz": [2.0, 8.0]},
+          },
+      )
+      site.run(job, check=True)
+      objective = job.control_objective_value
+      gradient_file = job.control_gradient_file
+
+   ``slots`` and ``ram_slots`` set the checkpoint budget of the replay, and
+   ``current`` loads a coefficient vector on the same control layout. On
+   solvers that advertise ``imaging.transient.regularization`` a native
+   ``Regularization`` mapping adds the model regularization to the objective
+   (``job.control_objective_terms`` returns the misfit and regularization
+   parts) and ``Smoothing`` maps the written covector, keeping the unsmoothed
+   one. A site with a known solver catalog checks the physics and PML of the
+   job against the ``imaging.transient.fwi`` entries above before the run.
+
 Regularization, smoothing and preconditioning
 ---------------------------------------------
 
@@ -1374,7 +1567,12 @@ profiles and tensor hat lattices. Use ``regularization=`` on ``FWI``, ``Stage`` 
    result = im.FWI(problem, stages, regularization=regularization).run()
 
 To regularize fractional material changes, supply fixed reference scales in
-each control vector's units:
+each control vector's units. Sauce keeps a material control vector in the
+units its property is written in: a property authored with units keeps them,
+and a bare controlled property is written in the solver's registered units
+(``km/s``, ``s/km``, ``g/cm**3``, ``GPa``). For a model authored with bare
+SI numbers (``Ss``/``Sp`` in s/m, ``Rho`` in kg/m³), the blocks are in s/km
+and g/cm³:
 
 .. code-block:: python
 
@@ -1382,6 +1580,9 @@ each control vector's units:
        im.Smoothing(kind="tikhonov", alpha=alpha),
        fractional_scales={"ss": 0.8, "sp": 0.4, "rho": 2.0},
    )
+
+Had the same density been authored as ``2000 * u.kg / u.m**3``, its block would
+be in kg/m³ and need ``"rho": 2000.0``.
 
 Sauce evaluates each named block's energy on ``u / scale`` and freezes the
 scales in the prepared stage context. Tikhonov, TV and TGV all support this
@@ -1592,31 +1793,6 @@ common receiver weights up to an order scalar and frequency/material-independent
 channels. Spectral windows are not supported by this shared-diagonal path.
 Postprocessing aggregates each diagonal with the gradient's frequency weights,
 without applying gradient smoothing or an amplitude calibration.
-
-WRI jobs may request ``wri={"penalty": 10, "diagonal": "diagonal.h5"}``.
-Use ``wri={"penalty": 10, "formulation": "original"}`` for the original
-broken-test residual objective; ``"centered"`` is the default. Centered WRI
-subtracts the current model's minimum PDE energy and gradient using an ordinary
-forward reference solve. Both variants reconstruct the same wavefield. The
-fixed-wavefield diagonal remains an uncentered preconditioner, not the Hessian
-of the centered objective.
-
-For a normal action, supply ``direction="direction.h5"``. Centered WRI defaults
-to ``wri={"penalty": ..., "curvature": "metric_frozen"}``, requiring two
-additional solves per source RHS. This positive approximation includes the
-reference-wavefield response and agrees with centered GN at exact self-data.
-Choose ``"exact_gn"`` for the full centered residual normal (four additional
-solves). Both freeze Gram and receiver weights, but differentiate the reference
-and reconstructed normal equations. Original WRI defaults to ``"joint_schur"``;
-explicit ``"fixed_wavefield"`` and ``"joint_schur"`` remain uncentered surrogates
-when used with the centered objective. The local diagonal described below is
-not a diagonal of either new centered action.
-
-``job.diagonal_file(task)`` contains the fixed-wavefield GN diagonal, with the
-same normalization as its gradient. Aggregate both using
-``job.wri_reduction_weights()`` before division. This local approximation
-omits wavefield relaxation; it overestimates the original formulation's reduced
-GN curvature, not necessarily the centered formulation's curvature.
 
 :class:`~frequensolve.imaging.Diagonal` estimates
 :math:`\operatorname{diag}(\operatorname{Re} J^{\mathsf H} W J + R^{\mathsf T} R)`
@@ -2093,36 +2269,20 @@ operators, and each optimization stage starts with fresh optimizer state.
 The initial problem's authored mesh declaration keeps its existing sizing
 behavior; use ``Stage(controls=...)`` at stage zero to request averaged sizing there.
 
-Mixed-parameterization plotting example
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Plotting mixed parameterizations
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The runnable :download:`mixed_parameterizations_2d.py
-<../../../examples/mixed_parameterizations_2d.py>` defines initial and truth
-2D acoustic models with a hat velocity profile, B-spline density profile,
-tensor-hat velocity lattice, and a controlled RBF salt boundary. The salt-host
-velocity is a ``BlendProperty(surface, width=..., inside=..., outside=...)``;
-negative level-set values select the inside provider. A numeric width is in
-model length units; a Pint length carries explicit units. Branch properties
-must use the same value units.
-
-.. code-block:: bash
-
-   python examples/mixed_parameterizations_2d.py \
-       --solver /path/to/fs2d_s --output /path/to/new-output-directory
-
-This requires the visual dependencies and a local Sauce imaging build. It
-runs forward models and joint adjoint jobs, plots physical material from
-Sauce's volume VTK output and coefficients/covectors through ``state.plot``
-and ``gradient.plot``, checks each block's adjoint pairing, and verifies
-profile and tensor-grid refinement. Results include figures, HDF5 states/gradients and
-``checks.json``. It uses no synthetic gradient substitute.
+A property can blend two providers across a controlled surface, for example a
+salt-host velocity ``BlendProperty(surface, width=..., inside=..., outside=...)``
+over an RBF salt boundary; negative level-set values select the inside
+provider. A numeric width is in model length units; a Pint length carries
+explicit units. Branch properties must use the same value units.
 
 Physical material plots and coefficient plots have different meanings:
 B-spline coefficients are not point samples, and material transforms and
 references are applied only in the physical model. For blended material,
 use solver property output; Python ``sample_uniform`` does not evaluate the
-implicit geometry. The example uses volume output because some Sauce builds
-do not implement material properties in the rectangular-grid VTK writer.
+implicit geometry.
 
 To view a depth profile or tensor-hat lattice as an evaluated 2D field, supply
 a Cartesian display grid. This evaluates the actual basis, resolves depth
@@ -2234,13 +2394,16 @@ writer evaluates the current physical material, including its reference,
 transform and blends. ``VtkOutput.grid`` can instead sample physical
 properties on a Cartesian grid with current Sauce builds.
 
-The runnable :download:`meshed_controls_2d.py
-<../../../examples/meshed_controls_2d.py>` computes a real adjoint gradient
-with ``gram_derivative="total"`` (including the DPG test-map dependence),
-compares Python with native property output and grid sampling, and plots the
-independently adapted solution and property meshes.
+Solution-mesh requests (``VtkOutput.domain``, ``surface`` and ``grid``) are
+written after every solve of an imaging job, so one request can produce
+several numbered files. A gradient ``linearize`` writes ``<name>_00000.vtu``
+after the forward solve and ``<name>_00001.vtu`` after the adjoint solve: the
+first holds the forward wavefield, the second the adjoint one, on the same
+mesh. Property arrays such as ``vp`` are the same in both; take the first file
+for the forward state. Property-mesh requests are exported with the
+gradient instead, not after each solve.
 
-These paths require a Sauce build with property-mesh output and optional
+Property-mesh plotting requires a Sauce build with property-mesh output and optional
 ``visualization_kind``/``visualization_points_m`` artifact datasets. Older
 artifacts must be regenerated for Python geometry reading. The artifact
 contains geometry frozen at creation; native VTU uses the live geometry.
@@ -2259,6 +2422,7 @@ resolved native coarse space; construct it using the normal mesh adaptation API:
        key: im.MeshParameters(prop, "solid", frequency=4, epw=0.5)
        for key, prop in {"ss": "Ss", "sp": "Sp", "rho": "Rho"}.items()
    })
+   # Scales in the blocks' units: bare Ss, Sp, Rho are written in s/km, g/cm³.
    local = im.ReceiverBlockDiagonal(
        controls=("ss", "sp", "rho"), probe_count=16,
        scales={"ss": 0.8, "sp": 0.4, "rho": 2.0},
@@ -2339,7 +2503,17 @@ state) or by conjugate gradients on the Gauss-Newton normal equations
 typically run over :class:`~frequensolve.imaging.GridParameters` or
 reflectivity blocks. Older saved states without an objective residual must
 be regenerated before LSQR; CG can still use them. Quadratic regularization terms keep
-their reference model in both solvers.
+their reference model in both solvers. Both solvers call ``callback`` with the
+image after every iteration and record ``info["relative_residual_history"]``,
+the normal-equation residual relative to its right-hand side; LSQR also records
+``info["relative_misfit_history"]``, the damped data residual relative to its
+initial value, which decreases monotonically.
+
+Kernel and RTM images come back with coordinates in the units of the requested
+grid (the model length units for a unitless grid), as
+:meth:`~frequensolve.imaging.ControlVector.to_grid` renders controls, so the two
+overlay directly. Image values keep the units Sauce writes
+(``attrs["units"]``).
 
 Every solver iteration costs one Sauce ``normal`` job (or a JVP/VJP pair for
 LSQR), so LSRTM avoids products that do not advance the solve:
@@ -2517,26 +2691,40 @@ Extension and reflectivity
 --------------------------
 
 Model extension (FWIME) attaches an auxiliary tap space to material blocks:
-one time-lag axis (``Lags``) or one spatial half-offset axis
-(``HalfOffsets``) per field, with its own inner solve. The extended problem
+one symmetric half time-lag axis (``HalfLags``) or one spatial half-offset
+axis (``HalfOffsets``) per field, with its own inner solve. The extended problem
 satisfies the same protocol as the problem, so ``im.FWI`` accepts it
-unchanged. Real and complex physical frequencies are supported by the updated
-Sauce backend. For ``f = f_real + 1j*f_imag`` and lag ``tau`` seconds, each tap
-is multiplied by ``exp(2*pi*f_imag*tau) * exp(-1j*2*pi*f_real*tau)``.
+unchanged.
+
+Both axes are symmetric. A half offset ``h`` pairs the incident field at
+``x - h`` with the adjoint field at ``x + h``; a half lag ``tau`` pairs the
+incident field at ``t - tau`` with the adjoint field at ``t + tau``, the
+time-shift imaging condition ``I(x, tau) = sum_t u(x, t - tau) a(x, t + tau)``.
+Each tap therefore delays the scattering source by ``2*tau``. Real and complex
+physical frequencies are supported. For ``f = f_real + 1j*f_imag`` and half lag
+``tau`` seconds, each tap is multiplied by
+``exp(4*pi*f_imag*tau) * exp(-1j*4*pi*f_real*tau)``.
 Adjoints retain the conjugate of the full factor; tap coordinates remain real.
 For example, declare ``frequencies=[3.0-2.0j]`` on the underlying problem;
 FrequenSolve exports ``f_list: [[3.0, -2.0]]``. Large imaginary-frequency/lag
 products can impair conditioning; Sauce rejects factors that are not
 representable in its working precision (single precision in production builds).
 
+``HalfLags`` replaced ``Lags``, which took the full source delay
+``lambda = 2*tau``. ``HalfLags(control, count, origin / 2, spacing / 2)``
+reproduces the taps of ``Lags(control, count, origin, spacing)`` exactly; halve
+``lag_scale`` as well when ``lag_penalty`` is used. The ``to_xarray`` lag
+dimension is ``tau`` (seconds). With solvers older than the
+``imaging.extension.half_lags`` capability, FrequenSolve sends the equivalent
+full-delay request.
+
 .. code-block:: python
 
-   from frequensolve.imaging.extension import Extension, Lags
+   from frequensolve.imaging.extension import Extension, HalfLags
 
    ext = Extension(
-       fields=[Lags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
-       damping=0.1, lag_penalty=1.0, lag_scale=20 * u.ms,
-       tolerance=1e-6, max_iterations=100, require_convergence=True,
+       fields=[HalfLags("vp", count=5, origin=-10 * u.ms, spacing=5 * u.ms)],
+       lag_penalty=1.0, lag_scale=10 * u.ms,   # damping="auto", tolerance=1e-3 by default
    )
    xp = problem.restrict(active=["vp"]).extend(ext)   # material blocks only; shares state, site and cache
    xp.capabilities()                         # real or complex frequencies; waveform terms, no source blocks
@@ -2546,8 +2734,40 @@ representable in its working precision (single precision in production builds).
    B = xp.linearize(v).jacobian              # tap-space Jacobian; B.H @ r -> ExtensionVector
    solutions = xp.solve_all(v)               # one (ExtensionVector, ExtensionSolveReport) per frequency
    taps, report = xp.solve(v)                # one shared fit over the whole band
-   taps.to_xarray()["vp"].sel(lag=0).plot()
+   taps.to_xarray()["vp"].sel(tau=0).plot()
    result = im.FWI(xp, stages=stages).run()  # FWIME
+
+.. _imaging-inner-damping:
+
+The extension's inner fit solves the Tikhonov system
+``(B^H W B + lambda I + P) x = B^H W d`` for its taps (``P`` is the lag or
+offset axis penalty). ``damping`` sets ``lambda``: the objective gains
+``lambda / 2 * ||x||^2``. The default ``damping="auto"`` scales
+it to the problem. At the start of each stage the solver estimates the largest
+eigenvalue ``rho`` of ``B^H W B`` (frequency weights and data weighting
+included) with a short Lanczos iteration and sets
+``lambda = relative_damping * rho`` (default ``relative_damping=1e-3``). This
+bounds the condition number of the fit by about ``1 / relative_damping``,
+whatever the data amplitude, so the default ``tolerance=1e-3`` is reached
+within the default 200 CG iterations (about 70 on a small 2D lag
+example). ``lambda`` is then frozen for the stage:
+every trial background of a stage minimizes the same objective, so line searches
+and reduced gradients stay consistent. A new stage (other frequencies, weights,
+active blocks of the inner fit or extension axes) estimates its own value.
+
+The estimate costs at most 20 normal products, usually 5-10, and runs inside
+the first solve job, so it adds no job. ``xp.inner_damping`` returns ``rho``,
+``relative_damping`` and ``lambda`` (one value per frequency for independent
+fits). The values are stored in ``<workdir>/extension/damping.json``, keyed by
+stage and starting model, and in each ``FWI`` checkpoint, so restarts and reruns
+reuse the frozen ``lambda``.
+
+A number is an absolute ``lambda`` and skips the estimate; use it to reproduce a
+known setting. Raise ``relative_damping`` (for example to ``1e-2``) when the fit
+needs too many iterations; lower it for a closer fit. Combining a number with
+``relative_damping`` raises. Axis penalties (``lag_penalty``,
+``offset_penalty``) remain absolute weights, so with automatic damping, size
+them against the reported ``lambda``.
 
 ``Extension`` defaults to ``frequency_coupling="shared"``. One tap vector is
 fit to all frequencies: weighted data normals and right-hand sides are summed
@@ -2621,69 +2841,194 @@ away from those boundaries when testing reflectivity accuracy.
        im.Stage([5, 8], iterations=15, active=["vp", "refl"]),
    ]
 
-RWI fits one shared acoustic or elastic reflectivity at each trial background before
-returning its reduced objective and gradient. Select the inner contrast blocks
-explicitly when other reflectivity fields should stay frozen::
+Reflection waveform inversion (RWI), which refits the reflectivity inside every
+background update, is disabled in this version.
 
-   rwi = problem.rwi(reflectivity=["refl.ip"], damping=1e-4)
-   fit = rwi.linearize()
-   curvature = fit.normal
-   product = fit.apply_normal(direction)
-   result = im.FWI(rwi, stages=[im.Stage(problem.frequencies, iterations=10)],
-                   optimizer=im.NewtonCG(), scaling="curvature").run()
+Wavefield reconstruction inversion
+----------------------------------
 
-``fit.state`` and the final result include the fitted reflectivity. FrequenSolve
-coordinates the fit and reduced Gauss-Newton response using ordinary frequency
-tasks. Frequencies can run concurrently or in waves through the configured site;
-they share physical coefficients and a common supported basis. Frequency weights
-belong on the problem. The coefficient penalty ``damping / 2 * ||r||²`` is added
-once after frequency reduction. The shared response inverts the summed
-reflectivity normal; summing separately reduced frequency operators would give
-a different result.
+Wavefield reconstruction inversion (WRI) replaces the FWI objective by
+:math:`J(m) = \min_u \tfrac{p}{\lambda^*} E(m, u) + \tfrac{1}{2}\|S^{-1}(P u - d)\|^2`
+per source and frequency, where :math:`E` is the DPG PDE-residual energy,
+:math:`p` the penalty and :math:`\lambda^*` the scale.
+``problem.wri(penalty)`` returns a :class:`~frequensolve.imaging.WRIProblem`:
+the problem's controls, observed data, frequencies, weights and state with the
+WRI objective. It follows the problem protocol, so
+:class:`~frequensolve.imaging.FWI`, :class:`~frequensolve.imaging.Stage`,
+regularization and checkpoints work unchanged. Each action (objective and
+gradient, one curvature product, a diagonal) is one ``fwi_operator`` job over
+all frequencies of the view:
 
-``relative_tolerance`` (default ``1e-4``), ``absolute_tolerance`` (default zero),
-and ``max_iterations`` (default 50) control both inner fits and curvature
-responses. Fit tolerances use the zero-reflectivity right-hand side as their
-reference, independent of the warm start; response tolerances use the response
-right-hand side. Fits require independently recomputed stationarity; responses require
-a true residual check. An unconverged solve raises before publishing a reduced
-result, including when ``require_convergence=False``. ``fit.reports`` records
-fit diagnostics; ``fit.response_reports`` records curvature solve diagnostics.
-If CG's recurrence residual passes but its recomputed residual does not, the
-SDK automatically restarts from the recomputed residual within the remaining
-iteration budget. This correction preserves the requested tolerance and is
-separate from iterative refinement of the native wave solves.
-Near stationarity, finite-difference checks can require more accurate wave
-solves; tightening the inner tolerance alone does not reduce native wave-solve
-error. ``apply_normal_batch`` accepts multiple directions with independent response
-solves. Existing unit/Rademacher ``Diagonal`` preconditioning, explicit scaling,
-curvature scaling and outer regularization work through these reduced actions.
-Receiver-probe preconditioners remain unsupported.
+.. code-block:: python
 
-The portable path launches fresh native actions and does not retain factors
-between those processes. With ``LocalSite``, its existing
-``shutdown_on_completion=False`` option keeps the scheduler alive between
-actions; close the site when the workflow finishes. For retained native fitting, select
-``problem.rwi(..., execution="native", cache_mb=512)``. That fit requires native
-frequency groups; ``cache_mb`` controls resident incident fields and overflow
-spills to disk. Reduced curvature still uses SDK coordination in this mode.
+   wri = problem.wri(penalty=1)
+   print(wri.balance([0.1, 1, 10]))   # PDE/data split per penalty
+   lin = wri.linearize()
+   lin.value, lin.gradient, lin.report   # report: pde, data, relative_data_residual
+   lin.normal                            # scipy LinearOperator (one job per product)
+   wri.calibration                       # scale, evaluations, seconds
 
-The default SDK path accepts acoustic ``vp_ip`` and elastic ``vp_vs_ip`` or
-``ip_is_rho`` reflectivity, including isotropic, TI and TTI material evaluators.
-Elastic impedances use reference-axis velocities; anisotropy and orientation
-remain background properties, which may be fixed or selected as outer controls.
-Use existing ``DepthProfile``/grid/mesh controls to select those properties;
-no separate TTI RWI interface is needed. ``execution="native"`` currently
-supports acoustic ``vp_ip`` only. Elastic recovery and reduced-derivative
-acceptance coverage currently targets 2D CPU; other dimensions and backends
-require separate qualification.
+   # data-fitting wavefields first, then closer to the wave equation
+   stages = im.Stage.bands([[3, 4] * u.Hz, [3, 4] * u.Hz, [4, 5, 6] * u.Hz],
+                           iterations=6, penalty=[0.1, 1, 10])
+   result = im.FWI(wri, stages, optimizer=im.LBFGS(memory=5)).run()
 
-RWI requires full-dimensional first-order DPG, fixed sources, waveform L2
-objectives and positive damping. Outer frequency and active-block stages are
-supported; changing control bases, patches and predicted reliability refresh
-are not supported. The normal is reduced Gauss-Newton,
-not the exact reduced Hessian at nonzero residual. Damping uses physical
-coefficient units; its default is not a noise-calibrated prior.
+``wri.state`` is ``problem.state``: after the run ``im.FWI(problem, ...)``
+continues with ordinary FWI from the WRI model.
+
+**Penalty.** ``penalty`` is the dimensionless weight of wave-equation
+violations relative to the data misfit. ``penalty=1`` makes the two terms
+equal at the starting model; larger penalties hold the reconstructed wavefields
+closer to the wave equation, towards FWI, and smaller ones let them fit the
+data, which makes the objective less prone to cycle skipping, so continuation
+increases the penalty. ``Stage(penalty=...)`` changes it from that stage on
+(``None`` keeps the previous stage's) and ``Stage.bands`` accepts one penalty or
+one per band. ``penalty`` on a stage of an ordinary problem is rejected: model
+penalties belong in ``regularization=``. ``wri.balance(penalties)`` evaluates
+the objective for several penalties at the current model, one job per penalty
+submitted together and no gradients, and returns a
+:class:`~frequensolve.imaging.WRIBalance` (``penalties``, ``values``, ``pde``,
+``data``, ``pde_fraction``, ``relative_data_residual``; its ``repr`` is a
+table). ``relative_data_residual`` is :math:`\|P u - d\|/\|d\|` of the
+reconstructed wavefields (weighted over frequencies): near zero the data are
+fitted, at large penalties it is the FWI residual.
+
+**Scale.** Sauce minimizes :math:`E + \lambda \tfrac12\|S^{-1}(Pu - d)\|^2`
+with the data weight :math:`\lambda = \lambda^* / p`: the same wavefields, and
+:math:`\lambda J`. The first evaluation calibrates :math:`\lambda^*` once per
+problem: objective-only jobs over the frequencies of the problem
+``problem.wri()`` was called on, at the current (starting) model, until the PDE
+share of the objective is within 0.05 of one half. Each step is a secant on
+the log odds of the PDE share against :math:`\log\lambda`, starting at
+:math:`\lambda = 1` and approaching the crossing from large data weights,
+where inexact inner solves do not dominate the PDE residual; a PDE share that
+rises again towards small data weights raises an error that asks for a
+tighter ``SolverConfig(tolerance=...)`` or an explicit scale. A small 2D
+marine model needs five evaluations, each costing about one WRI gradient.
+Every stage view shares the scale; it is
+kept under ``<workdir>/wri/calibration.json`` (keyed by observations, misfit,
+data scale, frequencies and starting model) and recorded in FWI checkpoints.
+``wri.calibration`` reports its source (``"calibrated"``, ``"stored"``,
+``"checkpoint"`` or ``"explicit"``), the number of evaluations, the seconds
+they took and the sampled data weights with their PDE shares;
+``problem.wri(penalty, scale=...)`` skips the calibration.
+
+**Objective scale.** Every WRI job divides by the fixed divisor
+:math:`\lambda \sum_f w_f E_f`, with :math:`E_f` the observed-data energy at
+frequency :math:`f` in data-scale units and :math:`w_f` the frequency weights,
+so ``value = pde + data`` is :math:`J` divided by :math:`\sum_f w_f E_f` and
+does not change scale during line searches; at large penalties it tends to the
+relative FWI misfit :math:`\sum_f w_f \|P u_0 - d\|^2 / (2 \sum_f w_f E_f)`.
+The first action runs one job without solves for the observed energies of the
+frequencies it has not seen; they are kept in the same calibration file.
+``wri.normalization`` returns the divisor of a view. FWI checkpoints record
+each stage's penalty, scale, frequencies, weights and energies;
+``run(resume=True)`` reuses them and raises when the configured stage differs.
+
+**Formulation and data scale.** ``formulation="centered"`` (default) subtracts
+the PDE energy of the ordinary forward solution, so exact data give a zero
+objective and gradient; ``"original"`` keeps the uncentered broken-test
+residual energy, which retains the discretization floor. Both reconstruct the
+same wavefield. ``data_scale="auto"`` weights each receiver component by one
+solver unit; a positive number sets :math:`S` in the receivers' units, which a
+calibrated scale absorbs. ``lin.report`` (a
+:class:`~frequensolve.imaging.WRIReport`) carries the per-frequency values,
+``reference_pde`` (centered) and the data scales Sauce applied.
+
+**Curvature.** ``lin.normal`` is the reduced Gauss--Newton operator selected by
+``problem.wri(..., curvature=...)``: ``"metric_frozen"`` (centered default, two extra
+solves per source RHS; positive, includes the reference-wavefield response and
+agrees with centered Gauss--Newton at exact data) or ``"exact_gn"`` (the full
+centered residual normal, four extra solves). ``"fixed_wavefield"`` and
+``"joint_schur"`` (original default) are the uncentered surrogates of
+``formulation="original"``.
+All modes freeze Gram and receiver weights. Products of one
+``apply_normal_batch`` call run as concurrent jobs and are memoized per
+linearization, so :class:`~frequensolve.imaging.GaussNewton`,
+:class:`~frequensolve.imaging.NewtonCG` and ``scaling="curvature"`` use them
+directly. ``lin.diagonal()`` (one job) is the fixed-wavefield Gauss--Newton
+diagonal. It omits wavefield relaxation, so use it as a preconditioner, not as
+the diagonal of ``lin.normal``. WRI has no data-space Jacobian:
+``wri.jacobian()``, ``LSRTM`` and receiver-probe ``Diagonal`` preconditioners
+are rejected; use Rademacher probes.
+
+**Requirements.** ``problem.wri()`` checks the problem when it is created and
+raises before any job runs, naming the setting to change:
+
+- material controls authored in the simulation (``DepthProfile``,
+  ``GridParameters``); source, reflectivity, mesh and interface blocks and
+  patches are rejected;
+- DPG (the simulation's default for frequency-domain jobs); 2.5-D is not
+  supported;
+- ``Misfit.l2()`` waveform terms with the default normalization, unit term
+  weights and the identity receiver projection;
+- residual hooks Sauce evaluates per receiver row (``component_scale``,
+  ``frequency_weight``, ``offset_power``, ``offset_taper``, ``trace_mask``,
+  ``trace_weight``, ``source_spectrum_correction``). Hooks that can differ
+  between sources, and sparse receiver groups, need
+  ``Acquisition(max_batch=1)``; hooks that couple receivers (whitening,
+  wavenumber filters) are rejected;
+- one physical sample per receiver row (no fiber gauge averaging or
+  post-processed receivers);
+- a solver whose capability catalog lists ``imaging.wri`` (and
+  ``imaging.wri.curvature.<mode>`` for curvature actions). Catalogs without
+  any ``imaging.wri`` entry predate these names and are not checked.
+
+``wri.capabilities()`` returns the same report without raising.
+
+Windowed WRI
+~~~~~~~~~~~~
+
+A problem with ``kernel_derivative`` (``residual="derivative"`` or
+``"window"``) gives centered WRI of the windowed reference prediction against
+equally windowed observations, keeping the base-frequency PDE-energy metric.
+An identity window gives ordinary centered WRI. Degree ``n`` costs ``n+2``
+solves for the objective or ``2*(n+1)`` with its gradient, per source batch. It
+requires frequency- and material-independent receiver rows and one polynomial
+window for all receivers. Windowed WRI has no curvature or diagonal action, so
+use :class:`~frequensolve.imaging.LBFGS`.
+
+Low-level WRI jobs
+~~~~~~~~~~~~~~~~~~
+
+:class:`~frequensolve.imaging.WRIProblem` submits
+``FWIOperatorJob(action="wri", wri={...})`` with ``wri["penalty"]`` set to
+Sauce's data weight :math:`\lambda`. Use the job directly for options
+the view does not expose (``misfit`` carries the observed data, e.g.
+``problem.misfit.to_fs(problem.observed_groups)``):
+
+.. code-block:: python
+
+   calibration = im.FWIOperatorJob(
+       "wri_scale", simulation, frequencies, action="wri", misfit=misfit,
+       wri={"penalty": 10.0, "normalization_only": True}, objective="scale.h5",
+   )
+   site.submit(calibration).wait()
+   divisor = calibration.wri_normalization_divisor()
+   job = im.FWIOperatorJob(
+       "wri", simulation, frequencies, action="wri", misfit=misfit,
+       wri={"penalty": 10.0, "objective_normalization": divisor},
+       objective="objective.h5", covector="gradient.h5",
+   )
+
+The calibration job performs no assembly or solves. Keep its divisor for every
+model update and line search; recalibrate when the observation selection,
+weights, penalty or data scales change. Without ``objective_normalization``
+each task divides by its own ``penalty * observed_energy``;
+``job.objective_value()`` and the covector reduction then combine tasks with
+``job.wri_reduction_weights()`` (a ratio of weighted sums over frequencies, not
+a sum of ratios). ``"none"`` selects the unnormalized objective.
+
+``direction="direction.h5"`` makes the job a curvature product
+(``wri["curvature"]`` defaults to ``"metric_frozen"`` for centered and
+``"joint_schur"`` for original WRI); ``wri["diagonal"]="diagonal.h5"`` adds the
+fixed-wavefield diagonal to a gradient job, read with ``job.diagonal_file(task)``
+in the gradient's normalization. Objective gradients accept
+``gram_derivative="total"`` (fluid and solid domains); the default ``"frozen"``
+omits the material dependence of the Gram metric, and curvature actions
+require it. The job supports full-dimensional coupled acoustic-elastic DPG with
+classic elasticity; the PDE objective includes the interface continuity
+penalties.
 
 Low-level jobs
 --------------
@@ -2796,39 +3141,6 @@ producing incomplete gradients. Model extension supports real or complex
 frequencies and requires waveform comparisons and no active source or geometry
 blocks; relaxed assembly is accepted as an approximation.
 
-WRI observed-data calibration
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-WRI defaults to ``objective_normalization="observed_energy"``: a common
-observed-energy divisor scales the objective, gradient and curvature without
-changing the reconstructed wavefield or PDE/data penalty balance. This is not
-illumination compensation. ``job.objective_value()`` and the backend's covector
-reduction use a ratio of weighted sums over frequencies, not a sum of ratios.
-
-For a fixed pre-inversion calibration, run a ``FWIOperatorJob(action="wri",
-wri={"penalty": penalty, "normalization_only": True}, objective="scale.h5")``
-with the same observations, preprocessing and frequency weights as inversion.
-It performs no wavefield assembly or solves and needs no covector output.
-Read ``divisor = calibration_job.wri_normalization_divisor()`` and set
-``wri={"penalty": penalty, "objective_normalization": divisor}`` on subsequent
-inversion jobs. Retain this divisor throughout model updates and line searches.
-``"none"`` selects the unnormalized objective; a zero observed-energy automatic
-calibration is rejected. Recalibrate when the observation selection, weights,
-penalty or data scales change, not when the model changes.
-
-``FWIOperatorJob(action="wri")`` supports full-dimensional coupled acoustic–elastic
-DPG with classic elasticity. All WRI curvature modes
-require frozen Gram weights and unwindowed material controls; relaxed assembly
-is accepted as an approximation. The PDE objective includes the interface continuity penalties.
-``gram_derivative="total"`` applies to objective gradients in both the fluid and
-solid domains; it does not enable total-Gram curvature. WRI still excludes 2.5-D.
-
-These capabilities require a Sauce build containing the coupled-WRI and
-complex-frequency extension updates. The unchanged ``fs-job-1`` schema version
-alone does not establish backend support; older executables may reject these
-jobs. The FrequenSolve contract fixture records the targeted compatibility
-updates separately from its historical Sauce pin.
-
 Spectral field storage
 ~~~~~~~~~~~~~~~~~~~~~~
 
@@ -2849,17 +3161,22 @@ are automatically discarded and are separate from persistent checkpoints.
 Tensor-point sensitivities
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The default ``sensitivity_quadrature="auto"`` samples tensor-hat volume
-sensitivities at control nodes without cell-volume weights for RTM and FWI
-pullbacks. The gridded-image mapper supports curved elements and averages shared
+``ControlGradientJob``'s default ``sensitivity_quadrature="auto"`` samples
+tensor-hat volume sensitivities at control nodes without cell-volume weights
+for RTM images only. Every ``FWIOperatorJob`` action keeps native quadrature under ``auto``,
+so FWI gradients are exact coefficient covectors of the discrete objective (the
+transpose of the JVP, as optimizers, Taylor tests and regularization weights
+require); pass ``sensitivity_quadrature="tensor_points"`` to sample FWI
+pullbacks at the nodes. The gridded-image mapper supports curved elements and averages shared
 samples. These are approximate nodal sensitivities, not integrated coefficient
 covectors, expressed per physical km^D rather than solver-coordinate volume.
 Tensor controls must be full-dimensional Cartesian grids sharing one
 layout per material layer. Depth-only layers keep native quadrature; mixed
 tensor/depth controls within a layer are rejected pending strip integration.
 
-Use explicit ``"wavefield"`` for discrete coefficient derivatives and transpose
-tests. Auto keeps Born/JVP, normal and WRI curvature actions discrete. Forward
+Their Euclidean dot product with a direction is not the JVP, so they fail a
+transpose test against it; use explicit ``"wavefield"`` for discrete
+coefficient derivatives of RTM images. Forward
 assembly and face terms are unchanged. Smoothing generated tensor sensitivities
 uses nodal input; explicit input vectors retain their configured input role.
 

@@ -153,6 +153,11 @@
         "earth_radius": {
           "$ref": "../../fragments/fs-common-defs.schema.json#/$defs/quantity"
         },
+        "angle_units": {
+          "$ref": "../fs-units-1/schema.json#/$defs/unitExpression",
+          "default": "rad",
+          "description": "Unit of angle-axis values in this system that carry no angle unit of their own, such as deg or rad. Backends advertising units.tagged_quantities read it; older backends read such angles in radians."
+        },
         "ndim": {
           "type": "integer",
           "enum": [

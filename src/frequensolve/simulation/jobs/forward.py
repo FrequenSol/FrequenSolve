@@ -14,7 +14,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Iterable,
-    Iterator,
     List,
     Literal,
     Mapping,
@@ -34,10 +33,17 @@ if TYPE_CHECKING:
 
 import numpy as np
 
-from frequensolve.simulation.jobs.base import BaseJob
+from frequensolve.simulation.jobs.base import BaseJob, _in_simulation_units
 from frequensolve.simulation.outputs import JobOutputs, Output
 from frequensolve.simulation.simulation import BaseSimulation
-from frequensolve.units import _frequencies_in_hz
+from frequensolve.units import (
+    _carry_units,
+    _frequencies_in_hz,
+    _is_unitless,
+    _known,
+    _scalar_in_units,
+    reading_solver_input,
+)
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import ExportContext
 
@@ -78,6 +84,12 @@ class FrequencyDomainJob(BaseJob):
             source_motion; ordinary stationary jobs retain their acquisition spectra.
         source_motion: Cartesian path and optional rotations, with quadrature_dt
             in seconds. The job owns compilation without modifying the simulation.
+        receiver_times: Recording times, in seconds or as a Pint quantity, at
+            which moving receiver groups are sampled. Required when a receiver
+            group has ``motion``; read the traces with
+            ``result.traces().time_domain(group, component, source)`` or
+            :meth:`moving_receiver_trace`. Start an undamped ``f_list`` at
+            ``df``; a damped one may start at ``-1j*sigma``.
 
         phase_derivatives: Highest physical-frequency derivative to compute,
             from zero (the default) through four. A positive value selects the
@@ -144,13 +156,15 @@ class FrequencyDomainJob(BaseJob):
 
         workflow = "forward_df" if phase_derivatives else "forward"
         frequencies = _frequencies_in_hz(f_list)
-        if np.iscomplexobj(frequencies):
-            frequencies = np.asarray([f.real - 1j * abs(f.imag) for f in frequencies])
+        if any(isinstance(f, complex) for f in frequencies):
+            frequencies = [
+                _carry_units(f, complex(f.real, -abs(f.imag))) for f in frequencies
+            ]
         super().__init__(
             name=name,
             simulation=simulation,
             workflow=workflow,
-            f_list=frequencies.tolist(),
+            f_list=frequencies,
             outputs=JobOutputs(outputs),
             # BaseJob validates the original shape before normalizing to lists.
             k_list=cast(Optional[List[float]], k_list),
@@ -163,7 +177,10 @@ class FrequencyDomainJob(BaseJob):
         )
         self.phase_derivatives: int = phase_derivatives
 
+    @_in_simulation_units
     def _simulation_overrides_payload(self) -> dict:
+        # Bare motion paths and receiver coordinates are read in the
+        # simulation's default units (its own, its project's, else SI).
         from frequensolve.simulation._acquisition_motion import (
             compile_receivers,
             frequency_sources,
@@ -214,7 +231,7 @@ class FrequencyDomainJob(BaseJob):
                 acquisition=a.to_fs(),
                 physics=sim.physics,
                 dimension=sim.dimension,
-                length_units=sim.units.defaults.get("length"),
+                length_units=_simulation_length_units(sim),
                 receiver_times=(
                     None
                     if self.receiver_times is None
@@ -235,7 +252,7 @@ class FrequencyDomainJob(BaseJob):
                     self.receiver_times,
                     transient=False,
                     dimension=cast(int, sim.dimension),
-                    length_units=sim.units.defaults.get("length"),
+                    length_units=_simulation_length_units(sim),
                 )
             self._acquisition_motion_compilation = (
                 key,
@@ -249,69 +266,26 @@ class FrequencyDomainJob(BaseJob):
     def moving_receiver_trace(
         self, group: str, component: str, *, source: int = 1, weights: Any = None
     ) -> DataArray:
-        """Stream frequency slices into a trace. Weights follow the job's frequency order."""
-        import xarray as xr
+        """Stream frequency slices into a trace. Weights follow the job's frequency order.
 
-        from frequensolve.simulation._acquisition_motion import synthesize_samples
-
-        receiver_times = self.receiver_times
-        if receiver_times is None:
+        Default weights need a uniform grid of spacing ``df`` starting at
+        ``df`` (the zero-frequency term is treated as zero) or at zero, with
+        one shared Laplace damping. A damped grid may start at the regular
+        zero-frequency sample ``-1j*sigma``, which keeps the mean of the
+        damped trace; undamped grids start at ``df``.
+        """
+        if self.receiver_times is None:
             raise ValueError("This job has no receiver recording times")
         sim = cast(
             "SeismicSimulation",
             self._simulation_with_overrides(super()._simulation_overrides_payload()),
         )
-        authored = sim.acquisition.receiver_groups[group]
-        if authored.motion is None:
+        if sim.acquisition.receiver_groups[group].motion is None:
             raise ValueError("The requested receiver group is stationary")
         with self.traces.open() as traces:
-            fd = traces.frequency_domain(
-                group, component, source, fill_missing=False, frequency_chunk_size=1
+            return traces.moving_receiver_trace(
+                group, component, source=source, weights=weights
             )
-            frequencies = np.asarray(fd.frequency) + 1j * np.asarray(
-                fd.coords["laplace"]
-            )
-
-            expected = np.asarray(self.f_list, dtype=complex)
-            stored_order = np.argsort(frequencies, kind="stable")
-            expected_order = np.argsort(expected, kind="stable")
-            if len(frequencies) != len(expected) or not np.allclose(
-                frequencies[stored_order], expected[expected_order]
-            ):
-                raise ValueError(
-                    "Moving receiver synthesis requires every requested frequency"
-                )
-            if weights is not None:
-                weights = np.asarray(weights, dtype=float)
-                if weights.shape != expected.shape:
-                    raise ValueError("Synthesis weights must match the job frequencies")
-                ordered_weights = np.empty_like(weights)
-                ordered_weights[stored_order] = weights[expected_order]
-                weights = ordered_weights
-
-            def samples() -> Iterator[np.ndarray]:
-                for k in range(len(frequencies)):
-                    yield np.asarray(fd.isel(frequency=k)).reshape(
-                        len(receiver_times), authored.size
-                    )
-
-            values = synthesize_samples(
-                frequencies, receiver_times, samples(), weights=weights
-            )
-        from frequensolve.simulation._acquisition_motion import (
-            receiver_trace_coordinates,
-        )
-
-        return xr.DataArray(
-            values,
-            dims=("time", "receiver"),
-            coords={
-                "time": receiver_times,
-                "receiver": np.arange(1, authored.size + 1),
-                **receiver_trace_coordinates(self, group, receiver_times),
-            },
-            attrs={"receiver_group": group, "component": component},
-        )
 
     def _legacy_motion_overrides_payload(self) -> dict:
         """Compile job-owned source loads without modifying the shared simulation."""
@@ -528,14 +502,24 @@ class TimeDomainJob(BaseJob):
         name: Job name used in project paths and serialized payloads.
         simulation: Simulation object to run.
         f_max: Maximum frequency in the sweep.
-        f_min: Minimum frequency in the sweep. A zero minimum is advanced to
-            the first positive frequency increment.
+        f_min: Minimum frequency in the sweep. Without damping a zero minimum
+            is advanced to the first positive frequency increment. With
+            damping the sweep keeps the zero-frequency sample ``-1j*sigma``,
+            whose regular solve restores the mean of the damped trace; pass
+            ``f_min=df`` to omit it.
         damping_factor: Optional time-domain damping factor converted to a
             Laplace value.
         laplace: Optional explicit Laplace damping value. Mutually exclusive
             with ``damping_factor``.
         df: Frequency spacing. Mutually exclusive with ``T_max``.
         T_max: Time-domain period used to derive ``df`` as ``1 / T_max``.
+
+        Frequencies (``f_max``, ``f_min``, ``df``, ``laplace``,
+        ``high_frequency_taper``) and times (``T_max``,
+        ``interpolation_time_shift``) may be Pint quantities; bare numbers are
+        hertz and seconds. The generated ``f_list`` counts as having units when
+        every nonzero sweep input (``f_max``, ``f_min``, ``df`` or ``T_max``,
+        ``laplace``) had units; otherwise ``check_units`` reports it.
         outputs: Optional output request or output collection.
         k_list: Optional signed physical Fourier wavenumbers for 2.5D jobs.
         k_weights: Optional quadrature weights paired with ``k_list``.
@@ -592,6 +576,19 @@ class TimeDomainJob(BaseJob):
             raise ValueError("Specify only one of damping_factor or laplace")
         if df is None and T_max is None:
             raise ValueError("TimeDomainJob requires either df or T_max")
+        # The sweep is derived from these inputs, so it has units exactly when
+        # each nonzero input that shapes it had units.
+        sweep_has_units = not any(
+            _is_unitless(value) for value in (f_max, f_min, df, T_max, laplace)
+        )
+        f_max = _scalar_in_units(f_max, "Hz", "f_max")
+        f_min = _scalar_in_units(f_min, "Hz", "f_min")
+        if df is not None:
+            df = _scalar_in_units(df, "Hz", "df")
+        if T_max is not None:
+            T_max = _scalar_in_units(T_max, "s", "T_max")
+        if laplace is not None:
+            laplace = _scalar_in_units(laplace, "Hz", "laplace")
         if T_max is not None:
             if df is not None:
                 raise ValueError("Specify only one of df or T_max")
@@ -615,9 +612,9 @@ class TimeDomainJob(BaseJob):
             raise ValueError("sample_every must be an integer of at least one")
         if reconstruction == "standard" and sample_every != 1:
             raise ValueError("sample_every is only used by Hermite reconstruction")
-        interpolation_time_shift = float(interpolation_time_shift)
-        if not np.isfinite(interpolation_time_shift):
-            raise ValueError("interpolation_time_shift must be finite")
+        interpolation_time_shift = float(
+            _scalar_in_units(interpolation_time_shift, "s", "interpolation_time_shift")
+        )
         if reconstruction == "standard" and interpolation_time_shift != 0.0:
             raise ValueError(
                 "interpolation_time_shift is only used by Hermite reconstruction"
@@ -625,8 +622,10 @@ class TimeDomainJob(BaseJob):
         if isinstance(high_frequency_taper, (bool, np.bool_)):
             high_frequency_taper = bool(high_frequency_taper)
         else:
-            high_frequency_taper = float(high_frequency_taper)
-            if not np.isfinite(high_frequency_taper) or high_frequency_taper < 0.0:
+            high_frequency_taper = float(
+                _scalar_in_units(high_frequency_taper, "Hz", "high_frequency_taper")
+            )
+            if high_frequency_taper < 0.0:
                 raise ValueError(
                     "high_frequency_taper width must be finite and non-negative"
                 )
@@ -640,7 +639,11 @@ class TimeDomainJob(BaseJob):
             laplace = -np.log(float(damping_factor)) / (2.0 * np.pi * period)
 
         target_df = float(df)
-        if f_min == 0.0:
+        laplace = -abs(float(laplace or 0.0))
+        # Undamped sweeps skip 0 Hz: the solve is singular and a zero-mean
+        # source has no DC content. A damped sweep keeps the regular solve at
+        # f = -i*sigma, which carries the mean of the damped trace.
+        if f_min == 0.0 and laplace == 0.0:
             f_min = f_min + target_df
         dense_f_list = np.arange(f_min, f_max + target_df / 2, target_df)
         f_list = dense_f_list
@@ -656,7 +659,6 @@ class TimeDomainJob(BaseJob):
                 # checks even though the physical frequencies are equivalent.
                 f_list = np.append(f_list, dense_endpoint)
 
-        laplace = -abs(float(laplace or 0.0))
         if laplace != 0.0:
             f_list = f_list + 1j * laplace
 
@@ -665,7 +667,9 @@ class TimeDomainJob(BaseJob):
             name=name,
             simulation=simulation,
             workflow=workflow,
-            f_list=f_list,
+            f_list=(
+                [_known(f) for f in f_list.tolist()] if sweep_has_units else f_list
+            ),
             simulation_overrides=(
                 {} if simulation_overrides is None else simulation_overrides
             ),
@@ -706,6 +710,7 @@ class TimeDomainJob(BaseJob):
         return payload
 
     @classmethod
+    @reading_solver_input()
     def from_fs(
         cls,
         d: dict,
@@ -783,10 +788,21 @@ class TimeDomainJob(BaseJob):
                 reconstruction.get("interpolation_time_shift", 0.0)
             ),
         )
-        job.f_list = f_list.tolist()
+        job.f_list = _frequencies_in_hz(f_list.tolist())
         job._restore_simulation_overrides(d)
         job.preserve_task_outputs = d.get("preserve_task_outputs", False)
         if not isinstance(job.preserve_task_outputs, bool):
             raise TypeError("preserve_task_outputs must be a boolean")
         job._job_id = d.get("job_id")
         return job
+
+
+def _simulation_length_units(sim: Any) -> str:
+    """Return the length units bare coordinates of ``sim`` are read in."""
+
+    from frequensolve.units import default_units
+
+    defaults = getattr(sim, "unit_defaults", None)
+    return (
+        defaults().unit_for("length") if callable(defaults) else default_units("length")
+    )

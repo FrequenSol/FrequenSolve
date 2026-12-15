@@ -57,9 +57,9 @@ def test_pml_termination_preserves_profile(termination):
         pml_exponent=4,
     )
     payload = bc.to_fs()
-    assert payload["pml_wavelengths"] == 3
-    assert payload["pml_reflectivity"] == 1e-4
-    assert payload["pml_exponent"] == 4
+    assert payload["pml_advanced"]["wavelengths"] == 3
+    assert payload["pml_advanced"]["reflectivity"] == 1e-4
+    assert payload["pml_advanced"]["exponent"] == 4
     assert BoundaryCondition.from_fs(payload).to_fs() == payload
 
 

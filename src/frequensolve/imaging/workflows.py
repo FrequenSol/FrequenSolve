@@ -62,7 +62,6 @@ from typing import (
 
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
-from scipy.sparse.linalg import lsqr as scipy_lsqr
 
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.imaging._artifacts import (
@@ -103,7 +102,7 @@ from frequensolve.imaging.misfit import Loss, Misfit, Normalization
 from frequensolve.imaging.problem import ImagingProblem, Linearization, _MisfitPayload
 from frequensolve.imaging.results import FWIResult, StageResult
 from frequensolve.imaging.transfer import Transfer, resolve_transfer
-from frequensolve.inversion._krylov import _preconditioned_cg, _real_vector
+from frequensolve.inversion._krylov import _lsqr, _preconditioned_cg, _real_vector
 from frequensolve.inversion.continuation import (
     ContinuationSchedule,
     ContinuationStage,
@@ -135,6 +134,7 @@ from frequensolve.inversion.trust_region import (
     GaussNewtonResult,
     minimize_gauss_newton_trust_region,
 )
+from frequensolve.units import _frequencies_in_hz
 from frequensolve.util.atomic import atomic_output_path
 
 __all__ = [
@@ -148,6 +148,7 @@ __all__ = [
     "Stage",
     "block_curvatures",
     "curvature_scaling",
+    "relative_step_limit",
     "rms_step_limit",
     "rtm",
     "sensitivity_kernel",
@@ -168,12 +169,34 @@ _LEGACY_CHECKPOINT_SCHEMAS = ("fs-imaging-fwi-checkpoint-1",)
 # ---------------------------------------------------------------------------
 
 
+_PENALTY_ERROR = (
+    "Stage(penalty=...) is the WRI wave-equation weight and needs a "
+    "problem.wri(...) problem; use regularization= for model penalties"
+)
+
+
+def _stage_penalty(value: Any) -> float:
+    """Return a finite positive WRI penalty (dimensionless quantities accepted)."""
+
+    if isinstance(value, bool):
+        raise TypeError("stage penalty must be a positive number")
+    if hasattr(value, "to") and hasattr(value, "magnitude"):
+        value = value.to("dimensionless").magnitude
+    number = float(value)
+    if not math.isfinite(number) or number <= 0.0:
+        raise ValueError(f"stage penalty must be finite and positive (got {value!r})")
+    return number
+
+
 def _stage_frequencies(values: Any) -> Tuple[Any, ...]:
-    """Normalize a stage frequency list (floats, or complex Laplace samples)."""
+    """Normalize a stage frequency list (floats, or complex Laplace samples).
+
+    Values may be Pint quantities; bare numbers are hertz.
+    """
 
     if np.isscalar(values):
         values = [values]
-    array = np.asarray(list(values))
+    array = np.asarray(_frequencies_in_hz(values))
     if array.size == 0:
         raise ValueError("a stage requires at least one frequency")
     out: List[Any] = []
@@ -185,6 +208,19 @@ def _stage_frequencies(values: Any) -> Tuple[Any, ...]:
     if len({complex(v) for v in out}) != len(out):
         raise ValueError("stage frequencies must be unique")
     return tuple(out)
+
+
+def _no_frequencies(values: Any) -> bool:
+    """Whether a stage frequency argument is empty (a time-domain band stage)."""
+
+    if values is None:
+        return True
+    if np.isscalar(values):
+        return False
+    try:
+        return len(values) == 0
+    except TypeError:
+        return False
 
 
 def _mechanism_scaling(problem: Any) -> Dict[str, float]:
@@ -240,6 +276,42 @@ def rms_step_limit(
         rms = float(np.linalg.norm(block) / math.sqrt(block.size))
         if rms > 0.0:
             limit = min(limit, maximum / rms)
+    return limit
+
+
+def relative_step_limit(
+    model: Any,
+    direction: Any,
+    block_slices: Sequence[slice],
+    fraction: float,
+    *,
+    span: Optional[Any] = None,
+) -> float:
+    """Return the largest step length keeping each block's update relative.
+
+    For every block the largest ``|step|`` stays at most ``fraction`` times
+    the block's largest ``|model|``. A block whose model is zero uses its
+    finite bound ``span`` (``upper - lower``) as the magnitude, else sets no
+    limit. Returns ``inf`` when no block limits the step.
+    """
+
+    fraction = float(fraction)
+    if not math.isfinite(fraction) or fraction <= 0.0:
+        raise ValueError("initial_step_fraction must be finite and positive")
+    values = np.asarray(model, dtype=np.float64).reshape(-1)
+    step = np.asarray(direction, dtype=np.float64).reshape(-1)
+    widths = None if span is None else np.asarray(span, dtype=np.float64).reshape(-1)
+    limit = math.inf
+    for block_slice in block_slices:
+        largest_step = float(np.max(np.abs(step[block_slice]), initial=0.0))
+        if largest_step == 0.0:
+            continue
+        magnitude = float(np.max(np.abs(values[block_slice]), initial=0.0))
+        if magnitude == 0.0 and widths is not None:
+            finite = widths[block_slice][np.isfinite(widths[block_slice])]
+            magnitude = float(np.max(finite, initial=0.0))
+        if magnitude > 0.0:
+            limit = min(limit, fraction * magnitude / largest_step)
     return limit
 
 
@@ -350,10 +422,13 @@ class Stage:
             wavelengths at the largest requested control sizing frequency.
         transfer: ``im.Transfer.nodal()`` (default) or
             ``im.Transfer.l2(smooth=100 * u.m)`` for explicit mesh changes.
-            Smoothing lengths accept length quantities or numbers in meters.
+            Smoothing lengths accept length quantities or numbers in the
+            simulation's default length (``m`` unless ``Project(units=...)``
+            says otherwise).
         mesh_transfer: Legacy spelling: ``"nodal"`` or ``"l2"``.
-        mesh_smoothing_length: L2 projection smoothing length in meters (zero
-            for unsmoothed projection). Applied once at the stage boundary.
+        mesh_smoothing_length: L2 projection smoothing length, a quantity or
+            a number in the default length (zero for unsmoothed projection).
+            Applied once at the stage boundary.
         controls: Change the control layout from this stage on: a complete
             :class:`~frequensolve.imaging.controls.ControlSpace` or a mapping
             ``{block key: new block spec}`` replacing those blocks (e.g.
@@ -364,10 +439,17 @@ class Stage:
             until another stage changes it.
         kernel_derivative: Spectral-data selection for this stage, using
             ``residual="derivative"`` or ``"window"``. Defaults to the problem's selection.
+        penalty: WRI wave-equation weight for this stage (``problem.wri(...)``
+            problems only); ``None`` keeps the previous stage's. Continuation
+            increases it, e.g. ``penalty=[0.1, 1, 10]``.
+        band: Time-trace passband ``(low, high)`` of a time-domain (transient)
+            stage, a frequency quantity such as ``(2, 8) * u.Hz`` or numbers in
+            Hz; the time-domain twin of ``frequencies``. ``None`` compares the
+            full band. Stages of one problem may switch ``misfit``.
     """
 
-    frequencies: Tuple[Any, ...]
-    iterations: int
+    frequencies: Tuple[Any, ...] = ()
+    iterations: int = 0
     active: Optional[Tuple[str, ...]] = None
     loss: Optional[Loss] = None
     misfit: Optional[Misfit] = None
@@ -381,13 +463,17 @@ class Stage:
     controls: Any = None
     mesh_averaging_wavelengths: float = 0.5
     mesh_transfer: Optional[str] = None
-    mesh_smoothing_length: Optional[float] = None
+    mesh_smoothing_length: Optional[Any] = None
     kernel_derivative: Optional[Mapping[str, Any]] = None
     transfer: Optional[Transfer] = None
     patches: Any = None
     curvature: Optional[CurvatureTransfer] = None
+    penalty: Optional[float] = None
+    band: Any = None
 
     def __post_init__(self) -> None:
+        if self.penalty is not None:
+            object.__setattr__(self, "penalty", _stage_penalty(self.penalty))
         if self.curvature is not None and not isinstance(
             self.curvature, CurvatureTransfer
         ):
@@ -417,7 +503,22 @@ class Stage:
             or self.mesh_averaging_wavelengths <= 0
         ):
             raise ValueError("mesh_averaging_wavelengths must be finite and positive")
-        object.__setattr__(self, "frequencies", _stage_frequencies(self.frequencies))
+        if self.band is not None:
+            from frequensolve.imaging.time_window import passband_hz
+
+            object.__setattr__(self, "band", passband_hz(self.band, "Stage band"))
+        if _no_frequencies(self.frequencies):
+            # A time-domain stage selects a passband (or the full band) instead.
+            object.__setattr__(self, "frequencies", ())
+        else:
+            if self.band is not None:
+                raise ValueError(
+                    "Stage takes frequencies= (frequency-domain FWI) or band= "
+                    "(time-domain FWI), not both"
+                )
+            object.__setattr__(
+                self, "frequencies", _stage_frequencies(self.frequencies)
+            )
         iterations = int(self.iterations)
         if iterations < 1:
             raise ValueError("stage iterations must be positive")
@@ -442,6 +543,10 @@ class Stage:
             raise TypeError("stage optimizer must provide solve()")
         if self.weights is not None:
             weights = np.asarray(self.weights, dtype=np.float64).reshape(-1)
+            if not self.frequencies:
+                raise ValueError(
+                    "stage weights are per frequency; a band stage has none"
+                )
             if weights.size != len(self.frequencies):
                 raise ValueError("stage weights must match the stage frequencies")
             if not np.all(np.isfinite(weights)) or np.any(weights < 0.0):
@@ -488,8 +593,9 @@ class Stage:
     ) -> List["Stage"]:
         """Return one stage per frequency band.
 
-        ``iterations`` is one budget for every band or one per band; every
-        other keyword is passed to each :class:`Stage`.
+        ``iterations`` is one budget for every band or one per band;
+        ``penalty`` (WRI) is likewise one value or one per band. Every other
+        keyword is passed to each :class:`Stage`.
         """
 
         bands = list(bands)
@@ -501,7 +607,57 @@ class Stage:
             budgets = [int(v) for v in iterations]  # type: ignore[union-attr]
             if len(budgets) != len(bands):
                 raise ValueError("iterations must match the number of bands")
-        return [cls(band, budget, **common) for band, budget in zip(bands, budgets)]
+        penalty = common.pop("penalty", None)
+        if penalty is None or np.ndim(getattr(penalty, "magnitude", penalty)) == 0:
+            penalties = [penalty] * len(bands)
+        else:
+            penalties = list(penalty)
+            if len(penalties) != len(bands):
+                raise ValueError(
+                    f"penalty must be one value or one per band ({len(bands)} bands, "
+                    f"{len(penalties)} penalties)"
+                )
+        return [
+            cls(band, budget, penalty=value, **common)
+            for band, budget, value in zip(bands, budgets, penalties)
+        ]
+
+    @classmethod
+    def passbands(
+        cls,
+        bands: Any,
+        iterations: Union[int, Sequence[int]],
+        **common: Any,
+    ) -> List["Stage"]:
+        """Return one time-domain stage per trace passband.
+
+        The time-domain twin of :meth:`bands`: ``bands`` is a sequence of
+        ``(low, high)`` pairs, e.g. ``[(2, 5), (2, 8)] * u.Hz`` or numbers in Hz.
+        ``iterations`` is one budget for every band or one per band; every
+        other keyword is passed to each :class:`Stage`.
+        """
+
+        from frequensolve.units import is_quantity
+
+        if is_quantity(bands):
+            magnitudes = np.asarray(bands.to("Hz").magnitude, dtype=np.float64)
+            if magnitudes.ndim != 2 or magnitudes.shape[1] != 2:
+                raise ValueError("Stage.passbands requires (low, high) pairs")
+            pairs: List[Any] = [tuple(row) for row in magnitudes]
+        else:
+            pairs = list(bands)
+        if not pairs:
+            raise ValueError("Stage.passbands requires at least one band")
+        if np.isscalar(iterations):
+            budgets = [int(iterations)] * len(pairs)  # type: ignore[arg-type]
+        else:
+            budgets = [int(v) for v in iterations]  # type: ignore[union-attr]
+            if len(budgets) != len(pairs):
+                raise ValueError("iterations must match the number of bands")
+        return [
+            cls(band=band, iterations=budget, **common)
+            for band, budget in zip(pairs, budgets)
+        ]
 
     @classmethod
     def from_schedule(
@@ -542,6 +698,7 @@ class Stage:
                     budget,
                     name=stage.name,
                     metadata={**dict(stage.metadata), **shared_metadata},
+                    **({"band": stage.band_hz} if stage.band_hz is not None else {}),
                     **common,
                 )
             )
@@ -624,6 +781,30 @@ class Stage:
             kwargs["kernel_derivative"] = self.kernel_derivative
         if self.patches is not None:
             kwargs["patches"] = self.patches
+        if self.penalty is not None:
+            if not getattr(problem, "_accepts_stage_penalty", False):
+                raise ValueError(_PENALTY_ERROR)
+            kwargs["penalty"] = self.penalty
+        if getattr(problem, "propagation_domain", "frequency") == "time":
+            if self.frequencies:
+                raise ValueError(
+                    f"Stage(frequencies={list(self.frequencies)}) selects solved "
+                    "frequencies, but this problem compares time traces; use "
+                    "Stage(band=(low, high) * u.Hz) for a passband"
+                )
+            return problem.restrict(
+                active=None if self.active is None else list(self.active),
+                support="refresh",
+                band=self.band,
+                **kwargs,
+            )
+        if self.band is not None:
+            raise ValueError(
+                "Stage(band=...) is the time-trace passband of transient FWI; this "
+                "problem solves frequencies, so use Stage(frequencies=...)"
+            )
+        if not self.frequencies:
+            raise ValueError("a frequency-domain Stage requires frequencies=")
         return problem.restrict(
             frequencies=self.frequencies,
             active=None if self.active is None else list(self.active),
@@ -651,13 +832,22 @@ class Stage:
             tuple(complex(v) for v in self.frequencies),
             max_iterations=self.iterations,
             metadata=metadata,
+            domain="frequency" if self.frequencies else "time",
+            band_hz=self.band,
         )
 
     def __repr__(self) -> str:
+        if not self.frequencies:
+            return (
+                f"Stage(band={self.band}, iterations={self.iterations}, "
+                f"active={None if self.active is None else list(self.active)}, "
+                f"name={self.name!r})"
+            )
         return (
             f"Stage(frequencies={list(self.frequencies)}, iterations={self.iterations}, "
             f"active={None if self.active is None else list(self.active)}, "
-            f"name={self.name!r})"
+            + ("" if self.penalty is None else f"penalty={self.penalty:g}, ")
+            + f"name={self.name!r})"
         )
 
 
@@ -710,6 +900,27 @@ _PHYSICAL_VECTORS = {
     "step": True,
     "raw_step": True,
 }
+
+
+def _trial_value(value_fn: Callable[[np.ndarray], Any], x: np.ndarray) -> float:
+    """Evaluate a trial model; a failed solve makes it an infeasible trial.
+
+    A step that makes the model unphysical (a negative wave speed, a material
+    the mesher or solver rejects) fails its solve. Optimizers backtrack from
+    an :class:`~frequensolve.inversion.optimization.InfeasibleTrial`; at the
+    starting model it propagates with the solver's message.
+    """
+
+    from frequensolve.inversion.optimization import InfeasibleTrial
+
+    try:
+        return float(value_fn(x))
+    except InfeasibleTrial:
+        raise
+    except RuntimeError as error:
+        raise InfeasibleTrial(
+            f"the solver could not evaluate this model: {error}"
+        ) from error
 
 
 class _PhysicalIteration(InexactNewtonIteration):
@@ -765,6 +976,15 @@ class _OptimizerConfig:
     scaling (see :func:`curvature_scaling`); ``preconditioner_refresh``
     re-estimates a bound preconditioner every that many accepted iterations
     inside :class:`FWI`.
+
+    The first iteration has no curvature history, so its unit trial step
+    carries the gradient's scale, which depends on the objective's units.
+    Without a ``step_limit``, that first trial is scaled so the largest update
+    in every block is at most ``initial_step_fraction`` (default 5 %) of the
+    block's largest current model magnitude (see
+    :func:`relative_step_limit`); backtracking proceeds from there. Later
+    iterations use the optimizer's own scaling. ``step_limit`` replaces this
+    default on every iteration; ``initial_step_fraction=None`` disables it.
     """
 
     max_iterations: Optional[int] = None
@@ -788,6 +1008,9 @@ class _OptimizerConfig:
     step_limit: Optional[float] = None
     scaling_max_ratio: Optional[float] = None
     preconditioner_refresh: Optional[int] = None
+    # Out of repr, which FWI checkpoints compare on resume: it only sizes a
+    # solve's first, curvature-free trial, so older checkpoints stay resumable.
+    initial_step_fraction: Optional[float] = dataclasses.field(default=0.05, repr=False)
 
     kind: str = dataclasses.field(default="", init=False, repr=False)
 
@@ -799,6 +1022,11 @@ class _OptimizerConfig:
             if not math.isfinite(limit) or limit <= 0.0:
                 raise ValueError("step_limit must be finite and positive")
             object.__setattr__(self, "step_limit", limit)
+        if self.initial_step_fraction is not None:
+            fraction = float(self.initial_step_fraction)
+            if not math.isfinite(fraction) or fraction <= 0.0:
+                raise ValueError("initial_step_fraction must be finite and positive")
+            object.__setattr__(self, "initial_step_fraction", fraction)
         if (
             self.preconditioner_refresh is not None
             and int(self.preconditioner_refresh) < 1
@@ -870,8 +1098,9 @@ class _OptimizerConfig:
                 check the transformed step against the raw gradient.
             history: Optional history receiving one iteration record per
                 accepted iterate (``objective.loss`` required).
-            callback: Called with every accepted
-                :class:`InexactNewtonIteration` (physical coordinates).
+            callback: Called with the starting model (iteration 0) and every
+                accepted :class:`InexactNewtonIteration` (physical
+                coordinates).
             max_iterations: Iteration budget overriding the configuration.
             initial_objective: Original stage objective on restart; relative
                 stopping tolerances retain this fixed reference.
@@ -918,7 +1147,7 @@ class _OptimizerConfig:
             return x if scale is None else x / scale
 
         def f(y: np.ndarray) -> float:
-            return float(value_fn(to_physical(y)))
+            return _trial_value(value_fn, to_physical(y))
 
         def g(y: np.ndarray) -> np.ndarray:
             grad = _real_vector(gradient_fn(to_physical(y)), size=size, name="gradient")
@@ -942,9 +1171,34 @@ class _OptimizerConfig:
             out = precondition(to_physical(y), r / scale)
             return _real_vector(out, size=size, name="preconditioned") / scale
 
+        # A restart continues with its curvature history; a fresh solve caps
+        # only its first, curvature-free trial relative to the model.
+        first_step_fraction = (
+            self.initial_step_fraction if limit is None and restart is None else None
+        )
+        first_iteration = [first_step_fraction is not None]
+        bound_span = (
+            None
+            if bounds is None
+            else np.broadcast_to(np.asarray(bounds[1], dtype=np.float64), (size,))
+            - np.broadcast_to(np.asarray(bounds[0], dtype=np.float64), (size,))
+        )
+
         def step_limit_fn(y: np.ndarray, dy: np.ndarray) -> float:
-            assert limit is not None
-            return rms_step_limit(to_physical(dy), block_slices, limit)
+            if limit is not None:
+                return rms_step_limit(to_physical(dy), block_slices, limit)
+            if not first_iteration[0]:
+                return math.inf
+            assert first_step_fraction is not None
+            return relative_step_limit(
+                to_physical(y),
+                to_physical(dy),
+                block_slices,
+                first_step_fraction,
+                span=bound_span,
+            )
+
+        has_step_limit = limit is not None or first_step_fraction is not None
 
         def transform(y: np.ndarray, dy: np.ndarray) -> np.ndarray:
             assert step_transform is not None
@@ -977,6 +1231,8 @@ class _OptimizerConfig:
             return _PhysicalIteration.of(it, scale)
 
         def on_iteration(it: InexactNewtonIteration) -> None:
+            if it.iteration >= 1:
+                first_iteration[0] = False
             physical = unscale_iteration(it)
             if history is not None:
                 loss_fn = getattr(objective, "loss", None)
@@ -1008,7 +1264,7 @@ class _OptimizerConfig:
             "bounds": scaled_bounds,
             "options": options,
             "preconditioner": None if precondition is None else p,
-            "step_limit": None if limit is None else step_limit_fn,
+            "step_limit": step_limit_fn if has_step_limit else None,
             "step_transform": None if step_transform is None else transform,
             "callback": on_iteration,
         }
@@ -1063,7 +1319,7 @@ class _OptimizerConfig:
                 bounds=scaled_bounds,
                 options=options,
                 callback=on_iteration,
-                step_limit=None if limit is None else step_limit_fn,
+                step_limit=step_limit_fn if has_step_limit else None,
             )
         elif self.kind == "lbfgs":
             result = minimize_lbfgs(f, g, y0, restart=restart, **kwargs)
@@ -1092,6 +1348,9 @@ class LBFGS(_OptimizerConfig):
         scaling_max_ratio: Curvature floor ratio for block scaling.
         preconditioner_refresh: Re-estimate a bound preconditioner every
             that many accepted iterations.
+        initial_step_fraction: Without ``step_limit``, largest first-trial
+            update per block as a fraction of the block's largest model
+            magnitude (default 0.05); ``None`` disables it.
     """
 
     memory: int = 10
@@ -1325,7 +1584,8 @@ class GaussNewton:
             gauss_newton_matrix, hessian_action: Override the objective's.
             history: Optional history receiving one iteration record per
                 accepted iterate, with the trust-region metrics.
-            callback: Called with every accepted
+            callback: Called with the starting model (iteration 0) and every
+                accepted
                 :class:`~frequensolve.inversion.trust_region.GaussNewtonIteration`
                 (physical coordinates).
             max_iterations: Iteration budget overriding the configuration.
@@ -1397,7 +1657,7 @@ class GaussNewton:
             return x if scale is None else x / scale
 
         def f(y: np.ndarray) -> float:
-            return float(value_fn(to_physical(y)))
+            return _trial_value(value_fn, to_physical(y))
 
         def g(y: np.ndarray) -> np.ndarray:
             grad = _real_vector(gradient_fn(to_physical(y)), size=size, name="gradient")
@@ -1584,7 +1844,11 @@ class _StageObjective:
                 regularization = float(self.regularization.value(vector))
             if self.native_regularization is not None:
                 regularization += self.native_regularization.value(vector)
-            self._loss = LossTerms(data=lin.value, regularization=regularization)
+            # Transient jobs add their native regularization to the objective.
+            in_job = float(getattr(lin, "regularization_value", 0.0))
+            self._loss = LossTerms(
+                data=lin.value - in_job, regularization=regularization + in_job
+            )
             self._point = np.array(point, copy=True)
             self.evaluations += 1
             if self.history is not None:
@@ -1792,7 +2056,12 @@ def _constant_hessian(term: Any) -> bool:
 
 @dataclass(frozen=True)
 class FWIIteration:
-    """Event passed to the :class:`FWI` callback after every accepted iteration."""
+    """Event passed to the :class:`FWI` callback.
+
+    The callback sees each stage's starting model (``iteration == 0``, no step
+    taken; resume and interrupt logic keys on it) and then every accepted
+    iteration.
+    """
 
     stage_index: int
     stage: Stage
@@ -1886,7 +2155,8 @@ class FWI:
             ``problem.workdir``.  ``None`` disables checkpointing.
         history: History path, an :class:`OptimizationHistory`, or ``None``
             for an in-memory history.
-        callback: Called with an :class:`FWIIteration` after every accepted
+        callback: Called with an :class:`FWIIteration` at each stage's
+            starting model (``iteration == 0``) and after every accepted
             iteration.
     """
 
@@ -1938,6 +2208,18 @@ class FWI:
             self._curvature_policy(s).method != "reset" for s in self.stages
         )
         self.optimizer = LBFGS() if optimizer is None else optimizer
+        if getattr(problem, "propagation_domain", "frequency") == "time":
+            from ._transient_problem import check_transient_fwi
+
+            check_transient_fwi(
+                self,
+                regularization=regularization,
+                preconditioner=preconditioner,
+                smoothing=smoothing,
+                scaling=scaling,
+                patch_updates=patch_updates,
+                uncertainty=uncertainty,
+            )
         if self._transfer_enabled:
             if (
                 patch_updates is not None
@@ -2064,6 +2346,12 @@ class FWI:
         self._views: Dict[str, ImagingProblem] = {}
         self._problems: Dict[int, ImagingProblem] = {}
         self._stage_inputs: Dict[str, str] = {}
+        # Objective views (e.g. WRI) reject settings they cannot run before any job.
+        check = getattr(problem, "_check_workflow", None)
+        if callable(check):
+            check("FWI", self)
+        elif any(stage.penalty is not None for stage in self.stages):
+            raise ValueError(_PENALTY_ERROR)
 
     def _preconditioner_linearization(
         self, view: Any, objective: "_StageObjective", model: Any
@@ -2235,6 +2523,7 @@ class FWI:
             "stage": stage.label(index),
             "stage_index": int(index),
             "frequencies": json.dumps(_frequency_pairs(stage.frequencies)),
+            **({"band_hz": json.dumps(list(stage.band))} if stage.band else {}),
             "active": ",".join(space.blocks),
             "optimizer": getattr(optimizer, "kind", type(optimizer).__name__),
             "regularization": (
@@ -2276,6 +2565,7 @@ class FWI:
             "stage_completed": bool(completed),
             "active": ",".join(space.blocks),
             "frequencies": json.dumps(_frequency_pairs(stage.frequencies)),
+            **({"band_hz": json.dumps(list(stage.band))} if stage.band else {}),
             "support": support,
             "state_path": str(self.state_path),
             "history_iteration": history.iteration_count,
@@ -2338,6 +2628,10 @@ class FWI:
         )
         metadata["state_path"] = str(state_path)
         metadata.update(self._stage_declarations(index, stage, view, space))
+        record = getattr(view, "_checkpoint_record", None)
+        if callable(record):
+            # Objective views pin per-stage settings (WRI normalization) for resume.
+            metadata["objective_record"] = json.dumps(record(), sort_keys=True)
         metadata["uncertainty_config"] = json.dumps(
             None if self.uncertainty is None else dataclasses.asdict(self.uncertainty)
         )
@@ -2729,6 +3023,16 @@ class FWI:
                 f"checkpoint stage {index} frequencies {meta.get('frequencies')} "
                 f"differ from the configured {expected_frequencies}"
             )
+        expected_band = json.dumps(list(stage.band)) if stage.band else None
+        if meta.get("band_hz") != expected_band:
+            raise ValueError(
+                f"checkpoint stage {index} passband {meta.get('band_hz')} differs "
+                f"from the configured {expected_band}"
+            )
+        restore = getattr(stage.view(problem), "_restore_checkpoint_record", None)
+        if callable(restore):
+            recorded = meta.get("objective_record")
+            restore(None if recorded is None else json.loads(recorded))
         state_path = Path(str(meta.get("state_path", "")))
         if not state_path.is_file():
             raise FileNotFoundError(
@@ -2986,6 +3290,28 @@ class FWI:
                 preconditioner_refresh=None,
             )
 
+        # Transient jobs evaluate native Tikhonov themselves: bind it to the
+        # stage view (at the stage's first model) before the first job, which
+        # then prepares the stage context. TV/TGV stay a proximal term bound
+        # below from the first linearization, as in the frequency domain.
+        in_job = None
+        proximal = None
+        transient = getattr(view, "propagation_domain", "frequency") == "time"
+        if transient:
+            view = view.regularized(
+                view.smoothing if regularization is None else regularization
+            )
+            in_job = view.regularization
+            proximal = view.proximal_regularization
+            resumed = getattr(self, "_resume_regularization", None)
+            if resumed is not None and resumed[0] == index:
+                if (resumed[1] is None) != (in_job is None and proximal is None):
+                    raise ValueError(
+                        "checkpoint native regularization configuration changed"
+                    )
+                if in_job is not None:
+                    in_job.restore(resumed[1])
+
         # First linearization of the stage: adopts the support masks that
         # define the stage space (held fixed until the next transition).
         timing_backend = getattr(view, "backend", None)
@@ -3019,11 +3345,19 @@ class FWI:
         # Explicit stage/workflow regularization overrides the inherited native
         # smoothing configuration; it is never silently counted twice.
         regularization = view.smoothing if regularization is None else regularization
-        bound_regularization, native_regularization = bind_workflow_regularization(
-            regularization, space, view, first
-        )
+        if proximal is not None:
+            bound_regularization, native_regularization = bind_workflow_regularization(
+                proximal, space, view, first
+            )
+        elif transient:
+            # Already in every job's objective and covector (see above).
+            bound_regularization, native_regularization = None, None
+        else:
+            bound_regularization, native_regularization = bind_workflow_regularization(
+                regularization, space, view, first
+            )
         resumed = getattr(self, "_resume_regularization", None)
-        if resumed is not None and resumed[0] == index:
+        if in_job is None and resumed is not None and resumed[0] == index:
             if (resumed[1] is None) != (native_regularization is None):
                 raise ValueError(
                     "checkpoint native regularization configuration changed"
@@ -3031,9 +3365,13 @@ class FWI:
             if native_regularization is not None:
                 native_regularization.restore(resumed[1])
         self._native_checkpoint = (
-            None
-            if native_regularization is None
-            else native_regularization.checkpoint()
+            in_job.checkpoint()
+            if in_job is not None
+            else (
+                None
+                if native_regularization is None
+                else native_regularization.checkpoint()
+            )
         )
         # Preserve native contexts in checkpoints, while smooth Tikhonov uses
         # the requested optimizer and its exact coefficient gradient/Hessian.
@@ -3803,6 +4141,11 @@ class FWI:
     def run(self, resume: bool = True, *, execution: Any = None) -> FWIResult:
         """Run staged inversion, optionally inside one persistent allocation.
 
+        The run advances ``problem.state``: every accepted iterate is written
+        to it, and it holds the final model on return (also
+        :attr:`FWIResult.state`). Keep ``problem.state.copy()`` first to return
+        to the starting model.
+
         ``execution=PersistentAllocation(...)`` owns an allocation for the
         entire workflow and releases it on success, failure or interruption,
         unless its ``linger`` keeps it for reuse (then the workflow detaches).
@@ -4232,10 +4575,10 @@ class LSRTM:
       ``lin.gradient`` only. Each native Tikhonov Hessian product is one
       native regularization job unless the normal job applies it
       (``info["fused_regularization"]``). ``info["method"]`` is ``"cg"``.
-    - ``method="lsqr"`` otherwise: SciPy's LSQR on the real-stacked Jacobian
-      with the data-space residual from ``problem.residual(v0)``; a
-      regularization must expose ``operator()`` and is appended as extra rows
-      ``||R dm||^2``.
+    - ``method="lsqr"`` otherwise: LSQR (Paige and Saunders, SciPy's
+      stopping tests) on the real-stacked Jacobian with the data-space
+      residual from ``problem.residual(v0)``; a regularization must expose
+      ``operator()`` and is appended as extra rows ``||R dm||^2``.
     - Nonsmooth TV/TGV: composite proximal-gradient iterations with Sauce
       solving each constrained proximal problem (``"proximal_gradient"``).
       The first step is ``1/lambda_max`` of the frozen normal (two power
@@ -4246,7 +4589,11 @@ class LSRTM:
 
     ``tolerance`` is relative for every method: the CG recurrence residual
     against its right-hand side, LSQR's ``atol``/``btol`` and the
-    proximal-gradient mapping against its initial value.
+    proximal-gradient mapping against its initial value. CG and LSQR record
+    ``info["relative_residual_history"]``, the normal-equation residual
+    relative to its right-hand side after every iteration (LSQR from its
+    recurrences, without extra jobs); LSQR also records the damped data
+    residual relative to ``||r||_W`` as ``info["relative_misfit_history"]``.
 
     CG stops on nonpositive curvature ``p^T A p <= 0`` with
     ``info["status"] == -1`` (an FP32 normal at loose solver tolerance is
@@ -4296,6 +4643,9 @@ class LSRTM:
         keep_background: bool = False,
         callback: Optional[Callable[[ControlVector], None]] = None,
     ) -> None:
+        check = getattr(problem, "_check_workflow", None)
+        if callable(check):
+            check("LSRTM", self)
         self.problem = problem
         self.iterations = int(iterations)
         if self.iterations < 1:
@@ -4745,27 +5095,24 @@ class LSRTM:
                 ),
             ]
         )
-        solution, istop, itn, r1norm, r2norm, *_ = scipy_lsqr(
-            operator,
+
+        def on_iteration(x: np.ndarray) -> None:
+            if self.callback is not None:
+                self.callback(ControlVector(np.array(x, copy=True), space))
+
+        solution, info = _lsqr(
+            operator.matvec,
+            operator.rmatvec,
             b,
+            operator.shape[1],
             damp=math.sqrt(self.damping),
             atol=self.tolerance,
             btol=self.tolerance,
-            iter_lim=self.iterations,
+            iterations=self.iterations,
+            callback=on_iteration,
         )
-        image = ControlVector(np.asarray(solution, dtype=np.float64), space)
-        self.info = {
-            "method": "lsqr",
-            "iterations": int(itn),
-            "status": int(istop),
-            "converged": int(istop) in {1, 2},
-            "residual_norm": float(r1norm),
-            "damped_residual_norm": float(r2norm),
-            "rhs_norm": float(np.linalg.norm(b)),
-        }
-        if self.callback is not None:
-            self.callback(image)
-        return image
+        self.info = {"method": "lsqr", **info}
+        return ControlVector(solution, space)
 
 
 # ---------------------------------------------------------------------------
@@ -4882,6 +5229,7 @@ def sensitivity_kernel_job(
         misfit = _MisfitPayload(
             kernel_misfit,
             [dataclasses.replace(g, observed=None, derivatives={}) for g in groups],
+            problem._misfit_payload.unit_defaults,
         )
     else:
         observed_arg = observed

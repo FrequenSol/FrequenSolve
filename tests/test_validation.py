@@ -213,6 +213,17 @@ def test_validation_catches_receiver_field_typos(tmp_path):
         job.validate(raise_errors=True)
 
 
+@pytest.mark.parametrize("method", ["DPG", "Galerkin"])
+@pytest.mark.parametrize("field", ["strain_rate", "strain-rate_zz", "strain_rate_all"])
+def test_validation_accepts_native_strain_rate(tmp_path, method, field):
+    job = _simple_job(tmp_path, physics="elastic", receiver_field=field)
+    job.simulation.discretization = Discretization(method=method)
+
+    report = job.validate()
+
+    assert report.ok, report.issues
+
+
 def test_validation_accepts_component_and_derived_field_selectors(tmp_path):
     job = _simple_job(tmp_path, physics="elastic", receiver_field="velocity_z")
     job += WavefieldOutput(
@@ -308,6 +319,23 @@ def test_validation_accepts_source_on_exposed_pinching_surface(tmp_path):
 def test_validation_catches_bad_source_kind(tmp_path):
     with pytest.raises(ValueError, match="Unsupported source kind"):
         _simple_job(tmp_path, source_kind="moment")
+
+
+def test_maxwell_source_validation(tmp_path):
+    from frequensolve import em
+
+    job = _simple_job(tmp_path, physics="em", receiver_field="electric_z")
+    assert "acquisition.source.kind.unsupported" in _codes(job.validate())
+    job.simulation.acquisition = em.magnetotelluric(
+        [[0.5, 0.25]], resistivity_ohm_m=[100]
+    )
+    assert job.validate().issues == []
+    job.simulation.acquisition = em.controlled_source(
+        [[0.5, 0.25]], [[0.75, 0.1]], direction=[1, 0, 0], moment=1
+    )
+    assert job.validate().issues == []
+    job.simulation.physics = "acoustic"
+    assert "acquisition.source.kind.unsupported" in _codes(job.validate())
 
 
 def test_validation_accepts_inline_point_kind_overrides(tmp_path):
@@ -1190,3 +1218,121 @@ def test_validation_rejects_unavailable_field_for_galerkin_axisymmetric(
     job.simulation.discretization = Discretization(method="Galerkin")
 
     assert "field.unsupported" in _codes(job.validate())
+
+
+def test_typed_receiver_expressions_and_layer_domains_validate(tmp_path):
+    import frequensolve as fs
+
+    project = fs.Project(name="p", path=tmp_path / "p")
+    sim = project.new_simulation(name="w", physics="coupled", dimension=2)
+    model = LayeredModel(name="model", dimension=2, x_limits=[0.0, 1.0])
+    model.add_surface(name="top", depth=0.0)
+    model.add_layer(name="water", properties={"Vp": 1.5, "Rho": 1.0})
+    model.add_surface(name="seafloor", depth=0.1)
+    model.add_layer(name="solid", properties={"Vp": 3.0, "Vs": 1.5, "Rho": 2.2})
+    model.add_surface(name="bottom", depth=0.5)
+    sim += model
+    sim.acquisition.add_sources(kind="scalar", coords=[[0.5, 0.05]])
+    elastic = fs.physics.elastic()
+    momentum = elastic.materials.rho * elastic.fields.velocity
+    sim.acquisition.add_receiver_group(
+        "momentum", momentum, coords=[[0.1, 0.3], [0.2, 0.3]], domain="solid"
+    )
+    job = FrequencyDomainJob(name="j", simulation=sim, f_list=[5.0])
+    codes = {issue.code for issue in job.validate().issues}
+    assert "field.unsupported" not in codes
+    assert not {code for code in codes if code.startswith("domain.")}
+
+    sim.acquisition.receiver_groups["momentum"].domain = "mantle"
+    codes = {issue.code for issue in job.validate().issues}
+    assert "domain.name.unknown" in codes
+
+
+@pytest.mark.parametrize(
+    ("physics", "properties", "rejected"),
+    [
+        ("elastic", {"Vp": 3.0, "Mu": 9.0, "Rho": 2.2}, True),
+        ("elastic", {"K": 9.0, "Kp": 20.0, "Ks": 6.0, "Rho": 2.2}, True),
+        ("acoustic", {"Vp": 1.5, "K": 2.25, "Rho": 1.0}, True),
+        ("elastic", {"Vp": 3.0, "Vs": 1.5, "Rho": 2.2, "Qp": 50.0}, False),
+        ("elastic", {"Lambda": 9.0, "Mu": 6.0, "Rho": 2.2}, False),
+        ("elastic", {"Kp": 20.0, "Ks": 6.0, "Rho": 2.2}, False),
+        ("acoustic", {"Vp": 1.5, "Vs": 0.0, "Rho": 1.0}, False),
+    ],
+)
+def test_mixed_material_parameterizations_are_rejected(
+    tmp_path, physics, properties, rejected
+):
+    import frequensolve as fs
+
+    project = fs.Project(name="p", path=tmp_path / "p")
+    sim = project.new_simulation(name="w", physics=physics, dimension=2)
+    model = LayeredModel(name="model", dimension=2, x_limits=[0.0, 1.0])
+    model.add_surface(name="top", depth=0.0)
+    model.add_layer(name="rock", properties=properties)
+    model.add_surface(name="bottom", depth=0.5)
+    sim += model
+    codes = {issue.code for issue in sim.validate().issues}
+    assert ("model.property_set.mixed" in codes) is rejected
+
+
+def _layered_simulation(tmp_path, physics, properties):
+    import frequensolve as fs
+
+    project = fs.Project(name="p", path=tmp_path / "p")
+    sim = project.new_simulation(name="w", physics=physics, dimension=2)
+    model = LayeredModel(name="model", dimension=2, x_limits=[0.0, 1.0])
+    model.add_surface(name="top", depth=0.0)
+    model.add_layer(name="rock", properties=properties)
+    model.add_surface(name="bottom", depth=0.5)
+    sim += model
+    return sim
+
+
+@pytest.mark.parametrize(
+    "properties, code",
+    [
+        ({"epsilon": 0.2}, "model.anisotropy.incomplete"),
+        ({"delta": 0.1}, "model.anisotropy.incomplete"),
+        ({"epsilon": 0.1, "delta": 0.1}, "model.anisotropy.invalid"),
+        ({"epsilon": 0.1, "delta": 0.2}, "model.anisotropy.invalid"),
+        ({"epsilon": 0.2, "delta": -0.6}, "model.anisotropy.invalid"),
+        ({"epsilon": 0.2, "delta": 0.1}, None),
+        ({"epsilon": 0.0, "delta": 0.0}, None),
+        ({"epsilon": 0.2, "delta": 0.1, "theta": 30.0}, None),
+        ({}, None),
+    ],
+)
+def test_anisotropic_acoustic_layers_need_a_complete_ti_set(tmp_path, properties, code):
+    sim = _layered_simulation(
+        tmp_path, "anisotropic_acoustic", {"vp": 1500.0, "rho": 1000.0, **properties}
+    )
+    errors = {issue.code for issue in sim.validate().errors}
+    expected = set() if code is None else {code}
+    assert errors & {"model.anisotropy.incomplete", "model.anisotropy.invalid"} == (
+        expected
+    )
+
+
+@pytest.mark.parametrize(
+    "physics, properties, notice",
+    [
+        ("elastic", {"gamma": 0.1, "delta": 0.05}, True),
+        ("elastic", {"phi": 30.0}, True),
+        ("elastic", {"epsilon": 0.2, "gamma": 0.1, "delta": 0.05}, False),
+        ("elastic", {"epsilon": 0.2, "phi": 30.0, "theta": 10.0}, False),
+        ("elastic_axisym", {"epsilon": 0.2}, True),
+        # Acoustic runs ignore Thomsen keys: the same model file stays valid.
+        ("acoustic", {"epsilon": 0.2, "gamma": 0.1}, False),
+    ],
+)
+def test_ignored_elastic_anisotropy_is_a_notice_not_an_error(
+    tmp_path, physics, properties, notice
+):
+    base = {"vp": 3000.0, "rho": 2400.0}
+    if physics != "acoustic":
+        base["vs"] = 1500.0
+    report = _layered_simulation(tmp_path, physics, {**base, **properties}).validate()
+    assert not any(issue.code.startswith("model.anisotropy") for issue in report.errors)
+    warned = any(issue.code == "model.anisotropy.ignored" for issue in report.warnings)
+    assert warned is notice

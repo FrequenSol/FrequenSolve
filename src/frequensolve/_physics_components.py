@@ -2,6 +2,10 @@
 
 _FAMILY_COMPONENTS = {
     "acoustic": (("pressure", "velocity"), ("p_velocity", "s_velocity")),
+    "anisotropic-acoustic": (
+        ("normal_stress", "pressure_horizontal", "pressure_axial"),
+        ("pressure",),
+    ),
     "electromagnetic": (("electric", "magnetic"), ()),
     "elastic": (
         ("velocity", "stress"),
@@ -27,6 +31,7 @@ _FAMILY_COMPONENTS = {
 _PHYSICS_FAMILIES = {
     "acoustic": "acoustic",
     "acoustic_axisym": "acoustic",
+    "anisotropic_acoustic": "anisotropic-acoustic",
     "elastic": "elastic",
     "elastic_axisym": "elastic",
     "elastic_axisym_torsion": "elastic-torsion",

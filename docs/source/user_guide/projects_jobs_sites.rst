@@ -43,6 +43,10 @@ contains:
          logs/
          results/
 
+``job.job_file`` is the job JSON and ``job.result_path`` is its ``results/``
+directory, where the solver writes ParaView files, trace packs and run records;
+a run's ``result.result_path`` is the same directory. Both are read-only.
+
 ``site.submit(job)`` saves the simulation and job before launch. Calling
 ``project.save()`` explicitly is still useful when you want to inspect generated
 :term:`JSON`/:term:`HDF5` inputs before running.
@@ -316,6 +320,29 @@ All sites share the same handle/result lifecycle:
 Inspect ``result.status``, ``result.successful``, and ``result.logs()`` when
 you need to decide what to do after a completed, failed, cancelled, or timed-out
 run.
+
+Warnings the :term:`fast solver` reports during a run, such as a material
+property outside its expected range, are shown when the run finishes: each
+distinct message once, as a ``fs.SolverWarning``, with how often and where the
+solver reported it:
+
+.. code-block:: text
+
+   run.py:12: SolverWarning: Property above soft_max: rho 2000 g/cc > 25 g/cc in layer: sediment (8 times in tasks 1-8)
+
+They stay available as ``result.solver_warnings``, and the usual warning
+filters apply to the category:
+
+.. code-block:: python
+
+   import warnings
+
+   warnings.filterwarnings("error", category=fs.SolverWarning)  # stop on any
+   for warning in result.solver_warnings:
+       print(warning.code, warning.count, warning.sources, warning.message)
+
+Skipped and timed-out runs report none; a failed run reports its warnings
+before ``RunFailedError`` is raised.
 
 Run validation explicitly with ``job.validate(raise_errors=True)`` when you
 want a local preflight check before submitting to a site. Site submission runs

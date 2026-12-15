@@ -23,12 +23,13 @@ import pytest
 from frequensolve.imaging import (
     ControlSpace,
     DepthProfile,
+    GridParameters,
     ImagingProblem,
     ObservedData,
     SourceParameters,
 )
 from frequensolve.imaging._artifacts import ControlStateFile, ControlVectorFile
-from frequensolve.imaging.extension import Extension, ExtensionVector, Lags
+from frequensolve.imaging.extension import Extension, ExtensionVector, HalfLags
 from frequensolve.mesh import BoundaryCondition
 from frequensolve.model.layered import LayeredModel
 from frequensolve.project import Project
@@ -172,6 +173,38 @@ def test_imaging_problem_linearizes_against_sauce(tmp_path):
     assert problem.value() == lin.value
     moved = problem.value(problem.vector() + 0.01)
     assert np.isfinite(moved) and moved != lin.value
+
+
+def test_degree_one_grid_pullbacks_are_the_transpose_of_the_jvp(tmp_path):
+    # Degree-one lattices finer than the wave mesh: the gradient and VJP must
+    # integrate on the JVP's quadrature (Sauce's nodal "auto" pullback misses
+    # the dot test by O(1) here).
+    from frequensolve.orchestrator.sites.local import LocalSite
+
+    site = LocalSite(solver=_executable(), n_workers=1)
+    project = Project(name="lattice", path=tmp_path / "project", load_if_exists=False)
+    truth = _simulation(project, "truth", TRUTH_VP)
+    initial = _simulation(project, "initial", START_VP)
+    observed_job = FrequencyDomainJob("observed", truth, [FREQUENCY])
+    site.run(observed_job, check=True)
+    problem = ImagingProblem(
+        initial,
+        controls=GridParameters("vp", "layer_2", spacing=0.1, degree=1),
+        observed=ObservedData(observed_job),
+        site=site,
+        name="lattice",
+    )
+
+    lin = problem.linearize()
+    report = lin.jacobian.dot_test(seed=1)
+    assert report["passed"], report
+    assert report["relative_error"] < 1.0e-3
+    np.testing.assert_allclose(
+        lin.vjp(lin.objective_residual()).values,
+        lin.gradient.values,
+        rtol=0,
+        atol=2e-3 * np.abs(lin.gradient.values).max(),
+    )
 
 
 def _multi_frequency_source_problem(
@@ -405,14 +438,14 @@ def test_extended_problem_solves_against_sauce(tmp_path):
     )
     xp = problem.extend(
         Extension(
-            [Lags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
-            damping=0.1,
+            [HalfLags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
             lag_penalty=1.0,
             lag_scale=20 * u.ms,
             tolerance=1.0e-5,
-            max_iterations=200,
-            # The Schur correction nearly cancels the direct model action.
-            reduced_normal={"relative_tolerance": 1.0e-6},
+            # The Schur correction nearly cancels the direct model action; 1e-5
+            # keeps the action well inside the symmetry check below and above
+            # the single-precision floor of the response solve.
+            reduced_normal={"relative_tolerance": 1.0e-5},
         )
     )
     report = xp.capabilities()
@@ -455,8 +488,8 @@ def test_extended_problem_solves_against_sauce(tmp_path):
     # though LocalSite's default policy tolerates a small number of failures.
     unfinished = problem.extend(
         Extension(
-            [Lags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
-            damping=0.1,
+            [HalfLags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
+            damping=0.01,  # lambda (the former amplitude 0.1)
             lag_penalty=1.0,
             lag_scale=20 * u.ms,
             tolerance=1.0e-5,

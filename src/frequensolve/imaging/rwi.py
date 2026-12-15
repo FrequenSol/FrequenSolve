@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -11,8 +12,19 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from frequensolve.solver import INNER_FIT_RELATIVE_DAMPING
+
 from ._artifacts import ControlStateFile
 from ._backend import fingerprint, reduce_covectors
+from ._inner_damping import (
+    AUTO,
+    OUTER_IDENTITY,
+    DampingStore,
+    Lanczos,
+    checkpoint_record,
+    resolve_damping,
+    restore_record,
+)
 from ._rwi import _ReflectivitySystem
 from .controls import ControlState, ControlVector
 from .jobs import FWIOperatorJob
@@ -20,16 +32,23 @@ from .misfit import Loss
 from .operators import Normal
 from .problem import _vector_from_file
 
+# Correction solves from the recomputed stationarity residual before a fit is
+# declared nonstationary. One normally suffices (the check misses only by the
+# wave-solve noise); a second covers a correction that itself lands on the
+# limit. Persistent failure means that noise exceeds the tolerance.
+MAX_REFINEMENTS = 2
+
 
 def _solver_options(value: Mapping[str, Any]) -> dict[str, Any]:
     """Validate the native regularized least-squares solve configuration."""
     if not isinstance(value, Mapping):
         raise TypeError("reflectivity solver must be a mapping")
     defaults = dict(
-        damping=1e-4,
-        relative_tolerance=1e-4,
+        damping=AUTO,
+        relative_damping=None,
+        relative_tolerance=1e-3,
         absolute_tolerance=0.0,
-        max_iterations=50,
+        max_iterations=200,
         cache_mb=512.0,
         require_convergence=True,
         solution="reflectivity.h5",
@@ -39,14 +58,17 @@ def _solver_options(value: Mapping[str, Any]) -> dict[str, Any]:
     if unknown:
         raise ValueError(f"unknown reflectivity solver options: {sorted(unknown)}")
     options = {**defaults, **value}
-    for name in ("damping", "relative_tolerance", "absolute_tolerance", "cache_mb"):
+    options["damping"], options["relative_damping"] = resolve_damping(
+        options["damping"], options["relative_damping"], label="RWI"
+    )
+    for name in ("relative_tolerance", "absolute_tolerance", "cache_mb"):
         raw = options[name]
         number = float(raw)
         if (
             isinstance(raw, bool)
             or not np.isfinite(number)
             or number < 0
-            or (name in {"damping", "relative_tolerance"} and number == 0)
+            or (name == "relative_tolerance" and number == 0)
         ):
             raise ValueError(f"invalid reflectivity solver {name}")
         options[name] = number
@@ -74,6 +96,16 @@ def _solver_options(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError(f"reflectivity {name} must be a nonempty path")
         options[name] = str(raw)
     return options
+
+
+def _wire_solver(options: Mapping[str, Any]) -> dict[str, Any]:
+    """Return Sauce's ``reflectivity/solver``: ``damping`` or ``relative_damping``."""
+
+    wire = {k: v for k, v in options.items() if k != "relative_damping"}
+    if options["damping"] == AUTO:
+        del wire["damping"]
+        wire["relative_damping"] = options["relative_damping"]
+    return wire
 
 
 @dataclass
@@ -183,15 +215,29 @@ class RWILinearization:
         return results
 
 
+# RWI is disabled until its inner fit is reworked. The tests switch it on to
+# keep the implementation exercised.
+_ENABLED = False
+
+
 class RWIProblem:
     """Minimize data misfit after fitting one shared acoustic or elastic reflectivity.
+
+    Disabled in this version: constructing it raises ``NotImplementedError``.
 
     Every background trial fits one reflectivity over all frequency tasks.
     The default ``execution="sdk"`` coordinates ordinary native joint actions;
     ``execution="native"`` retains the native grouped-frequency fitting path.
     Reduced GN actions use SDK coordination in either mode. Only stationary
-    fits expose a reduced gradient. The penalty
-    is ``damping / 2 * ||r||²`` in physical reflectivity coefficient coordinates.
+    fits expose a reduced gradient; with ``require_convergence=False`` an
+    unconverged fit warns and returns the gradient at its fixed reflectivity.
+    The penalty is ``lambda / 2 * ||r||²`` in physical reflectivity coefficient
+    coordinates, so the fit solves ``(BᴴB + lambda I) r = Bᴴd``.
+    ``damping="auto"`` (default) sets ``lambda = relative_damping * rho``, with
+    ``rho`` the largest eigenvalue of the frequency-weighted reflectivity normal,
+    estimated by a short Lanczos run at the first fit of each stage and then
+    frozen for the stage (see :attr:`inner_damping`); ``relative_damping``
+    defaults to 1e-3. A number sets ``lambda`` directly.
     ``reflectivity`` selects inner blocks; all other contrast fields remain
     frozen in the prediction. Outer active controls must be material blocks.
     """
@@ -202,8 +248,14 @@ class RWIProblem:
         *,
         reflectivity: Any = None,
         execution: Any = "sdk",
+        _damping_store: Any = None,
         **solver: Any,
     ) -> None:
+        if not _ENABLED:
+            raise NotImplementedError(
+                "RWI (joint background and reflectivity inversion) is disabled in "
+                "this version of FrequenSolve"
+            )
         names = [
             b.name
             for b in problem.full_space.resolved_blocks
@@ -237,6 +289,11 @@ class RWIProblem:
         self._warm = None
         self._inner_space = None
         self._joint_problem: Any = None
+        self._damping_store = (
+            DampingStore(Path(problem.workdir) / "rwi")
+            if _damping_store is None
+            else _damping_store
+        )
         errors = self.capabilities()["errors"]
         if errors:
             raise ValueError("RWI is unsupported: " + "; ".join(errors))
@@ -318,8 +375,69 @@ class RWIProblem:
             self._problem.restrict(*args, **kwargs),
             reflectivity=self._reflectivity,
             execution=self.execution,
+            _damping_store=self._damping_store,
             **self.solver,
         )
+
+    # -- damping ----------------------------------------------------------------
+
+    def _stage_key(self) -> str:
+        """Identity of the inner normal: data, frequencies, weights and inner blocks."""
+
+        identity = {
+            key: value
+            for key, value in self._problem.identity().items()
+            if key not in OUTER_IDENTITY
+        }
+        return fingerprint(
+            **identity,
+            inner_controls=list(self._reflectivity),
+            relative_damping=self.solver["relative_damping"],
+            rule="rwi_lanczos_largest",
+        )
+
+    def _damping_record(self, state: Any = None) -> Any:
+        """Return this stage's frozen auto record (``None`` before the first fit)."""
+
+        return self._damping_store.lookup(self._stage_key(), state)
+
+    def _freeze_damping(self, state: Any, record: Mapping[str, Any]) -> Any:
+        return self._damping_store.freeze(self._stage_key(), state, record)
+
+    @property
+    def inner_damping(self) -> Any:
+        """Return the fit's penalty weight and how it was obtained.
+
+        ``{"lambda", "source"}`` with ``source`` ``"explicit"``; for
+        ``damping="auto"`` also ``relative_damping``, ``normal_scale`` (the
+        Lanczos estimate of the largest normal eigenvalue), the estimate's
+        ``normal_actions`` and ``source`` ``"estimated"``, ``"stored"`` (reused
+        from ``<workdir>/rwi/damping.json``) or ``"checkpoint"``. ``None`` while
+        the auto value awaits this stage's first fit.
+        """
+
+        if self.solver["damping"] != AUTO:
+            return {"lambda": self.solver["damping"], "source": "explicit"}
+        record = self._damping_record(None)
+        return None if record is None else dict(record)
+
+    def _checkpoint_record(self) -> Any:
+        """Return the stage's frozen damping, recorded in FWI checkpoints."""
+
+        return checkpoint_record(
+            "rwi",
+            self.solver["damping"],
+            self.solver["relative_damping"],
+            self._damping_store.frozen.get(self._stage_key()),
+        )
+
+    def _restore_checkpoint_record(self, recorded: Any) -> None:
+        """Reuse the checkpoint's frozen damping instead of estimating it again."""
+
+        record = restore_record("rwi", self.solver["relative_damping"], recorded)
+        if record is not None:
+            self._damping_store.pin(self._stage_key(), record)
+            self._fits.clear()
 
     def with_controls(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError("RWI stages currently retain one control basis")
@@ -374,7 +492,22 @@ class RWIProblem:
             else list(self.weights)
         )
         payload = problem._reflectivity()
-        payload["solver"] = {**self.solver, "frequency_weights": weights}
+        record = None
+        solver = {k: v for k, v in self.solver.items() if k not in {"relative_damping"}}
+        if self.solver["damping"] == AUTO:
+            record = self._damping_record(state)
+            if record is None:
+                if not problem._solver_supports(INNER_FIT_RELATIVE_DAMPING):
+                    raise ValueError(
+                        "damping='auto' with execution='native' needs a solver with "
+                        f"{INNER_FIT_RELATIVE_DAMPING!r}; pass an explicit damping "
+                        "or use execution='sdk'"
+                    )
+                del solver["damping"]
+                solver["relative_damping"] = self.solver["relative_damping"]
+            else:
+                solver["damping"] = float(record["lambda"])
+        payload["solver"] = {**solver, "frequency_weights": weights}
         job = FWIOperatorJob(
             self.backend.job_name("rwi"),
             self.simulation,
@@ -395,13 +528,24 @@ class RWIProblem:
             for t in range(1, job.n_tasks + 1)
         ]
         for report in reports:
+            if report.get("schema") != "fs-reflectivity-solve-1":
+                raise RuntimeError("unexpected RWI solve report schema")
             if (
-                report.get("schema") != "fs-reflectivity-solve-1"
-                or report.get("converged") is not True
+                report.get("converged") is not True
                 or report.get("gradient_kind") != "reduced"
             ):
-                raise RuntimeError(
-                    "RWI inner fit is not stationary; reduced gradient unavailable"
+                message = (
+                    "RWI inner fit is not stationary after "
+                    f"{report.get('iterations')} iterations; reduced gradient "
+                    "unavailable"
+                )
+                if self.solver["require_convergence"]:
+                    raise RuntimeError(message)
+                warnings.warn(
+                    message + "; returning the fixed-reflectivity gradient "
+                    "because require_convergence=False",
+                    RuntimeWarning,
+                    stacklevel=2,
                 )
             if not all(
                 np.isfinite(report[k])
@@ -426,6 +570,22 @@ class RWIProblem:
             fit = part
         assert fit is not None
         fitted = state.with_update(fit.vector(inner))
+        if self.solver["damping"] == AUTO and record is None:
+            first = reports[0]
+            record = self._freeze_damping(
+                state,
+                {
+                    "lambda": float(first["damping"]),
+                    "relative_damping": self.solver["relative_damping"],
+                    "normal_scale": float(first["normal_scale"]),
+                    "normal_actions": int(first.get("normal_scale_actions", 0)),
+                    "source": "estimated",
+                },
+            )
+        settings = dict(self.solver)
+        settings["damping"] = (
+            self.solver["damping"] if record is None else float(record["lambda"])
+        )
         value = (
             sum(w * r["data_objective"] for w, r in zip(weights, reports))
             + reports[0]["regularization"]
@@ -440,7 +600,7 @@ class RWIProblem:
             reports,
             key,
             self,
-            _settings=dict(self.solver),
+            _settings=settings,
         )
         assert fitted is not None
         self._warm = fitted.vector(inner)
@@ -480,12 +640,13 @@ class RWIProblem:
         def action(direction: Any) -> Any:
             return joint.apply_normal_batch([direction], cache=False)[0].values
 
+        damping = solver["damping"]
         return _ReflectivitySystem(
             action,
             joint.space.size,
             outer,
             inner,
-            damping=solver["damping"],
+            damping=None if damping == AUTO else damping,
             solver=solver,
         )
 
@@ -493,40 +654,108 @@ class RWIProblem:
         started = perf_counter()
         initial = self._joint_linearize(state)
         self._problem._adopt_masks(initial.support_masks)
-        system = self._system(initial)
+        settings = dict(self.solver)
+        record = None
+        if self.solver["damping"] == AUTO:
+            record = self._damping_record(state)
+            settings["damping"] = None if record is None else float(record["lambda"])
+        system = self._system(initial, solver=settings)
         inner = initial.space.restrict(self._reflectivity)
         self._inner_space = inner
         old = initial.state.vector(inner)
-        delta, report = system.fit_step(
-            initial.gradient.values[system.inner], old.values
-        )
+        gradient = initial.gradient.values[system.inner]
+        krylov = None
+        if settings["damping"] is None:
+            # First fit of the stage: Lanczos on the data normal from the
+            # gradient. Its Krylov basis warm-starts the CG below, so the
+            # estimate costs about one extra normal product.
+            estimate_started = perf_counter()
+            krylov = Lanczos(system.data_normal, -gradient)
+            if not krylov.largest > 0.0:
+                raise RuntimeError(
+                    "the RWI reflectivity normal is zero; damping='auto' needs "
+                    "illuminated reflectivity"
+                )
+            record = self._freeze_damping(
+                state,
+                {
+                    "lambda": self.solver["relative_damping"] * krylov.largest,
+                    "relative_damping": self.solver["relative_damping"],
+                    "normal_scale": krylov.largest,
+                    "normal_actions": krylov.products,
+                    "seconds": round(perf_counter() - estimate_started, 3),
+                    "source": "estimated",
+                },
+            )
+            settings["damping"] = float(record["lambda"])
+            system.damping = settings["damping"]
+        damping = settings["damping"]
+        delta, report = system.fit_step(gradient, old.values, krylov=krylov)
         fitted = initial.state.with_update(old + delta)
         final = initial.problem._linearize_state(fitted, gradient=True)
         if not final.space.equivalent(initial.space):
             raise RuntimeError("RWI control support changed during the inner solve")
         fitted_values = fitted.vector(inner).values
-        stationarity = (
-            final.gradient.values[system.inner] + self.solver["damping"] * fitted_values
-        )
+        stationarity = final.gradient.values[system.inner] + damping * fitted_values
         norm = float(np.linalg.norm(stationarity))
         threshold = report["tolerance"]
-        if not np.isfinite(norm) or norm > threshold:
-            raise RuntimeError(
-                f"RWI inner fit is not stationary: residual {norm:.6g} exceeds {threshold:.6g}"
+        stationary = bool(np.isfinite(norm) and norm <= threshold)
+        refinements = 0
+        while not stationary and np.isfinite(norm) and refinements < MAX_REFINEMENTS:
+            # CG stops as soon as its own residual meets the tolerance, so the
+            # independently recomputed gradient (fresh wave solves) can land just
+            # above it. Refine from that true residual: a correction solve
+            # (usually one or two CG steps) and one more linearization.
+            refinements += 1
+            correction, step = system.fit_step(
+                final.gradient.values[system.inner], fitted_values
             )
-        penalty = 0.5 * self.solver["damping"] * float(fitted_values @ fitted_values)
+            report["iterations"] += step["iterations"]
+            report["normal_actions"] += step["normal_actions"]
+            fitted = fitted.with_update(fitted.vector(inner) + correction)
+            final = initial.problem._linearize_state(fitted, gradient=True)
+            if not final.space.equivalent(initial.space):
+                raise RuntimeError("RWI control support changed during the inner solve")
+            fitted_values = fitted.vector(inner).values
+            stationarity = final.gradient.values[system.inner] + damping * fitted_values
+            norm = float(np.linalg.norm(stationarity))
+            stationary = bool(np.isfinite(norm) and norm <= threshold)
+        report["stationarity_refinements"] = refinements
+        if not stationary:
+            message = (
+                f"RWI inner fit is not stationary: residual {norm:.6g} exceeds "
+                f"{threshold:.6g}"
+            )
+            if self.solver["require_convergence"]:
+                raise RuntimeError(message)
+            warnings.warn(
+                message + "; returning the fixed-reflectivity gradient because "
+                "require_convergence=False",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        penalty = 0.5 * damping * float(fitted_values @ fitted_values)
         report.update(
             execution="sdk",
             stationarity_norm=norm,
             data_objective=final.value,
             regularization=penalty,
-            gradient_kind="reduced",
+            gradient_kind="reduced" if stationary else "fixed_reflectivity",
             wall_seconds=perf_counter() - started,
             frequencies=[str(f) for f in final.frequencies],
             frequency_weights=final.frequency_weights.tolist(),
-            damping=self.solver["damping"],
+            damping=damping,
             state_fingerprint=final.state_fingerprint,
         )
+        if record is not None:
+            report.update(
+                relative_damping=record["relative_damping"],
+                normal_scale=record["normal_scale"],
+                normal_scale_actions=(
+                    record.get("normal_actions", 0) if krylov is not None else 0
+                ),
+                damping_source=record.get("source"),
+            )
         value = final.value + penalty
         if not np.isfinite(value):
             raise RuntimeError("nonfinite RWI objective")
@@ -541,8 +770,8 @@ class RWIProblem:
             key,
             self,
             final,
-            self._system(final),
-            _settings=dict(self.solver),
+            self._system(final, solver=settings),
+            _settings=settings,
         )
         # Reuse the final joint artifact location for coordinator diagnostics and fitted state.
         directory = final.entry.directory

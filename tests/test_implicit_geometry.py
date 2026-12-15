@@ -72,6 +72,8 @@ def test_rbf_surface_without_control_matches_implicit_geometry_contract():
         "bias": 700.0,
         "centers": [[-2400.0, 1800.0], [0.0, 2700.0], [2400.0, 1750.0]],
         "coefficients": [-900.0, -1400.0, -850.0],
+        # Bare lengths are written in the default length.
+        "units": "m",
     }
     _surface_validator().validate(payload)
     _validator(IMPLICIT_SCHEMA).validate(
@@ -278,6 +280,7 @@ def test_layered_model_rbf_control_surface_matches_pinned_layered_example():
         bias=0.1,
         centers=[[0.45, 0.39], [0.58, 0.39]],
         coefficients=[-0.4, -0.3],
+        units="km",
         control={
             "id": "salt_rbf",
             "maximum_displacement": 0.05,
@@ -291,10 +294,11 @@ def test_layered_model_rbf_control_surface_matches_pinned_layered_example():
     surface = next(
         entry for entry in payload["surfaces"] if entry.get("_type") == "rbf_level_set"
     )
-    # The emitter spells the defaulted ``kernel`` explicitly; every key of the
-    # pinned example is present with the same value.
-    assert set(surface) - set(example_surface) == {"kernel"}
+    # The emitter spells the defaulted ``kernel`` and the length units
+    # explicitly; every key of the pinned example is present with the same value.
+    assert set(surface) - set(example_surface) == {"kernel", "units"}
     assert surface["kernel"] == "wendland_c2"
+    assert surface["units"] == "km"
     assert {key: surface[key] for key in example_surface} == example_surface
     graph_entries = [
         entry for entry in payload["surfaces"] if entry.get("_type") is None

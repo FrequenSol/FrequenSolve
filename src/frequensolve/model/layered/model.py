@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import (
     Any,
     Dict,
+    Iterator,
     List,
     Literal,
     Mapping,
@@ -24,7 +25,13 @@ from typing import (
 
 import xarray as xr
 
-from frequensolve.mesh.mesh_generators import HexMeshGenerator, TetMeshGenerator
+from frequensolve._property_names import property_default_units
+from frequensolve.mesh.mesh_generators import (
+    HexMeshGenerator,
+    TetMeshGenerator,
+    _Length,
+    _ModelBox,
+)
 from frequensolve.model.attenuation import AttenuationConfig
 from frequensolve.model.implicit_geometry import (
     implicit_surface_from_fs,
@@ -34,7 +41,13 @@ from frequensolve.model.model import ModelBase, ModelSubdomain
 from frequensolve.model.property import (
     canonical_property_name,
 )
-from frequensolve.units import unit_expression, value_and_units_to_fs
+from frequensolve.units import (
+    _as_unit_defaults,
+    _is_unitless,
+    default_units,
+    unit_expression,
+    value_and_units_to_fs,
+)
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import (
     ExportContext,
@@ -46,7 +59,6 @@ from frequensolve.util.physics import model_dimension
 from ._utils import (
     _coerce_domain_limits,
     _convert_dataarray_units,
-    _convert_surface_value,
     _convert_units,
     _property_units,
 )
@@ -148,6 +160,14 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
         if self.dimension != 3:
             raise ValueError('borehole_reduction="tube" requires a 3D model')
 
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        yield from super()._unitless_inputs(defaults)
+        length = _as_unit_defaults(defaults).unit_for("length")
+        for name, units in (("x_limits", self._x_units), ("y_limits", self._y_units)):
+            value = getattr(self, name)
+            if units is None and _is_unitless(value):
+                yield name, length, value
+
     def _normalize_domain_limits(self) -> None:
         x_units = self._x_units
         x_limits, detected_x_units = _coerce_domain_limits(
@@ -180,9 +200,10 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
 
         self._normalize_domain_limits()
         target_units = unit_expression(units) if units is not None else None
+        source = self._x_units or default_units("length")
         return (
-            float(_convert_units(self.x_limits[0], self._x_units, target_units)),
-            float(_convert_units(self.x_limits[1], self._x_units, target_units)),
+            float(_convert_units(self.x_limits[0], source, target_units)),
+            float(_convert_units(self.x_limits[1], source, target_units)),
         )
 
     def y_limits_in(self, units: Optional[Any] = None) -> Tuple[float, float]:
@@ -203,9 +224,10 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
         if self.y_limits is None:
             raise ValueError("LayeredModel has no y_limits")
         target_units = unit_expression(units) if units is not None else None
+        source = self._y_units or default_units("length")
         return (
-            float(_convert_units(self.y_limits[0], self._y_units, target_units)),
-            float(_convert_units(self.y_limits[1], self._y_units, target_units)),
+            float(_convert_units(self.y_limits[0], source, target_units)),
+            float(_convert_units(self.y_limits[1], source, target_units)),
         )
 
     @property
@@ -268,7 +290,8 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
         """Return model depth limits converted to requested units.
 
         Args:
-            units: Optional target units. When omitted, surface units are used.
+            units: Optional target units. When omitted, the surfaces' depth
+                units, or the default length if a nonzero depth is bare.
 
         Returns:
             Tuple ``(zmin, zmax)`` as floats.
@@ -277,48 +300,71 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
             ValueError: If fewer than two surfaces are available.
         """
 
+        lower, upper = self._z_limit_lengths()
+        units = unit_expression(units) if units is not None else self._default_z_units()
+        (z0,), (z1,) = _ModelBox((lower,), (upper,)).resolve(units)
+        return z0, z1
+
+    def _z_limit_lengths(self) -> Tuple[Tuple[_Length, ...], Tuple[_Length, ...]]:
+        """Return the depths that bound the model, ``(lower, upper)``.
+
+        The model spans from the least of ``lower`` to the greatest of
+        ``upper``. Each depth is ``(value, units)``, ``units`` ``None`` if bare.
+        """
+
         if len(self.surfaces) < 2:
             raise ValueError("LayeredModel requires at least two surfaces for z_limits")
-        target_units = unit_expression(units) if units is not None else None
         top, bottom = self.upper_surface(), self.lower_surface()
 
-        def limits(surface: SimpleSurface) -> Tuple[float, ...]:
-            return tuple(
-                float(_convert_surface_value(float(z), surface, target_units))
-                for z in surface.extrema
-            )
+        def extrema(surface: SimpleSurface) -> Tuple[_Length, _Length]:
+            units = _property_units(surface.depth)
+            low, high = surface.extrema
+            return (float(low), units), (float(high), units)
 
         # Pinching layers can expose an internal horizon beyond the nominal
         # first/last surfaces. Marker surfaces do not extend the domain, and
         # explicit cutting surfaces still bound a truncated model.
         bounds = [
-            limits(surface)
+            extrema(surface)
             for surface in self.surfaces
             if surface.interface or surface is top or surface is bottom
         ]
-        z0 = limits(top)[0] if top.cutting else min(lo for lo, _ in bounds)
-        z1 = limits(bottom)[1] if bottom.cutting else max(hi for _, hi in bounds)
-        return z0, z1
+        lower = tuple(low for low, _ in bounds)
+        upper = tuple(high for _, high in bounds)
+        if top.cutting:
+            lower = (extrema(top)[0],)
+        if bottom.cutting:
+            upper = (extrema(bottom)[1],)
+        return lower, upper
 
     def property_units(self, property: str) -> Optional[str]:
-        """Return the first declared units for a model property.
+        """Return the units of the first subdomain that defines a property.
+
+        A bare value counts in the default units of the property's dimension
+        (``m/s`` for ``vp`` unless the project or simulation sets another).
 
         Args:
             property: Property name or alias.
 
         Returns:
-            Unit expression string, or ``None`` if no subdomain declares units
-            for the property.
+            Unit expression string. Without declared units, the default units
+            of the property's dimension when bare values are present (they are
+            read in them), or ``None`` for expressions and dimensionless and
+            unregistered properties.
         """
 
         property = canonical_property_name(property)
+        bare = False
         for subdomain in self.subdomains:
             if property not in subdomain.properties:
                 continue
-            units = _property_units(subdomain.properties[property])
+            prop = subdomain.properties[property]
+            units = _property_units(prop)
             if units:
                 return units
-        return None
+            # Expressions carry the units of their operands when evaluated.
+            bare = bare or getattr(prop, "expression", None) is None
+        return property_default_units(property) if bare else None
 
     def convert_property_units(
         self,
@@ -376,7 +422,7 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
                 continue
             prop = subdomain.properties[property]
             prop_min, prop_max = prop.extrema
-            source_units = _property_units(prop)
+            source_units = _property_units(prop, property)
             prop_min = float(prop_min)
             prop_max = float(prop_max)
             prop_min = float(_convert_units(prop_min, source_units, target_units))
@@ -392,8 +438,20 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
     ) -> HexMeshGenerator:
         """Create a hexahedral mesh generator covering the model bounds.
 
+        Layer surfaces are always element boundaries. ``n_z`` sets a target
+        vertical edge size, the model height divided by ``n_z``, and the solver
+        splits each layer into the whole number of rows whose mean height is
+        closest to it, at least one. Thin layers stay one element thick and
+        thick layers get several rows; ``n_z = 1`` keeps one row per layer.
+        Mesh adaptation refines from this initial mesh. 3D models and models
+        with boreholes keep one row per layer for now; the solver warns when
+        ``n_z`` asks for more. The bounds are the model's limits and depths;
+        the simulation reads bare ones in its default length.
+
         Args:
-            n: Optional element counts passed to ``HexMeshGenerator``.
+            n: Optional element counts, ``[n_x, n_z]`` in 2D or
+                ``[n_x, n_y, n_z]`` in 3D. Defaults to 8 elements along each
+                horizontal axis and one row per layer.
             core_type: Optional 3D borehole core cell type ("prism" or "hex").
 
         Returns:
@@ -401,46 +459,76 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
 
         Raises:
             ValueError: If the model does not yet have enough surfaces to
-                determine bounds.
+                determine bounds, or ``n`` is not one positive count per axis.
         """
 
         self._validate_bounds_for_meshing()
-        l_bound, u_bound, units = self._mesh_bounds()
-        return HexMeshGenerator(
-            l_bound=l_bound, u_bound=u_bound, n=n, units=units, core_type=core_type
+        generator = HexMeshGenerator(
+            n=self._layered_mesh_counts(n), core_type=core_type
         )
+        return generator._with_model_box(self._mesh_box())
 
     def tet_mesh_generator(self, n: Optional[List[int]] = None) -> TetMeshGenerator:
         """Create a tetrahedral mesh generator covering the model bounds.
 
         Args:
-            n: Optional element counts passed to ``TetMeshGenerator``.
+            n: Optional element counts before tetrahedralization; see
+                :meth:`hex_mesh_generator`.
 
         Returns:
             Configured tetrahedral mesh generator.
 
         Raises:
             ValueError: If the model does not yet have enough surfaces to
-                determine bounds.
+                determine bounds, or ``n`` is not one positive count per axis.
         """
 
         self._validate_bounds_for_meshing()
-        l_bound, u_bound, units = self._mesh_bounds()
-        return TetMeshGenerator(l_bound=l_bound, u_bound=u_bound, n=n, units=units)
+        generator = TetMeshGenerator(n=self._layered_mesh_counts(n))
+        return generator._with_model_box(self._mesh_box())
+
+    def _layered_mesh_counts(self, n: Optional[List[int]]) -> Optional[List[int]]:
+        """Check that ``n`` has one positive count per axis, vertical last."""
+
+        if n is None:
+            return None
+        counts = [int(value) for value in n]
+        dimension = int(self.dimension)
+        axes = "[n_x, n_z]" if dimension == 2 else "[n_x, n_y, n_z]"
+        if len(counts) != dimension:
+            raise ValueError(
+                f"Layered mesh n takes {dimension} counts, {axes}; got {counts}. "
+                f"Use n_z = 1 for one element row per layer."
+            )
+        if min(counts) < 1:
+            raise ValueError(f"Layered mesh counts must be positive; got {counts}")
+        return counts
 
     def _mesh_bounds(self) -> Tuple[List[float], List[float], Optional[str]]:
+        """Return the mesh box in the model's length units and those units.
+
+        Bare limits and depths are in the default length in scope; when any
+        is bare, the box is in it and ``units`` is ``None``.
+        """
+
+        box = self._mesh_box()
+        l_bound, u_bound = box.resolve(box.units)
+        return l_bound, u_bound, box.units
+
+    def _mesh_box(self) -> _ModelBox:
+        """Return the mesh box as the model's limits and bounding depths."""
+
         self._normalize_domain_limits()
-        units = self._x_units or self._y_units
-        x_limits = self.x_limits_in(units)
-        z_limits = self.z_limits_in(units)
-        if self.dimension == 2:
-            l_bound = [x_limits[0], z_limits[0]]
-            u_bound = [x_limits[1], z_limits[1]]
-        else:
-            y_limits = self.y_limits_in(units)
-            l_bound = [x_limits[0], y_limits[0], z_limits[0]]
-            u_bound = [x_limits[1], y_limits[1], z_limits[1]]
-        return l_bound, u_bound, units
+        limits = [(self.x_limits, self._x_units)]
+        if self.dimension == 3:
+            limits.append((self.y_limits, self._y_units))
+        z_lower, z_upper = self._z_limit_lengths()
+        lower = [((float(low), units),) for (low, _), units in limits] + [z_lower]
+        upper = [((float(high), units),) for (_, high), units in limits] + [z_upper]
+        axes_units = [units for _, units in limits] + [self._default_z_units()]
+        # A bare axis puts the whole box in the default length.
+        units = None if None in axes_units else axes_units[0]
+        return _ModelBox(tuple(lower), tuple(upper), units)
 
     @classmethod
     def from_fs(cls, data: Dict) -> "LayeredModel":
@@ -617,6 +705,7 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
         base_dict.update(
             {
                 "_type": self.__class__.__name__,
+                # Bare limits are read in Model/units, the default length.
                 "x_limits": value_and_units_to_fs(self.x_limits, self._x_units),
                 **(
                     {"y_limits": value_and_units_to_fs(self.y_limits, self._y_units)}
@@ -637,7 +726,8 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
                 ),
             }
         )
-        return merge_extra(base_dict, self.extra, "LayeredModel")
+        extra = {key: value for key, value in self.extra.items() if key != "units"}
+        return merge_extra(base_dict, extra, "LayeredModel")
 
     def upper_surface(
         self, layer: Optional[Union[str, int, ModelSubdomain]] = None

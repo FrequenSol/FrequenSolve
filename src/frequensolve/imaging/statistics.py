@@ -27,7 +27,13 @@ import numpy as np
 import xarray as xr
 from scipy.sparse import csr_matrix, hstack
 
-from .controls import ControlSpace, ControlState, ControlVector, _BindContext
+from .controls import (
+    ControlSpace,
+    ControlState,
+    ControlVector,
+    _BindContext,
+    _supported_sampling,
+)
 from .curvature import CurvatureResult, _finite, _integer
 from .regularization import BoundRegularization, Regularization, _SymmetricModelOperator
 
@@ -210,10 +216,15 @@ def mesh_descriptor(space: ControlSpace, block: Any) -> dict:
     )
 
 
-def mesh_grid_sampling(native: Any, descriptor: dict, grid: Any, block: Any) -> tuple:
-    """Ask Sauce for a hanging-node-aware field projection on a labelled grid."""
+def mesh_grid_sampling(
+    native: Any, descriptor: dict, grid: Any, block: Any, simulation: Any = None
+) -> tuple:
+    """Ask Sauce for a hanging-node-aware field projection on a labelled grid.
+
+    A grid without units is in ``simulation``'s default length.
+    """
     from frequensolve.geometry.grids import CartesianGrid
-    from frequensolve.units import ureg
+    from frequensolve.units import simulation_default_units, ureg
 
     if not isinstance(grid, CartesianGrid) or set(grid.dims) != (
         {"x", "z"} if len(grid.dims) == 2 else {"x", "y", "z"}
@@ -226,7 +237,8 @@ def mesh_grid_sampling(native: Any, descriptor: dict, grid: Any, block: Any) -> 
         for i, dim in enumerate(grid.dims)
     }
     field = xr.DataArray(np.zeros(grid.shape), dims=grid.dims[::-1], coords=coords)
-    factor = float((1 * ureg(grid.units or "m")).to("m").magnitude)
+    units = grid.units or simulation_default_units(simulation, "length")
+    factor = float((1 * ureg(units)).to("m").magnitude)
     order = ["x", "z"] if len(grid.dims) == 2 else ["x", "y", "z"]
     points = np.column_stack(
         [
@@ -235,7 +247,7 @@ def mesh_grid_sampling(native: Any, descriptor: dict, grid: Any, block: Any) -> 
         ]
     )
     for dim in grid.dims:
-        field.coords[dim].attrs["units"] = grid.units or "m"
+        field.coords[dim].attrs["units"] = units
     sampling, valid = native.mesh_sampling(descriptor, points)
     return field, sampling, valid.reshape(field.shape)
 
@@ -563,15 +575,22 @@ class UncertaintyResult:
         else:
             if block.kind == "mesh":
                 field, sampling, valid = mesh_grid_sampling(
-                    self._native(), self.meshes[block.name], grid, block
+                    self._native(),
+                    self.meshes[block.name],
+                    grid,
+                    block,
+                    getattr(self.space, "simulation", None),
                 )
+                valid &= (
+                    np.asarray(abs(sampling[:, ~mask]).sum(axis=1)).reshape(field.shape)
+                    == 0
+                )
+                active = sampling[:, mask]
             else:
+                # Frozen lattice gaps are interpolated from supported coefficients.
                 field, sampling, valid = self.point._grid_sampling(grid, key)
-            valid &= (
-                np.asarray(abs(sampling[:, ~mask]).sum(axis=1)).reshape(field.shape)
-                == 0
-            )
-            active = sampling[:, mask]
+                active, supported = _supported_sampling(sampling, mask, block.shape)
+                valid &= supported.reshape(field.shape)
             projection = hstack(
                 (
                     csr_matrix((active.shape[0], section.start)),

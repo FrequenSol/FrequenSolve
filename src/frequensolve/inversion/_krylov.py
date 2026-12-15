@@ -167,3 +167,184 @@ def _preconditioned_cg(
         message=message,
     )
     return x, info
+
+
+_LSQR_MESSAGES = {
+    0: "the exact solution is x = 0",
+    1: "Ax - b is small enough, given atol and btol",
+    2: "the least-squares solution is good enough, given atol",
+    3: "the estimated condition number exceeds conlim",
+    4: "Ax - b is small enough for this machine",
+    5: "the least-squares solution is good enough for this machine",
+    6: "the condition number is too large for this machine",
+    7: "iteration limit reached",
+}
+
+
+def _sym_ortho(a: float, b: float) -> Tuple[float, float, float]:
+    """Return ``(c, s, r)`` of the stable Givens rotation zeroing ``b``."""
+
+    if b == 0.0:
+        return math.copysign(1.0, a) if a else 0.0, 0.0, abs(a)
+    if a == 0.0:
+        return 0.0, math.copysign(1.0, b), abs(b)
+    if abs(b) > abs(a):
+        tau = a / b
+        s = math.copysign(1.0, b) / math.sqrt(1.0 + tau * tau)
+        return s * tau, s, b / s
+    tau = b / a
+    c = math.copysign(1.0, a) / math.sqrt(1.0 + tau * tau)
+    return c, c * tau, a / c
+
+
+def _lsqr(
+    matvec: Callable[[np.ndarray], np.ndarray],
+    rmatvec: Callable[[np.ndarray], np.ndarray],
+    rhs: np.ndarray,
+    columns: int,
+    *,
+    damp: float = 0.0,
+    atol: float,
+    btol: float,
+    conlim: float = 1.0e8,
+    iterations: int,
+    callback: Optional[Callable[[np.ndarray], None]] = None,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Solve ``min ||A x - b||^2 + damp^2 ||x||^2`` from ``x = 0`` by LSQR.
+
+    Paige and Saunders' recurrences and stopping tests, as in
+    :func:`scipy.sparse.linalg.lsqr`, with one ``A`` and one ``A^T`` action
+    per iteration. ``callback`` receives every iterate. The info records, per
+    iteration, ``relative_residual_history``: the normal-equation residual
+    ``||A^T (b - A x) - damp^2 x||`` relative to ``||A^T b||`` (what conjugate
+    gradients on the normal equations reports), and
+    ``relative_misfit_history``: the damped least-squares residual relative
+    to ``||b||``, which LSQR decreases monotonically. ``status`` is SciPy's
+    ``istop``; 1 and 2 are convergence.
+    """
+
+    b = _real_vector(rhs, name="right-hand side")
+    x = np.zeros(int(columns))
+    damp = float(damp)
+    dampsq = damp * damp
+    ctol = 1.0 / conlim if conlim > 0 else 0.0
+    anorm = acond = ddnorm = res2 = xxnorm = z = 0.0
+    cs2, sn2 = -1.0, 0.0
+    bnorm = float(np.linalg.norm(b))
+    beta = bnorm
+    u = b.copy()
+    if beta > 0.0:
+        u /= beta
+        v = _real_vector(rmatvec(u), size=x.size, name="adjoint product")
+        alfa = float(np.linalg.norm(v))
+    else:
+        v = np.zeros_like(x)
+        alfa = 0.0
+    if alfa > 0.0:
+        v /= alfa
+    w = v.copy()
+    rhobar, phibar = alfa, beta
+    rnorm = r1norm = r2norm = beta
+    arnorm = arnorm0 = alfa * beta
+    info: Dict[str, Any] = {
+        "iterations": 0,
+        "status": 0,
+        "converged": True,
+        "message": _LSQR_MESSAGES[0],
+        "residual_norm": r1norm,
+        "damped_residual_norm": r2norm,
+        "normal_residual_norm": arnorm,
+        "rhs_norm": bnorm,
+        "relative_residual_history": [1.0 if arnorm0 > 0.0 else 0.0],
+        "relative_misfit_history": [1.0 if bnorm > 0.0 else 0.0],
+    }
+    if arnorm == 0.0:
+        return x, info
+
+    itn = istop = 0
+    while itn < iterations:
+        itn += 1
+        # Golub-Kahan bidiagonalization: beta u = A v - alfa u, alfa v = A^T u - beta v.
+        u = _real_vector(matvec(v), size=b.size, name="operator product") - alfa * u
+        beta = float(np.linalg.norm(u))
+        if beta > 0.0:
+            u /= beta
+            anorm = math.sqrt(anorm**2 + alfa**2 + beta**2 + dampsq)
+            v = _real_vector(rmatvec(u), size=x.size, name="adjoint product") - beta * v
+            alfa = float(np.linalg.norm(v))
+            if alfa > 0.0:
+                v /= alfa
+        if not (math.isfinite(alfa) and math.isfinite(beta)):
+            raise ValueError("LSQR operator products are not finite")
+        # Eliminate the damping, then the subdiagonal of the bidiagonal matrix.
+        if damp > 0.0:
+            rhobar1 = math.sqrt(rhobar**2 + dampsq)
+            cs1, sn1 = rhobar / rhobar1, damp / rhobar1
+            psi = sn1 * phibar
+            phibar = cs1 * phibar
+        else:
+            rhobar1, psi = rhobar, 0.0
+        cs, sn, rho = _sym_ortho(rhobar1, beta)
+        theta = sn * alfa
+        rhobar = -cs * alfa
+        phi = cs * phibar
+        phibar = sn * phibar
+        tau = sn * phi
+        t1, t2 = phi / rho, -theta / rho
+        ddnorm += float(np.linalg.norm(w / rho)) ** 2
+        x = x + t1 * w
+        w = v + t2 * w
+        # Estimate ||x|| from a rotation eliminating the superdiagonal.
+        delta = sn2 * rho
+        gambar = -cs2 * rho
+        rhs_z = phi - delta * z
+        zbar = rhs_z / gambar
+        xnorm = math.sqrt(xxnorm + zbar**2)
+        gamma = math.sqrt(gambar**2 + theta**2)
+        cs2, sn2 = gambar / gamma, theta / gamma
+        z = rhs_z / gamma
+        xxnorm += z**2
+        acond = anorm * math.sqrt(ddnorm)
+        res2 += psi**2
+        rnorm = math.sqrt(phibar**2 + res2)
+        arnorm = alfa * abs(tau)
+        if damp > 0.0:
+            r1sq = rnorm**2 - dampsq * xxnorm
+            r1norm = math.copysign(math.sqrt(abs(r1sq)), r1sq)
+        else:
+            r1norm = rnorm
+        r2norm = rnorm
+        info["relative_residual_history"].append(arnorm / arnorm0)
+        info["relative_misfit_history"].append(r2norm / bnorm)
+        if callback is not None:
+            callback(x)
+        test1 = rnorm / bnorm
+        test2 = arnorm / (anorm * rnorm + np.finfo(float).eps)
+        test3 = 1.0 / (acond + np.finfo(float).eps)
+        rtol = btol + atol * anorm * xnorm / bnorm
+        if itn >= iterations:
+            istop = 7
+        if 1.0 + test3 <= 1.0:
+            istop = 6
+        if 1.0 + test2 <= 1.0:
+            istop = 5
+        if 1.0 + test1 / (1.0 + anorm * xnorm / bnorm) <= 1.0:
+            istop = 4
+        if test3 <= ctol:
+            istop = 3
+        if test2 <= atol:
+            istop = 2
+        if test1 <= rtol:
+            istop = 1
+        if istop:
+            break
+    info.update(
+        iterations=itn,
+        status=istop,
+        converged=istop in {1, 2},
+        message=_LSQR_MESSAGES[istop],
+        residual_norm=r1norm,
+        damped_residual_norm=r2norm,
+        normal_residual_norm=arnorm,
+    )
+    return x, info

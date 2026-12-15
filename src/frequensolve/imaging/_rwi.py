@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+import warnings
+from typing import Any, Optional
 
 import numpy as np
 
@@ -40,8 +41,9 @@ class _ReflectivitySystem:
             raise ValueError(
                 "RWI block indices must be disjoint and in the joint space"
             )
-        if not np.isfinite(damping) or damping <= 0:
+        if damping is not None and (not np.isfinite(damping) or damping <= 0):
             raise ValueError("RWI damping must be finite and positive")
+        # ``None`` until an auto damping is resolved from the inner normal.
         self.damping = damping
         self.solver = dict(solver)
         self.actions = 0
@@ -58,9 +60,15 @@ class _ReflectivitySystem:
         self.actions += 1
         return result
 
+    def data_normal(self, values: Any) -> Any:
+        """Apply the summed reflectivity data normal without the penalty."""
+        return self.product(self.inner, values)[self.inner]
+
     def inner_normal(self, values: Any) -> Any:
         """Apply the summed reflectivity normal and one penalty action."""
-        return self.product(self.inner, values)[self.inner] + self.damping * values
+        if self.damping is None:
+            raise RuntimeError("RWI damping has not been resolved")
+        return self.data_normal(values) + self.damping * values
 
     def solve(self, rhs: Any, *, reference_norm: Any = None) -> Any:
         """Require the true shared response residual to meet the requested tolerance."""
@@ -90,14 +98,36 @@ class _ReflectivitySystem:
             else threshold
         )
         if not report["converged"]:
-            raise RuntimeError(
+            reference = report["reference_norm"]
+            relative = report["residual_norm"] / reference if reference > 0 else np.inf
+            message = (
                 "RWI reflectivity response did not converge: "
-                f"{report['message']} (residual {report['residual_norm']:.6g})"
+                f"{report['message']} after {report['iterations']} iterations "
+                f"(residual {report['residual_norm']:.6g} > {report['tolerance']:.6g}, "
+                f"{relative:.3g} relative). A damping far below the reflectivity "
+                "normal's scale makes the fit ill conditioned; use damping='auto' or "
+                "raise relative_damping, damping or max_iterations. The "
+                "single-precision normal is consistent to only about 1e-4 relative, "
+                "so tolerances near or below that may not be met"
+            )
+            if self.solver.get("require_convergence", True):
+                raise RuntimeError(message)
+            warnings.warn(
+                message + "; continuing because require_convergence=False",
+                RuntimeWarning,
+                stacklevel=3,
             )
         return solution, report
 
-    def fit_step(self, gradient: Any, reflectivity: Any) -> Any:
-        """Return the affine inner update from an arbitrary warm start."""
+    def fit_step(
+        self, gradient: Any, reflectivity: Any, *, krylov: Optional[Any] = None
+    ) -> Any:
+        """Return the affine inner update from an arbitrary warm start.
+
+        ``krylov`` (a :class:`~frequensolve.imaging._inner_damping.Lanczos` run
+        on the data normal, e.g. the auto-damping estimate) supplies a Galerkin
+        starting update; CG then solves only for the correction.
+        """
         gradient = _real_vector(
             gradient, size=len(self.inner), name="reflectivity gradient"
         )
@@ -112,11 +142,15 @@ class _ReflectivitySystem:
         reference = -residual
         if np.any(reflectivity):
             reference = self.inner_normal(reflectivity) - residual
+        start = np.zeros_like(residual)
+        target = -residual
+        if krylov is not None:
+            start, target = krylov.galerkin(-residual, self.damping)
         solution, report = self.solve(
-            -residual, reference_norm=float(np.linalg.norm(reference))
+            target, reference_norm=float(np.linalg.norm(reference))
         )
         report["normal_actions"] = self.actions - initial
-        return solution, report
+        return start + solution, report
 
     def reduced_normal(self, direction: Any) -> Any:
         """Apply A - C.T (B + damping I)^-1 C using the summed joint blocks."""

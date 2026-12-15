@@ -112,3 +112,23 @@ provenance.
 matching observed-input requirements. Other contracts retain their existing
 provenance. Running this comparison requires a solver containing that feature;
 these snapshots validate SDK serialization without running a native solver.
+
+## 2026-12-14 control-axis units overlay
+
+The fs-material-model-1 schema adopts the control-axis unit rules of Sauce
+branch `angular-control-units` `9656d64f6`: angle axes of the control's
+coordinate system take angle units and other axes length units, `tensor_hat`
+`units` may list one unit per axis, and `tensor_bspline` axis objects may carry
+their own `units`. Per-axis tensor units require a solver from that commit or
+later; older solvers do not read them. Other contracts retain their existing
+provenance.
+
+## 2026-12-14 coordinate-system angle units overlay
+
+The fs-coordinate-system-1 schema adopts `angle_units` from Sauce
+`00fd662096e4686eb46eb108df252a178185a216` (branch `angular-control-units`;
+verbatim copy): cylindrical,
+spherical and geographic systems state the unit of their bare angles, and the
+SDK always writes it. Solvers that list `units.tagged_quantities` read it;
+the SDK refuses to run angular systems on older solvers. Other contracts
+retain their existing provenance.

@@ -12,7 +12,7 @@ from numpy.typing import NDArray
 from frequensolve.model.implicit_geometry import ImplicitSurface
 from frequensolve.model.model import ModelBase, ModelSubdomain
 from frequensolve.model.property import Property, PropertyExpression, coord, var
-from frequensolve.units import Q_, is_quantity
+from frequensolve.units import Q_, default_units, is_quantity
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import ExportContext
 
@@ -43,12 +43,14 @@ class RadialModel(ModelBase):
     Layers are added from the centre out, using cumulative ``radius`` or a
     pair of ellipse semiaxes. ``thickness`` expands both preceding semiaxes.
     Coordinates are (x,z) in 2D and (x,y,z) in 3D; a 2D section is **not** an
-    axisymmetric model. Bare lengths use ``units`` (default metres).
+    axisymmetric model. Bare lengths use ``units``, by default the default
+    length in effect when the model is built (metres unless the project sets
+    another); the model's payload always states them.
 
     Material properties and per-layer ``physics`` follow ``LayeredModel``.
-    ``add_inclusion`` places disjoint disks (2D) or spheres (3D) within a named
-    layer. ``mesh`` creates a conforming GMP mesh with optional Gmsh, used only
-    during authoring; execution and adaptive refinement remain native.
+    ``add_inclusion`` changes a layer's properties inside disjoint disks (2D)
+    or spheres (3D). ``mesh`` writes a coarse curved seed for a 2D model of
+    circular layers; native adaptive refinement supplies the resolution.
     """
 
     dimension: int
@@ -60,11 +62,13 @@ class RadialModel(ModelBase):
         dimension: int = 2,
         center: Any = (0, 0),
         z_limits: Any = None,
-        units: Any = "m",
+        units: Any = None,
         attenuation_model: str | None = None,
     ) -> None:
         if dimension not in (2, 3):
             raise ValueError("RadialModel dimension must be 2 or 3")
+        if units is None:
+            units = default_units("length")
         Q_(1, units).to("m")
         self.units = str(units)
         self.center = _length(center, units)
@@ -136,20 +140,19 @@ class RadialModel(ModelBase):
         radius: Any,
         host: str,
         properties: Mapping[str, Any] | None,
-        physics: str | None = None,
-        fitted: bool = True,
     ) -> ModelSubdomain:
-        """Add a disk/sphere strictly inside a host, rejecting touching regions.
+        """Change a layer's properties inside a disk (2D) or sphere (3D).
 
-        The containment test is conservative for ellipses: it requires the
-        sphere's circumscribed radial margin to fit the host ellipse. The
-        inclusion name also identifies its implicit circle/sphere surface for
-        ``mesh.add_surface_grading(name, ...)``. With ``fitted=False``, the
-        inclusion changes the host material properties through coordinate
-        expressions without adding mesh entities or changing its physics.
+        The inclusion keeps the host layer's physics and may set only
+        properties the host already has. Its properties are coordinate
+        expressions on the host, so it adds no mesh entities and
+        ``RadialModel.mesh`` seeds the model unchanged. It must lie strictly
+        inside its host and must not touch another inclusion; the containment
+        test is conservative for ellipses (the sphere's circumscribed radial
+        margin must fit the host ellipse). The inclusion name also identifies
+        its implicit circle/sphere surface for
+        ``mesh.add_surface_grading(name, ...)``. Returns the host subdomain.
         """
-        if not isinstance(fitted, bool):
-            raise TypeError("fitted must be a boolean")
         c = _length(center, self.units)
         radius_value = _length(radius, self.units)
         if c.shape != (self.dimension,) or radius_value.ndim != 0 or radius_value <= 0:
@@ -179,36 +182,24 @@ class RadialModel(ModelBase):
                 raise ValueError("Inclusions must not touch or overlap")
         if name in self._reserved_surface_names():
             raise ValueError(f"Surface name {name!r} is already used")
-        material = self._material(name, properties, physics)
         host_material = next(s for s in self.subdomains if s.name == host)
-        if not fitted:
-            if physics is not None and physics != host_material.physics:
-                raise ValueError("Material-only inclusions must use the host physics")
-            if host_material.physics == "acoustic" and "Vs" in material.properties:
+        material = self._material(name, properties, host_material.physics)
+        shear = any(key.lower() == "vs" for key in material.properties)
+        if host_material.physics == "acoustic" and shear:
+            raise ValueError(
+                f"Inclusion {name!r} sets Vs inside acoustic host {host!r}; an "
+                f"inclusion keeps its host's physics"
+            )
+        for key in material.properties:
+            if key not in host_material.properties:
                 raise ValueError(
-                    "Acoustic material-only inclusions cannot have shear stiffness"
+                    f"Host {host!r} has no background property {key!r} for "
+                    f"inclusion {name!r}"
                 )
-            for key in material.properties:
-                if key not in host_material.properties:
-                    raise ValueError(f"Host has no background property {key!r}")
         self.add_implicit_surface(
             ImplicitSurface(name, "sphere", c=c.tolist(), r=r, units=self.units)
         )
-        self.inclusions.append(
-            dict(
-                name=name,
-                center=c.tolist(),
-                radius=r,
-                host=host,
-                mesh_block_id=(
-                    material.mesh_block_id if fitted else host_material.mesh_block_id
-                ),
-                fitted=fitted,
-            )
-        )
-        if fitted:
-            self.add_subdomain(material)
-            return material
+        self.inclusions.append(dict(name=name, center=c.tolist(), radius=r, host=host))
         self._add_material_inclusion(host_material, material, c, r)
         return host_material
 
@@ -280,55 +271,33 @@ class RadialModel(ModelBase):
         self,
         path: str | Path,
         *,
-        element_size: Any = None,
-        curvature_points: int = 16,
-        sectors: int | None = None,
+        sectors: int = 4,
         core: str = "triangles",
         core_radius: Any = None,
     ) -> MeshManager:
-        """Write a conforming GMP mesh and return its ``MeshManager``.
+        """Write a coarse curved seed mesh (GMP) and return its ``MeshManager``.
 
-        ``sectors=4`` creates four curved triangles in the central disk and
-        four curved quads per annulus, independently of material-only inclusions.
-        ``core_radius`` optionally confines those triangles inside a mesh-only
-        circular ring, with same-material quads outside it; it creates no layer.
-        ``core="ogrid"`` instead uses a central diamond and four surrounding
-        quads (requires four sectors). This circular 2D seed needs no Gmsh; native adaptivity supplies resolution.
-        Otherwise requires ``frequensolve[meshing]``. Circular 2D edges retain exact arcs;
-        elliptical edges and 3D surfaces are faceted. Increase curvature_points
-        and reduce element_size to converge that geometric approximation.
-        Boundary labels are ``radial_outer`` and, in 3D, ``z_min``/``z_max``.
-        Use ``model.pml()`` to request native automatic radial extrusion and
-        stretching for frequency-domain and transient jobs.
+        The seed has ``sectors`` curved triangles in the central disk and
+        ``sectors`` curved quads per annulus; every circular interface is an
+        exact arc. Native adaptive refinement supplies the resolution, so the
+        seed only captures the topology. ``core_radius`` confines the
+        triangles inside a mesh-only circular ring, with same-material quads
+        outside it; it creates no layer. ``core="ogrid"`` instead uses a
+        central diamond and four surrounding quads (four sectors only).
+
+        The seed needs a 2D model with concentric circular layers; inclusions
+        need no mesh entities. For a 3D pipe or elliptical layers, author the
+        mesh elsewhere and attach it with ``MeshManager(file=...)``. The outer
+        boundary is labelled ``radial_outer``; use ``model.pml()`` to request
+        native automatic radial extrusion and stretching for frequency-domain
+        and transient jobs.
         """
         from frequensolve.mesh.mesh_manager import MeshManager
-        from frequensolve.mesh.radial import build_radial_mesh, build_sector_mesh
+        from frequensolve.mesh.radial import build_sector_mesh
 
-        if sectors is not None:
-            if element_size is not None:
-                raise ValueError("Specify sectors or element_size, not both")
-            destination = Path(path).expanduser().resolve()
-            radius = None if core_radius is None else _length(core_radius, self.units)
-            build_sector_mesh(self, destination, sectors, core=core, core_radius=radius)
-            return MeshManager(file=destination, format="gmp")
-        if core != "triangles" or core_radius is not None:
-            raise ValueError("core and core_radius require a sector seed")
-        if element_size is None:
-            raise ValueError("Specify element_size or sectors")
-
-        size = _length(element_size, self.units)
-        if size.ndim != 0 or size <= 0:
-            raise ValueError("element_size must be a positive scalar length")
-        if (
-            isinstance(curvature_points, bool)
-            or int(curvature_points) != curvature_points
-            or curvature_points < 12
-        ):
-            raise ValueError("curvature_points must be an integer >= 12")
-        if not self.layers:
-            raise ValueError("Add at least one layer before meshing")
         destination = Path(path).expanduser().resolve()
-        build_radial_mesh(self, destination, float(size), int(curvature_points))
+        radius = None if core_radius is None else _length(core_radius, self.units)
+        build_sector_mesh(self, destination, sectors, core=core, core_radius=radius)
         return MeshManager(file=destination, format="gmp")
 
     def pml(self, **kwargs: Any) -> BoundaryCondition:

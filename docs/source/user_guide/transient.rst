@@ -64,6 +64,9 @@ Assign a complete transient attenuation law with its physical fitting band:
 Layer properties supply ``Qp`` and ``Qs``. GSLS applies to Cartesian 2D/3D and axisymmetric 2D acoustic,
 elastic and coupled transients; axisymmetric elastic and coupled models relax the
 hoop strain of azimuthal mode 0 only, and axisymmetric PML layers stay lossless.
+Kjartansson is a frequency-domain law: a transient job with a Kjartansson model runs
+without attenuation and validation reports a ``model.attenuation.ignored`` notice, so
+one model file serves frequency-domain and transient jobs.
 
 Waiting for a transient job on a local or SLURM site displays completed/total
 time steps and an estimated finish time once a measured step rate is available.
@@ -195,8 +198,8 @@ method as follows.
 
 Omitting both selectors chooses Radau-3. Use ``scheme="gauss"`` for Gauss-4.
 
-Use ``scheme="generalized_alpha"`` with an explicit ``dt`` for second-order
-implicit stepping on the CPU. ``rho_infinity`` controls high-frequency
+Use ``scheme="generalized_alpha"`` with an explicit ``dt``, ``period_error`` or
+``window_error`` for second-order implicit stepping on the CPU. ``rho_infinity`` controls high-frequency
 damping and defaults to 0.8. Choose 1 for average-acceleration coefficients,
 as required with stretching PML or GSLS. The scheme also supports reduced
 fracture carriers and checkpoints with the same spectral radius.
@@ -219,9 +222,9 @@ The three- and four-stage methods require a Sauce build supporting the
 selected order and fixed monolithic second-order physics. They support
 stationary sources with a shared time function, checkpoint/restart at the same
 order and method, and acoustic, elastic and low-frequency Biot PML within
-the backend's physics restrictions. Metal acoustic/elastic PML requires
-``Solver/gpu_history_fallback=true``. Radau-7 and Gauss-8 accept GSLS for acoustic, elastic, and coupled
-acoustic–elastic jobs. Axisymmetric elastic relaxation
+the backend's physics restrictions. Cartesian acoustic, elastic, and coupled
+acoustic–elastic jobs support GSLS with all three- and four-stage methods.
+Axisymmetric elastic relaxation
 requires azimuthal mode zero. Device history support depends on the material,
 boundary, and backend. ``Solver/gpu_history_fallback=true`` allows unsupported
 histories to run on the host while the shifted linear solves run on the GPU.
@@ -290,7 +293,8 @@ Selection uses the exact harmonic amplification phase for the chosen scheme,
 rounds the step count upward, and sets ``dt=(end-start)/steps``. It also enforces
 at least two samples per highest-frequency period. This is fixed-step selection
 performed once before submission, not runtime adaptivity. Custom Newmark
-coefficients require explicit ``dt``.
+coefficients require explicit ``dt``. Generalized-alpha selection uses its
+``rho_infinity``.
 
 For a five-second window with ``f_max=4`` and ``window_error=0.05``,
 Radau-3, Radau-5 and Radau-7 select 219, 78 and 43 steps, respectively.
@@ -300,8 +304,24 @@ These are undamped
 harmonic temporal-dispersion estimates, not bounds on total wavefield error:
 spatial discretization, iterative solves, source sampling, attenuation and PML
 introduce other errors. ``estimated_period_error`` and ``estimated_window_error``
-are available when ``f_max`` is supplied; they return ``None`` for custom Newmark
-coefficients or timesteps above the two-samples-per-period limit.
+are available when ``f_max`` and ``dt`` are known, for every implicit and explicit
+scheme; they return ``None`` for a CFL-selected explicit step before the run,
+for an unstable step, or for an implicit step above the two-samples-per-period
+limit. A negative value is a phase lead, as for central differences.
+
+``TimeIntegration.amplification(steps_per_period)`` returns the complex factor
+``lam`` by which one step multiplies an undamped oscillation with that many
+steps per period (exact value ``exp(2j*pi/N)``), using the scheme's own
+coefficients; it is NaN where the step is unstable. The phase error per period
+is ``1 - np.angle(lam) * N / (2*pi)`` and the amplitude lost per period is
+``1 - np.abs(lam)**N``:
+
+.. code-block:: python
+
+   N = np.geomspace(2, 100, 200)
+   lam = fs.TimeIntegration.implicit(0, 1, 0.01, scheme="radau").amplification(N)
+   phase_error = 1 - np.angle(lam) * N / (2 * np.pi)
+   amplitude_loss = 1 - np.abs(lam) ** N
 
 Saving a job retains the selection target in frontend ``time_selection``
 metadata. Sauce receives the resolved method, timestep and any requested
@@ -346,8 +366,13 @@ listed times. The default ``align="auto"`` selects the nearest completed step
 for a specified time and the nearest regular step stride for an interval.
 ``align="exact"`` requires a grid that can preserve the authored cadence.
 For automatic timesteps, physical output times can reduce the accuracy or CFL
-step by up to 10 percent. Use a step stride to select samples on the resolved
-grid without imposing a physical-time alignment constraint.
+step by up to 10 percent. With the default alignment the adjusted step also
+divides ``end - start``, so the run still reaches ``end``; when no such step is
+within 10 percent, the automatic grid is kept and samples go to the nearest
+steps. An ``interval`` shorter than the integration step is rejected: use an
+interval of at least ``dt``, or a smaller ``dt``. Use a step stride to select
+samples on the resolved grid without imposing a physical-time alignment
+constraint.
 
 Python arguments ``output_schedule``, ``trace_schedule``, ``output_stride``,
 and ``write_initial`` are deprecated and will be removed from the Python API.
@@ -400,8 +425,9 @@ integration step as ``initial_macro_step``.
    time = fs.TimeIntegration.explicit(0, 0.5, f_max=32, cfl=0.6, regional=regional)
    job = fs.TransientJob("pulse", sim, time=time, source=fs.TimeFunction.ricker(8, delay=0.2))
 
-``max_levels`` caps the automatic macro step increase at a factor of
-``2**max_levels``. On a fixed mesh, a supplied ``dt`` can select a smaller macro step. Shared
+With ``local_explicit``, ``max_levels`` caps the automatic macro step increase
+at a factor of ``2**max_levels``. On a fixed mesh, a supplied ``dt`` can select
+a smaller macro step. Shared
 acoustic–elastic coupling also limits this step. The same output clock applies
 to all receivers. On meshes eligible for repartitioning, MPI weights local work
 by update count. An already compact distributed mesh keeps its partition.
@@ -410,12 +436,49 @@ level, material physics, and volume CFL bound.
 
 Local explicit stepping supports fixed acoustic and elastic volumes with GSLS and
 Cartesian PML, plus conforming low-frequency Biot volumes with Darcy drag and
-Cartesian PML. Set the material quality factors as usual. The memory and
-interface updates use the macro clock, which can impose a tighter step.
-Keep coupled faces outside tangential PML stretch. Acoustic–Biot–elastic
-interfaces currently require one rank and unstretched boundaries. Biot frame
-attenuation is unavailable. With MPI, each rank applies its own cell kernels
-and exchanges the shared traces touched by each level.
+Cartesian PML. The memory and interface updates use the macro clock, which
+can impose a tighter step. Mode-zero axisymmetric ``central_difference``
+supports local stepping with cylindrical stretch PML and characteristic
+impedance on a fixed mesh. Stretch acts on both displacement fields at
+open-pore interfaces. Seal a face inside a stretch layer with its normal
+aligned with a stretch direction.
+
+Coupled acoustic–Biot–elastic local stepping uses matching nodes at the Biot
+interfaces. The resident GPU step supports MPI exchanges of the shared traces
+touched by each level. Biot frame attenuation is unavailable.
+
+Use ``fs.RegionalTimeStepping("local_implicit", max_levels=3)`` to keep up to
+three explicit timestep halvings and advance finer acoustic and elastic cells
+with an experimental midpoint patch on the macro clock. This option requires a
+quiet start, fixed 2D mesh, diagonal phase inertia, and resident GPU execution.
+Each patch must be local to one MPI rank. Biot cells must fit within the
+explicit levels.
+
+Dissipative explicit stepping
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Select ``explicit_generalized_alpha`` for fixed Cartesian acoustic, elastic, or
+coupled acoustic–elastic volumes. It advances displacement and velocity by
+increments and evaluates the macro stiffness and source force at the accepted state.
+``rho_b`` controls the high-frequency dissipation. It defaults to 0.5 and
+accepts values from zero to one.
+
+.. code-block:: python
+
+   regional = fs.RegionalTimeStepping("local_explicit", max_levels=4)
+   time = fs.TimeIntegration.explicit(
+       0, 0.5, scheme="explicit_generalized_alpha",
+       rho_b=0.25, cfl=0.6, regional=regional,
+   )
+
+The regional operator corrects the acceleration on the macro clock. Static
+hp meshes can use this method with MPI and resident single-precision GPU
+execution. Linear damping such as characteristic impedance enters the
+half-step inertia of the acceleration increment. The CFL bound follows
+the wave stiffness. Where a fine region touches impedance rows, the step
+iterates the local half-step inertia solve with the dyadic stiffness correction.
+The impedance law still advances on the macro clock. Stretch PML and GSLS
+require a different time scheme.
 
 ParaView time series
 --------------------
@@ -483,19 +546,18 @@ unsupported by ``TransientJob``. For example, displacement decomposition uses
 The automatic velocity default sets only the field family; it does not enable
 projection until decomposed outputs are requested.
 
-A complete runnable example is provided in
-``tutorials/01_modeling_basics/elastic_transient_helmholtz.py``.
-The fluid-filled, steel-cased borehole example
-``tutorials/01_modeling_basics/axisymmetric_transient_borehole.py`` uses
-``model.add_borehole(layers=[...])`` with acoustic fluid, elastic casing, and
-homogeneous formation. Axisymmetric fields use physical radial and axial
+Section 8.3 of the tutorials
+(``tutorials/08_outputs/03_wave_mode_decomposition.ipynb``) runs a complete P/S
+velocity decomposition. The fluid-filled, steel-cased borehole of Section 7.3
+(``tutorials/07_interfaces_and_boreholes/03_cased_borehole.ipynb``) uses
+``model.add_borehole(...)`` with radial ``add_layer``/``add_surface`` calls for
+acoustic mud, elastic casing, and a cement or mud annulus in a homogeneous formation. Axisymmetric fields use physical radial and axial
 components; ``_r`` and ``_x`` select the radial component. The cylindrical
 projection uses the volume weight ``2*pi*r``. S is the complement of P; direct
 solenoidal and torsional projections are unsupported. Axisymmetric acoustic and isotropic elastic transients support axis-aligned PML
 with impedance termination. Implicit mode-zero low-frequency Biot and coupled
 acoustic–elastic–Biot also support radial and axial stretch PML and characteristic
-impedance. The formation-fracture comparison is in
-``tutorials/01_modeling_basics/axisymmetric_borehole_fractures.py``.
+impedance.
 
 Reading native samples
 ----------------------
@@ -534,13 +596,21 @@ unsupported.
 ``delay`` is a physical time in seconds or a time quantity. A Ricker or Gaussian
 pulse peaks at that time on the simulation clock. For example,
 ``fs.TimeFunction.ricker(10, delay=200 * fs.ureg.ms)`` peaks at 0.2 seconds.
-A sampled waveform starts at its first-sample time plus ``delay``.
+Without ``delay``, ``ricker`` and ``gaussian`` use the smallest delay at which
+the value and its first two derivatives are quiet at time zero: ``1.24 / f``
+for a Ricker and ``4.98 * width`` for a Gaussian. ``fs.RickerWavelet`` uses the
+same default center, so frequency-domain synthesis lines up with transient
+traces. A sampled waveform starts at its first-sample time plus ``delay``.
 
 Fresh runs start from a zero wavefield. FrequenSolve checks the effective
 waveform for each authored source before export. If a source is active above
 the startup tolerance, the error identifies the source, the value or derivative
-that failed, the limit, the start time, and the delay. Start earlier to preserve
-the pulse's timing, or increase its delay to move the pulse later.
+that failed, the limit, the start time, the delay and, for Ricker and Gaussian
+pulses, the smallest delay that passes. Start earlier to preserve the pulse's
+timing, or increase its delay to move the pulse later.
+``TimeFunction.minimum_delay(start, derivative=...)`` returns that smallest
+delay; a Ricker needs about ``1.12/f`` for its value, ``1.18/f`` for its first
+derivative and ``1.24/f`` for its second derivative.
 
 Recorded signatures reuse the existing ``SampledWavelet`` through
 ``TimeFunction.sampled``; synthetic ``KlauderWavelet`` definitions can also be
@@ -554,9 +624,10 @@ sampled explicitly with ``wavelet.sample(times)``. For a measured wavelet:
    time = fs.TimeIntegration(start=-2.002, end=6.0, dt=0.002)
    job = fs.TransientJob("recorded", simulation, time=time, source=source)
 
-The recorded values and clock are preserved; Fourier ``normalization`` does
-not rescale physical-time samples. No filtering, taper, causal shift, or
-resampling is implicit. Samples must be dimensionless multipliers of the
+The recorded clock is preserved; Fourier ``normalization`` does not rescale
+physical-time samples. No filtering, causal shift, or resampling is implicit.
+The values are kept except at an end that is not quiet (see below). Samples
+must be dimensionless multipliers of the
 acquisition strengths; use ``recording.relative_to(strength, units=...)``
 explicitly for physical recordings. The job embeds the samples, so packaging
 and fingerprints include them without a separate file.
@@ -564,9 +635,15 @@ and fingerprints include them without a separate file.
 The backend and ``source.evaluate`` use a clamped quintic spline on the
 recording clock. The spline passes through every sample with continuous
 derivatives through fourth order at the interior knots. Endpoint slope
-and curvature are zero. Outside the record the multiplier is zero.
-Derivative loads require zero endpoint samples. Pad or taper the recording
-before using acoustic volume injection or isotropic moments if necessary.
+and curvature are zero. Outside the record the multiplier is zero, so an
+end sample that is not zero is a jump. End samples within ``1e-4`` of the peak
+magnitude are small enough for the stepper and are kept. ``TimeFunction.sampled``
+tapers a louder end with ``recording.tapered()`` and warns which samples it
+changed. The taper is a half-cosine ramp, the shortest one whose own slope and
+curvature stay within the recording's. ``TimeFunction.sampled(recording,
+taper=False)`` keeps the recording unchanged. Forces and elastic moments load
+its value and accept it. Acoustic volume injection and isotropic moments load its
+derivatives and reject it.
 Choose the integration step and mesh adaptation frequency for the recorded
 bandwidth. Sampled sources do not infer a PML frequency floor.
 
@@ -591,6 +668,18 @@ Checkpoints contain rank-local state and any PML sidecars. Copy the entire
 checkpoint directory before resuming. Keep the original interval, method,
 mesh, materials, acquisition and rank count; the backend validates integrator
 compatibility but cannot establish physical equivalence of changed inputs.
+
+Each checkpoint directory holds only the latest checkpoint: every new
+checkpoint replaces the previous one. Implicit jobs write rank-local
+``newmark_manifest_R*.h5`` manifests and one shared ``transient_state_S*.h5``
+container, removing the earlier container; explicit jobs replace a single
+``explicit_state.h5`` atomically. To keep an earlier state, copy the directory
+before the run writes the next checkpoint.
+
+Fixed-mesh explicit volume jobs also support checkpoints. Preserve the start
+time, timestep, mesh layout and rank partition. An explicit restart may extend
+the end time. Centered GSLS, reduced facets and FIR-filtered receiver histories
+are outside the explicit checkpoint path.
 
 .. code-block:: python
 
@@ -689,7 +778,7 @@ fixed. Receiver groups move independently of sources and of each other::
         [0, 1], [[400, 500], [700, 500]], quadrature_dt=0.001,
     )
     receiver_path = fs.Motion(
-        [0, 1], [[800, 600], [600, 600]], rotation_angles=[0, np.pi / 2],
+        [0, 1], [[800, 600], [600, 600]], rotation_angles=[0, 90],
     )
     simulation.acquisition = fs.Acquisition(
         source_geometry=fs.SourceGeometry(kind="pressure_monopole", sources=[
@@ -722,7 +811,7 @@ fixed. Receiver groups move independently of sources and of each other::
     pressure = harmonic.moving_receiver_trace("rover", "p")
 
 ``Motion`` accepts Pint time, length, and angle arrays. Bare values use seconds,
-Cartesian metres, and radians. ``quadrature_dt`` controls frequency source
+the default length (metres unless set), and degrees. ``quadrature_dt`` controls frequency source
 integration. Transient jobs sample at their integrator load nodes.
 ``SourceMotion`` remains an alias, and the job-level ``source_motion`` option
 is shorthand for a single moving source.
@@ -730,7 +819,7 @@ A receiver group's path gives the absolute position of its first receiver.
 Other authored coordinates define offsets from that anchor, using their explicit
 units or the simulation's default length units. Rotations move those
 offsets and rotate explicitly directional components. In 2D, use unwrapped
-``rotation_angles`` in radians; in 3D, use unit ``rotations`` quaternions in
+``rotation_angles`` (bare numbers are degrees); in 3D, use unit ``rotations`` quaternions in
 ``[w, x, y, z]`` order, interpolated by the shortest spherical arc. Full vector
 outputs remain in the global Cartesian frame.
 
@@ -865,13 +954,13 @@ volume Gaussian support is supported, without existing encoding, signatures,
 boundary loads or surveys. Coupled, axisymmetric and 2.5D motion, new fluid-injection
 mechanisms, and frequency-derivative/Hermite jobs are outside this interface.
 
-For 2D dipoles, forces or tensors, add unwrapped active ``rotation_angles`` in
-radians, one per trajectory knot. Positive rotation turns the first coordinate
+For 2D dipoles, forces or tensors, add unwrapped active ``rotation_angles``
+(bare numbers are degrees), one per trajectory knot. Positive rotation turns the first coordinate
 axis towards the second::
 
     motion = fs.SourceMotion(
         [0, 0.6, 1.2], [[500, 750], [860, 750], [1220, 750]],
-        rotation_angles=[0, np.pi, 2*np.pi], quadrature_dt=0.002,
+        rotation_angles=[0, 180, 360], quadrature_dt=0.002,
     )
 
 For 3D, use ``rotations=[[w,x,y,z], ...]`` unit quaternions. Their magnitudes are
@@ -889,12 +978,18 @@ Poroelastic frequency jobs use DPG, while transient jobs use Galerkin; assess
 their spatial convergence separately when comparing wavefields.
 
 Emission is zero outside the motion's time interval. For direct reconstruction
-on ``f_k = k*df + i*laplace``, include the zero-real-frequency solve and use
+on ``f_k = k*df + i*laplace`` with ``k = 0..N``, use
 
 .. math::
 
    u(t) \approx df\,e^{-2\pi\,\mathrm{laplace}\,t}
    \operatorname{Re}\left[U_0 + 2\sum_{k=1}^{N}U_k e^{2\pi i k\,df\,t}\right].
+
+With damping (``laplace < 0``), ``f_0 = i*laplace`` is a regular solve and
+``U_0`` is the mean of the damped trace, which is not zero even for a
+zero-mean wavelet; include it, as ``TimeDomainJob`` does for damped sweeps.
+Without damping, 0 Hz is rejected: start the grid at ``k = 1`` and take
+``U_0`` as zero, which is exact for a zero-mean wavelet.
 
 Do not apply another source wavelet. Choose ``1/df`` longer than the record plus
 a guard interval. Check source quadrature, bandwidth, frequency spacing and
@@ -912,7 +1007,8 @@ A moving receiver requires evaluation at its position at each recording time:
 
    d(t_n) = \operatorname{Re}\int U(X_r(t_n),f)\,e^{2\pi i f t_n}\,df.
 
-Supply ``receiver_times`` on ``FrequencyDomainJob`` and call
+Supply ``receiver_times`` on ``FrequencyDomainJob`` and read the group with
+``result.traces().time_domain(group, component, 1)`` or
 ``job.moving_receiver_trace(group, component, source=1)`` after solving. The return
 value is an xarray array with ``time`` and physical ``receiver`` axes, plus
 ``x``, ``z`` (and 3D ``y``) coordinates indexed by time and receiver in metres.
@@ -923,10 +1019,16 @@ one frequency slice at a time into the trace; it does not form a path-by-time
 IFFT array. The underlying frequency trace files retain the full time-major path
 catalog for reuse. Their row count is recording times times physical receivers.
 
-Default synthesis uses a uniform nonnegative frequency grid starting at zero,
-with constant nonpositive Laplace offset: the DC weight is ``df`` and positive
-frequency weights are ``2*df``. The upper bin is treated as an ordinary positive
-frequency, not a special Nyquist bin; choose a sufficiently high cutoff. Supply
+Default synthesis uses a uniform frequency grid of spacing ``df`` with
+constant nonpositive Laplace offset, starting at zero or at ``df``. Positive
+frequencies have weight ``2*df`` and the zero-frequency sample, when present,
+weight ``df``. Preflight validation accepts a zero real frequency only with
+damping (``f = -i*sigma``), so start an undamped grid at ``df``; its
+zero-frequency term is then zero, which is exact for a zero-mean wavelet. A
+damped grid that starts at ``df`` shifts each trace by minus the mean of the
+damped trace, so include ``-i*sigma``. The upper bin is treated as an
+ordinary positive frequency, not a special Nyquist bin; choose a sufficiently
+high cutoff. Supply
 explicit real ``weights=`` in the order of the job's ``f_list`` for another
 integration rule. Include every requested
 frequency and resolve both the source-motion and receiver-motion bandwidths.

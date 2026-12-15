@@ -5,6 +5,7 @@ import builtins
 import html
 import logging
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -30,11 +31,17 @@ from frequensolve.simulation.jobs.run_state import SkipPolicy
 from frequensolve.solver import (
     BOREHOLE_MATERIAL_SECTORS,
     BOREHOLE_RADIAL_CRACKS,
+    UNIT_TAGGED_QUANTITIES,
     SolverCapabilities,
     SolverFeatureError,
+    require_angle_unit_support,
+    require_control_axis_unit_support,
     require_held_control_support,
     solver_backend_selection,
 )
+from frequensolve.solver_warnings import SolverWarning
+from frequensolve.solver_warnings import warn as warn_solver_warnings
+from frequensolve.units import MISSING_UNITS_DEFAULT, writing_tagged_quantities
 
 from .execution import ExecutionDetails
 
@@ -52,6 +59,9 @@ SUCCESS_STATES = {
     "complete",
     "skipped",
 }
+
+# Terminal states reached by a run in which the solver executed.
+_SOLVER_RUN_STATES = TERMINAL_STATES - {"skipped", "timeout"}
 
 STATUS_COLORS = {
     "pending": "\033[38;5;27m",
@@ -267,6 +277,24 @@ def _check_if_notebook() -> bool:
     if not callable(get_ipython):
         return False
     return get_ipython().__class__.__name__ == "ZMQInteractiveShell"
+
+
+def _ansi_colors_enabled(stream: Any = None) -> bool:
+    """Return whether status text printed to ``stream`` may use ANSI colours.
+
+    Colours are written only to an interactive terminal: never in Jupyter
+    (whose cells would show the raw escape codes), to pipes or files, or when
+    the ``NO_COLOR`` environment variable is set.
+    """
+
+    if os.environ.get("NO_COLOR") or _check_if_notebook():
+        return False
+    stream = sys.stdout if stream is None else stream
+    isatty = getattr(stream, "isatty", None)
+    try:
+        return bool(callable(isatty) and isatty())
+    except (OSError, ValueError):
+        return False
 
 
 @dataclass
@@ -577,6 +605,10 @@ class RunResult:
         trace_manifest: Optional resolved trace manifest.
         logs_path: Optional path to run logs.
         run_metadata: Optional persisted run metadata.
+        execution: Optional execution details reported by the site.
+        solver_warnings: Warnings the solver reported during the run, one
+            :class:`~frequensolve.solver_warnings.SolverWarning` per distinct
+            message. Empty for skipped and timed-out runs.
     """
 
     job: Any
@@ -587,13 +619,39 @@ class RunResult:
     logs_path: Optional[Path] = None
     run_metadata: Any = None
     execution: Optional[ExecutionDetails] = None
+    solver_warnings: tuple[SolverWarning, ...] = ()
     _logs_fn: Optional[Callable[..., Any]] = field(default=None, repr=False)
+
+    @property
+    def result_path(self) -> Optional[Path]:
+        """Return the job's local result directory, as ``job.result_path``."""
+
+        return getattr(self.job, "result_path", None)
 
     @property
     def successful(self) -> bool:
         """Return whether the run completed successfully."""
 
         return self.status.is_successful
+
+    @property
+    def device(self) -> Optional[str]:
+        """Return the device the solver ran on: ``"gpu"``, ``"cpu"`` or ``None``.
+
+        Read from the committed solver results (see ``RunMetadata.device``);
+        ``None`` when the site returned no local run metadata.
+        """
+
+        return getattr(self.run_metadata, "device", None)
+
+    @property
+    def device_reasons(self) -> Dict[str, str]:
+        """Return why the solver kept automatic solves on the CPU, by solve.
+
+        See ``RunMetadata.device_reasons``; empty without local run metadata.
+        """
+
+        return dict(getattr(self.run_metadata, "device_reasons", None) or {})
 
     def raise_for_status(self) -> None:
         """Raise ``RunFailedError`` if the run did not succeed."""
@@ -616,6 +674,8 @@ class RunResult:
         if self.site is not None:
             site = cast(_TraceFetchingSite, self.site)
             return site.fetch_traces(self.job, upscale=upscale)
+        if getattr(self.job, "workflow", None) == "transient":
+            return self.job.traces.open(upscale)
         from frequensolve.seismic.traces import TraceDataset
 
         return TraceDataset.from_job(self.job, upscale=upscale)
@@ -653,6 +713,32 @@ class RunResult:
         if self.site is not None and hasattr(self.site, "fetch_outputs"):
             self.site.fetch_outputs(self.job)
         return self.job.results
+
+    @property
+    def dofs(self) -> Optional[int]:
+        """Return the run's problem size in unknowns (DOFs), or ``None``.
+
+        The solver's total degrees of freedom on the finest (adapted) mesh.
+        Frequency tasks adapt their own meshes; this is the largest of them,
+        and ``job.task_dofs()`` (or the ``dofs`` column of
+        ``job.frequency_status()`` and ``job.task_timings()``) gives each
+        task's count. ``None`` when no committed task result is available
+        locally.
+
+        Example::
+
+            result = site.submit(job).wait()
+            print(f"{result.dofs:,} unknowns")
+        """
+
+        task_dofs = getattr(self.job, "task_dofs", None)
+        if not callable(task_dofs):
+            return None
+        try:
+            sizes = task_dofs()
+        except (OSError, ValueError):
+            return None
+        return max(sizes.values()) if sizes else None
 
     def output_files(
         self,
@@ -745,6 +831,17 @@ class RunResult:
         return fetched
 
 
+def _writes_receiver_traces(job: Any) -> bool:
+    """Return whether a job requests receiver traces (any receiver group)."""
+
+    try:
+        outputs = getattr(job, "trace_outputs", None)
+    except Exception:
+        # The manifest read reports any configuration error itself.
+        return True
+    return outputs is None or bool(getattr(outputs, "groups", True))
+
+
 class RunFailedError(RuntimeError):
     """Raised when a run reaches an unsuccessful terminal status."""
 
@@ -809,6 +906,9 @@ class RunHandle:
     _pending_fetch_fn: Optional[Callable[["RunHandle"], Any]] = None
     _result: Optional[RunResult] = None
     _last_status: JobStatus = field(default_factory=JobStatus)
+    # Whether this run's status has been shown to the user. A notebook skip is
+    # rendered by the first wait(), like any other run.
+    _displayed: bool = field(default=False, repr=False)
 
     @property
     def execution(self) -> ExecutionDetails:
@@ -845,8 +945,11 @@ class RunHandle:
         update_progress(handle, status)
         handle._last_status = status
         handle._result = handle._make_result(status)
-        if hasattr(site, "_emit_status"):
+        # Notebooks show every run in the HTML run table at wait(), whether it
+        # ran or was skipped; terminals report the skip as it happens.
+        if hasattr(site, "_emit_status") and not _check_if_notebook():
             site._emit_status(status)
+            handle._displayed = True
         return handle
 
     def __await__(self) -> Generator[Any, None, RunResult]:
@@ -866,7 +969,10 @@ class RunHandle:
         )
         trace_manifest = (
             getattr(self.job, "trace_manifest", None)
-            if status.is_successful and not failed_tasks and not remote
+            if status.is_successful
+            and not failed_tasks
+            and not remote
+            and _writes_receiver_traces(self.job)
             else None
         )
         return RunResult(
@@ -915,7 +1021,28 @@ class RunHandle:
         from frequensolve.orchestrator.utils.transient_progress import update_progress
 
         update_progress(self, self._result.status)
+        self._report_solver_warnings()
         return self._result
+
+    def _report_solver_warnings(self) -> None:
+        """Attach the finished run's solver warnings to its result and emit them."""
+
+        result = self._result
+        collect = getattr(self.site, "_solver_warnings", None)
+        if (
+            result is None
+            or result.status.state not in _SOLVER_RUN_STATES
+            or not callable(collect)
+        ):
+            return
+        try:
+            result.solver_warnings = tuple(collect(self.job))
+        except Exception as exc:
+            logging.getLogger(__name__).debug(
+                "Could not collect solver warnings for run %s: %s", self.id, exc
+            )
+            return
+        warn_solver_warnings(result.solver_warnings)
 
     def _run_record_finalizer(
         self,
@@ -946,13 +1073,14 @@ class RunHandle:
         """
 
         effective_check = self.check if check is None else check
-        if self._result is not None:
+        if self._result is not None and (self._displayed or not self._generic_wait):
             if effective_check:
                 self._result.raise_for_status()
             self._fetch_pending_outputs()
             return self._result
         if not self._generic_wait and self._wait_fn is not None:
             self._result = self._wait_fn(self, timeout, poll_interval)
+            self._report_solver_warnings()
             if effective_check:
                 self._result.raise_for_status()
             self._fetch_pending_outputs()
@@ -988,13 +1116,14 @@ class RunHandle:
         """
 
         effective_check = self.check if check is None else check
-        if self._result is not None:
+        if self._result is not None and (self._displayed or not self._generic_wait):
             if effective_check:
                 self._result.raise_for_status()
             await asyncio.to_thread(self._fetch_pending_outputs)
             return self._result
         if not self._generic_wait and self._wait_async_fn is not None:
             self._result = await self._wait_async_fn(self, timeout, poll_interval)
+            self._report_solver_warnings()
             if effective_check:
                 self._result.raise_for_status()
             await asyncio.to_thread(self._fetch_pending_outputs)
@@ -1200,6 +1329,16 @@ class BaseSite:
             "use LocalSite or a SLURM site"
         )
 
+    def _solver_warnings(self, job: Any) -> tuple[SolverWarning, ...]:
+        """Return the warnings the solver recorded for ``job``'s finished run.
+
+        Called once when a run in which the solver executed finishes. Sites
+        read the warning files of the result directory where they keep it;
+        this base implementation knows no result directory and returns none.
+        """
+
+        return ()
+
     def remove_result_files(self, job: Any, relative_paths: Iterable[str]) -> None:
         """Delete files below ``job``'s result directory where this site keeps it.
 
@@ -1235,28 +1374,41 @@ class BaseSite:
         level: int = logging.INFO,
         *,
         force: bool = False,
+        styled: Optional[str] = None,
     ) -> None:
-        """Log a site message and optionally print it for interactive users."""
+        """Log a site message and optionally print it for interactive users.
+
+        Args:
+            message: Plain message text, as logged.
+            level: Logging level.
+            force: Print even when the site is not verbose.
+            styled: Optional ANSI-coloured variant printed instead of
+                ``message`` when standard output is a terminal.
+        """
 
         should_print = force or getattr(self, "verbose", False)
         log_level = logging.DEBUG if should_print and level <= logging.INFO else level
         logging.getLogger(self.__class__.__module__).log(log_level, message)
         if should_print:
-            print(message)
+            print(styled if styled and _ansi_colors_enabled() else message)
 
     def _emit_status(self, status: JobStatus, *, force: bool = True) -> None:
-        """Emit a normalized run status update."""
+        """Emit a normalized run status update.
+
+        Terminals show the site and state in colour; notebooks, pipes and logs
+        get the same text without escape codes.
+        """
 
         job = f" {status.job_id}" if status.job_id else ""
         state = str(status.state)
         color = STATUS_COLORS.get(state.lower(), STATUS_COLORS["unknown"])
-        message = (
+        detail = f" - {status.message}" if status.message else ""
+        message = f"{self.__class__.__name__}{job}: {state}{detail}"
+        styled = (
             f"{STATUS_PREFIX_COLOR}{self.__class__.__name__}{job}: "
-            f"{color}{state}{STATUS_RESET}"
+            f"{color}{state}{STATUS_RESET}{detail}"
         )
-        if status.message:
-            message = f"{message} - {status.message}"
-        self._emit(message, force=force)
+        self._emit(message, force=force, styled=styled)
 
     def prepare_job(
         self,
@@ -1290,10 +1442,16 @@ class BaseSite:
                 **self._job_validation_options(job),
             )
             self._emit_validation_warnings(job, report)
-        if hasattr(job, "save"):
-            job.save()
-            self._require_solver_features(job)
         project = getattr(getattr(job, "simulation", None), "_project", None)
+        if validate and hasattr(job, "check_units"):
+            job.check_units().enforce(
+                getattr(project, "missing_units", MISSING_UNITS_DEFAULT)
+            )
+        if hasattr(job, "save"):
+            with writing_tagged_quantities(self._reads_tagged_quantities(job)):
+                # Saves the project JSON too, so the job can be reloaded.
+                job.save()
+                self._require_solver_features(job)
         if sync_project and project is not None and hasattr(self, "sync"):
             self.sync(project)
         return job
@@ -1309,8 +1467,24 @@ class BaseSite:
 
         return None
 
+    def _reads_tagged_quantities(self, job: Any) -> bool:
+        """Whether the backend that runs ``job`` reads contract-unit values with units.
+
+        Only a backend that lists the capability gets tagged values; one that
+        cannot be queried gets bare numbers in the contract units, which every
+        backend reads.
+        """
+
+        simulation = getattr(job, "effective_simulation", None)
+        if simulation is None:
+            simulation = getattr(job, "simulation", None)
+        if simulation is None:
+            return False
+        report = self.solver_capabilities(**solver_backend_selection(simulation))
+        return report is not None and report.supports(UNIT_TAGGED_QUANTITIES)
+
     def _require_solver_features(self, job: Any) -> None:
-        """Reject saved job inputs that the configured solver would silently ignore."""
+        """Reject saved job inputs that the configured solver would ignore or reject."""
 
         simulation = getattr(job, "effective_simulation", None)
         if simulation is None:
@@ -1322,10 +1496,14 @@ class BaseSite:
             files.append(job.job_file)
         except (AttributeError, TypeError, ValueError):
             pass
-        require_held_control_support(
-            [Path(path) for path in files if path is not None],
-            lambda: self.solver_capabilities(**solver_backend_selection(simulation)),
-        )
+        saved = [Path(path) for path in files if path is not None]
+
+        def capabilities() -> Optional[SolverCapabilities]:
+            return self.solver_capabilities(**solver_backend_selection(simulation))
+
+        require_held_control_support(saved, capabilities)
+        require_control_axis_unit_support(saved, capabilities)
+        require_angle_unit_support(saved, capabilities)
         model = getattr(simulation, "model", None)
         if any(
             well.extra.get("radial_cracks") for well in getattr(model, "boreholes", [])
@@ -1346,6 +1524,28 @@ class BaseSite:
                     "The configured solver does not support borehole material sectors; "
                     "update it before running this model. Older backends ignore the sectors."
                 )
+        if getattr(job, "control_sensitivities", None) is not None:
+            from frequensolve.simulation.jobs._transient_fwi import (
+                transient_fwi_support,
+                transient_misfit_support,
+            )
+            from frequensolve.simulation.jobs.transient import TransientJob
+
+            if isinstance(job, TransientJob):
+                report = self.solver_capabilities(
+                    **solver_backend_selection(simulation)
+                )
+                # An unknown or unqueried catalog leaves the checks to the solver.
+                if report is not None and getattr(report, "operations", ()) is not None:
+                    errors, _ = transient_fwi_support(simulation, job.time, report)
+                    errors += transient_misfit_support(
+                        job.control_sensitivities.get("misfit"), report
+                    )
+                    if errors:
+                        raise SolverFeatureError(
+                            "Transient material sensitivities are not supported by "
+                            "the configured solver: " + "; ".join(errors)
+                        )
 
     def _job_validation_options(self, job: Any) -> Dict[str, Any]:
         """Return execution-site-specific preflight options for one job."""

@@ -2,12 +2,24 @@
 
 import copy
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from shutil import copy2
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
-from frequensolve.units import _scalar_in_units, is_quantity, value_and_units_to_fs
+from frequensolve.units import (
+    UnitInputs,
+    _as_unit_defaults,
+    _is_unitless,
+    _known,
+    _reading_solver_input,
+    _scalar_in_units,
+    _with_units,
+    contract_quantity,
+    contract_value,
+    is_quantity,
+    value_and_units_to_fs,
+)
 from frequensolve.util.mixins import (
     ExportContext,
     ExtraFieldsMixin,
@@ -142,8 +154,104 @@ def _serialize_adapt_extra(extra: Mapping[str, Any], ctx=None) -> Dict[str, Any]
         if key == "hp":
             payload[key] = _serialize_hp_payload(value, ctx)
         else:
-            payload[key] = _serialize_adapt_value(value, ctx)
+            payload[key] = _serialize_adapt_value(_guided_lower_bound(key, value), ctx)
     return payload
+
+
+# Guided-wave sizing blocks Sauce reads under Mesh/adapt/<name>: the keys of
+# each block and of its normal/tangential grading sub-blocks.
+_GUIDED_WAVE_ADAPT = {
+    "scholte": {"enabled", "lower_bound", "normal", "tangential"},
+    "gravity_surface": {"enabled", "normal", "tangential"},
+    "krauklis": {"normal", "tangential"},
+    "stoneley": {"normal", "tangential"},
+}
+_GUIDED_NORMAL_KEYS = {"h0", "thickness", "grading", "factor"}
+_GUIDED_TANGENTIAL_KEYS = {"thickness", "grading", "factor"}
+
+
+def _guided_wave_adapt(name: str, value: Any) -> Dict[str, Any]:
+    """Return the ``Mesh/adapt/<name>`` block for a guided-wave option.
+
+    ``True``/``False`` switch Scholte and gravity-surface sizing on or off; a
+    mapping is checked against the keys Sauce reads and passed through.
+    """
+
+    allowed = _GUIDED_WAVE_ADAPT[name]
+    if isinstance(value, bool):
+        if "enabled" not in allowed:
+            raise TypeError(
+                f"set_adapt {name} takes a mapping of normal/tangential gradings; "
+                f"{name} sizing is always on where it applies"
+            )
+        return {"enabled": bool(value)}
+    if not isinstance(value, Mapping):
+        raise TypeError(
+            f"set_adapt {name} must be "
+            + ("a bool or " if "enabled" in allowed else "")
+            + f"a mapping, got {type(value).__name__}"
+        )
+    block = copy.deepcopy(dict(value))
+    unknown = sorted(set(block) - allowed)
+    if unknown:
+        raise ValueError(
+            f"Unknown set_adapt {name} keys {unknown}; accepted: {sorted(allowed)}"
+        )
+    for part, keys in (
+        (
+            "normal",
+            (
+                _GUIDED_NORMAL_KEYS
+                if name == "scholte"
+                else _GUIDED_NORMAL_KEYS - {"factor"}
+            ),
+        ),
+        ("tangential", _GUIDED_TANGENTIAL_KEYS),
+    ):
+        if part not in block:
+            continue
+        if not isinstance(block[part], Mapping):
+            raise TypeError(f"set_adapt {name}['{part}'] must be a mapping")
+        unknown = sorted(set(block[part]) - keys)
+        if unknown:
+            raise ValueError(
+                f"Unknown set_adapt {name}['{part}'] keys {unknown}; "
+                f"accepted: {sorted(keys)}"
+            )
+    if "enabled" in block and not isinstance(block["enabled"], bool):
+        raise TypeError(f"set_adapt {name}['enabled'] must be a bool")
+    if is_quantity(block.get("lower_bound")):
+        # Sauce reads {value, units}; a bare number takes the default velocity
+        # when the simulation is exported.
+        _scalar_in_units(block["lower_bound"], "km/s", f"set_adapt {name} lower_bound")
+        block["lower_bound"] = value_and_units_to_fs(block["lower_bound"])
+    return block
+
+
+def _guided_lower_bound(key: str, value: Any) -> Any:
+    """Return a guided-wave block with its ``lower_bound`` speed given units."""
+
+    if (
+        key in _GUIDED_WAVE_ADAPT
+        and isinstance(value, Mapping)
+        and value.get("lower_bound") is not None
+    ):
+        value = dict(value)
+        value["lower_bound"] = _with_units(value["lower_bound"], "velocity")
+    return value
+
+
+def _with_guided_wave_adapt(extra: Mapping[str, Any], **options: Any) -> Dict[str, Any]:
+    """Return ``extra`` with the named guided-wave blocks of :meth:`set_adapt`."""
+
+    merged = dict(extra)
+    for name, value in options.items():
+        if value is None:
+            continue
+        if name in merged:
+            raise ValueError(f"Specify set_adapt {name} once")
+        merged[name] = _guided_wave_adapt(name, value)
+    return merged
 
 
 def _serialize_hp_payload(value: Any, ctx=None) -> Dict[str, Any]:
@@ -290,8 +398,82 @@ def _is_default_grading_power(power: GradingValue) -> bool:
     return float(power) == 1.0
 
 
+# The solver reads the strongest factor from these keys in this order, so a
+# later key overrides an earlier one; the weakest factor comes from the second
+# group. It clamps every factor to at least one and only grades the mesh when
+# one of them exceeds one (grading_fields_m).
+_GRADING_FACTOR_MAX_KEYS = ("mult", "factor", "mult_max", "factor_max")
+_GRADING_FACTOR_MIN_KEYS = ("mult_min", "factor_min")
+
+
+def _grading_factor_values(value: Any) -> Optional[List[float]]:
+    """Return a scalar or axis-keyed factor's values, or ``None`` if unreadable."""
+
+    if isinstance(value, Mapping):
+        items = list(value.values())
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        items = [value]
+    try:
+        return [float(item) for item in items]
+    except (TypeError, ValueError):
+        return None
+
+
+def _grading_refines(factors: Mapping[str, Any]) -> bool:
+    """Return whether the solver would refine with these grading factors.
+
+    Factors the SDK cannot read as numbers count as refining, so only gradings
+    that are certainly inactive are reported.
+    """
+
+    for keys in (_GRADING_FACTOR_MAX_KEYS, _GRADING_FACTOR_MIN_KEYS):
+        value = None
+        for key in keys:
+            if factors.get(key) is not None:
+                value = factors[key]
+        if value is None:
+            continue
+        values = _grading_factor_values(value)
+        if values is None or any(item > 1.0 for item in values):
+            return True
+    return False
+
+
+def _grading_factor_fields(
+    extra: Mapping[str, Any], **typed: Optional[GradingValue]
+) -> Dict[str, Any]:
+    factors = dict(extra)
+    factors.update({key: value for key, value in typed.items() if value is not None})
+    return factors
+
+
+def _grading_keywords(cls: type, kwargs: Mapping[str, Any]) -> Dict[str, Any]:
+    """Pass a grading class's own fields through; route other keywords to extra."""
+
+    names = {item.name for item in fields(cls)}
+    typed = {key: value for key, value in kwargs.items() if key in names}
+    extra = dict(typed.pop("extra", None) or {})
+    extra.update({key: value for key, value in kwargs.items() if key not in names})
+    return {**typed, "extra": extra}
+
+
+def _length_magnitude(value: Any) -> Optional[float]:
+    """Return a length's magnitude in its own units, or ``None`` if unreadable."""
+
+    if is_quantity(value):
+        value = value.magnitude
+    elif isinstance(value, Mapping):
+        value = value.get("value")
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
-class DistanceGrading(ExtraFieldsMixin):
+class DistanceGrading(UnitInputs, ExtraFieldsMixin):
     """Distance-based source/receiver mesh grading.
 
     This maps to the fast solver's ``kd_grade_t`` JSON contract. ``d0`` is the
@@ -300,17 +482,30 @@ class DistanceGrading(ExtraFieldsMixin):
     distances; ``1`` is linear. ``factor`` and ``power`` may be scalars or
     dictionaries keyed by the global coordinate-system axis names.
 
+    The solver treats factors below one as one and ignores a grading whose
+    factors are all one, so a new grading must have a factor above one on at
+    least one axis (``factor`` or a ``factor_max``/``factor_min`` extra field)
+    and a positive ``d1``. Saved simulations load without this check.
+
     Args:
-        d1: Outer distance where the grading factor returns to one.
-        factor: Optional grading factor, either scalar or keyed by axis.
+        d1: Outer distance where the grading factor returns to one. Must be
+            positive. Bare distances (``d0``, ``d1``) are read in the
+            simulation's default length (metres unless the project or
+            simulation sets another).
+        factor: Grading factor at distances up to ``d0``, either scalar or keyed
+            by axis. Required unless ``extra`` holds ``factor_max`` or
+            ``factor_min``; it must exceed one on at least one axis.
         power: Transition power, either scalar or keyed by axis. Values must be
             positive.
         d0: Inner distance where the full grading factor is applied.
         extra: Additional solver-facing grading fields.
 
     Raises:
-        ValueError: If ``power`` is non-positive.
+        ValueError: If ``power`` is non-positive, ``d1`` is not positive, or no
+            factor exceeds one, since the solver would leave the mesh unchanged.
     """
+
+    _unit_inputs = {"d0": "length", "d1": "length"}
 
     d1: float
     factor: Optional[GradingValue] = None
@@ -321,6 +516,20 @@ class DistanceGrading(ExtraFieldsMixin):
     def __post_init__(self):
         self.factor = _normalize_optional_grading_value(self.factor)
         self.power = _validate_grading_power(self.power)
+        if _reading_solver_input():
+            return
+        d1 = _length_magnitude(self.d1)
+        if d1 is not None and d1 <= 0.0:
+            raise ValueError(
+                f"Distance grading d1 must be positive, got {self.d1!r}; the "
+                "solver ignores a grading that ends at zero distance."
+            )
+        if not _grading_refines(_grading_factor_fields(self.extra, factor=self.factor)):
+            raise ValueError(
+                "Distance grading has no effect: the solver refines only where "
+                f"factor exceeds 1, got factor={self.factor!r}. Pass a factor "
+                "above 1, for example factor=2.0."
+            )
 
     def to_fs(self, ctx=None) -> Dict[str, Any]:
         """Serialize the source/receiver grading rule.
@@ -333,8 +542,8 @@ class DistanceGrading(ExtraFieldsMixin):
         """
 
         payload = {
-            "d0": value_and_units_to_fs(self.d0),
-            "d1": value_and_units_to_fs(self.d1),
+            "d0": _with_units(self.d0, "length"),
+            "d1": _with_units(self.d1, "length"),
             **({"factor": self.factor} if self.factor is not None else {}),
             **(
                 {"power": self.power}
@@ -378,7 +587,7 @@ def _coerce_distance_grading(
 
 
 @dataclass
-class SurfaceGrading(ExtraFieldsMixin):
+class SurfaceGrading(UnitInputs, ExtraFieldsMixin):
     """Geometric mesh grading around a named implicit surface.
 
     The exported JSON follows the fast solver's ``grading_fields_m`` contract.
@@ -388,10 +597,17 @@ class SurfaceGrading(ExtraFieldsMixin):
     ``factor``, ``factor_max``, ``factor_min``, and ``power`` may be scalars or
     dictionaries keyed by the global coordinate-system axis names.
 
+    The solver treats factors below one as one, so a new grading other than
+    ``mode="none"`` must have ``factor``, ``factor_max``, or ``factor_min``
+    above one on at least one axis. Saved simulations load without this check.
+
     Args:
-        surface: Name of the implicit model surface to grade around.
-        d1: Outer distance where the grading returns to ``factor_min``.
-        factor: Optional legacy/simple grading factor.
+        surface: Name of the implicit model surface to grade around. A
+            borehole surface may be named as authored; see
+            ``MeshManager.add_surface_grading``.
+        d1: Outer distance where the grading returns to ``factor_min``. Bare
+            distances use the simulation's default length (metres unless set).
+        factor: Grading factor near the surface; an alias of ``factor_max``.
         power: Transition power, either scalar or keyed by axis. Values must be
             positive.
         d0: Inner distance where strongest grading is applied.
@@ -403,9 +619,12 @@ class SurfaceGrading(ExtraFieldsMixin):
         extra: Additional solver-facing grading fields.
 
     Raises:
-        ValueError: If ``surface`` is empty, ``mode`` is unsupported, or
-            ``power`` is non-positive.
+        ValueError: If ``surface`` is empty, ``mode`` is unsupported,
+            ``power`` is non-positive, or no factor exceeds one, since the solver
+            would leave the mesh unchanged.
     """
+
+    _unit_inputs = {"d0": "length", "d1": "length"}
 
     surface: str
     d1: float
@@ -426,6 +645,21 @@ class SurfaceGrading(ExtraFieldsMixin):
         self.power = _validate_grading_power(self.power)
         if not self.surface:
             raise ValueError("SurfaceGrading requires a non-empty surface name")
+        if _reading_solver_input() or self.mode == "none":
+            return
+        factors = _grading_factor_fields(
+            self.extra,
+            factor=self.factor,
+            factor_max=self.factor_max,
+            factor_min=self.factor_min,
+        )
+        if not _grading_refines(factors):
+            raise ValueError(
+                f"Surface grading {self.surface!r} has no effect: the solver "
+                "refines only where factor, factor_max, or factor_min exceeds 1. "
+                "Pass a factor above 1, for example factor=2.0, or "
+                'mode="none" to keep the rule disabled.'
+            )
 
     def to_fs(self, ctx=None) -> Dict[str, Any]:
         """Serialize the surface grading rule.
@@ -440,8 +674,8 @@ class SurfaceGrading(ExtraFieldsMixin):
         payload = {
             "surface": self.surface,
             "mode": self.mode,
-            "d0": value_and_units_to_fs(self.d0),
-            "d1": value_and_units_to_fs(self.d1),
+            "d0": _with_units(self.d0, "length"),
+            "d1": _with_units(self.d1, "length"),
             **({"factor": self.factor} if self.factor is not None else {}),
             **({"factor_max": self.factor_max} if self.factor_max is not None else {}),
             **({"factor_min": self.factor_min} if self.factor_min is not None else {}),
@@ -520,7 +754,7 @@ def _coerce_surface_gradings(
 
 
 @dataclass(init=False)
-class MeshAdaptor(ExtraFieldsMixin):
+class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
     """Mesh adaptivity and grading options.
 
     Args:
@@ -545,7 +779,8 @@ class MeshAdaptor(ExtraFieldsMixin):
         f_high: High frequency used for adaptation.
         f_adapt: Explicit physical frequency in hertz or a Pint quantity.
             Required and positive for transient wave simulations.
-        adapt_order: Whether to adapt element order.
+        adapt_order: Kept for compatibility; the solver ignores it. Element
+            orders follow ``order`` and the ``hp`` rules.
         source_grading: Optional distance grading around sources.
         receiver_grading: Optional distance grading around receivers.
         surface_gradings: Optional surface grading rules.
@@ -556,6 +791,24 @@ class MeshAdaptor(ExtraFieldsMixin):
         TypeError: If no elements-per-wave argument is supplied.
         ValueError: If multiple elements-per-wave aliases are supplied.
     """
+
+    _unit_inputs = {
+        "f_low": "frequency",
+        "f_high": "frequency",
+        "f_adapt": "frequency",
+    }
+
+    def _unitless_inputs(self, defaults: Any) -> Any:
+        """Also report bare guided-wave ``lower_bound`` speeds in ``extra``."""
+
+        defaults = _as_unit_defaults(defaults)
+        yield from super()._unitless_inputs(defaults)
+        for key, block in self.extra.items():
+            if key in _GUIDED_WAVE_ADAPT and isinstance(block, Mapping):
+                value = block.get("lower_bound")
+                if _is_unitless(value):
+                    name = f"extra[{key!r}]['lower_bound']"
+                    yield name, defaults.unit_for("velocity"), value
 
     elems_per_wave: Union[float, Dict[str, float]]
     order: Any = 3
@@ -702,8 +955,13 @@ class MeshAdaptor(ExtraFieldsMixin):
                 else {}
             ),
             **{
-                name: (
-                    _scalar_in_units(value, "Hz", name) if is_quantity(value) else value
+                name: contract_quantity(
+                    (
+                        _scalar_in_units(value, "Hz", name)
+                        if is_quantity(value)
+                        else value
+                    ),
+                    "Hz",
                 )
                 for name in ("f_low", "f_high", "f_adapt")
                 if (value := getattr(self, name)) is not None
@@ -756,9 +1014,10 @@ class MeshAdaptor(ExtraFieldsMixin):
             triangle_quad_refinement=data.pop("triangle_quad_refinement", None),
             aspect_limit=data.pop("aspect_limit", None),
             guided_anisotropy=data.pop("guided_anisotropy", None),
-            f_low=data.pop("f_low", None),
-            f_high=data.pop("f_high", None),
-            f_adapt=data.pop("f_adapt", None),
+            # Saved payloads hold these in Hz.
+            f_low=_known(contract_value(data.pop("f_low", None), "Hz", "f_low")),
+            f_high=_known(contract_value(data.pop("f_high", None), "Hz", "f_high")),
+            f_adapt=_known(contract_value(data.pop("f_adapt", None), "Hz", "f_adapt")),
             adapt_order=data.pop("adapt_order", False),
             source_grading=_pop_alias(data, "source_grading", "src_grading"),
             receiver_grading=_pop_alias(data, "receiver_grading", "rcv_grading"),
@@ -777,14 +1036,21 @@ class MeshAdaptor(ExtraFieldsMixin):
         """Configure distance grading around sources.
 
         Args:
-            d1: Outer grading distance.
-            factor: Optional grading factor.
+            d1: Outer grading distance, where the factor returns to one. Must be
+                positive.
+            factor: Grading factor within ``d0``, scalar or keyed by axis. It
+                must exceed one on at least one axis; the solver ignores
+                factors of one or less.
             power: Transition power.
             d0: Inner grading distance.
             **kwargs: Additional solver-facing grading fields.
 
         Returns:
             The stored ``DistanceGrading`` instance.
+
+        Raises:
+            ValueError: If no factor exceeds one or ``d1`` is not positive,
+                since the solver would leave the mesh unchanged.
         """
 
         self.source_grading = DistanceGrading(
@@ -792,7 +1058,7 @@ class MeshAdaptor(ExtraFieldsMixin):
             factor=factor,
             power=power,
             d0=d0,
-            **kwargs,
+            **_grading_keywords(DistanceGrading, kwargs),
         )
         return self.source_grading
 
@@ -807,14 +1073,21 @@ class MeshAdaptor(ExtraFieldsMixin):
         """Configure distance grading around receivers.
 
         Args:
-            d1: Outer grading distance.
-            factor: Optional grading factor.
+            d1: Outer grading distance, where the factor returns to one. Must be
+                positive.
+            factor: Grading factor within ``d0``, scalar or keyed by axis. It
+                must exceed one on at least one axis; the solver ignores
+                factors of one or less.
             power: Transition power.
             d0: Inner grading distance.
             **kwargs: Additional solver-facing grading fields.
 
         Returns:
             The stored ``DistanceGrading`` instance.
+
+        Raises:
+            ValueError: If no factor exceeds one or ``d1`` is not positive,
+                since the solver would leave the mesh unchanged.
         """
 
         self.receiver_grading = DistanceGrading(
@@ -822,7 +1095,7 @@ class MeshAdaptor(ExtraFieldsMixin):
             factor=factor,
             power=power,
             d0=d0,
-            **kwargs,
+            **_grading_keywords(DistanceGrading, kwargs),
         )
         return self.receiver_grading
 
@@ -839,9 +1112,14 @@ class MeshAdaptor(ExtraFieldsMixin):
         """Add a surface-based grading rule.
 
         Args:
-            surface: Name of the implicit surface.
+            surface: Name of the implicit surface. A borehole surface may be
+                named as authored; the simulation exports it as the solver's
+                ``<borehole>_<surface>`` name when one borehole owns it.
             d1: Outer grading distance.
-            factor: Optional grading factor.
+            factor: Grading factor near the surface, scalar or keyed by axis.
+                Unless ``mode="none"``, this or a ``factor_max``/``factor_min``
+                keyword must exceed one on at least one axis; the solver
+                ignores factors of one or less.
             power: Transition power.
             d0: Inner grading distance.
             mode: Surface grading mode.
@@ -849,6 +1127,10 @@ class MeshAdaptor(ExtraFieldsMixin):
 
         Returns:
             Newly added ``SurfaceGrading`` instance.
+
+        Raises:
+            ValueError: If no factor exceeds one, since the solver would leave
+                the mesh unchanged.
         """
 
         grading = SurfaceGrading(
@@ -858,7 +1140,7 @@ class MeshAdaptor(ExtraFieldsMixin):
             power=power,
             d0=d0,
             mode=mode,
-            **kwargs,
+            **_grading_keywords(SurfaceGrading, kwargs),
         )
         self.surface_gradings.append(grading)
         return grading
@@ -917,6 +1199,10 @@ class MeshManager:
         triangle_quad_refinement: Optional[bool] = None,
         aspect_limit: Optional[float] = None,
         guided_anisotropy: Optional[bool] = None,
+        scholte: Optional[Union[bool, Mapping[str, Any]]] = None,
+        gravity_surface: Optional[Union[bool, Mapping[str, Any]]] = None,
+        krauklis: Optional[Mapping[str, Any]] = None,
+        stoneley: Optional[Mapping[str, Any]] = None,
         f_low: Optional[float] = None,
         f_high: Optional[float] = None,
         f_adapt: Optional[float] = None,
@@ -931,7 +1217,15 @@ class MeshManager:
         ] = None,
         **kwargs,
     ) -> None:
-        """Replace mesh adaptivity settings.
+        """Replace mesh adaptivity settings, keeping configured gradings.
+
+        Gradings configured earlier, through :meth:`set_source_grading`,
+        :meth:`set_receiver_grading`, :meth:`add_surface_grading`, or a previous
+        ``set_adapt`` call, are kept, so gradings and adaptivity can be set in
+        any order. A ``source_grading`` or ``receiver_grading`` passed here
+        replaces the earlier one; ``surface_gradings`` passed here are added to
+        the earlier ones. To drop gradings, edit ``mesh.adapt`` afterwards, for
+        example ``mesh.adapt.surface_gradings.clear()``.
 
         Args:
             elems_per_wave: Target minimum elements per wavelength.
@@ -950,21 +1244,49 @@ class MeshManager:
             aspect_limit: Baseline physical element aspect limit (native default 3).
             guided_anisotropy: Relax aspect closure using the local guided-wave
                 sizing ratio (native default True). False restores physical closure.
+            scholte: Size fluid-solid interfaces for the Scholte wave, which is
+                slower than every bulk wave there (off by default). ``True``
+                enables it; a mapping sets ``enabled``, ``lower_bound`` (a
+                minimum sizing speed, Pint or the default velocity),
+                ``normal`` (``h0``,
+                ``thickness``, ``grading``, ``factor``) and ``tangential``
+                (``thickness``, ``grading``, ``factor``). Sent as
+                ``Mesh/adapt/scholte``; a surface's own ``adapt/scholte``
+                overrides it.
+            gravity_surface: Size the top surface for surface gravity waves
+                under a :class:`GravitySurfaceBC` (off by default). ``True``
+                enables it; a mapping sets ``enabled``, ``normal`` and
+                ``tangential`` as for ``scholte``. Sent as
+                ``Mesh/adapt/gravity_surface``.
+            krauklis: Normal and tangential gradings of the Krauklis-wave
+                sizing around reduced fractures, which is always on:
+                ``{"normal": {"h0", "thickness", "grading"}, "tangential":
+                {"thickness", "grading", "factor"}}``. Sent as
+                ``Mesh/adapt/krauklis``; a fracture's own ``adapt/krauklis``
+                overrides it.
+            stoneley: Global borehole Stoneley-wave gradings, with the keys of
+                ``krauklis``. Sent as ``Mesh/adapt/stoneley``; borehole and
+                layer settings override it.
             f_low: Low frequency used for adaptation.
             f_high: High frequency used for adaptation.
             f_adapt: Explicit physical frequency in hertz or a Pint quantity.
                 Required and positive for transient wave simulations.
-            adapt_order: Whether to adapt element order.
-            source_grading: Optional distance grading around sources.
-            receiver_grading: Optional distance grading around receivers.
-            surface_gradings: Optional surface grading rules.
+            adapt_order: Kept for compatibility; the solver ignores it.
+                Element orders follow ``order`` and the ``hp`` rules.
+            source_grading: Optional distance grading around sources; replaces
+                an earlier source grading.
+            receiver_grading: Optional distance grading around receivers;
+                replaces an earlier receiver grading.
+            surface_gradings: Optional surface grading rules, added to earlier
+                surface gradings.
             **kwargs: Additional solver-facing adaptivity fields.
 
         Raises:
             TypeError: If no elements-per-wave value or alias is supplied.
             ValueError: If conflicting aliases are supplied.
         """
-        self.adapt = MeshAdaptor(
+        previous = self.adapt
+        adapt = MeshAdaptor(
             elems_per_wave=elems_per_wave,
             epw=epw,
             min_epw=min_epw,
@@ -982,8 +1304,25 @@ class MeshManager:
             source_grading=source_grading,
             receiver_grading=receiver_grading,
             surface_gradings=surface_gradings,
-            extra=kwargs,
+            extra=_with_guided_wave_adapt(
+                kwargs,
+                scholte=scholte,
+                gravity_surface=gravity_surface,
+                krauklis=krauklis,
+                stoneley=stoneley,
+            ),
         )
+        if previous is not None:
+            if adapt.source_grading is None:
+                adapt.source_grading = previous.source_grading
+            if adapt.receiver_grading is None:
+                adapt.receiver_grading = previous.receiver_grading
+            adapt.surface_gradings = [
+                grading
+                for grading in previous.surface_gradings
+                if grading not in adapt.surface_gradings
+            ] + adapt.surface_gradings
+        self.adapt = adapt
 
     def set_source_grading(
         self,
@@ -996,25 +1335,32 @@ class MeshManager:
         """Configure distance grading around sources.
 
         Args:
-            d1: Outer grading distance.
-            factor: Optional grading factor.
+            d1: Outer grading distance, where the factor returns to one. Must be
+                positive.
+            factor: Grading factor within ``d0``, scalar or keyed by axis. It
+                must exceed one on at least one axis; the solver ignores
+                factors of one or less.
             power: Transition power.
             d0: Inner grading distance.
             **kwargs: Additional solver-facing grading fields.
 
         Returns:
             The stored ``DistanceGrading`` instance.
+
+        Raises:
+            ValueError: If no factor exceeds one or ``d1`` is not positive,
+                since the solver would leave the mesh unchanged.
         """
 
-        if self.adapt is None:
-            self.set_adapt(elems_per_wave=2.0, adapt_sources=1)
-        return self.adapt.set_source_grading(
+        grading = DistanceGrading(
             d1=d1,
             factor=factor,
             power=power,
             d0=d0,
-            **kwargs,
+            **_grading_keywords(DistanceGrading, kwargs),
         )
+        self._adaptor().source_grading = grading
+        return grading
 
     def set_receiver_grading(
         self,
@@ -1027,25 +1373,32 @@ class MeshManager:
         """Configure distance grading around receivers.
 
         Args:
-            d1: Outer grading distance.
-            factor: Optional grading factor.
+            d1: Outer grading distance, where the factor returns to one. Must be
+                positive.
+            factor: Grading factor within ``d0``, scalar or keyed by axis. It
+                must exceed one on at least one axis; the solver ignores
+                factors of one or less.
             power: Transition power.
             d0: Inner grading distance.
             **kwargs: Additional solver-facing grading fields.
 
         Returns:
             The stored ``DistanceGrading`` instance.
+
+        Raises:
+            ValueError: If no factor exceeds one or ``d1`` is not positive,
+                since the solver would leave the mesh unchanged.
         """
 
-        if self.adapt is None:
-            self.set_adapt(elems_per_wave=2.0, adapt_sources=1)
-        return self.adapt.set_receiver_grading(
+        grading = DistanceGrading(
             d1=d1,
             factor=factor,
             power=power,
             d0=d0,
-            **kwargs,
+            **_grading_keywords(DistanceGrading, kwargs),
         )
+        self._adaptor().receiver_grading = grading
+        return grading
 
     def add_surface_grading(
         self,
@@ -1060,9 +1413,14 @@ class MeshManager:
         """Add a surface-based grading rule to the mesh adaptor.
 
         Args:
-            surface: Name of the implicit surface.
+            surface: Name of the implicit surface. A borehole surface may be
+                named as authored; the simulation exports it as the solver's
+                ``<borehole>_<surface>`` name when one borehole owns it.
             d1: Outer grading distance.
-            factor: Optional grading factor.
+            factor: Grading factor near the surface, scalar or keyed by axis.
+                Unless ``mode="none"``, this or a ``factor_max``/``factor_min``
+                keyword must exceed one on at least one axis; the solver
+                ignores factors of one or less.
             power: Transition power.
             d0: Inner grading distance.
             mode: Surface grading mode.
@@ -1070,19 +1428,30 @@ class MeshManager:
 
         Returns:
             Newly added ``SurfaceGrading`` instance.
+
+        Raises:
+            ValueError: If no factor exceeds one, since the solver would leave
+                the mesh unchanged.
         """
 
-        if self.adapt is None:
-            self.set_adapt(elems_per_wave=2.0, adapt_sources=1)
-        return self.adapt.add_surface_grading(
+        grading = SurfaceGrading(
             surface=surface,
             d1=d1,
             factor=factor,
             power=power,
             d0=d0,
             mode=mode,
-            **kwargs,
+            **_grading_keywords(SurfaceGrading, kwargs),
         )
+        self._adaptor().surface_gradings.append(grading)
+        return grading
+
+    def _adaptor(self) -> MeshAdaptor:
+        """Return the mesh adaptor, creating the default one on first use."""
+
+        if self.adapt is None:
+            self.adapt = MeshAdaptor(elems_per_wave=2.0, adapt_sources=1)
+        return self.adapt
 
     def set_parallel(
         self,

@@ -8,14 +8,13 @@ layouts. Coordinates are physical global coordinates by default, or
 
 Related tutorials:
 
-- :download:`Receivers <../../../tutorials/05_surveys/01_receivers.ipynb>`
-  for multi-component :term:`receiver devices <receiver device>` and dense groups.
-- :download:`DAS <../../../tutorials/05_surveys/02_das.ipynb>`
-  for fiber-style strain receivers.
-- :download:`Sources <../../../tutorials/05_surveys/03_sources.ipynb>`
-  for physical point catalogs and sparse encoded-source fields.
-- :download:`Sparse surveys <../../../tutorials/05_surveys/04_sparse_surveys.ipynb>`
-  for offset windows and explicit source-receiver layouts.
+- :download:`Receivers and DAS <../../../tutorials/05_acquisition/01_receivers_and_das.ipynb>`
+  for multi-component :term:`receiver devices <receiver device>`, dense groups,
+  and fiber-style strain receivers.
+- :download:`Sources and mechanisms <../../../tutorials/05_acquisition/02_sources_and_mechanisms.ipynb>`
+  for point forces, moment tensors, and source mechanisms.
+- :download:`Moving acquisition <../../../tutorials/05_acquisition/03_moving_acquisition.ipynb>`
+  for moving sources and receivers.
 
 Calibrated airgun sources
 -------------------------
@@ -35,14 +34,15 @@ existing acoustic ``volume_injection`` source and source-spectrum contract:
    )
    acq = airgun.acquisition(
        coords=[[0.5, 0.02]], frequencies=[1, 1.5, 2, 2.5, 3],
-       out_of_plane_thickness=100 * u.m,
    )
 
-Add receivers and source encoding to ``acq`` normally. In planar 2D an explicit
-thickness is required: the total volume rate is divided by that thickness.
-This does not equate 2D line-source spreading with a 3D airgun at every range.
-For Cartesian 3D omit the thickness. These sources currently require acoustic
-physics and frequency-domain/frequency-synthesis jobs.
+Add receivers and source encoding to ``acq`` normally. Each source injects the
+airgun's total volume rate. A plain 2D simulation spreads it over the
+simulation's ``line_length`` (default 1 km; see
+:ref:`simulation dimensions <user-guide-simulation-dimensions>`), for example
+``project.new_simulation(..., dimension=2, line_length=100 * u.m)``. This does
+not equate 2D line-source spreading with a 3D airgun at every range. These sources currently require acoustic physics and
+frequency-domain/frequency-synthesis jobs.
 
 To calibrate a synthetic shape, use ``AirgunSignature.from_wavelet(shape,
 strength=10*u.bar*u.m, measure="peak_to_peak", ghost="excluded")`` with a
@@ -325,8 +325,8 @@ used along the gauge. If ``sample_spacing`` is omitted,
 ``radius`` and exactly one of ``angle`` or ``pitch``. ``angle`` is the winding
 angle from the cable axis and must be strictly between 0 and 90 degrees. Plain
 angle values are degrees, and angular :term:`Pint` quantities may use degrees
-or radians. Length-like DAS fields accept plain solver-scaled numbers or Pint
-quantities with explicit units.
+or radians. Length-like DAS fields accept Pint quantities, or bare numbers in
+the simulation's default length.
 
 .. code-block:: python
 
@@ -470,11 +470,17 @@ Without a physical strength, a source uses its kind's default strength:
 
 - ``vector`` (force) sources: 1e6 N.
 - Opt-in acoustic ``volume_injection``: volume injection rate, 1 m³/s in every
-  dimension. Planar 2D distributes this rate over a fixed 1 m out-of-plane thickness;
-  the internal line-source rate is Q / 1 m, independent of coordinate units.
+  dimension.
 - Acoustic/coupled ``scalar`` and ``pressure_monopole``: 1 m³/s².
 - Elastic ``scalar``, explicit ``isotropic_moment``, legacy ``monopole``,
   ``gradient``, ``dipole`` and ``tensor``: 1e9 N·m.
+
+These are point strengths in every dimension. A plain 2D simulation spreads each
+one over its ``line_length`` L (default 1 km), the same for every kind: a
+1 m³/s volume rate becomes the line rate 1e-3 m²/s and a 250 kN force a 250 N/m
+line force at the default. See
+:ref:`simulation dimensions <user-guide-simulation-dimensions>` for the relation
+between 2D and 3D traces.
 
 The default scales the direction or mechanism, so a force direction of length 2
 gives 2e6 N. A plain number is a dimensionless multiplier. It scales explicit
@@ -599,7 +605,8 @@ For a wavelet applied directly to the acoustic pressure equation, use
 ``m^3/s^2`` and default to 1. The wavelet is not differentiated in transient
 Galerkin. A Ricker produces a Ricker-shaped direct pressure arrival in a
 homogeneous 3D medium, including an on-axis axisymmetric source; planar 2D
-propagation and heterogeneous media may alter the received shape.
+propagation and heterogeneous media may alter the received shape. Planar 2D
+spreads the strength over the simulation's ``line_length``.
 
 Explicit ``volume_injection`` remains a volume-rate history in ``m^3/s``.
 Acoustic/coupled ``scalar`` now aliases ``pressure_monopole`` in both

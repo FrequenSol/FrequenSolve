@@ -131,7 +131,7 @@ from frequensolve.imaging.jobs import (
     _kernel_window_fingerprint,
 )
 from frequensolve.imaging.misfit import Loss, Misfit
-from frequensolve.imaging.operators import Jacobian, Normal
+from frequensolve.imaging.operators import Jacobian, Normal, adjoint_test_tolerance
 from frequensolve.imaging.transfer import Transfer, resolve_transfer
 from frequensolve.inversion.validation import gradient_taylor_test, real_adjoint_test
 from frequensolve.orchestrator.sites.base import BaseSite
@@ -139,6 +139,12 @@ from frequensolve.orchestrator.sites.execution import resolve_execution
 from frequensolve.solver import (
     KERNEL_DERIVATIVE_NORMAL_DIRECTIONS,
     solver_backend_selection,
+)
+from frequensolve.units import (
+    UnitDefaults,
+    _solver_frequencies_in_hz,
+    simulation_unit_defaults,
+    using_unit_defaults,
 )
 
 __all__ = ["ImagingProblem", "Linearization"]
@@ -211,6 +217,23 @@ class _FingerprintContext:
         self.rel_path = None
 
 
+def _is_time_domain_request(options: Mapping[str, Any]) -> bool:
+    """Whether ``ImagingProblem(**options)`` describes a time-domain problem.
+
+    Time traces of a :class:`~frequensolve.TransientJob` (directly or through
+    :class:`ObservedData`) or an explicit ``time=`` select transient FWI.
+    """
+
+    if options.get("time") is not None:
+        return True
+    observed = options.get("observed")
+    if isinstance(observed, ObservedData):
+        return observed.transient_job is not None
+    from frequensolve.simulation.jobs.transient import TransientJob
+
+    return isinstance(observed, TransientJob)
+
+
 def _mechanism_blocks(space: ControlSpace) -> List[str]:
     """Return the qualified ``source.<i>.mechanism`` blocks of ``space``."""
 
@@ -222,14 +245,16 @@ def _mechanism_blocks(space: ControlSpace) -> List[str]:
 
 
 def _normalize_frequencies(values: Iterable[Any]) -> List[Any]:
-    """Normalize Laplace samples like :class:`FWIOperatorJob` does."""
+    """Normalize Laplace samples like :class:`FWIOperatorJob` does.
 
-    array = np.asarray(list(values))
-    if array.size == 0:
+    Values may be Pint quantities (an array or a list of them); bare numbers
+    are hertz.
+    """
+
+    frequencies = _solver_frequencies_in_hz(values)
+    if not frequencies:
         raise ValueError("an imaging problem requires at least one frequency")
-    if np.iscomplexobj(array):
-        return [complex(value.real, -abs(value.imag)) for value in array]
-    return array.astype(float).tolist()
+    return frequencies
 
 
 def _project_path(simulation: Any) -> Path:
@@ -297,6 +322,7 @@ def _misfit_with_loss(misfit: Misfit, loss: Any) -> Misfit:
             projection=misfit.projection,
             group_preprocess=misfit.group_preprocess,
             include_default_preprocess=misfit.include_default_preprocess,
+            windows=misfit.windows,
         )
     return Misfit(
         loss=loss,
@@ -307,20 +333,32 @@ def _misfit_with_loss(misfit: Misfit, loss: Any) -> Misfit:
         projection=misfit.projection,
         group_preprocess=misfit.group_preprocess,
         include_default_preprocess=misfit.include_default_preprocess,
+        windows=misfit.windows,
     )
 
 
 class _MisfitPayload:
-    """``Imaging.misfit`` adapter with the job's ``to_fs(ctx)`` calling convention."""
+    """``Imaging.misfit`` adapter with the job's ``to_fs(ctx)`` calling convention.
 
-    def __init__(self, misfit: Misfit, groups: Sequence[ObservedGroup]) -> None:
+    Bare dimensional misfit inputs (e.g. offset-taper distances) are written
+    with ``unit_defaults``, the simulation's default units.
+    """
+
+    def __init__(
+        self,
+        misfit: Misfit,
+        groups: Sequence[ObservedGroup],
+        unit_defaults: Optional[UnitDefaults] = None,
+    ) -> None:
         self.misfit = misfit
         self.groups = list(groups)
+        self.unit_defaults = unit_defaults
 
     def to_fs(
         self, ctx: Any = None, *, project_relative: bool = False
     ) -> Dict[str, Any]:
-        return self.misfit.to_fs(self.groups, ctx)
+        with using_unit_defaults(self.unit_defaults):
+            return self.misfit.to_fs(self.groups, ctx)
 
     def __repr__(self) -> str:
         return f"_MisfitPayload({self.misfit!r})"
@@ -353,6 +391,7 @@ class _Shared:
         kernel_derivative: Optional[Mapping[str, Any]] = None,
         parent: Optional["_Shared"] = None,
         working_name: Optional[str] = None,
+        time_domain: bool = False,
     ) -> None:
         self.name = str(name).strip()
         if not self.name or "/" in self.name:
@@ -385,15 +424,23 @@ class _Shared:
         self.kernel_derivative = _kernel_derivative(
             kernel_derivative, residuals=("derivative", "window")
         )
-        self.misfit_payload = _MisfitPayload(misfit, self.groups)
-        if frequencies is None:
+        self.misfit_payload = _MisfitPayload(
+            misfit, self.groups, simulation_unit_defaults(self.simulation)
+        )
+        if time_domain:
+            # A transient problem compares time traces and solves no frequencies.
+            frequencies = ()
+        elif frequencies is None:
             frequencies = self.observed_data.frequencies
             if frequencies is None:
                 raise ValueError(
                     "frequencies are required when the observed data does not "
-                    "declare them"
+                    "declare them; for time traces pass time= and source= "
+                    "(transient FWI)"
                 )
-        self.frequencies: List[Any] = _normalize_frequencies(frequencies)
+        self.frequencies: List[Any] = (
+            [] if time_domain else _normalize_frequencies(frequencies)
+        )
         self.smoothing: Optional[SmoothingConfig] = control_smoothing(smoothing)
         if min_support is not None:
             threshold = float(min_support)
@@ -708,7 +755,63 @@ class ImagingProblem:
             with ``order=0..4``, or ``residual="window"`` with polynomial coefficients
             in physical seconds. Applies to all waveform terms and all derivative
             actions. Combine with complex frequencies for Laplace time windowing.
+
+    Time-domain (transient) FWI: observed time traces of a
+    :class:`~frequensolve.TransientJob` (``im.ObservedData(job)`` or the job
+    itself) make the problem a
+    :class:`~frequensolve.imaging.TransientImagingProblem` that reuses the
+    job's clock, source wavelet and point-source treatment. For recorded time
+    traces (``fs.convert_traces``) pass ``time=fs.TimeIntegration(...)`` and
+    ``source=fs.TimeFunction(...)``. :meth:`from_forward` is the explicit form.
     """
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> "ImagingProblem":
+        if cls is ImagingProblem and _is_time_domain_request(kwargs):
+            from frequensolve.imaging._transient_problem import (
+                TransientImagingProblem,
+            )
+
+            return super().__new__(TransientImagingProblem)
+        return super().__new__(cls)
+
+    @classmethod
+    def from_forward(
+        cls, forward: Any, *, simulation: Any = None, **options: Any
+    ) -> "ImagingProblem":
+        """Define an inverse problem with the propagation settings of a forward job.
+
+        A :class:`~frequensolve.TransientJob` template gives a time-domain
+        problem with its clock, source wavelet, point-source treatment and
+        solver overrides; a :class:`~frequensolve.FrequencyDomainJob` gives a
+        frequency-domain problem at its frequencies. ``simulation`` replaces
+        the template's simulation (e.g. the starting model); every other
+        keyword is passed to the problem (``controls``, ``observed``, ...).
+        """
+
+        from frequensolve.simulation.jobs.forward import FrequencyDomainJob
+        from frequensolve.simulation.jobs.transient import TransientJob
+
+        if isinstance(forward, TransientJob):
+            from frequensolve.imaging._transient_problem import (
+                TransientImagingProblem,
+            )
+
+            return TransientImagingProblem(
+                forward.effective_simulation if simulation is None else simulation,
+                forward=forward,
+                **options,
+            )
+        if not isinstance(forward, FrequencyDomainJob):
+            raise TypeError(
+                "from_forward needs a FrequencyDomainJob or TransientJob template"
+            )
+        if "frequencies" in options:
+            raise TypeError("the forward template supplies the solved frequencies")
+        return cls(
+            forward.effective_simulation if simulation is None else simulation,
+            frequencies=tuple(forward.f_list),
+            **options,
+        )
 
     def __init__(
         self,
@@ -851,7 +954,9 @@ class ImagingProblem:
             return self._shared.misfit_payload
         if self._misfit_payload_cache is None:
             self._misfit_payload_cache = _MisfitPayload(
-                self.misfit, self._shared.groups
+                self.misfit,
+                self._shared.groups,
+                self._shared.misfit_payload.unit_defaults,
             )
         return self._misfit_payload_cache
 
@@ -1067,7 +1172,7 @@ class ImagingProblem:
             raise ValueError("support must be 'inherit' or 'refresh'")
         if misfit is not None and loss is not None:
             raise ValueError("pass either misfit or loss, not both")
-        view = object.__new__(ImagingProblem)
+        view = object.__new__(type(self))
         view._shared = self._shared
         from frequensolve.mesh.patches import PatchSet
 
@@ -1198,7 +1303,7 @@ class ImagingProblem:
         state: Optional[ControlState] = None,
         mesh_averaging_wavelengths: float = 0.5,
         mesh_transfer: Optional[str] = None,
-        mesh_smoothing_length: Optional[float] = None,
+        mesh_smoothing_length: Optional[Any] = None,
         transfer: Optional[Transfer] = None,
         discovery_frequencies: Optional[Iterable[Any]] = None,
     ) -> "ImagingProblem":
@@ -1222,14 +1327,17 @@ class ImagingProblem:
                 explicitly replacing mesh blocks.
             transfer: ``im.Transfer.nodal()`` (default) or
                 ``im.Transfer.l2(smooth=100 * u.m)`` for integral projection
-                with optional model smoothing. Bare smoothing lengths are meters.
+                with optional model smoothing. Bare smoothing lengths are in
+                the simulation's default length (``m`` unless
+                ``Project(units=...)`` says otherwise).
                 Use ``smooth_wavelengths`` instead for accepted-wavespeed-dependent smoothing.
                 Cannot be combined with the legacy mesh transfer keywords.
             mesh_transfer: Legacy spelling: ``"nodal"`` (default) or ``"l2"``. L2 transfer
                 integrates the source and target constrained bases on their
                 common partition, for refinement or coarsening.
-            mesh_smoothing_length: Nonnegative smoothing length in meters for
-                L2 transfer. Zero gives an L2 projection; positive values solve
+            mesh_smoothing_length: Nonnegative smoothing length for L2
+                transfer, a length quantity or a bare number in the default
+                length. Zero gives an L2 projection; positive values solve
                 the target mass-plus-length-squared-stiffness system. Smooths
                 control coefficients (log updates for log controls), not the
                 authored reference. Requires ``mesh_transfer="l2"``.
@@ -1259,7 +1367,8 @@ class ImagingProblem:
         """
 
         policy = resolve_transfer(transfer, mesh_transfer, mesh_smoothing_length)
-        mesh_transfer, mesh_smoothing_length = policy.method, policy.smoothing_length
+        mesh_transfer = policy.method
+        mesh_smoothing_length = policy.smoothing_length_m(self.simulation)
         shared = self._shared
         self._ensure_registry()
         old_full = shared.space
@@ -1823,6 +1932,8 @@ class ImagingProblem:
             if not np.all(mask)
         }
         self._masks_adopted = True
+        for name, mask in self._masks.items():
+            _warn_unsupported_interior(self._shared.space, name, mask, self.min_support)
 
     def _linearize_state(
         self,
@@ -2016,7 +2127,10 @@ class ImagingProblem:
                 linearization of the same point is reused either way.
             receiver_diagonal: Request shared receiver probes in the same run.
                 ``{}`` uses min(16, source RHS); ``{"probes": 32, "seed": 0}``
-                overrides it. Matching cached probe products are reused.
+                overrides it. Matching cached probe products are reused. A
+                preconditioner such as ``Diagonal(probes="receiver",
+                probe_count=12)`` supplies its own request, so a later
+                workflow using it finds this linearization in the cache.
             receiver_blocks: Retain collocated cross-parameter products from
                 those same probes, e.g. ``{"controls": ["ss", "sp", "rho"],
                 "probes": 4, "source_samples": 16}``. Also provides the
@@ -2047,6 +2161,14 @@ class ImagingProblem:
 
         from ._synthetic_comparison import selected as synthetic_selected
 
+        if callable(getattr(receiver_diagonal, "receiver_probe_request", None)):
+            request = receiver_diagonal.receiver_probe_request()  # type: ignore[union-attr]
+            if request is None:
+                raise ValueError(
+                    f"{type(receiver_diagonal).__name__} does not use receiver "
+                    "probes; use probes='receiver'"
+                )
+            receiver_diagonal = request
         if receiver_blocks is not None:
             if receiver_diagonal is not None:
                 raise ValueError(
@@ -2151,10 +2273,10 @@ class ImagingProblem:
     def observed_vector(self) -> DataVector:
         """Return the observed data as a :class:`DataVector`.
 
-        Available when the site exposes an ``observed`` hook (the test fake),
-        or when the observed data came from a forward job or a
-        ``TraceDataset``; packed trace stores need a reader that arrives with
-        the workflow layer.
+        Reads the site's ``observed`` hook (the test fake), a forward job, a
+        ``TraceDataset``, a trace store (:class:`TraceStoreRef`, frequency or
+        time samples transformed like Sauce) or a packed trace root, at this
+        view's frequencies in order.
         """
 
         if self.patches is not None:
@@ -2184,10 +2306,10 @@ class ImagingProblem:
             TraceDataset = None  # type: ignore[assignment,misc]
         if TraceDataset is not None and isinstance(source, TraceDataset):
             return DataVector(self.data_space.pack(source), self.data_space)
-        raise NotImplementedError(
-            "observed_vector needs the observed data as a forward job or a "
-            "TraceDataset; packed observed trace stores are read by Sauce only"
-        )
+        from ._observed_store import observed_vector_values
+
+        values = observed_vector_values(self.data_space, self._shared.groups)
+        return DataVector(values, self.data_space)
 
     def residual(self, v: Any = None) -> DataVector:
         """Return ``forward(v) - observed``."""
@@ -2203,7 +2325,8 @@ class ImagingProblem:
 
         - ``source.<i>.position`` (metres) moves the (inline) physical source
           point, converted to the point's authored coordinate units (its own
-          units, else the simulation's default length units, else ``km``).
+          units, else the simulation's default length, ``m`` unless
+          ``Project(units=...)`` says otherwise).
         - ``source.<i>.mechanism`` is installed when its coordinate scale is
           known (``/scaling/<block>`` of the state, else the problem's
           reference :attr:`mechanism_scaling`, else Sauce's registry
@@ -2421,6 +2544,16 @@ class ImagingProblem:
             term.comparison.kind
             for term in misfit.objective_terms([group.name for group in shared.groups])
         }
+        if "wasserstein" in comparisons:
+            errors.append(
+                "Misfit.wasserstein() compares time traces; use time-domain observed "
+                "data (a TransientJob, or time= and source= for recorded traces)"
+            )
+        if getattr(misfit, "windows", None):
+            errors.append(
+                "Misfit windows= select time intervals of a transient problem; a "
+                "frequency-domain problem uses kernel_derivative windows"
+            )
         if self.kernel_derivative is not None:
             kernel = self.kernel_derivative
             phase = {"phase_derivative", "spectral_derivative", "wavenumber"}
@@ -2530,9 +2663,16 @@ class ImagingProblem:
     ) -> Any:
         """Return a shared-frequency acoustic or elastic RWI view with reduced GN curvature.
 
+        RWI is disabled in this version; calling this raises
+        ``NotImplementedError``.
+
         Select inner blocks with ``reflectivity``; other contrasts stay frozen.
-        Solver options include ``damping``, ``relative_tolerance`` (1e-4),
-        ``max_iterations`` and ``absolute_tolerance``. SDK coordination is the
+        Solver options include ``damping`` (``"auto"``, the default, scales the
+        penalty to ``relative_damping`` (1e-3) times the largest eigenvalue of
+        the reflectivity normal, frozen per stage; a number is the absolute
+        weight ``lambda`` in ``(BᴴB + lambda I) r = Bᴴd``),
+        ``relative_tolerance`` (1e-3), ``max_iterations`` (200), ``absolute_tolerance``
+        and ``require_convergence``. SDK coordination is the
         default; ``execution="native"`` retains acoustic native grouped fitting, where
         ``cache_mb`` controls incident-field storage. Reduced normal actions
         use SDK coordination in either mode.
@@ -2547,6 +2687,35 @@ class ImagingProblem:
 
         return RWIProblem(
             self, reflectivity=reflectivity, execution=execution, **solver
+        )
+
+    def wri(
+        self,
+        penalty: Any = 1.0,
+        *,
+        scale: Any = None,
+        curvature: Optional[str] = None,
+        formulation: str = "centered",
+        data_scale: Any = "auto",
+    ) -> Any:
+        """Return a wavefield reconstruction inversion (WRI) view of this problem.
+
+        ``penalty`` weights wave-equation violations against the data misfit
+        in the reconstructed wavefields; ``1`` makes the two terms equal at
+        the starting model (``scale`` is that calibration). The view's
+        objective, gradient and ``lin.normal`` replace FWI's, and it runs in
+        ``im.FWI``/``im.Stage`` (``Stage(penalty=...)`` changes it per stage).
+        See :class:`~frequensolve.imaging.wri.WRIProblem`.
+        """
+        from .wri import WRIProblem
+
+        return WRIProblem(
+            self,
+            penalty,
+            curvature=curvature,
+            formulation=formulation,
+            data_scale=data_scale,
+            scale=scale,
         )
 
     def extend(self, extension: Any) -> Any:
@@ -2604,7 +2773,7 @@ class ImagingProblem:
         *,
         seed: int = 0,
         steps: Sequence[float] = (1.0e-1, 3.0e-2, 1.0e-2, 3.0e-3),
-        tolerance: float = 1.0e-8,
+        tolerance: Optional[float] = None,
         taylor: bool = True,
     ) -> Dict[str, Any]:
         """Run adjoint, normal-consistency and Taylor tests at ``v``.
@@ -2612,9 +2781,14 @@ class ImagingProblem:
         Returns a mapping with ``adjoint`` (``<J dv, r>_Re`` versus
         ``<dv, J^H r>``), ``normal`` (``H dv`` versus ``J^H W J dv``), optionally
         ``taylor`` (:func:`~frequensolve.inversion.validation.gradient_taylor_test`
-        on ``value``/``gradient``), and ``passed``.
+        on ``value``/``gradient``), and ``passed``. ``tolerance`` (relative, for
+        the adjoint and normal tests) defaults to
+        :func:`~frequensolve.imaging.operators.adjoint_test_tolerance` of the
+        simulation's solver.
         """
 
+        if tolerance is None:
+            tolerance = adjoint_test_tolerance(self.simulation)
         lin = self.linearize(v, gradient=taylor)
         J = lin.jacobian
         dv = lin.space.random(seed)
@@ -2798,7 +2972,63 @@ def _install_source_position(
         ) from exc
 
 
-_MECHANISM_PHASE_TOLERANCE = 1.0e-9
+# Relative imaginary residual left after projecting a recovered mechanism onto
+# one common phase. Single-precision solves and their adjoint gradients carry
+# relative errors around 1e-5..1e-4, so a recovered mechanism is "one phase"
+# well inside 1e-3; a larger residual is a genuinely complex mechanism.
+_MECHANISM_PHASE_TOLERANCE = 1.0e-3
+
+
+def _warn_unsupported_interior(
+    space: Any, name: str, mask: np.ndarray, min_support: Optional[float]
+) -> None:
+    """Warn when Sauce froze lattice coefficients between supported ones.
+
+    Such a coefficient's basis function holds (almost) no solver quadrature
+    points: the control lattice is finer than the quadrature of the adapted
+    mesh. The suggested spacing spans the longest frozen run.
+    """
+
+    import warnings
+
+    from frequensolve.imaging.controls import interior_frozen_coefficients
+
+    try:
+        block = space.block(name)
+    except (KeyError, ValueError):
+        return
+    # Tensor grids: a profile's basis integrates over the whole lateral extent.
+    if block.kind != "grid" or block.complex or not block.dims or block.coords is None:
+        return
+    count, runs = interior_frozen_coefficients(block.shape, mask)
+    if count == 0:
+        return
+    spacing = [
+        (
+            float(np.max(np.diff(np.asarray(block.coords[dim], dtype=float))))
+            if len(block.coords[dim]) > 1
+            else 0.0
+        )
+        for dim in block.dims
+    ]
+    suggested = ", ".join(
+        f"{dim} >= {step * (run + 1):g}"
+        for dim, step, run in zip(block.dims, spacing, runs)
+        if run
+    )
+    units = f" {block.units}" if block.units else ""
+    threshold = "" if min_support is None else f" (min_support={min_support:g})"
+    warnings.warn(
+        f"{count} of {mask.size} coefficients of control block {name!r} are "
+        f"frozen between supported ones{threshold}. Unless they lie in another "
+        "material, their basis functions hold too few solver quadrature "
+        "points: the control spacing "
+        f"({', '.join(f'{d} {h:g}' for d, h in zip(block.dims, spacing))}{units}) "
+        "is finer than the adapted mesh's quadrature, and a spacing of about "
+        f"{suggested}{units} avoids it. to_grid interpolates across them.",
+        RuntimeWarning,
+        stacklevel=4,
+    )
 
 
 def _inline_point(simulation: Any, block: ResolvedBlock) -> Tuple[Any, Any, int]:
@@ -2822,34 +3052,40 @@ def _inline_point(simulation: Any, block: ResolvedBlock) -> Tuple[Any, Any, int]
 
 
 def _real_components(values: np.ndarray, name: str) -> Tuple[np.ndarray, complex]:
-    """Split complex coordinates ``c`` into real ``r`` and a phase with ``c = r * phase``.
+    """Split complex coordinates ``c`` into real ``r`` and a phase with ``c ~ r * phase``.
 
-    The phase is that of the largest component folded into the half-plane
-    ``Re(phase) > 0`` (or ``phase = i``), so real coordinates keep their signs
-    and get ``phase = 1``.  Components with different phases have no real
-    representation.
+    Real coordinates (to the relative tolerance ``_MECHANISM_PHASE_TOLERANCE``)
+    keep phase 1 and their signs. Otherwise the phase is the least-squares common
+    phase ``exp(i arg(sum c^2) / 2)`` (``Re(phase) >= 0``). The imaginary residual
+    ``|Im(c / phase)| / |c|`` left by the projection must be within the tolerance:
+    components with different phases have no real representation.
     """
 
     coords = np.asarray(values[0::2], dtype=np.float64) + 1j * np.asarray(
         values[1::2], dtype=np.float64
     )
-    magnitude = np.abs(coords)
-    peak = float(magnitude.max()) if magnitude.size else 0.0
-    if peak == 0.0:
+    norm = float(np.linalg.norm(coords))
+    if norm == 0.0:
         return np.zeros(coords.size), 1.0 + 0.0j
-    phase = complex(coords[int(np.argmax(magnitude))] / peak)
-    if phase.real < 0.0 or (phase.real == 0.0 and phase.imag < 0.0):
-        phase = -phase
-    if abs(phase - 1.0) <= _MECHANISM_PHASE_TOLERANCE:
-        phase = 1.0 + 0.0j
-    real = coords / phase
-    if float(np.max(np.abs(real.imag))) > _MECHANISM_PHASE_TOLERANCE * peak:
-        raise NotImplementedError(
-            f"source block {name!r} has complex mechanism components with "
-            "different phases; only a real mechanism times one common phase can "
-            "be authored (the phase is installed like a signature)"
-        )
-    return np.asarray(real.real, dtype=np.float64), phase
+
+    def residual(phase: complex) -> float:
+        return float(np.linalg.norm((coords / phase).imag)) / norm
+
+    phase = 1.0 + 0.0j
+    if residual(phase) > _MECHANISM_PHASE_TOLERANCE:
+        phase = complex(np.exp(0.5j * np.angle(np.sum(coords * coords))))
+        if phase.real < 0.0 or (phase.real == 0.0 and phase.imag < 0.0):
+            phase = -phase
+        left = residual(phase)
+        if left > _MECHANISM_PHASE_TOLERANCE:
+            raise NotImplementedError(
+                f"source block {name!r} has complex mechanism components with "
+                f"different phases (relative residual {left:.2e} after projecting "
+                f"onto one phase, above {_MECHANISM_PHASE_TOLERANCE:g}); only a "
+                "real mechanism times one common phase can be authored (the "
+                "phase is installed like a signature)"
+            )
+    return np.asarray((coords / phase).real, dtype=np.float64), phase
 
 
 def _install_source_mechanism(

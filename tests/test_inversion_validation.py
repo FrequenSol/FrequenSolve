@@ -162,3 +162,40 @@ def test_control_least_squares_exposes_native_dot_and_taylor_tests():
     assert dot["relative_error"] < 1.0e-14
     assert taylor["passed"]
     assert taylor["first_order_rates"][-1] > 1.9
+
+
+@pytest.mark.parametrize("damp", [0.0, 0.7])
+@pytest.mark.parametrize("iterations", [1, 3, 40])
+def test_lsqr_matches_scipy_and_reports_every_iterate(damp, iterations):
+    from scipy.sparse.linalg import lsqr
+
+    from frequensolve.inversion._krylov import _lsqr
+
+    rng = np.random.default_rng(5)
+    A = rng.normal(size=(30, 12)) @ np.diag(np.logspace(0, 2, 12))
+    b = rng.normal(size=30)
+    iterates = []
+    x, info = _lsqr(
+        lambda v: A @ v,
+        lambda u: A.T @ u,
+        b,
+        12,
+        damp=damp,
+        atol=1e-10,
+        btol=1e-10,
+        iterations=iterations,
+        callback=lambda value: iterates.append(value.copy()),
+    )
+    expected = lsqr(A, b, damp=damp, atol=1e-10, btol=1e-10, iter_lim=iterations)
+    np.testing.assert_allclose(x, expected[0], rtol=0, atol=1e-8 * np.abs(x).max())
+    assert (info["status"], info["iterations"]) == (expected[1], expected[2])
+    assert info["residual_norm"] == pytest.approx(expected[3], rel=1e-8)
+    assert info["damped_residual_norm"] == pytest.approx(expected[4], rel=1e-8)
+    assert len(iterates) == info["iterations"]
+    np.testing.assert_array_equal(iterates[-1], x)
+    # The normal-equation residual history is exact for this small system.
+    normal = A.T @ (b - A @ x) - damp**2 * x
+    assert info["relative_residual_history"][-1] == pytest.approx(
+        np.linalg.norm(normal) / np.linalg.norm(A.T @ b), rel=1e-6, abs=1e-12
+    )
+    assert np.all(np.diff(info["relative_misfit_history"]) <= 1e-14)

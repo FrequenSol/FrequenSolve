@@ -11,6 +11,7 @@ from typing import Any, Dict, Literal, Mapping, Optional, Union, cast
 import numpy as np
 
 from frequensolve.units import (
+    contract_quantity,
     is_quantity,
     quantity_to_fs,
     unit_expression,
@@ -28,6 +29,8 @@ _SUPPORTED_MODELS = frozenset({"kjartansson", "gsls", "none"})
 _REFERENCE_FREQUENCY_KEYS = ("reference_frequency", "f0", "f_ref")
 _GSLS_KEYS = ("mechanisms", "frequency_min", "frequency_max", "fit_tolerance")
 _GSLS_MAX_MECHANISMS = 16
+# Sauce's reference frequency for every attenuation law when none is given.
+_DEFAULT_REFERENCE_HZ = 10.0
 
 
 @dataclass(init=False)
@@ -37,19 +40,19 @@ class AttenuationConfig(ExtraFieldsMixin):
     Args:
         model: Attenuation model name. Names are case-insensitive. Supported
             values are ``"kjartansson"`` (the solver default, frequency-domain
-            constant-Q), ``"gsls"`` (transient generalized standard linear
-            solid relaxation, ``TransientJob`` only) and ``"none"``.
+            constant-Q), ``"gsls"`` (generalized standard linear solid relaxation
+            for transient jobs and anisotropic acoustic forward jobs) and ``"none"``.
         reference_frequency: Positive scalar reference frequency at which the
             real-valued material parameters (phase velocities) are defined.
             Bare values are interpreted as hertz. Pint quantities and
             ``{"value": ..., "units": ...}`` mappings must have
-            frequency-compatible units. When omitted, the solver default is
-            10 Hz for ``"kjartansson"`` and the geometric band centre
-            ``sqrt(frequency_min * frequency_max)`` for ``"gsls"``.
+            frequency-compatible units. When omitted, the solver uses 10 Hz
+            for every model, so a ``"gsls"`` band must then contain 10 Hz.
         mechanisms: GSLS only. Number of relaxation mechanisms, an integer in
             ``1..16``. When omitted, the solver default (3) is used.
         frequency_min: GSLS only, required. Lower edge of the physical fitting
-            band, accepted in the same forms as ``reference_frequency``.
+            band, accepted in the same forms as ``reference_frequency``. The
+            band must contain the reference frequency (10 Hz when omitted).
         frequency_max: GSLS only, required. Upper edge of the physical fitting
             band; must exceed ``frequency_min``.
         fit_tolerance: GSLS only. Bound on the sampled relative inverse-Q
@@ -62,8 +65,8 @@ class AttenuationConfig(ExtraFieldsMixin):
 
     Raises:
         ValueError: If a supplied field is out of range, or, for ``"gsls"``,
-            if the band is inverted or the reference frequency lies outside
-            it. A missing GSLS band is reported by :meth:`from_fs`,
+            if the band is inverted or the reference frequency (10 Hz when
+            omitted) lies outside it. A missing GSLS band is reported by :meth:`from_fs`,
             :meth:`to_fs` and :meth:`validate` rather than the constructor so
             that a model can select ``"gsls"`` before its band is attached.
         TypeError: If a supplied field has the wrong type.
@@ -210,13 +213,20 @@ class AttenuationConfig(ExtraFieldsMixin):
                 "gsls attenuation requires frequency_min < frequency_max; "
                 f"received {low:g} Hz and {high:g} Hz"
             )
-        if self.reference_frequency is not None:
-            reference = _frequency_hz(self.reference_frequency)
-            if not low <= reference <= high:
+        if self.reference_frequency is None:
+            if not low <= _DEFAULT_REFERENCE_HZ <= high:
                 raise ValueError(
-                    "gsls attenuation reference_frequency must lie in the band "
-                    f"[{low:g}, {high:g}] Hz; received {reference:g} Hz"
+                    "gsls attenuation reference_frequency defaults to "
+                    f"{_DEFAULT_REFERENCE_HZ:g} Hz, outside the band "
+                    f"[{low:g}, {high:g}] Hz; set reference_frequency within it"
                 )
+            return
+        reference = _frequency_hz(self.reference_frequency)
+        if not low <= reference <= high:
+            raise ValueError(
+                "gsls attenuation reference_frequency must lie in the band "
+                f"[{low:g}, {high:g}] Hz; received {reference:g} Hz"
+            )
 
     @classmethod
     def from_fs(cls, data: Mapping[str, Any]) -> "AttenuationConfig":
@@ -374,11 +384,13 @@ def _normalize_reference_frequency(
 
 def _frequency_to_fs(value: Any, name: str = "reference_frequency") -> Any:
     normalized = _normalize_reference_frequency(value, name)
-    return (
-        quantity_to_fs(normalized)
-        if is_quantity(normalized)
-        else copy.deepcopy(normalized)
-    )
+    # Frequency is fixed at Hz, which Sauce reads bare numbers in; solvers
+    # that read contract-unit quantities get it tagged.
+    if is_quantity(normalized):
+        return quantity_to_fs(normalized)
+    if normalized is None or isinstance(normalized, Mapping):
+        return copy.deepcopy(normalized)
+    return contract_quantity(normalized, "Hz")
 
 
 def _frequency_hz(value: Any, name: str = "reference_frequency") -> float:

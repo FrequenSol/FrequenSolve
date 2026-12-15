@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from frequensolve.model.layered import LayeredModel
 from frequensolve.plotting.analysis import compute_nrms, compute_timelag
 from frequensolve.plotting.animate import animate_gather, animate_wavefield
 from frequensolve.plotting.layered import _plot_acquisition
@@ -24,6 +25,7 @@ from frequensolve.plotting.vtu import (
     plot_vtu,
     plot_vtu_slice,
     read_vtu,
+    vtu_clim,
     vtu_fields,
 )
 from frequensolve.seismic.acquisition import Acquisition
@@ -31,6 +33,8 @@ from frequensolve.seismic.receivers import ReceiverNode
 from frequensolve.seismic.sources import SourceGeometry
 from frequensolve.seismic.traces import TraceDataset
 from frequensolve.simulation.jobs.artifacts import TraceManifest
+from frequensolve.simulation.simulation import SeismicSimulation
+from frequensolve.units import ureg as u
 
 
 def _time_trace(n_time=64, n_receiver=8):
@@ -74,15 +78,78 @@ def test_plot_acquisition_skips_external_source_catalogs(geometry_type):
         coords=[[0.0, 0.0], [1.0, 0.0]],
     )
 
+    model = LayeredModel(dimension=2, x_limits=[0.0, 1.0])
+    model.add_surface(name="top", depth=0.0)
+    model.add_layer(name="layer", properties={"Vp": 1.0})
+    model.add_surface(name="bottom", depth=1.0)
+
     fig, ax = plt.subplots()
     try:
-        _plot_acquisition(None, acquisition, ax)
+        _plot_acquisition(model, acquisition, ax)
 
         assert [collection.get_label() for collection in ax.collections] == [
             "Receivers (line)"
         ]
     finally:
         plt.close(fig)
+
+
+@pytest.mark.parametrize("coordinate_attrs", [{"units": "m"}, {}])
+@pytest.mark.parametrize("receiver_count", [3, 201])
+def test_layered_plot_draws_acquisition_in_axes_units_on_its_surface(
+    tmp_path, receiver_count, coordinate_attrs
+):
+    # 201 receivers keep the compact surface carpet; 3 become explicit points.
+    # A surface coordinate without units is in the model's units (metres).
+    sim = SeismicSimulation(
+        name="overlay", physics="acoustic", dimension=2, project_path=tmp_path
+    )
+    model = LayeredModel(dimension=2, x_limits=[0.0, 2000.0] * u.m)
+    model.add_surface(name="sea_surface", depth=0.0 * u.m)
+    model.add_layer(name="water", properties={"Vp": 1500.0 * u.m / u.s})
+    seabed = xr.DataArray(
+        [100.0, 300.0],
+        dims=["x"],
+        coords={"x": ("x", [0.0, 2000.0], coordinate_attrs)},
+        attrs={"units": "m"},
+    )
+    model.add_surface(name="seabed", depth=seabed)
+    model.add_layer(name="rock", properties={"Vp": 2500.0 * u.m / u.s})
+    model.add_surface(name="bottom", depth=1000.0 * u.m)
+    sim += model
+
+    acquisition = Acquisition()
+    acquisition.add_sources(kind="scalar", coords=u.Quantity([[500.0, 10.0]], "m"))
+    acquisition.add_receiver_carpet(
+        "seabed_nodes",
+        ReceiverNode(name="hydrophone"),
+        surface=sim.model_surface("seabed"),
+        x=np.linspace(0.0, 2000.0, receiver_count),
+        units="m",
+    )
+    sim += acquisition
+
+    fig, ax = plt.subplots()
+    try:
+        # Plots default to the model's units; ask for km axes.
+        model.plot(
+            "vp",
+            resolution=[3, 3],
+            ax=ax,
+            acquisition=acquisition,
+            axes_units={"x": "km", "z": "km"},
+        )
+        receivers, sources = (
+            np.asarray(collection.get_offsets()) for collection in ax.collections[-2:]
+        )
+    finally:
+        plt.close(fig)
+
+    # Default axes are in km, and receivers sit on the dipping seabed.
+    np.testing.assert_allclose(
+        receivers[[0, receiver_count // 2, -1]], [[0.0, 0.1], [1.0, 0.2], [2.0, 0.3]]
+    )
+    np.testing.assert_allclose(sources, [[0.5, 0.01]])
 
 
 def test_plot_gather_returns_figure_and_axis():
@@ -137,6 +204,53 @@ def test_plot_gather_preserves_all_wavenumbers_and_shared_scale(
         plt.close(fig)
 
 
+def test_plot_gather_applies_the_percentile_clip():
+    trace = _time_trace()
+    limit = float(np.percentile(np.abs(trace.values), 97))
+    fig, ax = plot_gather(trace, clip_percentile=97)
+    try:
+        np.testing.assert_allclose(ax.images[0].get_array(), trace.values)
+        assert ax.images[0].get_clim() == pytest.approx((-limit, limit))
+    finally:
+        plt.close(fig)
+
+    fig, ax = plot_gather(trace)
+    try:
+        np.testing.assert_array_equal(ax.images[0].get_array(), trace.values)
+        maximum = float(np.abs(trace).max())
+        assert ax.images[0].get_clim() == (-maximum, maximum)
+    finally:
+        plt.close(fig)
+
+    with pytest.raises(ValueError, match="either A or clip_percentile"):
+        plot_gather(trace, A=1.0, clip_percentile=97)
+
+
+def test_plot_gather_shares_the_clip_across_wavenumbers():
+    base = _time_trace()
+    trace = xr.concat([base, -4 * base], dim="wavenumber")
+    trace = trace.assign_coords(wavenumber=[-0.01, 0.01])
+    limit = float(np.percentile(np.abs(trace.values), 90))
+    fig, axes = plot_gather(trace, clip_percentile=90)
+    try:
+        for i, axis in enumerate(axes):
+            np.testing.assert_allclose(axis.images[0].get_array(), trace.values[i])
+            assert axis.images[0].get_clim() == pytest.approx((-limit, limit))
+    finally:
+        plt.close(fig)
+
+
+def test_plot_gather_accepts_time_quantities():
+    trace = _time_trace()
+    fig, ax = plot_gather(trace, T_max=400 * u.ms)
+    try:
+        np.testing.assert_array_equal(
+            ax.images[0].get_array(), trace.sel(time=slice(None, 0.4)).values
+        )
+    finally:
+        plt.close(fig)
+
+
 def test_plot_gather_rejects_ambiguous_wavenumber_axes():
     trace = xr.concat([_time_trace(), _time_trace()], dim="wavenumber")
     with pytest.raises(ValueError, match="explicit wavenumber coordinates"):
@@ -156,6 +270,33 @@ def test_diff_gathers_returns_three_axes():
 
     assert len(axes) == 3
     assert all(axis.figure is fig for axis in axes)
+
+
+@pytest.mark.parametrize("stack", ["horizontal", "vertical"])
+def test_diff_gathers_labels_each_panel_once(stack):
+    trace = _time_trace()
+    fig, axes = diff_gathers(trace, 0.8 * trace, stack=stack)
+    try:
+        xlabels = [axis.get_xlabel() for axis in axes]
+        ylabels = [axis.get_ylabel() for axis in axes]
+        receiver, time = xlabels[-1], ylabels[0]
+        assert receiver and time
+        if stack == "vertical":
+            # shared receiver axis below the bottom panel; time on every panel
+            assert xlabels == ["", "", receiver]
+            assert ylabels == [time] * 3
+            width, height = fig.get_size_inches()
+            assert height > 2 * 4  # three panels, each as tall as side by side
+        else:
+            assert xlabels == [receiver] * 3
+            assert ylabels == [time, "", ""]
+        assert [axis.get_title() for axis in axes] == [
+            "Baseline",
+            "Monitor",
+            "Difference",
+        ]
+    finally:
+        plt.close(fig)
 
 
 def test_frequency_plots_accept_dataarrays():
@@ -810,6 +951,36 @@ def test_vtu_optional_edges_preserve_line_and_surface_geometry(cell_type):
         plotter.close()
 
 
+def test_vtu_field_kwargs_stay_on_the_field_and_edges_keep_their_style():
+    pv = pytest.importorskip("pyvista")
+    mesh = pv.ImageData(dimensions=(3, 3, 1)).cast_to_unstructured_grid()
+    mesh.point_data["vp"] = np.linspace(1500.0, 2600.0, mesh.n_points)
+    plotter = pv.Plotter(off_screen=True)
+    try:
+        plot_vtu(
+            mesh,
+            "vp",
+            show_edges=True,
+            edge_color="red",
+            edge_width=3.0,
+            edge_kwargs={"opacity": 0.5},
+            opacity=0.25,
+            smooth_shading=True,
+            scalar_bar=False,
+            plotter=plotter,
+            show=False,
+        )
+        field, edges = plotter.renderer.actors.values()
+        assert field.prop.opacity == pytest.approx(0.25)
+        assert field.mapper.scalar_visibility
+        assert edges.prop.opacity == pytest.approx(0.5)
+        assert edges.prop.line_width == pytest.approx(3.0)
+        assert edges.prop.color == pv.Color("red")
+        assert not edges.mapper.scalar_visibility
+    finally:
+        plotter.close()
+
+
 def test_vtu_optional_edges_do_not_suppress_empty_input_error():
     pv = pytest.importorskip("pyvista")
     mesh = pv.UnstructuredGrid()
@@ -862,6 +1033,36 @@ def test_native_vtu_display_name_and_units_produce_one_scalar_bar_unit(
             mesh.point_data["pressure_1_abs"],
         )
         assert list(plotter.scalar_bars.keys()) == ["Pressure (Magnitude) [Pa]"]
+    finally:
+        plotter.close()
+
+
+def test_vtu_units_survive_clip_box_and_caller_plotter_stays_open(tmp_path):
+    pv = pytest.importorskip("pyvista")
+    path = _write_source_indexed_pressure_vtu(tmp_path)
+    path.write_text(
+        path.read_text().replace(
+            'Name="pressure_1_abs"', 'Name="pressure_1_abs" fs_units="Pa"'
+        )
+    )
+    mesh = read_vtu(path)
+    clipped = mesh.clip_box(mesh.bounds, invert=False)
+    plotter = pv.Plotter(off_screen=True, shape=(1, 2))
+    try:
+        for column, dataset in enumerate((mesh, clipped)):
+            plotter.subplot(0, column)
+            plot_vtu(
+                dataset,
+                field="pressure",
+                source=1,
+                part="abs",
+                show=False,
+                plotter=plotter,
+            )
+            assert any("[Pa]" in title for title in plotter.scalar_bars.keys())
+        # A caller's plotter is never closed by plot_vtu.
+        assert plotter.render_window is not None
+        assert not plotter._closed
     finally:
         plotter.close()
 
@@ -1012,6 +1213,9 @@ def test_vtu_default_scalar_bar_is_horizontal_centered_and_wide():
     assert args["position_y"] == pytest.approx(0.06)
     assert args["width"] == pytest.approx(0.56)
     assert args["height"] == pytest.approx(0.08)
+    # Labels only at the ends, so the centred title never sits on a label.
+    assert args["n_labels"] == 2
+    assert args["title_font_size"] > args["label_font_size"]
 
 
 def test_vtu_scalar_bar_options_override_defaults():
@@ -1169,5 +1373,536 @@ def test_vtu_edge_overlay_does_not_allow_empty_input():
     try:
         with pytest.raises(ValueError):
             plot_vtu(mesh, show_edges=True, plotter=plotter, show=False)
+    finally:
+        plotter.close()
+
+
+def test_gather_axis_uses_receiver_group_coordinates(tmp_path):
+    import json
+
+    import frequensolve as fs
+    from frequensolve.seismic.trace_geometry import receiver_axis
+
+    acquisition = Acquisition()
+    acquisition.add_sources(kind="scalar", coords=fs.Q_([[100, 25]], "m"))
+    node = fs.ReceiverNode(name="h")
+    node.add_component(name="p", field="pressure")
+    acquisition.add_receiver_group(
+        name="line", device=node, coords=fs.Q_([[0, 50], [100, 50], [250, 50]], "m")
+    )
+    simulation = tmp_path / "simulation.json"
+    simulation.write_text(json.dumps({"Acquisition": acquisition.to_fs()}))
+    gather = xr.DataArray(
+        np.zeros((4, 3)),
+        dims=["time", "receiver"],
+        coords={"time": np.arange(4) * 0.01, "receiver": [1, 2, 3]},
+        attrs={"simulation": str(simulation), "receiver_group": "line", "source_id": 1},
+    )
+
+    axis = receiver_axis(gather)
+    np.testing.assert_allclose(axis.values, [0.0, 100.0, 250.0])
+    assert axis.coordinate_index == 0
+    assert axis.label == "X [m]"
+    source = gather.fs.source_coordinates
+    np.testing.assert_allclose(source.to("km").magnitude, [0.1, 0.025])
+
+
+@pytest.mark.parametrize(
+    "stored, requested", [("vp", "Vp"), ("Vp", "vp"), ("Subdomain", "Rank")]
+)
+def test_vtu_property_lookup_ignores_case_and_reads_the_former_rank_name(
+    stored, requested
+):
+    pv = pytest.importorskip("pyvista")
+    mesh = pv.ImageData(dimensions=(3, 3, 1)).cast_to_unstructured_grid()
+    mesh.cell_data[stored] = np.arange(mesh.n_cells, dtype=float)
+    plotter = pv.Plotter(off_screen=True)
+    try:
+        _, plotted = plot_vtu(
+            mesh, requested, show=False, plotter=plotter, return_mesh=True
+        )
+        np.testing.assert_allclose(
+            plotted.cell_data[stored], np.arange(mesh.n_cells, dtype=float)
+        )
+    finally:
+        plotter.close()
+
+
+def _graded_strip(pv, value, name="pressure_1_re"):
+    """A 2D strip with ``value(points)``: 400 small quads on [0, 1] x [0, 1], 10 large ones on [1, 11].
+
+    The small cells cover 1/11 of the area but hold most of the points, as the
+    graded cells around a source do.
+    """
+
+    blocks = []
+    for x0, x1, nx, ny in [(0.0, 1.0, 20, 20), (1.0, 11.0, 10, 1)]:
+        grid = pv.RectilinearGrid(
+            np.linspace(x0, x1, nx + 1), np.linspace(0.0, 1.0, ny + 1), [0.0]
+        )
+        blocks.append(grid.cast_to_unstructured_grid())
+    mesh = blocks[0].merge(blocks[1])
+    mesh.point_data[name] = value(mesh.points)
+    return mesh
+
+
+def _fine_or_coarse(fine, coarse):
+    """Values ``fine`` inside the small cells (x < 0.99) and ``coarse(points)`` elsewhere."""
+
+    return lambda p: np.where(p[:, 0] < 0.99, fine, coarse(p))
+
+
+def test_vtu_clim_percentile_weights_values_by_area():
+    pv = pytest.importorskip("pyvista")
+    mesh = _graded_strip(
+        pv,
+        _fine_or_coarse(
+            10.0, lambda p: np.where(p[:, 0] > 6.0, 1.0, -1.0) * (p[:, 0] - 1.0) / 10.0
+        ),
+    )
+    point_limit = float(np.percentile(np.abs(mesh["pressure_1_re"]), 98))
+    assert point_limit == pytest.approx(
+        10.0
+    )  # the small cells decide a point percentile
+
+    low, high = vtu_clim(mesh, "pressure", percentile=80)
+    assert (low, high) == pytest.approx((-high, high))  # signed field: symmetric
+    assert 0.5 < high < 1.0  # the large cells, 91 % of the area, decide
+
+    plotter, _ = plot_vtu(
+        mesh, "pressure", clim_percentile=80, show=False, return_mesh=True
+    )
+    try:
+        mapper = plotter.renderer.actors[next(iter(plotter.renderer.actors))].mapper
+        assert mapper.scalar_range == pytest.approx((low, high))
+    finally:
+        plotter.close()
+
+
+def test_vtu_clim_percentile_of_a_positive_field_starts_at_its_minimum():
+    pv = pytest.importorskip("pyvista")
+    mesh = _graded_strip(
+        pv, _fine_or_coarse(5000.0, lambda p: 1500.0 + 100.0 * p[:, 0]), name="vp"
+    )
+
+    low, high = vtu_clim(mesh, "vp", percentile=50)
+    assert low == pytest.approx(1600.0)  # the smallest value, at x = 1
+    assert 1600.0 < high < 2600.0
+
+
+def test_vtu_clim_percentile_follows_component_part_and_window():
+    pv = pytest.importorskip("pyvista")
+    mesh = _graded_strip(pv, _fine_or_coarse(100.0, lambda p: np.full(len(p), 2.0)))
+    signed = np.where(mesh.points[:, 0] < 6.0, -1.0, 1.0)
+    real = mesh["pressure_1_re"]
+    mesh.point_data["velocity_1_re"] = np.column_stack([3.0 * real, signed * real])
+    mesh.point_data["velocity_1_im"] = np.column_stack([real, 7.0 * signed * real])
+    mesh.point_data.remove("pressure_1_re")
+
+    assert vtu_clim(mesh, "velocity", component="x", percentile=90) == pytest.approx(
+        (6.0, 6.0)
+    )
+    assert vtu_clim(mesh, "velocity", component="z", percentile=90) == pytest.approx(
+        (-2.0, 2.0)
+    )
+    assert vtu_clim(
+        mesh, "velocity", component="z", part="imag", percentile=90
+    ) == pytest.approx((-14.0, 14.0))
+    # A window over the small cells sees only their values.
+    window = vtu_clim(
+        mesh, "velocity", component="z", percentile=90, bounds=(0.0, 0.9, 0.0, 1.0)
+    )
+    assert window == pytest.approx((-100.0, -100.0))  # all negative there: (-p, max)
+
+
+def test_vtu_plot_rejects_percentile_with_explicit_limits(tmp_path):
+    path = _write_sample_vtu(tmp_path)
+    with pytest.raises(ValueError, match="clim_percentile"):
+        plot_vtu(path, "pressure_1", clim=(0.0, 1.0), clim_percentile=98, show=False)
+
+
+def _write_real_only_velocity_vtu(tmp_path, *, with_imaginary):
+    pv = pytest.importorskip("pyvista")
+    grid = pv.RectilinearGrid(np.linspace(0.0, 1.0, 3), np.linspace(0.0, 1.0, 3), [0.0])
+    mesh = grid.cast_to_unstructured_grid()
+    mesh.point_data["velocity_1_re"] = np.column_stack(
+        [np.arange(mesh.n_points), -np.arange(mesh.n_points)]
+    ).astype(float)
+    names = ["velocity_1_re"]
+    if with_imaginary:
+        mesh.point_data["velocity_1_im"] = 2.0 * mesh.point_data["velocity_1_re"]
+        names.append("velocity_1_im")
+    path = tmp_path / ("frequency.vtu" if with_imaginary else "transient.vtu")
+    mesh.save(path, binary=False)
+    text = path.read_text()
+    for name, part in zip(names, ["Real", "Imaginary"]):
+        text = text.replace(
+            f'Name="{name}"',
+            f'Name="{name}" fs_display_name="Velocity ({part}) [mm/s]" fs_units="mm/s" '
+            'fs_components="x,z"',
+        )
+    path.write_text(text)
+    return path
+
+
+def test_vtu_title_omits_real_for_real_transient_fields(tmp_path):
+    path = _write_real_only_velocity_vtu(tmp_path, with_imaginary=False)
+
+    plotter, mesh = plot_vtu(
+        path, "velocity", component="z", show=False, return_mesh=True
+    )
+    try:
+        assert list(plotter.scalar_bars.keys()) == ["Velocity Z [mm/s]"]
+        np.testing.assert_allclose(
+            mesh["Velocity Z [mm/s]"], mesh["velocity_1_re"][:, 1]
+        )
+    finally:
+        plotter.close()
+
+
+def test_plot_vtu_reads_real_transient_samples_without_a_part_suffix():
+    pv = pytest.importorskip("pyvista")
+    mesh = pv.ImageData(dimensions=(3, 3, 1)).cast_to_unstructured_grid()
+    values = np.linspace(-1.0, 1.0, mesh.n_points)
+    mesh.point_data["pressure_1"] = values
+    plotter = pv.Plotter(off_screen=True)
+    try:
+        for part, expected in (("real", values), ("abs", np.abs(values))):
+            _, plotted = plot_vtu(
+                mesh.copy(),
+                "pressure",
+                part=part,
+                show=False,
+                plotter=plotter,
+                return_mesh=True,
+            )
+            name = plotted.active_scalars_name
+            np.testing.assert_allclose(plotted.point_data[name], expected)
+    finally:
+        plotter.close()
+
+
+def _write_planar_pvtu(tmp_path):
+    pv = pytest.importorskip("pyvista")
+    mesh = pv.ImageData(
+        dimensions=(5, 3, 1), spacing=(100.0, 50.0, 1.0)
+    ).cast_to_unstructured_grid()
+    mesh.point_data["vp"] = np.linspace(1500.0, 3000.0, mesh.n_points)
+    piece = tmp_path / "mesh_0.vtu"
+    mesh.save(piece, binary=False)
+    text = piece.read_text().replace('Name="vp"', 'Name="vp" fs_units="m/s"')
+    piece.write_text(text)
+    points_type = text.split("<Points>")[1].split('type="')[1].split('"')[0]
+    header = tmp_path / "mesh.pvtu"
+    header.write_text(
+        '<?xml version="1.0"?>\n'
+        '<VTKFile type="PUnstructuredGrid" version="1.0" byte_order="LittleEndian">\n'
+        '  <PUnstructuredGrid GhostLevel="0">\n'
+        '    <PPointData><PDataArray type="Float64" Name="vp"/></PPointData>\n'
+        f'    <PPoints><PDataArray type="{points_type}" NumberOfComponents="3"/></PPoints>\n'
+        '    <Piece Source="mesh_0.vtu"/>\n'
+        "  </PUnstructuredGrid>\n"
+        "</VTKFile>\n"
+    )
+    return header
+
+
+def test_plot_vtu_reads_pvtu_and_frames_a_panel(tmp_path):
+    pv = pytest.importorskip("pyvista")
+    from frequensolve.plotting.vtu import _vtu_metadata
+
+    path = _write_planar_pvtu(tmp_path)
+    mesh = read_vtu(path)
+    assert mesh.n_points == 15
+    assert _vtu_metadata(mesh)["point"]["vp"]["units"] == "m/s"
+
+    plotter = pv.Plotter(shape=(1, 2), window_size=(800, 300), off_screen=True)
+    try:
+        for column, exaggeration in enumerate((1.0, 4.0)):
+            plotter.subplot(0, column)
+            before = len(plotter.renderer.actors)
+            plot_vtu(
+                path,
+                "vp",
+                plotter=plotter,
+                show=False,
+                bounds=[0.1, 0.3, 0.0, 0.1] * u.km,
+                vertical_exaggeration=exaggeration,
+                points={"sources": [[150.0, 25.0]], "receivers": [[0.1, 0.05]] * u.km},
+                title="panel",
+                scalar_bar=False,
+            )
+            # mesh, two point sets and the title
+            assert len(plotter.renderer.actors) == before + 4
+            assert plotter.camera.parallel_projection
+            assert plotter.renderer.scale[1] == exaggeration
+        # The caller's plotter is still open for more panels.
+        plotter.subplot(0, 0)
+        plotter.add_text("still open")
+    finally:
+        plotter.close()
+
+
+def test_vtu_title_keeps_part_for_complex_frequency_fields(tmp_path):
+    path = _write_real_only_velocity_vtu(tmp_path, with_imaginary=True)
+
+    for part, title in [
+        ("real", "Velocity Z (Real) [mm/s]"),
+        ("imag", "Velocity Z (Imaginary) [mm/s]"),
+    ]:
+        plotter, _ = plot_vtu(
+            path, "velocity", component="z", part=part, show=False, return_mesh=True
+        )
+        try:
+            assert list(plotter.scalar_bars.keys()) == [title]
+        finally:
+            plotter.close()
+
+
+def test_vtu_title_keeps_the_source_of_a_multi_source_display_name(tmp_path):
+    path = _write_real_only_velocity_vtu(tmp_path, with_imaginary=True)
+    path.write_text(
+        path.read_text().replace("Velocity (Real)", "Velocity (Source 2, Real)")
+    )
+
+    plotter, _ = plot_vtu(path, "velocity", component="x", show=False, return_mesh=True)
+    try:
+        assert list(plotter.scalar_bars.keys()) == [
+            "Velocity (Source 2) X (Real) [mm/s]"
+        ]
+    finally:
+        plotter.close()
+
+
+def _display_xy(plotter, point):
+    pv = pytest.importorskip("pyvista")
+    coordinate = pv._vtk.vtkCoordinate()
+    coordinate.SetCoordinateSystemToWorld()
+    coordinate.SetValue(*point)
+    return np.asarray(coordinate.GetComputedDisplayValue(plotter.renderer), dtype=float)
+
+
+def test_vtu_bounds_crop_and_frame_a_window_above_the_scalar_bar():
+    pv = pytest.importorskip("pyvista")
+    mesh = _graded_strip(pv, lambda p: p[:, 0])
+    width, height = 600, 400
+    plotter = pv.Plotter(off_screen=True, window_size=(width, height))
+    try:
+        result = plot_vtu(
+            mesh,
+            "pressure",
+            bounds=(2.0, 5.0, 0.0, 1.0),
+            vertical_exaggeration=2.0,
+            plotter=plotter,
+            show=False,
+            return_mesh=True,
+        )
+        _, shown = result
+        assert (
+            shown.bounds[0] >= 1.0 and shown.bounds[1] <= 6.0
+        )  # whole cells reaching into x in [2, 5]
+        assert plotter.camera.parallel_projection
+        np.testing.assert_allclose(plotter.scale, [1.0, 2.0, 1.0])
+        # The drawing is cut at the window; the whole cells stay in the data.
+        for actor in plotter.renderer.actors.values():
+            if hasattr(actor, "mapper") and actor.mapper is not None:
+                assert actor.mapper.GetClippingPlanes().GetNumberOfItems() == 4
+        plotter.render()
+        corners = [
+            _display_xy(plotter, (x, 2.0 * z, 0.0))
+            for x in (2.0, 5.0)
+            for z in (0.0, 1.0)
+        ]
+        corners = np.array(corners)
+        bar_top = (0.06 + 0.08) * height
+        assert corners[:, 0].min() >= 0.0 and corners[:, 0].max() <= width
+        assert corners[:, 1].min() > bar_top and corners[:, 1].max() <= height
+        # The window fills the free height: only a small margin is left.
+        assert np.ptp(corners[:, 1]) > 0.8 * (height - bar_top - 0.07 * height)
+    finally:
+        plotter.close()
+
+
+def test_vtu_plot_leaves_a_callers_plotter_open(tmp_path):
+    pv = pytest.importorskip("pyvista")
+    path = _write_sample_vtu(tmp_path)
+    plotter = pv.Plotter(off_screen=True, shape=(1, 2), window_size=(400, 200))
+    try:
+        for column in range(2):
+            plotter.subplot(0, column)
+            assert plot_vtu(path, "pressure_1", plotter=plotter, show=False) is None
+        assert plotter.screenshot(return_img=True).shape[:2] == (200, 400)
+    finally:
+        plotter.close()
+
+
+def test_vtu_bounds_reject_an_empty_window(tmp_path):
+    path = _write_sample_vtu(tmp_path)
+    with pytest.raises(ValueError, match="bounds"):
+        plot_vtu(path, "pressure_1", bounds=(5.0, 6.0, 5.0, 6.0, 5.0, 6.0), show=False)
+
+
+def _write_grid_vtr(tmp_path, layout="xz", coordinate_units=None):
+    """A 2D grid output as Sauce writes it, depth in z (``"xz"``, older solvers)
+    or in the second coordinate (``"xy"``, like 2D VTU), optionally with
+    ``fs_units`` on the coordinate arrays (coordinates are then in those units).
+    """
+
+    pv = pytest.importorskip("pyvista")
+    scale = 1.0 if coordinate_units is None else (1 * u.m).to(coordinate_units).m
+    x = np.linspace(0.0, 2000.0, 41) * scale
+    z = np.linspace(0.0, 1000.0, 21) * scale
+    if layout == "xz":
+        grid = pv.RectilinearGrid(x, np.array([0.0]), z)
+        depth = grid.points[:, 2] / scale
+    else:
+        grid = pv.RectilinearGrid(x, z, np.array([0.0]))
+        depth = grid.points[:, 1] / scale
+    grid.point_data["vp"] = np.where(depth < 400.0, 1500.0, 3000.0).astype(np.float32)
+    grid.point_data["pressure_1_re"] = np.cos(grid.points[:, 0] / 200.0).astype(
+        np.float32
+    )
+    grid.point_data["pressure_1_im"] = np.sin(grid.points[:, 0] / 200.0).astype(
+        np.float32
+    )
+    path = tmp_path / "grid_00000.vtr"
+    grid.save(path, binary=False)
+    text = path.read_text()
+    for name, extra in [
+        ("vp", 'fs_display_name="Vp [m/s]" fs_units="m/s"'),
+        ("pressure_1_re", 'fs_display_name="Pressure (Real) [Pa]" fs_units="Pa"'),
+        ("pressure_1_im", 'fs_display_name="Pressure (Imaginary) [Pa]" fs_units="Pa"'),
+    ]:
+        text = text.replace(f'Name="{name}"', f'Name="{name}" {extra}')
+    if coordinate_units is not None:
+        head, rest = text.split("<Coordinates>")
+        coords, tail = rest.split("</Coordinates>")
+        coords = coords.replace(
+            "<DataArray ", f'<DataArray fs_units="{coordinate_units}" '
+        )
+        text = f"{head}<Coordinates>{coords}</Coordinates>{tail}"
+    path.write_text(text)
+    return path
+
+
+@pytest.mark.parametrize("layout", ["xz", "xy"])
+def test_vtu_helpers_read_and_plot_grid_vtr_outputs_in_x_depth(tmp_path, layout):
+    pv = pytest.importorskip("pyvista")
+    path = _write_grid_vtr(tmp_path, layout)
+
+    mesh = read_vtu(path)
+    # The file's own layout is kept on reading.
+    assert mesh.dimensions == ((41, 1, 21) if layout == "xz" else (41, 21, 1))
+    assert vtu_fields(path) == ["vp", "pressure_1_re", "pressure_1_im"]
+
+    plotter = pv.Plotter(off_screen=True, window_size=(400, 300))
+    try:
+        _, shown = plot_vtu(
+            path,
+            "vp",
+            bounds=(500.0, 1500.0, 200.0, 800.0),
+            plotter=plotter,
+            show=False,
+            return_mesh=True,
+        )
+        assert list(plotter.scalar_bars.keys()) == ["Vp [m/s]"]
+        # Depth moves to the second coordinate, as in 2D domain outputs.
+        assert np.ptp(shown.points[:, 2]) == 0
+        assert shown.bounds[2] <= 200.0 and shown.bounds[3] >= 800.0
+        plotter.render()
+        shallow = _display_xy(plotter, (1000.0, 250.0, 0.0))
+        deep = _display_xy(plotter, (1000.0, 750.0, 0.0))
+        assert shallow[1] > deep[1]  # depth increases down the picture
+        pixels = plotter.screenshot(return_img=True)
+        assert np.ptp(pixels[: int(0.7 * 300)]) > 0  # the panel is not empty
+    finally:
+        plotter.close()
+
+    assert vtu_clim(path, "pressure", percentile=100) == pytest.approx(
+        (-1.0, 1.0), abs=1e-3
+    )
+    plotter, _ = plot_vtu(path, "pressure", show=False, return_mesh=True)
+    try:
+        assert list(plotter.scalar_bars.keys()) == ["Pressure (Real) [Pa]"]
+    finally:
+        plotter.close()
+
+
+@pytest.mark.parametrize("layout", ["xz", "xy"])
+def test_vtu_bounds_and_points_follow_the_coordinate_units_the_file_records(
+    tmp_path, layout
+):
+    pv = pytest.importorskip("pyvista")
+    path = _write_grid_vtr(tmp_path, layout, coordinate_units="km")
+
+    window = [(0.5, 1.5, 0.2, 0.8), [500.0, 1500.0, 200.0, 800.0] * u.m]
+    for bounds in window:  # bare numbers are in the file's km; Pint converts
+        plotter = pv.Plotter(off_screen=True, window_size=(400, 300))
+        try:
+            before = len(plotter.renderer.actors)
+            _, shown = plot_vtu(
+                path,
+                "vp",
+                bounds=bounds,
+                points={"sources": [[1000.0, 0.0]] * u.m, "receivers": [[1.2, 0.0]]},
+                plotter=plotter,
+                show=False,
+                return_mesh=True,
+            )
+            assert np.ptp(shown.points[:, 2]) == 0
+            assert shown.bounds[0] <= 0.5 and shown.bounds[1] >= 1.5
+            assert shown.bounds[1] < 2.0 and shown.bounds[3] < 1.0  # cropped, km
+            sources = [
+                actor
+                for actor in list(plotter.renderer.actors.values())[before:]
+                if getattr(actor, "mapper", None) is not None
+                and actor.mapper.dataset is not None
+                and actor.mapper.dataset.n_points == 1
+            ]
+            np.testing.assert_allclose(
+                sorted(actor.mapper.dataset.points[0, 0] for actor in sources),
+                [1.0, 1.2],
+            )
+        finally:
+            plotter.close()
+    assert vtu_clim(path, "vp", bounds=window[1]) == vtu_clim(
+        path, "vp", bounds=window[0]
+    )
+
+
+def test_read_vtu_rejects_other_file_types(tmp_path):
+    with pytest.raises(ValueError, match=r"\.vtr"):
+        read_vtu(tmp_path / "traces.h5")
+
+
+def test_vtu_plot_draws_curved_cells_with_fine_chords():
+    pv = pytest.importorskip("pyvista")
+    # One biquadratic quad with a bulging top edge.
+    points = np.array(
+        [
+            [0, 0, 0],
+            [2, 0, 0],
+            [2, 2, 0],
+            [0, 2, 0],
+            [1, 0, 0],
+            [2, 1, 0],
+            [1, 2.5, 0],
+            [0, 1, 0],
+            [1, 1.2, 0],
+        ],
+        dtype=float,
+    )
+    mesh = pv.UnstructuredGrid(
+        np.r_[9, np.arange(9)],
+        np.array([pv.CellType.BIQUADRATIC_QUAD], np.uint8),
+        points,
+    )
+    mesh.point_data["vp"] = points[:, 1]
+    plotter = pv.Plotter(off_screen=True)
+    try:
+        _, shown = plot_vtu(mesh, "vp", plotter=plotter, show=False, return_mesh=True)
+        assert shown.n_cells == 1  # the returned mesh keeps the cell
+        drawn = next(iter(plotter.renderer.actors.values())).mapper.dataset
+        assert drawn.n_cells >= 2 * 8 * 8  # eight chords per curved edge
     finally:
         plotter.close()

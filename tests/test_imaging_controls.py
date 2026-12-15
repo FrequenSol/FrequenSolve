@@ -306,14 +306,15 @@ def test_profile_count_and_nodes_and_pint_spacing(simulation):
         im.ControlSpace(
             vp=im.DepthProfile("vp", "sediment", datum="global", nodes=[0.0, 1.0, 3.0])
         ).bind(simulation)
-    # Pint spacing converts to the model's length unit (Sauce default km) and
-    # records the unit on the control.
+    # Pint spacing converts to the model's length unit (the default m for a
+    # bare model) and records the unit on the control.
     quantity = im.ControlSpace(
         vp=im.DepthProfile("vp", "sediment", datum="global", spacing=0.5 * u.km)
     ).bind(simulation)
     control = quantity.block("vp").control
-    assert control.units == "km"
-    assert control.spacing <= 0.5
+    assert control.units == "m"
+    assert control.spacing <= 500.0
+    np.testing.assert_allclose(control.coordinates[[0, -1]], SEDIMENT)
 
 
 def test_held_blocks_pass_the_policy_to_their_controls_and_lattice_sampling(simulation):
@@ -565,7 +566,7 @@ def test_qualified_ordering_follows_authoring_and_restrict(simulation):
         "model.rho",
         "model.grid_vp",
         "model.grid_rho",
-        "model.salt_top",
+        "model.salt",
         "source.1.position",
         "source.2.position",
         "source.1.signature",
@@ -578,7 +579,7 @@ def test_qualified_ordering_follows_authoring_and_restrict(simulation):
     assert stage.blocks == (
         "source.1.signature",
         "source.2.signature",
-        "model.salt_top",
+        "model.salt",
         "model.vp",
         "reflectivity.ip",
     )
@@ -732,6 +733,11 @@ def _vp_at(z):
     return 1800.0 + 0.5 * (np.asarray(z) - SEDIMENT[0])  # 1800 .. 2450 m/s
 
 
+# Bare velocities are m/s; a bare controlled vp is written, and its block's
+# coefficients and bounds are expressed, in Sauce's registered km/s.
+KM_S = 1.0e-3
+
+
 def _logit(p):
     return np.log(p / (1.0 - p))
 
@@ -739,7 +745,12 @@ def _logit(p):
 @pytest.mark.parametrize(
     "prop, transform, limits, expected",
     [
-        ("vp", "identity", (1700.0, 3000.0), lambda r: (1700.0 - r, 3000.0 - r)),
+        (
+            "vp",
+            "identity",
+            (1700.0, 3000.0),
+            lambda r: (KM_S * (1700.0 - r), KM_S * (3000.0 - r)),
+        ),
         (
             "vp",
             "log",
@@ -750,7 +761,10 @@ def _logit(p):
             "vp",
             "inverse",
             (1700.0, 3000.0),
-            lambda r: (1.0 / 3000.0 - 1.0 / r, 1.0 / 1700.0 - 1.0 / r),
+            lambda r: (
+                (1.0 / 3000.0 - 1.0 / r) / KM_S,
+                (1.0 / 1700.0 - 1.0 / r) / KM_S,
+            ),
         ),
         (
             "Sp",
@@ -762,7 +776,7 @@ def _logit(p):
             "vp",
             "identity",
             (None, 3000.0),
-            lambda r: (np.full_like(r, -np.inf), 3000.0 - r),
+            lambda r: (np.full_like(r, -np.inf), KM_S * (3000.0 - r)),
         ),
     ],
 )
@@ -836,8 +850,8 @@ def test_bspline_bounds_are_enforced_at_the_greville_abscissae(simulation):
     greville = np.array([knots[i + 1 : i + 4].mean() for i in range(6)])
     np.testing.assert_allclose(block.coords["z"], greville)
     assert greville[0] == SEDIMENT[0] and greville[-1] == SEDIMENT[1]
-    np.testing.assert_allclose(block.lower, 1700.0 - _vp_at(greville))
-    np.testing.assert_allclose(block.upper, 3000.0 - _vp_at(greville))
+    np.testing.assert_allclose(block.lower, KM_S * (1700.0 - _vp_at(greville)))
+    np.testing.assert_allclose(block.upper, KM_S * (3000.0 - _vp_at(greville)))
 
 
 def test_lattice_bounds_follow_the_reference_per_lattice_node(simulation):
@@ -854,8 +868,8 @@ def test_lattice_bounds_follow_the_reference_per_lattice_node(simulation):
     block = bound.block("vp")
     nodes = block.control.coordinates  # (size, 2), first axis fastest
     r = 1800.0 + 0.1 * nodes[:, 0] + 0.5 * (nodes[:, 1] - SEDIMENT[0])
-    np.testing.assert_allclose(block.lower, 1700.0 - r)
-    np.testing.assert_allclose(block.upper, 3500.0 - r)
+    np.testing.assert_allclose(block.lower, KM_S * (1700.0 - r))
+    np.testing.assert_allclose(block.upper, KM_S * (3500.0 - r))
 
 
 def test_laterally_varying_reference_bounds_hold_along_the_whole_iso_line(
@@ -871,8 +885,8 @@ def test_laterally_varying_reference_bounds_hold_along_the_whole_iso_line(
         vp=im.DepthProfile("vp", "sediment", count=4, limits=(1700.0, 3000.0))
     ).bind(simulation)
     block = bound.block("vp")
-    np.testing.assert_allclose(block.lower, 1700.0 - 1800.0)
-    np.testing.assert_allclose(block.upper, 3000.0 - 2200.0)
+    np.testing.assert_allclose(block.lower, KM_S * (1700.0 - 1800.0))
+    np.testing.assert_allclose(block.upper, KM_S * (3000.0 - 2200.0))
 
     with pytest.raises(ValueError, match="infeasible"):
         im.ControlSpace(
@@ -1055,7 +1069,7 @@ def test_bind_installs_controls_into_a_copy_that_validates(simulation):
     assert water.properties["rho"].id == "grid_rho"
     assert isinstance(water.properties["vp"].control, TensorHatControl)
     salt = bound.simulation.model.implicit_surfaces["salt_top"]
-    assert salt.control.id == "salt_top"
+    assert salt.control.id == "salt"
     assert salt.control.maximum_displacement == 150.0
     assert simulation.model.implicit_surfaces["salt_top"].control is None
 
@@ -1226,10 +1240,10 @@ def test_control_state_from_simulation_carries_authored_baselines(simulation):
     np.testing.assert_array_equal(state["vp"], 0.0)
     np.testing.assert_array_equal(state["salt"], [-100.0, -200.0, -100.0])
     # position placeholders are in Sauce's frame (metres); the fixture's
-    # source points declare no units, i.e. Sauce's default km
+    # source points declare no units, i.e. the default length (m)
     positions = state["src.position"]
-    np.testing.assert_array_equal(positions["source.1.position"], [1.0e6, 1.0e4])
-    np.testing.assert_array_equal(positions["source.2.position"], [2.0e6, 1.0e4])
+    np.testing.assert_array_equal(positions["source.1.position"], [1.0e3, 10.0])
+    np.testing.assert_array_equal(positions["source.2.position"], [2.0e3, 10.0])
     np.testing.assert_array_equal(state["source.1.signature"], [1.0 + 0.0j])
     np.testing.assert_array_equal(state["refl.ip"], 0.0)
     with pytest.raises(ValueError, match="finite"):
@@ -1339,6 +1353,8 @@ def test_to_xarray_exposes_block_coordinates(simulation):
     np.testing.assert_array_equal(profile.values, vector["vp"])
     assert profile.attrs["coordinate_system"] == "seabed_depth"
     assert profile.attrs["transform"] == "log"
+    # Log coefficients are dimensionless whatever the coordinate units.
+    assert profile.attrs["units"] == "dimensionless"
 
     spline = vector.to_xarray("rho")
     control = bound.block("rho").control
@@ -1357,6 +1373,10 @@ def test_to_xarray_exposes_block_coordinates(simulation):
         lattice.values, control.with_coefficients(vector["grid.vp"]).grid
     )
 
+    # Identity coefficients of a bare controlled property are in the solver's
+    # registered units, in which it is written.
+    assert lattice.attrs["units"] == "km/s"
+
     salt = vector.to_xarray("salt")
     assert salt.dims == ("center",)
     np.testing.assert_allclose(salt.coords["x"], [1000.0, 2000.0, 3000.0])
@@ -1369,11 +1389,64 @@ def test_to_xarray_exposes_block_coordinates(simulation):
         "grid.rho",
         "salt",
         "refl.ip",
+        "src.position",
+        "src.signature",
     }
-    with pytest.raises(ValueError, match="per_source"):
-        vector.to_xarray("src.1.signature")
+    # Source quantities stack their per-source blocks; signatures stay complex.
+    per_source = vector.per_source()
+    signature = vector.to_xarray("src.signature")
+    assert signature.dims == ("source", "signature_component")
+    np.testing.assert_array_equal(signature.coords["source"], [1, 2])
+    np.testing.assert_array_equal(
+        signature.values, [per_source[1]["signature"], per_source[2]["signature"]]
+    )
+    position = vector.to_xarray("src.2.position")
+    assert position.dims == ("source", "position_component")
+    np.testing.assert_array_equal(position.coords["position_component"], ["x", "z"])
+    np.testing.assert_array_equal(position.values[0], per_source[2]["position"])
+    xr.testing.assert_identical(dataset["src.signature"], signature)
+    # A key holding several blocks returns them all; unknown keys list the blocks.
+    assert set(vector.to_xarray("src").data_vars) == {"src.position", "src.signature"}
+    assert set(vector.to_xarray("grid").data_vars) == {"grid.vp", "grid.rho"}
+    with pytest.raises(KeyError, match="blocks: vp, rho, grid.vp"):
+        vector.to_xarray("signature")
     state = im.ControlState.from_simulation(bound)
     assert set(state.to_xarray().data_vars) == set(dataset.data_vars)
+
+
+@pytest.mark.parametrize(
+    "transform, units",
+    [("identity", "km/s"), ("inverse", "s/km"), ("log", "dimensionless")],
+)
+def test_to_xarray_units_are_the_coefficient_units(tmp_path, transform, units):
+    model = LayeredModel(name="units", dimension=2, x_limits=[0.0, 4.0] * u.km)
+    model.add_surface(0.0 * u.km, name="top")
+    model.add_layer(
+        name="sediment",
+        physics="acoustic",
+        properties={"vp": 1.9 * u.km / u.s, "rho": 2.0 * u.g / u.cm**3},
+    )
+    model.add_surface(1.5 * u.km, name="bottom")
+    simulation = SeismicSimulation(
+        name="units",
+        physics="acoustic",
+        dimension=2,
+        project_path=tmp_path,
+        model=model,
+    )
+    space = im.ControlSpace(
+        vp=im.GridParameters(
+            "vp", "sediment", spacing=[2.0 * u.km, 1.5 * u.km], transform=transform
+        ),
+        rho=im.DepthProfile("rho", "sediment", count=3, transform=transform),
+    ).bind(simulation)
+    vector = space.zeros()
+    lattice = vector.to_xarray("vp")
+    assert lattice.attrs["units"] == units
+    assert {lattice.coords[d].attrs["units"] for d in lattice.dims} == {"km"}
+    profile = vector.to_xarray("rho")
+    expected = {"identity": "g/cm^3", "inverse": "cm^3/g", "log": "dimensionless"}
+    assert profile.attrs["units"] == expected[transform]
 
 
 def test_transfer_to_between_profile_resolutions_preserves_affine_fields(simulation):
@@ -1477,6 +1550,26 @@ def plt():
 
     yield pyplot
     pyplot.close("all")
+
+
+def test_plot_value_labels_carry_coefficient_units(simulation, plt):
+    from types import SimpleNamespace
+
+    from frequensolve.imaging.controls import _value_label
+
+    bound = _full_space().bind(simulation)
+    vector = bound.random(3)
+
+    ax = vector.plot("vp")  # log coefficients
+    assert ax.get_xlabel() == "vp [dimensionless]"
+    ax = vector.plot("grid.vp")
+    colorbar_axes = ax.figure.axes[-1]
+    assert colorbar_axes.get_ylabel().startswith("grid.vp")
+    # The binding records value units on ResolvedBlock.value_units (imaging-fixes).
+    block = SimpleNamespace(address="grid.vp", transform="identity", value_units="km/s")
+    assert _value_label(block) == "grid.vp [km/s]"
+    block = SimpleNamespace(address="grid.vp", transform="identity")
+    assert _value_label(block) == "grid.vp"
 
 
 def test_plot_renders_profile_lattice_interface_and_source_blocks(simulation, plt):
@@ -1740,7 +1833,11 @@ def test_tensor_to_grid_interpolates_between_control_nodes(simulation, plt):
         {"g": [True, True, True, True, False, True, True, True, True]}
     )
     masked = frozen.ones().to_grid(grid, "g")
-    assert np.isnan(masked.values[2, 2]) and np.isfinite(masked.values[0, 0])
+    # A frozen coefficient between supported ones is interpolated; samples
+    # touched by a frozen coefficient at the lattice edge are NaN.
+    np.testing.assert_allclose(masked.values, 1.0)
+    edge = space.with_support({"g": [False] + [True] * 8}).ones().to_grid(grid, "g")
+    assert np.isnan(edge.values[0, 0]) and edge.values[4, 4] == 1.0
 
 
 def test_profile_to_grid_follows_sloping_surface_and_converts_units(simulation):
@@ -1795,6 +1892,8 @@ def test_grid_degree_turns_uniform_layouts_into_tensor_bsplines(simulation):
         "origin": [0.0, 200.0],
         "spacing": [2000.0, 1300.0 / 3],
         "coefficients": [0.0] * 12,
+        # Bare positions are written in the default length.
+        "units": "m",
     }
     assert same.block("vp").control.to_fs() == control.to_fs()
     assert hat.equivalent(same)
@@ -1831,6 +1930,28 @@ def test_grid_degree_turns_uniform_layouts_into_tensor_bsplines(simulation):
         ).bind(simulation)
 
 
+def test_grid_parameters_keep_angle_axis_units():
+    grid = CartesianGrid(
+        n=[3, 5], x0=[1, 0], x1=[3, 180], dims=["r", "theta"], units=["m", "deg"]
+    )
+    lattice = im.GridParameters("vp", grid=grid).build_control(None)
+    assert lattice.to_fs()["units"] == ["m", "deg"]
+
+    spec = im.GridParameters(
+        "vp",
+        nodes={"r": [1.0, 2.0, 3.0], "theta": [0.0, np.pi / 2, np.pi] * u.rad},
+        coordinate_system="well",
+        pin_zero={"theta": [90.0] * u.deg},
+    )
+    control = spec.build_control(None)
+    assert control.axis_units == (None, "rad")
+    assert [axis["units"] for axis in control.to_fs()["axes"]] == ["m", "rad"]
+    (block,) = spec.resolve("vp", None)
+    pinned = np.isclose(control.coordinates[:, 1], np.pi / 2)
+    np.testing.assert_array_equal(block.upper[pinned], 0.0)
+    assert np.isinf(block.upper[~pinned]).all()
+
+
 def test_pin_zero_fixes_lattice_rows_and_columns_within_the_limits(simulation):
     bound = im.ControlSpace(
         vp=im.GridParameters(
@@ -1849,10 +1970,10 @@ def test_pin_zero_fixes_lattice_rows_and_columns_within_the_limits(simulation):
     assert block.lower.shape == block.upper.shape == (12,)
     np.testing.assert_array_equal(block.lower[pinned], 0.0)
     np.testing.assert_array_equal(block.upper[pinned], 0.0)
-    np.testing.assert_allclose(block.lower[~pinned], 1700.0 - 1900.0)
-    np.testing.assert_allclose(block.upper[~pinned], 3500.0 - 1900.0)
-    clipped = im.ControlVector(np.full(bound.size, 500.0), bound).clip()
-    np.testing.assert_array_equal(clipped["vp"], np.where(pinned, 0.0, 500.0))
+    np.testing.assert_allclose(block.lower[~pinned], KM_S * (1700.0 - 1900.0))
+    np.testing.assert_allclose(block.upper[~pinned], KM_S * (3500.0 - 1900.0))
+    clipped = im.ControlVector(np.full(bound.size, 0.5), bound).clip()
+    np.testing.assert_array_equal(clipped["vp"], np.where(pinned, 0.0, 0.5))
 
     def bind(**kwargs):
         spec = im.GridParameters("vp", "sediment", shape=[3, 4], **kwargs)
@@ -1870,7 +1991,7 @@ def test_pin_zero_fixes_lattice_rows_and_columns_within_the_limits(simulation):
     row = np.isclose(tight.control.coordinates[:, 1], 1500.0)
     np.testing.assert_array_equal(tight.lower[row], 0.0)
     np.testing.assert_array_equal(tight.upper[row], 0.0)
-    np.testing.assert_allclose(tight.lower[~row], 2000.0 - 1900.0)
+    np.testing.assert_allclose(tight.lower[~row], KM_S * (2000.0 - 1900.0))
 
 
 def test_grid_nodes_give_nonuniform_tensor_bsplines_and_their_support(simulation):
@@ -1894,8 +2015,8 @@ def test_grid_nodes_give_nonuniform_tensor_bsplines_and_their_support(simulation
         mask.reshape(3, 7, order="F"), np.repeat([[True] * 6 + [False]], 3, axis=0)
     )
 
-    # Pint lengths convert to the model units (Sauce's default km) and are
-    # recorded on the control; pins convert to the control units.
+    # Pint lengths convert to the model units (the default m for a bare
+    # model) and are recorded on the control; pins convert to the control units.
     units = im.ControlSpace(
         vp=im.GridParameters(
             "vp",
@@ -1905,8 +2026,9 @@ def test_grid_nodes_give_nonuniform_tensor_bsplines_and_their_support(simulation
         )
     ).bind(simulation)
     control = units.block("vp").control
-    assert control.units == "km" and control.degree == (1, 1)
-    np.testing.assert_allclose(control.axis_coordinates[1], [0.2, 1.5])
+    assert control.units == "m" and control.degree == (1, 1)
+    np.testing.assert_allclose(control.axis_coordinates[0], [0.0, 2000.0, 4000.0])
+    np.testing.assert_allclose(control.axis_coordinates[1], [200.0, 1500.0])
     np.testing.assert_array_equal(units.block("vp").upper, [np.inf] * 3 + [0.0] * 3)
 
     def bind(**kwargs):

@@ -730,7 +730,7 @@
         }
       ],
       "additionalProperties": false,
-      "description": "Analytic or sampled scalar source multiplier. Sampled sources interpolate a clamped quintic spline on the recording clock with zero endpoint slope and curvature and zero extension. First and second derivatives use the same spline and require zero endpoint samples."
+      "description": "Analytic or sampled scalar source multiplier. Sampled sources interpolate a clamped quintic spline on the recording clock with zero endpoint slope and curvature and zero extension. First and second derivatives use the same spline and require end samples within 1e-4 of the peak sample magnitude."
     }
   },
   "allOf": [

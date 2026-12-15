@@ -21,6 +21,7 @@ from frequensolve.imaging.extension import (
     ExtensionLinearization,
     ExtensionSpace,
     ExtensionVector,
+    HalfLags,
     HalfOffsets,
     Lags,
 )
@@ -35,6 +36,7 @@ from frequensolve.imaging.regularization import Quadratic
 from frequensolve.imaging.workflows import FWI, NewtonCG, Stage
 from frequensolve.inversion.validation import gradient_taylor_test
 from frequensolve.simulation import SolverConfig
+from frequensolve.solver import EXTENSION_HALF_LAGS
 from frequensolve.units import ureg as u
 from tests.imaging_fakes import FakeImagingSite, layered_simulation
 from tests.test_imaging_jobs import _assert_valid
@@ -53,7 +55,7 @@ def _space():
 
 def _extension(**kwargs):
     options = dict(
-        damping=0.3,
+        damping=0.09,  # lambda; Sauce receives the amplitude 0.3
         lag_penalty=1.0,
         lag_scale=20 * u.ms,
         tolerance=1e-8,
@@ -61,7 +63,7 @@ def _extension(**kwargs):
     )
     options.update(kwargs)
     return Extension(
-        [Lags("vp", count=3, origin=-10 * u.ms, spacing=10 * u.ms)], **options
+        [HalfLags("vp", count=3, origin=-10 * u.ms, spacing=10 * u.ms)], **options
     )
 
 
@@ -164,7 +166,7 @@ def test_shared_frequency_objective_counts_regularization_once(tmp_path, fake):
 
 
 def test_frequency_coupling_default_and_validation():
-    fields = [Lags("vp", count=3, origin=0, spacing=1)]
+    fields = [HalfLags("vp", count=3, origin=0, spacing=1)]
     assert Extension(fields, damping=0.3).frequency_coupling == "shared"
     with pytest.raises(ValueError, match="frequency_coupling"):
         Extension(fields, damping=0.3, frequency_coupling="average")
@@ -226,27 +228,40 @@ def _dense_reduced_normal(fake, lin):
 
 
 def test_lags_and_half_offsets_normalize_units():
-    lags = Lags("vp", count=3, origin=-10 * u.ms, spacing=0.01 * u.s)
+    lags = HalfLags("vp", count=3, origin=-10 * u.ms, spacing=0.01 * u.s)
     assert (lags.count, lags.origin, lags.spacing, lags.units) == (3, -10.0, 10.0, "ms")
     np.testing.assert_allclose(lags.coordinates(), [-0.01, 0.0, 0.01])
     assert lags.to_fs("acoustic_vp") == {
         "control": "acoustic_vp",
-        "lags": {"count": 3, "origin": -10.0, "spacing": 10.0, "units": "ms"},
+        "half_lags": {"count": 3, "origin": -10.0, "spacing": 10.0, "units": "ms"},
+    }
+    # Solvers without imaging.extension.half_lags read full source delays 2*tau.
+    assert lags.to_fs("acoustic_vp", legacy_lags=True) == {
+        "control": "acoustic_vp",
+        "lags": {"count": 3, "origin": -20.0, "spacing": 20.0, "units": "ms"},
     }
     offsets = HalfOffsets("vp", [[-25.0, 0.0], [0.0, 0.0], [25.0, 0.0]], packet_mb=8)
-    assert offsets.n_axis == 3 and offsets.units == "m"
+    # bare half-offsets are in the default length (m) until bound
+    assert offsets.n_axis == 3 and offsets.units is None
+    assert offsets.length_units == "m"
     np.testing.assert_allclose(offsets.coordinates()[:, 0], [-25.0, 0.0, 25.0])
     assert offsets.to_fs()["offsets"]["packet_mb"] == 8.0
+    assert offsets.to_fs()["offsets"]["units"] == "m"
+    bound = offsets.with_default_length("km")
+    assert bound.units == "km"
+    np.testing.assert_allclose(bound.coordinates()[:, 0], [-25e3, 0.0, 25e3])
     km = HalfOffsets("vp", np.array([[0.1, 0.0]]) * u.km)
     np.testing.assert_allclose(km.coordinates(), [[100.0, 0.0]])
-    assert km.units == "m"
+    assert km.units == "km" and km.with_default_length("m") == km
 
+    with pytest.raises(TypeError, match="replaced by HalfLags.*origin / 2"):
+        Lags("vp", count=3, origin=-20 * u.ms, spacing=10 * u.ms)
     with pytest.raises(ValueError, match="count"):
-        Lags("vp", count=0, origin=0.0, spacing=1.0)
+        HalfLags("vp", count=0, origin=0.0, spacing=1.0)
     with pytest.raises(ValueError, match="spacing"):
-        Lags("vp", count=2, origin=0.0, spacing=0.0)
+        HalfLags("vp", count=2, origin=0.0, spacing=0.0)
     with pytest.raises(ValueError, match="quantity"):
-        Lags("vp", count=2, origin=1 * u.m, spacing=1.0)
+        HalfLags("vp", count=2, origin=1 * u.m, spacing=1.0)
     with pytest.raises(ValueError, match="half_offsets"):
         HalfOffsets("vp", [[1.0, 2.0, 3.0, 4.0]])
     with pytest.raises(ValueError, match="packet_mb"):
@@ -263,7 +278,7 @@ def test_extension_validates_and_serializes():
         "damping": 0.3,
         "relative_tolerance": 1e-8,
         "absolute_tolerance": 0.0,
-        "max_iterations": 100,
+        "max_iterations": 200,
         "require_convergence": True,
         "lag_penalty": 1.0,
         "lag_scale": {"value": 20.0, "units": "ms"},
@@ -278,7 +293,9 @@ def test_extension_validates_and_serializes():
         _extension(damping=0.0)
     with pytest.raises(ValueError, match="lag_penalty > 0 requires lag_scale"):
         Extension(
-            [Lags("vp", count=2, origin=0.0, spacing=1.0)], damping=0.1, lag_penalty=1.0
+            [HalfLags("vp", count=2, origin=0.0, spacing=1.0)],
+            damping=0.1,
+            lag_penalty=1.0,
         )
     with pytest.raises(ValueError, match="offset_penalty > 0"):
         Extension([HalfOffsets("vp", [[1.0, 0.0]])], damping=0.1, offset_penalty=1.0)
@@ -287,7 +304,7 @@ def test_extension_validates_and_serializes():
     with pytest.raises(ValueError, match="duplicate"):
         Extension(
             [
-                Lags("vp", count=2, origin=0.0, spacing=1.0),
+                HalfLags("vp", count=2, origin=0.0, spacing=1.0),
                 HalfOffsets("vp", [[1.0, 0.0]]),
             ],
             damping=0.1,
@@ -298,7 +315,7 @@ def test_extension_validates_and_serializes():
         Extension([], damping=0.1)
     with pytest.raises(ValueError, match="convertible"):
         Extension(
-            [Lags("vp", count=2, origin=0.0, spacing=1.0)],
+            [HalfLags("vp", count=2, origin=0.0, spacing=1.0)],
             damping=0.1,
             lag_penalty=1.0,
             lag_scale=(1.0, "m"),
@@ -347,8 +364,9 @@ def test_extension_space_layout_and_vector_round_trip(setup, tmp_path):
     np.testing.assert_array_equal(ExtensionVectorFile.read(path).pack(), taps.values)
 
     dataset = taps.to_xarray()
-    assert dataset["vp"].dims == ("depth", "lag") or dataset["vp"].dims[-1] == "lag"
-    np.testing.assert_allclose(dataset["vp"].coords["lag"].values, [-0.01, 0.0, 0.01])
+    assert dataset["vp"].dims[-1] == "tau"
+    np.testing.assert_allclose(dataset["vp"].coords["tau"].values, [-0.01, 0.0, 0.01])
+    assert dataset["vp"].coords["tau"].attrs["units"] == "s"
     np.testing.assert_array_equal(dataset["vp"].values, taps["vp"])
 
     with pytest.raises(ValueError, match="entries"):
@@ -356,7 +374,7 @@ def test_extension_space_layout_and_vector_round_trip(setup, tmp_path):
     with pytest.raises(ValueError, match="real"):
         ExtensionVector(np.zeros(15, dtype=complex), space)
     wrong = ExtensionSpace(
-        problem.full_space, Lags("vp", count=2, origin=0.0, spacing=1.0)
+        problem.full_space, HalfLags("vp", count=2, origin=0.0, spacing=1.0)
     )
     with pytest.raises(ValueError, match="shape"):
         ExtensionVector.from_file(path, wrong)
@@ -365,10 +383,32 @@ def test_extension_space_layout_and_vector_round_trip(setup, tmp_path):
             ControlSpace(
                 vp=DepthProfile("vp", "sediment", count=2), src=SourceParameters()
             ).bind(sim),
-            Lags("src", count=2, origin=0.0, spacing=1.0),
+            HalfLags("src", count=2, origin=0.0, spacing=1.0),
         )
     with pytest.raises(ValueError, match="not a block"):
-        ExtensionSpace(problem.full_space, Lags("qp", count=2, origin=0.0, spacing=1.0))
+        ExtensionSpace(
+            problem.full_space, HalfLags("qp", count=2, origin=0.0, spacing=1.0)
+        )
+
+
+def test_half_offset_vector_to_xarray_labels_offset_components(setup):
+    sim, problem, xp = setup
+    offsets = [[-25.0, 0.0], [0.0, 0.0], [25.0, 10.0]]
+    space = ExtensionSpace(problem.full_space, HalfOffsets("vp", offsets))
+    taps = space.pack({"vp": np.arange(15.0).reshape(5, 3, order="F")})
+
+    image = taps.to_xarray()["vp"]
+
+    assert image.dims[-1] == "offset" and image.shape[-1] == 3
+    np.testing.assert_array_equal(image.coords["offset"].values, [0, 1, 2])
+    np.testing.assert_allclose(image.coords["half_offset_x"].values, [-25.0, 0.0, 25.0])
+    np.testing.assert_allclose(image.coords["half_offset_z"].values, [0.0, 0.0, 10.0])
+    assert image.coords["half_offset_x"].attrs["units"] == "m"
+    np.testing.assert_array_equal(image.values, taps["vp"])
+    gather = image.swap_dims(offset="half_offset_x")
+    np.testing.assert_array_equal(
+        gather.sel(half_offset_x=25.0).values, taps["vp"][:, 2]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -422,7 +462,7 @@ def test_extend_shares_state_and_rejects_unsupported_setups(tmp_path, fake, setu
     # field must borrow a block of the space
     with pytest.raises(ValueError, match="not a block"):
         problem.extend(
-            Extension([Lags("qp", count=2, origin=0.0, spacing=1.0)], damping=0.1)
+            Extension([HalfLags("qp", count=2, origin=0.0, spacing=1.0)], damping=0.1)
         )
     with pytest.raises(TypeError):
         problem.extend({"fields": []})
@@ -465,6 +505,32 @@ def _extension_jobs(fake):
     ]
 
 
+def test_solver_without_half_lags_receives_full_delays(tmp_path, fake, monkeypatch):
+    _, problem = _problem(tmp_path, fake, frequencies=[4.0])
+    native, _ = problem.extend(_extension()).solve()
+    monkeypatch.setattr(
+        problem, "_solver_supports", lambda operation: operation != EXTENSION_HALF_LAGS
+    )
+    legacy, _ = problem.extend(_extension()).solve()
+    jobs = _extension_jobs(fake)
+    payloads = [job.to_fs()["fwi_operator"]["extension"] for job in jobs]
+    old = [p for p in payloads if "lags" in p["fields"][0]]
+    assert old and len(old) + sum(
+        "half_lags" in p["fields"][0] for p in payloads
+    ) == len(payloads)
+    for payload in old:
+        assert payload["fields"][0]["lags"] == {
+            "count": 3,
+            "origin": -20.0,
+            "spacing": 20.0,
+            "units": "ms",
+        }
+        if "solver" in payload:
+            assert payload["solver"]["lag_scale"] == {"value": 40.0, "units": "ms"}
+    # The doubled delays and lag_scale give the same penalty, so the same taps.
+    np.testing.assert_allclose(legacy.values, native.values, rtol=1e-12)
+
+
 @pytest.mark.parametrize("frequency", [4.0, 4.0 - 0.5j])
 def test_extension_jobs_validate_against_the_pinned_schema(tmp_path, fake, frequency):
     sim, problem = _problem(tmp_path, fake, frequencies=[frequency])
@@ -501,7 +567,12 @@ def test_extension_jobs_validate_against_the_pinned_schema(tmp_path, fake, frequ
         assert op["extension"]["fields"] == [
             {
                 "control": "vp",
-                "lags": {"count": 3, "origin": -10.0, "spacing": 10.0, "units": "ms"},
+                "half_lags": {
+                    "count": 3,
+                    "origin": -10.0,
+                    "spacing": 10.0,
+                    "units": "ms",
+                },
             }
         ]
         assert "control_sensitivities" not in payload
@@ -679,10 +750,13 @@ def test_solve_matches_the_closed_form_taps(setup, fake):
 def test_unconverged_inner_solve_is_reported(tmp_path, fake):
     sim, problem = _problem(tmp_path, fake)
     xp = problem.extend(_extension(max_iterations=0))
-    with pytest.raises(RuntimeError, match="did not converge"):
+    with pytest.raises(RuntimeError, match="did not converge") as failure:
         xp.value()
+    assert "relative residual" in str(failure.value)
+    assert "raise relative_damping, damping" in str(failure.value)
     lenient = problem.extend(_extension(max_iterations=0, require_convergence=False))
-    assert np.isfinite(lenient.value())
+    with pytest.warns(RuntimeWarning, match="require_convergence=False"):
+        assert np.isfinite(lenient.value())
     assert not lenient.linearize().converged
 
 
@@ -769,7 +843,7 @@ def test_extension_jacobian_is_typed_and_passes_the_adjoint_test(setup, fake):
     assert report["passed"], report
     with pytest.raises(ValueError, match="different extension space"):
         B @ ExtensionSpace(
-            problem.full_space, Lags("vp", count=3, origin=0.0, spacing=2.0)
+            problem.full_space, HalfLags("vp", count=3, origin=0.0, spacing=2.0)
         ).random(1)
 
     N = lin.tap_normal
@@ -823,6 +897,17 @@ def test_check_runs_every_identity(setup):
     report = xp.restrict(frequencies=[4.0]).check(seed=3, tolerance=1e-8)
     assert report["adjoint"]["passed"] and report["normal"]["passed"]
     assert report["reduced_normal"]["passed"] and report["taylor"]["passed"]
+    assert report["passed"]
+
+
+def test_check_tolerance_follows_the_solver_precision(setup):
+    from frequensolve.imaging.operators import adjoint_test_tolerance
+
+    sim, problem, xp = setup
+    view = xp.restrict(frequencies=[4.0])
+    report = view.check(seed=3, taylor=False)
+    # single-precision solves cannot meet a double-precision tolerance
+    assert report["tolerance"] == adjoint_test_tolerance(sim) == 1.0e-2
     assert report["passed"]
 
 

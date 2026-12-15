@@ -277,6 +277,55 @@ def test_illumination_reuses_frozen_joint_normal_and_preserves_rtm_default(tmp_p
     np.testing.assert_allclose(calibration.apply(raw).values, first.values)
 
 
+@pytest.mark.parametrize("degree", [1, 3])
+def test_illumination_smooths_bspline_lattices_on_their_breakpoints(
+    tmp_path, monkeypatch, degree
+):
+    # Open-knot Greville abscissae crowd towards the ends; the interior keeps
+    # the breakpoint spacing that sets the box radius.
+    from frequensolve.imaging.curvature import NativeCurvature
+
+    radii = []
+    rickett = NativeCurvature.rickett
+
+    def recording(self, *args, **kwargs):
+        radii.append(tuple(int(r) for r in kwargs["smoothing_radii"]))
+        return rickett(self, *args, **kwargs)
+
+    monkeypatch.setattr(NativeCurvature, "rickett", recording)
+    lattice = im.GridParameters("vp", "sediment", shape=[5, 4], degree=degree)
+    problem = _problem(
+        tmp_path, StatisticalSite(), controls=im.ControlSpace(vp=lattice)
+    )
+    lin = problem.linearize()
+    block = lin.space.block("vp")
+    if degree == 3:
+        assert not np.allclose(
+            np.diff(block.coords["z"]), np.diff(block.coords["z"])[0]
+        )
+    # Breakpoints 1000 m (x: 4000 m / 4 spans) and 433 m (z: 1300 m / 3 spans) apart.
+    smoothing = {"x": 1500.0, "z": 400.0}
+    reference = im.ControlVector(np.linspace(1.0, 2.0, lin.space.size), lin.space)
+    calibration = lin.illumination(
+        im.ReferenceIllumination(reference=reference, smoothing=smoothing)
+    )
+    assert radii == [(2, 1)]
+    assert np.isfinite(calibration.weights.values).all()
+
+    uneven = im.GridParameters(
+        "vp",
+        "sediment",
+        nodes={"x": [0.0, 1000.0, 4000.0], "z": [200.0, 1500.0]},
+        degree=degree,
+    )
+    problem = _problem(
+        tmp_path, StatisticalSite(), controls=im.ControlSpace(vp=uneven), name="uneven"
+    )
+    lin = problem.linearize()
+    with pytest.raises(ValueError, match="regularly spaced"):
+        lin.illumination(im.ReferenceIllumination(reference=lin.space.zeros() + 1.0))
+
+
 def native_solver():
     executable = os.environ.get("FS_CURVATURE_SOLVER")
     if not executable:

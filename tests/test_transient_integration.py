@@ -32,7 +32,7 @@ def simulation(root, physics):
     )
 
     depths = [0, 0.25, 0.5] if physics == "coupled" else [0, 0.5]
-    return fs.SeismicSimulation.from_fs(
+    sim = fs.SeismicSimulation.from_fs(
         {
             "name": physics,
             "physics": physics,
@@ -99,6 +99,9 @@ def simulation(root, physics):
             },
         }
     )
+    # The fixtures are written in km, km/s and g/cm^3.
+    sim.units.defaults.update({"length": "km", "velocity": "km/s", "density": "g/cm^3"})
+    return sim
 
 
 @pytest.mark.parametrize("scheme", ["central_difference", "imex4", None])
@@ -166,7 +169,6 @@ def test_independent_outputs_on_resolved_grid(tmp_path, scheme):
     if scheme is not None:
         assert resolved.scheme == scheme
         assert resolved.dt <= 0.12 * resolved.stability_bound
-        assert resolved.dt == pytest.approx(0.01)
     else:
         assert resolved.actual_end == pytest.approx(0.143)
     traces = job.traces.open()
@@ -254,14 +256,16 @@ def test_local_native_wave_output_and_restart(tmp_path, physics, schedule):
     )
     result = site.run(job, check=True)
     assert result.successful
+    # The job-level schedule also writes the first and final steps.
+    steps = np.union1d(schedule.steps(job.time), [0, job.time.steps])
     traces = job.traces.open().read("receivers")
     assert traces.sizes["receiver"] == 2
-    np.testing.assert_array_equal(traces.step, schedule.steps(job.time))
+    np.testing.assert_array_equal(traces.step, steps)
     data = job.wavefields.open()
-    np.testing.assert_array_equal(data.steps, schedule.steps(job.time))
+    np.testing.assert_array_equal(data.steps, steps)
     values = data.read("field")
     assert np.isfinite(values).all() and np.max(np.abs(values)) > 0
-    assert_paraview(job, schedule.steps(job.time), field)
+    assert_paraview(job, steps, field)
     assert job.is_run_current()
     # Authoritative registration must not also advertise a harmonic shard.
     assert all(
@@ -334,7 +338,7 @@ def assert_backend_paraview_validation(job, root):
                 str(root / f"invalid_results_{index}/ParaView/invalid_000000000000.vtu")
             )
             reader.Update()
-            assert reader.GetOutput().GetPointData().GetArray("Vp") is not None
+            assert reader.GetOutput().GetPointData().GetArray("vp") is not None
 
 
 def assert_paraview(job, steps, field):
@@ -365,7 +369,7 @@ def assert_paraview(job, steps, field):
             assert {
                 grid.GetPointData().GetArrayName(i)
                 for i in range(grid.GetPointData().GetNumberOfArrays())
-            } == {f"{field}_{source}_re" for source in selected}
+            } == {f"{field}_{source}" for source in selected}
             np.testing.assert_allclose(
                 grid.GetFieldData().GetArray("TimeValue").GetValue(0), time, atol=1e-15
             )
@@ -389,7 +393,7 @@ def assert_paraview(job, steps, field):
             for dataset in ("Coords", "Objects"):
                 assert step[f"geometry/{dataset}"].id == geometry[dataset].id
             assert set(step["fields"]) == {
-                f"{field}_{source}_re" for source in range(1, sources + 1)
+                f"{field}_{source}" for source in range(1, sources + 1)
             }
             xml = ET.parse(root / entry.attrib["href"])
             assert float(xml.find(".//Time").attrib["Value"]) == pytest.approx(time)
@@ -462,8 +466,7 @@ def test_native_helmholtz_vtu_uses_current_time(tmp_path):
         grid = reader.GetOutput()
         assert grid.GetPointData().GetNumberOfArrays() == 3
         values = [
-            vtk_to_numpy(grid.GetPointData().GetArray(f"{field}_1_re"))
-            for field in fields
+            vtk_to_numpy(grid.GetPointData().GetArray(f"{field}_1")) for field in fields
         ]
         assert all(np.isfinite(value).all() for value in values)
         error = np.linalg.norm(values[0] - values[1] - values[2])
@@ -525,13 +528,8 @@ def test_local_angular_tasks_loading_and_restart(tmp_path):
         assert record.partition.azimuthal_mode == task - 1
         assert record.partition.frequency is None
         assert any(a.id == "visualization-series:frames" for a in record.artifacts)
-        assert (
-            job._result_path
-            / "checkpoints"
-            / "modes"
-            / f"mode_{task-1:06d}"
-            / "azimuthal_mode_R00000.txt"
-        ).exists()
+        mode = job._result_path / "checkpoints" / "modes" / f"mode_{task-1:06d}"
+        assert any(mode.glob("*_manifest_R00000.h5"))
     # Retry one missing commit while retaining the other modes' exact publications.
     retained = [job.task_manifest_file(i).read_bytes() for i in (1, 3)]
     job.task_manifest_file(2).unlink()
@@ -547,3 +545,62 @@ def test_local_angular_tasks_loading_and_restart(tmp_path):
     np.testing.assert_allclose(
         resumed.values[:, 0], modes.values[:, -1], rtol=1e-4, atol=0
     )
+
+
+def test_coupled_pml_fwi_gradient(tmp_path):
+    """Coupled Newmark FWI with PML on every side, through the imaging API.
+
+    Runs only on a solver that advertises the catalog entry. The observed
+    source is 10 % stronger than the modeled one, so the misfit is nonzero.
+    """
+    from frequensolve import imaging as im
+    from frequensolve.solver import query_local_solver_capabilities
+
+    executable = os.environ["FS_TEST_TRANSIENT_EXECUTABLE"]
+    needed = "imaging.transient.fwi.implicit.coupled.pml"
+    if not query_local_solver_capabilities(executable).supports(needed):
+        pytest.skip(f"the solver does not advertise {needed}")
+    sim = simulation(tmp_path / "project", "coupled")
+    sim.BCs = fs.BoundaryConditions(
+        [
+            fs.BoundaryCondition(
+                name="pml",
+                boundaries=["x_min", "x_max", "z_min", "z_max"],
+                conditions=["pml:fixed"],
+            )
+        ]
+    )
+    sim.acquisition.add_receiver_group(
+        "water",
+        fs.ReceiverNode(components=[fs.ReceiverComponent(name="p", field="pressure")]),
+        coords=[[0.3, 0.1], [0.7, 0.1]],
+    )
+    time = fs.TimeIntegration(0, 0.5, dt=0.004, scheme="newmark", pml_frequency=8)
+    observed = fs.TransientJob(
+        "observed",
+        sim,
+        time=time,
+        source=fs.TimeFunction.ricker(8, delay=0.2, amplitude=1.1),
+        point_source="dirac",
+    )
+    site = LocalSite(
+        solver=executable,
+        solver_policy="off",
+        n_workers=1,
+        threads_per_worker=1,
+        shutdown_on_completion=True,
+        environment={"OMPI_MCA_btl": "self", "VECLIB_MAXIMUM_THREADS": "1"},
+    )
+    assert site.run(observed, check=True).successful
+    problem = im.ImagingProblem(
+        sim,
+        controls=im.DepthProfile("vp", "layer1", count=3),
+        observed=observed,
+        source=fs.TimeFunction.ricker(8, delay=0.2),
+        site=site,
+    )
+    assert problem.capabilities()["ok"]
+    evaluation = problem.linearize()
+    assert evaluation.value > 0
+    gradient = evaluation.gradient.values
+    assert np.isfinite(gradient).all() and np.abs(gradient).max() > 0

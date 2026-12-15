@@ -406,7 +406,9 @@ def test_aperture_encodings_store_only_nonzero_entries(
     assert sum(len(field.terms) for field in encoding.fields) == sources * nodes
 
 
-@pytest.mark.parametrize("default_units,expected", [({}, "km"), ({"length": "m"}, "m")])
+@pytest.mark.parametrize(
+    "default_units,expected", [({}, "m"), ({"length": "km"}, "km")]
+)
 def test_aperture_preserves_implicit_source_length_units(
     tmp_path, default_units, expected
 ):
@@ -435,7 +437,7 @@ def test_aperture_normalizes_inline_coordinate_metadata(tmp_path):
         sources=[
             PointSource("a", np.array([1000.0, 10.0]) * ureg.m),
             PointSource("b", CoordinateValue([2.0, 0.01], units="km")),
-            PointSource("c", [3.0, 0.01]),  # implicit simulation units: km
+            PointSource("c", [3000.0, 10.0]),  # bare: the default length, m
         ],
     )
     simulation.acquisition.set_sources(geometry)

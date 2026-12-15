@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Mapping
 
+from frequensolve.units import _magnitude_in, is_quantity
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.mixins import TypeTaggedMixin
 
@@ -66,7 +67,7 @@ class PowerLawDispersion(DispersionRelation):
     """Power-law frequency-dependent dispersion relation.
 
     Args:
-        f0: Reference frequency in hertz.
+        f0: Reference frequency, a Pint frequency or bare hertz.
         alpha: Power-law exponent.
     """
 
@@ -78,7 +79,7 @@ class PowerLawDispersion(DispersionRelation):
             alpha: Power-law exponent.
         """
 
-        self.f0 = f0
+        self.f0 = _magnitude_in(f0, "Hz", "f0")
         self.alpha = alpha
 
     @classmethod
@@ -112,7 +113,7 @@ class TablulatedDispersion(DispersionRelation):
     """Table-based dispersion relation with interpolation controls.
 
     Args:
-        frequencies: Tabulated frequencies in hertz.
+        frequencies: Tabulated frequencies, Pint frequencies or bare hertz.
         values: Scaling values corresponding to ``frequencies``.
         interpolation: Interpolation method between tabulated frequencies.
         extrapolation: Extrapolation method outside the tabulated range.
@@ -134,7 +135,9 @@ class TablulatedDispersion(DispersionRelation):
             extrapolation: Extrapolation policy outside the sampled range.
         """
 
-        self.frequencies = frequencies
+        if is_quantity(frequencies):
+            frequencies = frequencies.to("Hz").magnitude.tolist()
+        self.frequencies = _magnitude_in(frequencies, "Hz", "frequencies")
         self.values = values
         self.interpolation = interpolation
         self.extrapolation = extrapolation

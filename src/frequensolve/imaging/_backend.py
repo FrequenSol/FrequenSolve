@@ -64,6 +64,7 @@ from frequensolve.orchestrator.sites.base import (
     _remove_emptied_directories,
 )
 from frequensolve.orchestrator.sites.execution import resolve_execution
+from frequensolve.orchestrator.utils.progress import ProgressGroup
 from frequensolve.project import Project
 from frequensolve.simulation.jobs.base import BaseJob
 
@@ -230,6 +231,17 @@ def _require_file(path: Path, what: str) -> Path:
 # ---------------------------------------------------------------------------
 
 
+def _read_covector(path: Path) -> ControlVectorFile:
+    """Read one task covector in either layout Sauce writes.
+
+    ``fs-control-vector-1`` files (``covector``) and native
+    ``/controls/<block>`` vectors (WRI's ``model_covector``) are both
+    accepted; the file's ``/schema`` decides.
+    """
+
+    return ControlVectorFile.read(path)
+
+
 def task_covectors(
     job: FWIOperatorJob,
     factors: Optional[Sequence[Mapping[str, float]]] = None,
@@ -241,10 +253,10 @@ def task_covectors(
     first = None
     for task in _tasks(job):
         path = _require_file(job.covector_file(task), f"task {task} covector")
-        part = ControlVectorFile.read(path, native=False)
+        part = _read_covector(path)
         if first is None:
-            first = (part.names, part.sizes)
-        elif (part.names, part.sizes) != first:
+            first = (part.native, part.names, part.sizes)
+        elif (part.native, part.names, part.sizes) != first:
             raise ValueError(f"{path} has a different block layout than task 1")
         if factors is not None:
             for name in part.blocks:
@@ -273,6 +285,8 @@ def reduce_covectors(
     differ), so the block layout and material-basis identities must agree;
     the reduced file preserves those identities and carries task 1's fingerprints.
     ``output`` selects the covector of one entry of a multi-direction normal.
+    Task parts may use either covector layout (see :func:`_read_covector`);
+    the reduction keeps it.
     """
 
     weight = frequency_weights(job, weights)
@@ -295,7 +309,7 @@ def reduce_covectors(
         path = _require_file(
             job.covector_file(task, output=output), f"task {task} covector"
         )
-        part = ControlVectorFile.read(path, native=False)
+        part = _read_covector(path)
         if first is None:
             first = part
             blocks = {
@@ -303,6 +317,8 @@ def reduce_covectors(
             }
             support = {name: part.support_mask(name) for name in part.blocks}
             continue
+        if part.native != first.native:
+            raise ValueError(f"{path} has a different vector layout than task 1")
         if part.names != first.names or part.sizes != first.sizes:
             raise ValueError(f"{path} has a different block layout than task 1")
         if part.control_spaces != first.control_spaces:
@@ -320,6 +336,7 @@ def reduce_covectors(
         support={name: mask for name, mask in support.items() if not mask.all()},
         support_min_support=first.support_min_support,
         control_spaces=dict(first.control_spaces),
+        native=first.native,
     )
 
 
@@ -585,6 +602,8 @@ class Backend:
         self._worker_seconds = 0.0
         self._unmeasured_runs = 0
         self._recorders: Dict[int, List[BaseJob]] = {}
+        # Every job of this backend shares one notebook progress display.
+        self.progress = ProgressGroup(f"FrequenSolve runs: {self.prefix}")
 
     @property
     def site(self) -> BaseSite:
@@ -810,8 +829,9 @@ class Backend:
                 when the run does not succeed.
         """
 
-        handle = self.submit(job, postprocess_only=postprocess_only)
-        result = handle.wait(check=check)
+        with self.progress:
+            handle = self.submit(job, postprocess_only=postprocess_only)
+            result = handle.wait(check=check)
         self._record_timing(result, handle)
         return result
 
@@ -841,7 +861,8 @@ class Backend:
             ]
             for job in jobs:
                 self._record(job)
-            results = site.wait_all(handles, check=check)
+            with self.progress:
+                results = site.wait_all(handles, check=check)
             for result, handle in zip(results, handles):
                 self._record_timing(result, handle)
             return results
@@ -851,9 +872,10 @@ class Backend:
 
     def run_preparation(self, job: BaseJob, *, check: bool = True) -> RunResult:
         """Account geometry-only preparation with the site's default rank profile."""
-        handle = self.site.submit(job)
-        self._record(job)
-        result = handle.wait(check=check)
+        with self.progress:
+            handle = self.site.submit(job)
+            self._record(job)
+            result = handle.wait(check=check)
         self._record_timing(result, handle)
         return result
 
