@@ -307,6 +307,10 @@ Imaging
      - Elastic parameter charts, cross-talk, and mixed control spaces.
      - Configured site.
      - :download:`05_imaging_parameterizations.ipynb <../../../tutorials/09_imaging/05_imaging_parameterizations.ipynb>`
+   * - 9.7 Cartesian Extended Images
+     - Compare Vp and Vs gathers from one coupled migration and filter along half-offset.
+     - Configured site with extended FWI imaging and Matplotlib.
+     - :download:`07_cartesian_extended_images.ipynb <../../../tutorials/09_imaging/07_cartesian_extended_images.ipynb>`
    * - 9.A1 Misfit Functions
      - Misfits against cycle skipping and outliers.
      - Configured site.

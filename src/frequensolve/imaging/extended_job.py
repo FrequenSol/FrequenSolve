@@ -11,10 +11,20 @@ import numpy as np
 import xarray as xr
 
 from frequensolve.geometry.grids import CartesianGrid
-from frequensolve.imaging._extended_result import open_image, plan
+from frequensolve.imaging._extended_result import (
+    Condition,
+    open_image,
+    ordered_products,
+    plan,
+)
 from frequensolve.imaging.data import ObservedData, TraceStoreRef
 from frequensolve.imaging.extended_image import HalfShifts, _index, _numbers, _step
-from frequensolve.imaging.jobs import ImageKernelJob, _input_path, _receiver_group_names
+from frequensolve.imaging.jobs import (
+    ImageKernelJob,
+    ImageSpec,
+    _input_path,
+    _receiver_group_names,
+)
 from frequensolve.simulation.jobs.forward import FrequencyDomainJob
 from frequensolve.simulation.jobs.transient import TransientJob
 from frequensolve.simulation.time import _EXPLICIT_SCHEMES
@@ -23,6 +33,62 @@ _PRESSURE = "pressure_correlation"
 _DISPLACEMENT = "displacement_correlation"
 _ACOUSTIC = "energy:acoustic"
 _ELASTIC = "energy:elastic"
+
+
+_FLUID = {"vp", "sp", "k", "beta", "qp", "rho"}
+_SOLID = {
+    "vp",
+    "vs",
+    "rho",
+    "epsilon",
+    "delta",
+    "gamma",
+    "sp",
+    "ss",
+    "k",
+    "ks",
+    "kp",
+    "lambda",
+    "mu",
+    "qp",
+    "qs",
+}
+_FWI_PROPERTIES = {"acoustic": _FLUID, "elastic": _SOLID, "coupled": _FLUID | _SOLID}
+
+
+def _condition(
+    value: Any, allowed: set[str], physics: str, transient: bool
+) -> Condition:
+    """Accept the same IC/property pairs as ImageKernelJob, always over all shots."""
+    spec = ImageSpec.from_value(value)
+    if spec.extension is not None:
+        raise ValueError(
+            "ExtendedImageJob uses shared shifts and cannot take a per-image extension"
+        )
+    if spec.sources is not None:
+        raise ValueError("Extended images require all sources")
+    ic = spec.condition.lower()
+    if ic in allowed and spec.property is None:
+        return ic
+    if ic.startswith("fwi:"):
+        if transient:
+            raise ValueError("Extended FWI imaging requires a FrequencyDomainJob")
+        medium = ic.removeprefix("fwi:")
+        if medium not in _FWI_PROPERTIES or (
+            medium != physics and physics != "coupled"
+        ):
+            raise ValueError(f"Use fwi:{physics} for a {physics} simulation")
+        props = _FWI_PROPERTIES[medium]
+        prop = (spec.property or "").lower()
+        if prop not in props:
+            raise ValueError(
+                f"Specify ({spec.condition!r}, property) with a property in {sorted(props)}"
+            )
+        return (ic, prop)
+    choices = sorted(allowed)
+    if not transient:
+        choices.append(f"fwi:{physics} with a property")
+    raise ValueError(f"Supported conditions for {physics} imaging are {choices}")
 
 
 def _axes(grid: CartesianGrid, dimension: Any) -> dict[str, xr.DataArray]:
@@ -94,7 +160,7 @@ def _frequency_migration(
     sim: Any,
     template: FrequencyDomainJob,
     grid: CartesianGrid,
-    conditions: set[str],
+    conditions: Mapping[str, Condition],
     observed: Any,
     mode: str,
     spec: dict,
@@ -132,10 +198,17 @@ def _frequency_migration(
         for g in groups
     ]
     # Keep the property layout deterministic even when callers rename or reorder products.
-    kernels = {
-        c.split(":")[-1]: "pressure" if c == _PRESSURE else c
-        for c in sorted(conditions)
-    }
+    kernels: dict[str, Condition] = {}
+    for c in ordered_products(conditions):
+        if isinstance(c, str):
+            kernels[c.split(":")[-1]] = "pressure" if c == _PRESSURE else c
+        else:
+            ic, prop = c
+            medium = ic.removeprefix("fwi:")
+            # On a coupled grid use medium-restricted samples and the interface incidence fraction.
+            if sim.physics == "coupled" and medium != "coupled":
+                ic = f"fwi:coupled:{medium}"
+            kernels[f"fwi_{medium}_{prop}"] = (ic, prop)
     return ImageKernelJob(
         name,
         sim,
@@ -234,7 +307,7 @@ class ExtendedImageJob:
     native_job: ImageKernelJob | TransientJob
     grid: CartesianGrid
     shifts: HalfShifts
-    conditions: dict[str, str]
+    conditions: dict[str, Condition]
     midpoints: dict[str, Any]
     backpropagate: str
     has_observations: bool
@@ -259,7 +332,7 @@ class ExtendedImageJob:
         name: str = "extended_image",
         grid: CartesianGrid,
         shifts: HalfShifts,
-        images: Mapping[str, str] | None = None,
+        images: Mapping[str, Condition | ImageSpec] | None = None,
         midpoints: Mapping[str, Any] | None = None,
         observed: Any = None,
         backpropagate: str | None = None,
@@ -281,12 +354,17 @@ class ExtendedImageJob:
             images: Output names mapped to imaging conditions. The default is
                 pressure correlation, elastic energy for an elastic frequency
                 template or displacement correlation for a coupled transient.
+                Frequency jobs also accept (IC, property) pairs, for example
+                ``("fwi:acoustic", "vp")``, ``("fwi:elastic", "vs")`` or
+                ``("fwi:coupled", "rho")``. On coupled models the
+                acoustic and elastic ICs select the respective contributions.
             midpoints: Spatial labels or inclusive slices in grid units.
             observed: Recorded traces, a compatible completed forward job or
                 a trace store. Omit to image modeled traces.
             backpropagate: Receiver forcing, either data or residual.
             simulation: Optional replacement simulation for migration.
-            weights: One real weight per frequency in template order.
+            weights: One real weight per frequency in template order. Defaults
+                to a sum. Use 1/N per frequency for the ordinary Cartesian mean.
         """
         if not isinstance(forward, (FrequencyDomainJob, TransientJob)):
             raise TypeError("Expected a FrequencyDomainJob or TransientJob template")
@@ -329,16 +407,16 @@ class ExtendedImageJob:
                 "elastic": {_ELASTIC},
                 "coupled": {_PRESSURE, _ACOUSTIC, _ELASTIC},
             }[physics]
-        products = {"image": default} if images is None else dict(images)
+        requested = {"image": default} if images is None else dict(images)
         reserved = {*axes, "offset", *("offset_" + d for d in shifts.dims)}
-        if not products or any(
-            not isinstance(k, str) or not k.strip() or k in reserved for k in products
+        if not requested or any(
+            not isinstance(k, str) or not k.strip() or k in reserved for k in requested
         ):
             raise ValueError("Use nonempty image names distinct from the coordinates")
-        if set(products.values()) - allowed:
-            raise ValueError(
-                f"Supported conditions for {physics} {type(forward).__name__} are {sorted(allowed)}"
-            )
+        products = {
+            k: _condition(value, allowed, physics, transient)
+            for k, value in requested.items()
+        }
         dt = forward.time.dt if isinstance(forward, TransientJob) else None
         centers = _selection(axes, midpoints or {}, shifts, dt)
         if isinstance(forward, TransientJob):
@@ -383,7 +461,7 @@ class ExtendedImageJob:
                 sim,
                 forward,
                 grid,
-                set(products.values()),
+                products,
                 observed,
                 backpropagate,
                 plan(axes, centers, shifts, weights),

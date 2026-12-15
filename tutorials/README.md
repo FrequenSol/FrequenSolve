@@ -21,7 +21,7 @@ assume the rest of their section.
 | 6 Time domain | `06_time_domain` | Frequency-domain versus transient modeling, PMLs, time-integration schemes, explicit versus implicit cost, and local time stepping. |
 | 7 Interfaces and boreholes | `07_interfaces_and_boreholes` | Gravity and wetted surfaces, fractures, and cased boreholes. |
 | 8 Outputs | `08_outputs` | Traces, ParaView/VTK output, and P/S wave-mode decomposition. |
-| 9 Imaging | `09_imaging` | Objectives and gradients, RTM and LSRTM, FWI, control types, and imaging parameterizations. |
+| 9 Imaging | `09_imaging` | Objectives and gradients, RTM and LSRTM, FWI, control types, imaging parameterizations, and [Cartesian extended images](09_imaging/07_cartesian_extended_images.ipynb). |
 | 10 Performance | `10_performance` | Diagnostics and habits for scaling up. |
 
 ## Running the notebooks

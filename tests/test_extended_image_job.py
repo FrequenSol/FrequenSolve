@@ -270,3 +270,94 @@ def test_pack_uses_compact_dense_axes_and_signed_weights(
         kernels.open_image(job, None)
     with pytest.raises(ValueError, match="pack"):
         BaseSite.run(object(), job, pack=False)
+
+
+@pytest.mark.parametrize(
+    "physics,prop", [("acoustic", "vp"), ("elastic", "vs"), ("coupled", "rho")]
+)
+def test_extended_fwi_products(simulation, physics, prop, tmp_path, monkeypatch):
+    simulation.physics = physics
+    ic = f"fwi:{physics}"
+    energy = "energy:acoustic" if physics == "acoustic" else "energy:elastic"
+    job = migration(
+        template(simulation, False),
+        images={
+            "a": (ic, prop),
+            "b": energy,
+            "other": im.ImageSpec(ic.upper(), prop.capitalize()),
+        },
+        shifts=im.HalfShifts(x=[0]),
+        observed="observations.h5",
+    )
+    imaging = job.native_job.to_fs()["Imaging"]
+    assert imaging["backpropagate"] == "residual"
+    assert imaging["images"] == [
+        {"name": energy.split(":")[1], "IC": energy},
+        {"name": f"fwi_{physics}_{prop}", "IC": ic, "property": prop},
+    ]
+    path = tmp_path / "packed.h5"
+    with h5py.File(path, "w") as h:
+        h["extended/definition"] = definition(job)
+        h["extended/values"] = np.arange(12).reshape(2, 6)
+        h["extended/layout"] = [3, 2, 2, 1, 0, 0, 1]
+        h["extended/half_times"] = [0.0]
+        h["extended/frequency"] = [5.0]
+        h["extended/laplace"] = [0.0]
+        h["extended/weights"] = [1.0]
+    item = SimpleNamespace(role="image", path=path, bytes=path.stat().st_size)
+    record = SimpleNamespace(successful=True, artifacts=[item])
+    monkeypatch.setattr(kernels, "load_operation_result", lambda *args: record)
+    ds = kernels.open_image(job, None)
+    assert ds.a.attrs == {"condition": ic, "property": prop}
+    np.testing.assert_array_equal(ds.a.values.ravel(), np.arange(6, 12))
+    np.testing.assert_array_equal(ds.other, ds.a)
+    np.testing.assert_array_equal(ds.b.values.ravel(), np.arange(6))
+    job.native_job.images[f"fwi_{physics}_{prop}"].property = "different"
+    with pytest.raises(ValueError, match="different imaging conditions"):
+        kernels.open_image(job, None)
+
+
+def test_extended_fwi_validation(simulation):
+    f = template(simulation, False)
+    for spec in (
+        "fwi:acoustic",
+        ("fwi:acoustic", "vs"),
+        ("fwi:elastic", "vp"),
+        ("energy:acoustic", "vp"),
+        im.ImageSpec("fwi:acoustic", "vp", sources=[1]),
+    ):
+        with pytest.raises(ValueError):
+            migration(f, images={"bad": spec})
+    with pytest.raises(ValueError, match="per-image extension"):
+        migration(
+            f,
+            images={
+                "vp": im.ImageSpec(
+                    "fwi:acoustic", "vp", extension={"kind": "half_lag", "values": [0]}
+                )
+            },
+        )
+    with pytest.raises(ValueError, match="FrequencyDomainJob"):
+        migration(template(simulation, True), images={"vp": ("fwi:acoustic", "vp")})
+
+
+def test_coupled_fwi_separates_medium_contributions(simulation):
+    simulation.physics = "coupled"
+    f = template(simulation, False)
+    job = migration(
+        f,
+        images={
+            "all": ("fwi:coupled", "vp"),
+            "water": ("fwi:acoustic", "vp"),
+            "rock": ("fwi:elastic", "vp"),
+            "shear": ("fwi:elastic", "vs"),
+        },
+    )
+    assert [(v.condition, v.property) for v in job.native_job.images.values()] == [
+        ("fwi:coupled:acoustic", "vp"),
+        ("fwi:coupled", "vp"),
+        ("fwi:coupled:elastic", "vp"),
+        ("fwi:coupled:elastic", "vs"),
+    ]
+    with pytest.raises(ValueError, match="property"):
+        migration(f, images={"water": ("fwi:acoustic", "vs")})

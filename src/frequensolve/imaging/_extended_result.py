@@ -20,6 +20,17 @@ if TYPE_CHECKING:
     from frequensolve.imaging.extended_job import ExtendedImageJob
 
 
+Condition = str | tuple[str, str]
+
+
+def ordered_products(conditions: Mapping[str, Condition]) -> list[Condition]:
+    """Keep the solver and reader in the same order, independent of user aliases."""
+    return sorted(
+        set(conditions.values()),
+        key=lambda c: (c, "") if isinstance(c, str) else c,
+    )
+
+
 def plan(
     axes: Mapping[str, xr.DataArray],
     midpoints: Mapping[str, Any],
@@ -79,7 +90,7 @@ def open_image(job: ExtendedImageJob, site: Any) -> xr.Dataset:
     shifts = job.shifts
     axes = job.coords
     spec = plan(axes, job.midpoints, shifts, job.weights)
-    products = tuple(sorted(set(job.conditions.values())))
+    products = ordered_products(job.conditions)
     groups = len(spec["half_steps"]) // len(axes)
     counts = spec.get("counts", [len(spec["half_times"])] * groups)
     layout = [
@@ -159,7 +170,15 @@ def open_image(job: ExtendedImageJob, site: Any) -> xr.Dataset:
             arrays = np.moveaxis(arrays, -1, 1 + len(shape) + shifts.dims.index("time"))
     return xr.Dataset(
         {
-            k: ((*spatial, *trailing), arrays[products.index(c)], {"condition": c})
+            k: (
+                (*spatial, *trailing),
+                arrays[products.index(c)],
+                (
+                    {"condition": c}
+                    if isinstance(c, str)
+                    else {"condition": c[0], "property": c[1]}
+                ),
+            )
             for k, c in job.conditions.items()
         },
         coords=coords,

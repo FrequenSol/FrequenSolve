@@ -2301,8 +2301,13 @@ relative to layer surfaces, and masks other subdomains:
 
 .. code-block:: python
 
-   grid = fs.CartesianGrid(n=[181, 129], x0=[0, 0], x1=[1.2, 0.85],
-                           dims=["x", "z"], units="km")
+   import numpy as np
+
+   u = fs.ureg
+   grid = fs.CartesianGrid(
+       x=np.linspace(0, 1.2, 181) * u.km,
+       z=np.linspace(0, 0.85, 129) * u.km,
+   )
    sampled = problem.state.to_grid(grid, "shallow_vp")  # xarray.DataArray
    problem.state.plot("shallow_vp", grid=grid)
    gradient.plot("shallow_vp", grid=grid)
@@ -2697,7 +2702,7 @@ for mimicking the real source, so the point focus is the unbiased objective
 and the aperture is best kept small compared with the wavelength.
 
 Per-image gathers on a Cartesian grid
-------------------------------------
+-------------------------------------
 
 For a frequency-domain ``ImageKernelJob``, request a separate tap table
 for each pointwise image. For example, this mapping selects half-lags in
@@ -2723,11 +2728,17 @@ from the shared shift table of ``ExtendedImageJob``.
 Extended migration from a forward template
 -------------------------------------------
 
+The :download:`Cartesian extended images notebook
+<../../../tutorials/09_imaging/07_cartesian_extended_images.ipynb>`
+runs a coupled experiment with three shots and seabed receivers. It shows
+how to plot depth against signed half-offset, apply an offset taper and
+read separate Vp and Vs images. One migration produces all three gathers
+without defining inversion controls.
+
 Create the sampling grid once. Named coordinate vectors determine the grid
 shape and spacing. The same grid works with multiple jobs. Axes must be
-uniform and increasing. Use length quantities, or set ``units`` for plain
-arrays. The grid stores a compact description and exposes its axes through
-``grid.coords``.
+uniform and increasing. Give each axis a Pint length unit. The grid converts
+compatible axes to a common unit and exposes them through ``grid.coords``.
 
 .. code-block:: python
 
@@ -2735,15 +2746,15 @@ arrays. The grid stores a compact description and exposes its axes through
    import frequensolve as fs
    from frequensolve import imaging as im
 
+   u = fs.ureg
    grid = fs.CartesianGrid(
-       x=np.arange(0, 7001, 25),
-       z=np.arange(0, 1501, 25),
-       units="m",
+       x=np.arange(0, 7001, 25) * u.m,
+       z=np.arange(0, 1501, 25) * u.m,
    )
    shifts = im.HalfShifts.cuts(
-       x=np.arange(-500, 501, 25),
-       z=np.arange(-500, 501, 25),
-       time=np.arange(-60, 61) * 0.004,
+       x=np.arange(-500, 501, 25) * u.m,
+       z=np.arange(-500, 501, 25) * u.m,
+       time=np.arange(-60, 61) * 4 * u.ms,
    )
 
 For an existing xarray model use ``fs.CartesianGrid(coords=model.vp.coords)``
@@ -2765,7 +2776,7 @@ an explicit replacement ``simulation=``. No material controls are needed.
        images={"acoustic": "energy:acoustic", "elastic": "energy:elastic"},
        observed=recorded,
        backpropagate="data",
-       midpoints={"x": [2500, 3500, 4500]},
+       midpoints={"x": [2500, 3500, 4500] * u.m},
    )
    site.run(migration, check=True)
    image = migration.images.open().elastic.sel(x=3500)
@@ -2779,6 +2790,43 @@ Passing observations defaults to the modeled-minus-observed residual.
 Use ``backpropagate="data"`` for the observations themselves. Explicit
 ``"residual"`` requires observations. Supply compatible recorded traces
 or a completed modeling job for the observations.
+
+For a horizontal gather of the residual, request a single shift axis in
+metres. Omitting ``midpoints`` retains the whole image grid.
+
+.. code-block:: python
+
+   hx = np.arange(-500, 501, 25) * u.m
+   horizontal_job = im.ExtendedImageJob.from_forward(
+       forward, name="horizontal", grid=grid, shifts=im.HalfShifts(x=hx),
+       images={
+           "elastic": "energy:elastic",
+           "vp": ("fwi:coupled", "vp"),
+           "vs": ("fwi:coupled", "vs"),
+       },
+       weights=np.full(len(forward.f_list), 1.0 / len(forward.f_list)),
+       observed=recorded, backpropagate="residual",
+   )
+   site.run(horizontal_job, procs_per_job=1, check=True)
+   images = horizontal_job.images.open()
+   gather = images.vs.rename(offset_x="hx").transpose("x", "z", "hx")
+   gather.sel(x=3500).plot(x="hx", y="z", yincrease=False)
+
+Frequency jobs accept the same ``(condition, property)`` pairs as
+``ImageKernelJob``. Use ``("fwi:acoustic", "vp")`` for acoustic Vp and
+``("fwi:elastic", "vp")`` or ``("fwi:elastic", "vs")`` for elastic velocities.
+Both conditions also support ``"rho"``. On a coupled model these requests
+isolate each medium's contribution. ``("fwi:coupled", "vp")`` combines
+both contributions at the interface. Vs has no fluid contribution.
+
+Sauce evaluates the material derivative at the midpoint, including the
+frequency factor, and pairs the wavefields at the shifted endpoints.
+The extended job sums frequencies by default. The example uses equal
+weights summing to one to reproduce the ordinary Cartesian frequency mean.
+At zero shift the result then corresponds to the raw FWI image for the
+same forcing. There is no illumination normalization or smoothing.
+Use these sampled images for inspection and filtering. For optimizer
+derivatives use the material control basis and the corresponding objective.
 
 For acoustic transient RTM use the same grid and shifts with a fixed-step
 implicit clock. Each full delay (twice the time half-shift) must be an
@@ -2811,7 +2859,8 @@ to export a labeled copy.
 
 * Frequency migration uses one rank per frequency. It supports pressure
   correlation and acoustic energy on acoustic and coupled models, and
-  elastic energy on elastic and coupled models. It averages
+  elastic energy on elastic and coupled models. The corresponding
+  FWI conditions accept a property per image. Migration averages
   shots and sums frequencies with optional real ``weights``. Put the
   source spectrum in the acquisition. Nonzero time shifts require real
   frequencies.
@@ -2821,7 +2870,7 @@ to export a labeled copy.
   It sums shots and weights samples by the step length. Full storage
   retains the forward trajectory for the reverse sweep. The solver
   accumulates the image during that sweep, keeping sampled frames only
-  for the requested lag window. Transient energy conditions are unavailable.
+  for the requested lag window. Transient energy and FWI conditions are unavailable.
 
 .. _pressure-eiv:
 
@@ -2845,8 +2894,10 @@ vectors request all combinations. Omitted components are zero.
    import numpy as np
    from frequensolve import imaging as im
 
-   dx = np.arange(-400, 400, 10)
-   dt = np.arange(-80, 80) * 0.0025
+   from frequensolve import ureg as u
+
+   dx = np.arange(-400, 400, 10) * u.m
+   dt = np.arange(-80, 80) * 2.5 * u.ms
    shifts = im.HalfShifts(x=dx, time=dt)
    point = im.eiv(source, receiver, shifts, midpoints={"x": 2250, "z": 400})
 
@@ -2862,8 +2913,8 @@ grid, including negative radii, return NaN.
 
 .. code-block:: python
 
-   cartesian = im.HalfShifts(x=dx, y=[-20, 0, 20], z=[-10, 0, 10], time=dt)
-   meridional = im.HalfShifts({"r": dx, "z": [-10, 0, 10], "time": dt})
+   cartesian = im.HalfShifts(x=dx, y=[-20, 0, 20] * u.m, z=[-10, 0, 10] * u.m, time=dt)
+   meridional = im.HalfShifts({"r": dx, "z": [-10, 0, 10] * u.m, "time": dt})
 
 For specified tuples only, share an ``offset`` dimension across the coordinates.
 Both forms below request the same three pairs. The output retains the row order

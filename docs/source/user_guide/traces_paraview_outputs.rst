@@ -500,9 +500,14 @@ objects on the requested grid with ``(z, x)`` dimensions:
 
 .. code-block:: python
 
+   import numpy as np
    from frequensolve import imaging as im
 
-   grid = fs.CartesianGrid(n=[161, 81], x0=[0.0, 0.0], x1=[1.2, 0.5])
+   u = fs.ureg
+   grid = fs.CartesianGrid(
+       x=np.linspace(0, 1.2, 161) * u.km,
+       z=np.linspace(0, 0.5, 81) * u.km,
+   )
    kernels = im.sensitivity_kernel(problem, grid, properties=["vp", "rho"], condition="fwi")
    kernels.raw["vp"].plot.imshow(x="x", y="z", yincrease=False)
    kernels.image_file()                     # the aggregate image.h5

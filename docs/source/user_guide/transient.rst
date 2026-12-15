@@ -15,8 +15,10 @@ are rejected. Set a physical bandwidth using ``time.f_max`` or an existing
 
 .. code-block:: python
 
+   import numpy as np
    import frequensolve as fs
 
+   u = fs.ureg
    snapshots = fs.TimeOutput(times=[0.3, 0.5, 0.75])
    job = fs.TransientJob(
        "pulse",
@@ -29,8 +31,10 @@ are rejected. Set a physical bandwidth using ``time.f_max`` or an existing
    job += fs.WavefieldOutput(
        name="pressure", field="pressure",
        schedule=snapshots,
-       grid=fs.CartesianGrid(x0=[0, 0], x1=[1, 0.5], n=[81, 41],
-                             dims=["x", "z"], units="km"),
+       grid=fs.CartesianGrid(
+           x=np.linspace(0, 1, 81) * u.km,
+           z=np.linspace(0, 0.5, 41) * u.km,
+       ),
    )
    job.save()
    result = site.run(job, check=True)  # a configured LocalSite, SlurmSite or AWSSite
