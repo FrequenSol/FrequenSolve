@@ -41,7 +41,7 @@ def test_axes_of_different_dimensionality_record_per_axis_units():
     )
     assert grid.units == ["m", "rad"]
     assert grid.x1 == [1000.0, 1.0]
-    with pytest.raises(ValueError, match="units="):
+    with pytest.raises(ValueError, match="'rad' do not fit length axis 'y'"):
         CartesianGrid(
             n=[2, 2, 2], x0=[0 * u.m, 0 * u.rad, 0], x1=[1 * u.m, 1 * u.rad, 1]
         )

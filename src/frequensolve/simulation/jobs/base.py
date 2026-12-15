@@ -14,6 +14,7 @@ from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Union
 
 import numpy as np
 
+from frequensolve.geometry.frame import _frames_in_scope
 from frequensolve.simulation.jobs.artifacts import JobArtifactMixin
 from frequensolve.simulation.jobs.records import JobRecordMixin
 from frequensolve.simulation.jobs.remote import JobRemoteMixin
@@ -390,7 +391,10 @@ def _in_simulation_units(method: Any) -> Any:
 
     @functools.wraps(method)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        with using_unit_defaults(_simulation_unit_defaults(self)):
+        with (
+            using_unit_defaults(_simulation_unit_defaults(self)),
+            _frames_in_scope(getattr(self, "simulation", None)),
+        ):
             return method(self, *args, **kwargs)
 
     wrapper._in_simulation_units = True  # type: ignore[attr-defined]
@@ -762,7 +766,10 @@ class BaseJob(
             assumed for it and where they come from. Print it to see a table.
         """
 
-        with using_unit_defaults(_simulation_unit_defaults(self)):
+        with (
+            using_unit_defaults(_simulation_unit_defaults(self)),
+            _frames_in_scope(getattr(self, "simulation", None)),
+        ):
             return check_units(self)
 
     def _unitless_inputs(self, defaults: Any) -> Iterator:

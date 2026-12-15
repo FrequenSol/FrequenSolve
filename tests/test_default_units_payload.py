@@ -18,7 +18,11 @@ import numpy as np
 import pytest
 
 import frequensolve as fs
-from frequensolve.geometry.frame import CoordinateSystem, CoordinateValue
+from frequensolve.geometry.frame import (
+    CoordinateSystem,
+    CoordinateValue,
+    _frames_in_scope,
+)
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.model.implicit_geometry import RBFSurface
 from frequensolve.model.parameterization import HatControl, ParameterizedProperty
@@ -386,7 +390,7 @@ def _angles(tmp_path, name, angle, units=None):
         name="das", device=fiber, coords=[[2.0, 10.0], [8.0, 10.0]]
     )
     sim += acquisition
-    with using_unit_defaults(sim.unit_defaults()):
+    with using_unit_defaults(sim.unit_defaults()), _frames_in_scope(sim):
         theta = angle(90.0)
         point = CoordinateValue([100.0, theta, 5.0], system="well").to_fs()
         grid = CartesianGrid(

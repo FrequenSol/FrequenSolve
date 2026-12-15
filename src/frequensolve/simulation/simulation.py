@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple, Union
 
 import numpy as np
 
-from frequensolve.geometry.frame import CoordinateSystem
+from frequensolve.geometry.frame import CoordinateSystem, _frames_in_scope
 from frequensolve.mesh.boundary_conditions import (
     BoundaryCondition,
     BoundaryConditions,
@@ -643,7 +643,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             JSON-compatible ``fs-simulation-1`` payload.
         """
 
-        with using_unit_defaults(self.unit_defaults()):
+        with using_unit_defaults(self.unit_defaults()), _frames_in_scope(self):
             return self._to_fs(ctx)
 
     def _to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
@@ -862,7 +862,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             where they come from. Print it to see a table.
         """
 
-        with using_unit_defaults(self.unit_defaults()):
+        with using_unit_defaults(self.unit_defaults()), _frames_in_scope(self):
             return check_units(self)
 
     def validate(
@@ -886,7 +886,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
 
         from frequensolve.validation import validate_simulation
 
-        with using_unit_defaults(self.unit_defaults()):
+        with using_unit_defaults(self.unit_defaults()), _frames_in_scope(self):
             return validate_simulation(
                 self,
                 raise_errors=raise_errors,

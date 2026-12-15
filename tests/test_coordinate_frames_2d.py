@@ -104,6 +104,7 @@ def test_frames_serialize_the_authored_2d_origin(tmp_path):
             "type": "cylindrical",
             "name": "well",
             "origin": {"value": [1.0, 0.02], "units": "km"},
+            "angle_units": "deg",
         }
     ]
     assert _codes(sim) == []

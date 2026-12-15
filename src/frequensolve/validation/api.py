@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 
+from frequensolve.geometry.frame import _frames_in_scope
 from frequensolve.simulation.outputs import JobOutputs
 from frequensolve.units import ureg, using_unit_defaults
 from frequensolve.util.physics import canonical_dimension
@@ -44,7 +45,7 @@ def validate_simulation(
     """
 
     report = ValidationReport.for_package_validators()
-    with using_unit_defaults(_unit_defaults(simulation)):
+    with using_unit_defaults(_unit_defaults(simulation)), _frames_in_scope(simulation):
         ctx = _build_context(
             simulation,
             report,
@@ -92,7 +93,7 @@ def validate_job(
             report.raise_for_errors()
         return report
 
-    with using_unit_defaults(_unit_defaults(simulation)):
+    with using_unit_defaults(_unit_defaults(simulation)), _frames_in_scope(simulation):
         ctx = _build_context(
             simulation,
             report,
