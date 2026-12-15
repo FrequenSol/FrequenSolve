@@ -39,6 +39,15 @@ def test_stage_em_survey(tmp_path, mode, dim):
     simulation = json.loads((sim / f"{mode}.json").read_text())
     assert simulation["Mesh"]["generator"]["n"] == ([4, 1] if dim == 2 else [2, 2, 1])
     solver = simulation["Solver"]
+    assert solver["mode"] == "fast" and solver["precision"] == "single"
+    assert solver["execution"] == "gpu"
+    assert solver["forms_precision"] == "fast"
+    assert solver["forms_contraction_precision"] == "fp32"
+    assert solver["schur_precision"] == "fp32"
+    assert solver["iterative_refinement"] is False
+    assert (
+        not {"patch_precision", "coarse_precision", "solve_precision"} & solver.keys()
+    )
     assert solver["gpu_backend"] == "sycl:fp32"
     assert solver["forms_backend"] == "sycl"
     assert solver["coarse_solver"] == "pcg"
@@ -138,6 +147,8 @@ def test_paired_csem_grading(tmp_path):
         job.save()
         path = tmp_path / key / "simulations/csem/csem.json"
         payload = json.loads(path.read_text())
+        assert payload["Solver"]["precision"] == "single"
+        assert payload["Solver"]["schur_precision"] == "fp32"
         assert "vadapt" not in payload["Model"]["subdomains"][0]["properties"]
         adapt = payload["Mesh"]["adapt"]
         assert adapt["f_adapt"] == 16 and adapt["elems_per_wave"] == 2
@@ -146,13 +157,23 @@ def test_paired_csem_grading(tmp_path):
     assert sizing[0] == sizing[1]
 
 
-def test_csem_grid_mismatch(tmp_path):
+@pytest.mark.parametrize(
+    "changed", ["fine_grid_elements", "fine_grid_dofs", "active_solve_dofs"]
+)
+def test_csem_grid_mismatch(tmp_path, changed):
     for key in ("background", "target"):
         for i in range(1, 5):
             root = tmp_path / key / f"result{i}/_fs_run/tasks/task_{i:06d}"
             root.mkdir(parents=True)
-            size = 199 if key == "target" and i == 2 else 200
-            record = {"misc": {"fine_grid_elements": size, "active_solve_dofs": 10}}
+            record = {
+                "misc": {
+                    "fine_grid_elements": 200,
+                    "fine_grid_dofs": 400,
+                    "active_solve_dofs": 10,
+                }
+            }
+            if key == "target" and i == 2:
+                record["misc"][changed] -= 1
             (root / "result.json").write_text(json.dumps(record))
     with pytest.raises(RuntimeError, match="Different CSEM grids at 4 Hz"):
         demo["check_grids"](tmp_path, True)

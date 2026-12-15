@@ -1,7 +1,8 @@
 """Compare MT and controlled-source responses over a buried conductor.
 
-Run with --output NEW_DIR --solver /path/to/fs2d. Use --dimension 3 with
-fs3d, or --prepare to author a portable project for a separate launch.
+Run the 2D reference with --output NEW_DIR --solver /path/to/fs2d.
+The 3D default uses single-precision GPU-resident SYCL with fs3d_s.
+Use --prepare to author a portable project for a separate launch.
 """
 
 from __future__ import annotations
@@ -140,8 +141,10 @@ def build(
     else:
         device = backend == "sycl"
         sim += fs.SolverConfig(
-            precision="single" if device else "double",
+            precision="single",
             mode="fast",
+            schur_precision="fp32",
+            iterative_refinement=False,
             grids=3,
             coarse_solver="pcg",
             tolerance=tolerance,
@@ -149,12 +152,11 @@ def build(
             gpu_backend="sycl:fp32" if device else "none",
             **(
                 dict(
+                    execution="gpu",
                     forms_backend="sycl",
+                    forms_precision="fast",
+                    forms_contraction_precision="fp32",
                     gpu_diagnostics="trace",
-                    patch_precision="fp32",
-                    macro_precision="fp32",
-                    solve_precision="fp32",
-                    coarse_precision="native",
                 )
                 if device
                 else {}
@@ -630,6 +632,7 @@ def retrieve(dest, index, f, ranks, group="field"):
         "refinement": {
             k: v for k, v in task["misc"].items() if k.startswith("refinement_")
         },
+        "total_dofs": task["misc"]["fine_grid_dofs"],
         "active_dofs": task["misc"].get("active_solve_dofs"),
         "device_log": [
             line.strip()
@@ -673,7 +676,13 @@ def check_grids(root, fixed_grid):
         for key in ("background", "target"):
             result = root / key / f"result{i}/_fs_run/tasks/task_{i:06d}/result.json"
             misc = json.loads(result.read_text())["misc"]
-            sizes.append((misc["fine_grid_elements"], misc["active_solve_dofs"]))
+            sizes.append(
+                (
+                    misc["fine_grid_elements"],
+                    misc["fine_grid_dofs"],
+                    misc["active_solve_dofs"],
+                )
+            )
         if sizes[0] != sizes[1]:
             message = (
                 f"Different CSEM grids at {frequency:g} Hz ({sizes[0]} vs {sizes[1]}). "
@@ -696,7 +705,11 @@ def main():
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--order", type=int, default=3)
     parser.add_argument("--nx", type=int, default=24, help="Target cells across 8 km")
-    parser.add_argument("--backend", choices=["direct", "mg", "sycl"], default="direct")
+    parser.add_argument(
+        "--backend",
+        choices=["direct", "mg", "sycl"],
+        help="Default to direct in 2D and GPU-resident SYCL in 3D",
+    )
     parser.add_argument(
         "--tolerance", type=float, help="Relative FS_MG solve tolerance (default 1e-4)"
     )
@@ -722,13 +735,15 @@ def main():
         "--collect", action="store_true", help="Check retrieved SYCL results"
     )
     args = parser.parse_args()
+    if args.backend is None:
+        args.backend = "sycl" if args.dimension == 3 else "direct"
     if args.tolerance is not None:
         if args.backend == "direct" or args.collect:
             parser.error("--tolerance requires an MG or SYCL solve or preparation")
         if not 0 < args.tolerance < 1:
             parser.error("Use a relative tolerance between zero and one")
-        if args.backend == "sycl" and args.tolerance <= 1e-7:
-            parser.error("Single-precision SYCL requires tolerance above 1e-7")
+        if args.tolerance <= 1e-7:
+            parser.error("Single-precision multigrid requires tolerance above 1e-7")
     if (
         args.threads < 1
         or args.ranks < 1
