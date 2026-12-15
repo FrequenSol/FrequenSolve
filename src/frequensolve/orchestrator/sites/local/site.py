@@ -54,6 +54,7 @@ from frequensolve.orchestrator.sites.local.config import LocalSiteConfig
 from frequensolve.orchestrator.sites.local.dask_logging import (
     configure_dependency_logging,
 )
+from frequensolve.orchestrator.sites.local.dask_worker import LocalSiteNanny
 from frequensolve.orchestrator.sites.partition import TaskPartition, task_partitions
 from frequensolve.orchestrator.utils.environment import (
     NUMERIC_RUNTIME_DEFAULTS,
@@ -2520,6 +2521,7 @@ class LocalSite(BaseSite):
                 preload_nanny=nanny_preload,
                 scheduler_kwargs={"preload": scheduler_preload},
                 processes=True,
+                worker_class=LocalSiteNanny,
                 resources={"CPU": threads_per_worker},
             )
             self._dask_client = Client(self._dask_cluster, timeout="20s")

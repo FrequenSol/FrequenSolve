@@ -8,14 +8,13 @@ layouts. Coordinates are physical global coordinates by default, or
 
 Related tutorials:
 
-- :download:`Receivers <../../../tutorials/05_surveys/01_receivers.ipynb>`
-  for multi-component :term:`receiver devices <receiver device>` and dense groups.
-- :download:`DAS <../../../tutorials/05_surveys/02_das.ipynb>`
-  for fiber-style strain receivers.
-- :download:`Sources <../../../tutorials/05_surveys/03_sources.ipynb>`
-  for physical point catalogs and sparse encoded-source fields.
-- :download:`Sparse surveys <../../../tutorials/05_surveys/04_sparse_surveys.ipynb>`
-  for offset windows and explicit source-receiver layouts.
+- :download:`Receivers and DAS <../../../tutorials/05_acquisition/01_receivers_and_das.ipynb>`
+  for multi-component :term:`receiver devices <receiver device>`, dense groups,
+  and fiber-style strain receivers.
+- :download:`Sources and mechanisms <../../../tutorials/05_acquisition/02_sources_and_mechanisms.ipynb>`
+  for point forces, moment tensors, and source mechanisms.
+- :download:`Moving acquisition <../../../tutorials/05_acquisition/03_moving_acquisition.ipynb>`
+  for moving sources and receivers.
 
 Calibrated airgun sources
 -------------------------

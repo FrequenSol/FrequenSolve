@@ -521,19 +521,18 @@ unsupported by ``TransientJob``. For example, displacement decomposition uses
 The automatic velocity default sets only the field family; it does not enable
 projection until decomposed outputs are requested.
 
-A complete runnable example is provided in
-``tutorials/01_modeling_basics/elastic_transient_helmholtz.py``.
-The fluid-filled, steel-cased borehole example
-``tutorials/01_modeling_basics/axisymmetric_transient_borehole.py`` uses
-``model.add_borehole(layers=[...])`` with acoustic fluid, elastic casing, and
-homogeneous formation. Axisymmetric fields use physical radial and axial
+Section 8.3 of the tutorials
+(``tutorials/08_outputs/03_wave_mode_decomposition.ipynb``) runs a complete P/S
+velocity decomposition. The fluid-filled, steel-cased borehole of Section 7.3
+(``tutorials/07_interfaces_and_boreholes/03_cased_borehole.ipynb``) uses
+``model.add_borehole(...)`` with radial ``add_layer``/``add_surface`` calls for
+acoustic mud, elastic casing, and a cement or mud annulus in a homogeneous formation. Axisymmetric fields use physical radial and axial
 components; ``_r`` and ``_x`` select the radial component. The cylindrical
 projection uses the volume weight ``2*pi*r``. S is the complement of P; direct
 solenoidal and torsional projections are unsupported. Axisymmetric acoustic and isotropic elastic transients support axis-aligned PML
 with impedance termination. Implicit mode-zero low-frequency Biot and coupled
 acoustic–elastic–Biot also support radial and axial stretch PML and characteristic
-impedance. The formation-fracture comparison is in
-``tutorials/01_modeling_basics/axisymmetric_borehole_fractures.py``.
+impedance.
 
 Reading native samples
 ----------------------

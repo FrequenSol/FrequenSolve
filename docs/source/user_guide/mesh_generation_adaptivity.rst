@@ -8,10 +8,10 @@ properties.
 
 Related tutorials:
 
-- :download:`Meshes versus generators <../../../tutorials/04_meshing/01_mesh_vs_generators.ipynb>`
-  for generated meshes, supplied meshes, and mesh QC screenshots.
-- :download:`Adaptivity fields <../../../tutorials/04_meshing/02_adaptivity_fields.ipynb>`
-  for ``vadapt``, ``epw_mult``, ``hmin``, and ``hmax``.
+- :download:`Adaptive meshing <../../../tutorials/04_meshing/01_adaptive_meshing.ipynb>`
+  for coarse starting meshes, wavelength-adapted refinement, and adaptivity fields.
+- :download:`Coastal wedge <../../../tutorials/04_meshing/02_coastal_wedge.ipynb>`
+  for meshing a thinning water layer over a dipping seabed.
 - :download:`Gradings <../../../tutorials/04_meshing/03_gradings.ipynb>`
   for source, receiver, and surface refinement controls.
 

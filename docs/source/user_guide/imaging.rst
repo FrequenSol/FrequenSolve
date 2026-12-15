@@ -100,9 +100,9 @@ Basic authoring
 
 The same names are also available at the package root (``fs.ImagingProblem``,
 ``fs.DepthProfile``, ``fs.Misfit`` ...); the examples below use the ``im``
-alias so that imaging objects stand out. The tutorial notebook
-:download:`03_imaging.ipynb <../../../tutorials/06_outputs/03_imaging.ipynb>`
-runs the complete workflow on a small model.
+alias so that imaging objects stand out. The tutorial notebooks in ``tutorials/09_imaging``, starting with
+:download:`01_objectives_and_gradients.ipynb <../../../tutorials/09_imaging/01_objectives_and_gradients.ipynb>`,
+run the complete workflow on small models.
 
 Overview
 --------

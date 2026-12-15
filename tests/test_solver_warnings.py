@@ -203,6 +203,26 @@ def test_failed_run_reports_warnings_before_raising(results):
     assert len(emitted) == 2
 
 
+def test_grouped_gemm_profiling_is_excluded_from_user_warnings(tmp_path):
+    record(
+        task_dir(tmp_path, 1),
+        [
+            entry(
+                "Grouped GEMM submitted 41 requests.",
+                code="FS_GPU_GEMM_BATCHING",
+            ),
+            entry("Device failed. Falling back to the CPU.", code="FS_WARNING"),
+        ],
+    )
+
+    with pytest.warns(SolverWarning) as emitted:
+        result = local_run(tmp_path).wait()
+
+    (warning,) = result.solver_warnings
+    assert warning.message == "Device failed. Falling back to the CPU."
+    assert [item.message for item in emitted] == [warning]
+
+
 def test_users_can_silence_the_category_and_still_read_the_result(results):
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=SolverWarning)

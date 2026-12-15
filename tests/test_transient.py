@@ -1404,10 +1404,7 @@ def test_axisymmetric_transient_velocity_configuration(tmp_path, physics):
 def test_cased_borehole_transient_example(tmp_path):
     import runpy
 
-    example = (
-        Path(__file__).parents[1]
-        / "tutorials/01_modeling_basics/axisymmetric_transient_borehole.py"
-    )
+    example = Path(__file__).parent / "fixtures/axisymmetric_transient_borehole.py"
     job = runpy.run_path(str(example))["create_job"](tmp_path / "borehole")
     assert not job.validate().errors
     model = job.simulation.model.to_fs()

@@ -8,12 +8,14 @@ inputs auditable before a run.
 
 Related tutorials:
 
-- :download:`Variable properties and units <../../../tutorials/03_velocity_model_building/01_variable_properties_units.ipynb>`
-  for :term:`Pint` quantities and sampled :term:`xarray` properties.
-- :download:`Coordinate systems <../../../tutorials/03_velocity_model_building/02_coordinate_systems.ipynb>`
+- :download:`Units <../../../tutorials/03_models_and_materials/01_units.ipynb>`
+  for :term:`Pint` quantities and unit handling.
+- :download:`Material parameterizations <../../../tutorials/03_models_and_materials/02_material_parameterizations.ipynb>`
+  for the property sets each physics accepts.
+- :download:`Building models <../../../tutorials/03_models_and_materials/03_building_models.ipynb>`
+  for ordered surfaces, layers, local features, and sampled :term:`xarray` properties.
+- :download:`Coordinate systems <../../../tutorials/03_models_and_materials/04_coordinate_systems.ipynb>`
   for topography and surface-relative coordinates.
-- :download:`Layered models <../../../tutorials/03_velocity_model_building/03_layered_models.ipynb>`
-  for ordered surfaces, layers, local features, and sampled QC views.
 
 Property Forms
 --------------
