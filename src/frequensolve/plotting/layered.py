@@ -610,7 +610,15 @@ def _source_points(
     values = []
     for index, coordinates in enumerate(geometry.coordinate_values()):
         row, units, system = coordinate_array_metadata(coordinates)
-        key = (unit_expression(units) if units is not None else None, system)
+        # Per-component units (a list) batch like one shared unit.
+        key = (
+            (
+                tuple(None if item is None else unit_expression(item) for item in units)
+                if isinstance(units, (list, tuple))
+                else unit_expression(units) if units is not None else None
+            ),
+            system,
+        )
         rows.setdefault(key, []).append(index)
         batches[key] = (units, system)
         values.append(row.reshape(-1))

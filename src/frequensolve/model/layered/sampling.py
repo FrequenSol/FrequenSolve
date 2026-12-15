@@ -14,7 +14,9 @@ import numpy as np
 import xarray as xr
 from numpy.typing import ArrayLike
 
-from frequensolve.geometry.frame import Axis, CoordinateSystem, coordinate_value_to_fs
+from frequensolve.geometry.frame import Axis, CoordinateSystem
+from frequensolve.geometry.frame import _axis_units as _frame_axis_units
+from frequensolve.geometry.frame import coordinate_value_to_fs
 from frequensolve.model.model import ModelSubdomain
 from frequensolve.model.parameterization import MeshControl, ParameterizedProperty
 from frequensolve.model.property import (
@@ -55,6 +57,52 @@ class _SampleAxis:
     name: str
     direction: str
     axis: Optional[Axis] = None
+
+
+def _point_column_units(units: Any, count: int) -> Tuple[List[Optional[str]], bool]:
+    """Return per-column point units and whether one unit was shared by all.
+
+    Raises:
+        ValueError: A per-column list does not have one entry per column.
+    """
+
+    if units is None:
+        return [None] * count, False
+    if isinstance(units, (list, tuple)):
+        if len(units) != count:
+            raise ValueError(
+                f"Point units {list(units)!r} need one entry per column ({count})"
+            )
+        return [
+            None if item is None else unit_expression(item) for item in units
+        ], False
+    return [unit_expression(units)] * count, True
+
+
+def _frame_points_to_global(
+    frame: CoordinateSystem, storage: np.ndarray, origin: np.ndarray
+) -> np.ndarray:
+    """Map 3D frame coordinates to global ``(x, y, z)`` the way Sauce does.
+
+    The 3D counterpart of :meth:`CoordinateSystem.plane_points_to_global`:
+    ``storage`` holds ``(n, 3)`` frame coordinates, lengths in the unit of
+    ``origin`` (global ``x, y, z``) and angles in radians.
+    """
+
+    first, second, third = np.asarray(storage, dtype=float).T
+    if frame.type == "cylindrical":
+        local = np.column_stack([first * np.cos(second), first * np.sin(second), third])
+    elif frame.type == "spherical":
+        local = np.column_stack(
+            [
+                first * np.sin(third) * np.cos(second),
+                first * np.sin(third) * np.sin(second),
+                first * np.cos(third),
+            ]
+        )
+    else:
+        local = np.asarray(storage, dtype=float)
+    return np.asarray(origin, dtype=float).reshape(3) + local @ frame.basis().T
 
 
 class LayeredSamplingMixin:
@@ -834,11 +882,16 @@ class LayeredSamplingMixin:
 
         Args:
             points: Point rows whose columns follow the physical axis order.
-            units: Length units of ``points``. Defaults to the model's own
-                axis units.
+            units: Units of ``points``: one unit for the columns of its
+                dimension, or one per column. Bare lengths are in the model's
+                own axis units; bare angles (``theta`` of a cylindrical
+                system, ...) in the system's ``angle_units`` or the default
+                angle.
             system: Optional coordinate-system name the points are given in.
-                Cartesian axis origins are added back, and the ``z`` value of a
-                surface system is measured from its surface.
+                Cartesian axis origins are added back, cylindrical and
+                spherical coordinates are mapped as the solver maps them, and
+                the ``z`` value of a surface system is measured from its
+                surface.
             axes_units: Optional output units keyed by physical axis, as for
                 :meth:`sample_uniform`.
 
@@ -856,27 +909,40 @@ class LayeredSamplingMixin:
                 f"got shape {values.shape}"
             )
         requested = _axis_units(axes_units)
-        source_units = unit_expression(units) if units is not None else None
+        given, shared = _point_column_units(units, len(axes))
         target_units: Dict[str, Optional[str]] = {}
-        physical = np.empty_like(values)
-        for column, name in enumerate(axes):
+        native: Dict[str, Optional[str]] = {}
+        for name in axes:
             spec = _SampleAxis(name, name)
             target_units[name] = self._axis_units_for_sample(requested, spec)
-            native = source_units or self._axis_units_for_sample({}, spec)
-            physical[:, column] = _convert_units(
-                values[:, column], native, target_units[name]
+            native[name] = self._axis_units_for_sample({}, spec)
+
+        frame = None
+        if system is not None and system != "global":
+            frame = self._coordinate_system(system)
+            if frame is None:
+                raise ValueError(
+                    f"Points reference coordinate system {system!r}, which is not "
+                    "bound to this model. Add the model to its simulation first."
+                )
+        if isinstance(frame, CoordinateSystem) and (
+            len(axes) == 2 or frame.has_angles()
+        ):
+            return self._frame_points(
+                frame, values, given, shared, native, target_units
             )
 
-        if system is None or system == "global":
-            return physical
-        frame = self._coordinate_system(system)
-        if frame is None:
-            raise ValueError(
-                f"Points reference coordinate system {system!r}, which is not "
-                "bound to this model. Add the model to its simulation first."
+        physical = np.empty_like(values)
+        for column, name in enumerate(axes):
+            column_units = given[column]
+            if column_units is not None:
+                # Cartesian coordinates are lengths; another unit is an error.
+                _frame_axis_units(None, name, column_units, what="Points")
+            physical[:, column] = _convert_units(
+                values[:, column], column_units or native[name], target_units[name]
             )
-        if len(axes) == 2 and isinstance(frame, CoordinateSystem):
-            return self._frame_points_2d(frame, values, source_units, target_units)
+        if frame is None:
+            return physical
         frame_axes = {
             self._axis_direction(axis): axis
             for axis in self._coordinate_system_axes(frame)
@@ -918,45 +984,59 @@ class LayeredSamplingMixin:
             physical[:, z_column] = depth - offset
         return physical
 
-    def _frame_points_2d(
+    def _frame_points(
         self,
         frame: CoordinateSystem,
         values: np.ndarray,
-        source_units: Optional[str],
+        given: List[Optional[str]],
+        shared: bool,
+        native: Mapping[str, Optional[str]],
         target_units: Mapping[str, Optional[str]],
     ) -> np.ndarray:
-        """Place 2D frame points in global ``(x, z)`` the way Sauce does.
+        """Place frame points in global coordinates the way Sauce does.
 
-        Cartesian, cylindrical and spherical frames add their origin and
-        rotate by their axis alignment (:meth:`CoordinateSystem.solver_plane`
-        decides which two coordinates a 2D point gives). A surface frame finds
-        the surface below ``origin x + x`` and steps along the surface normal
-        by the point's offset.
+        2D points give the two coordinates :meth:`CoordinateSystem.solver_plane`
+        keeps; 3D points give all three. Cartesian, cylindrical and spherical
+        frames add their origin and rotate by their axis alignment. A surface
+        frame finds the surface below ``origin x + x`` and steps along the
+        surface normal by the point's offset.
+
+        Angle coordinates (by frame kind) are in their given units, bare ones
+        in the system's ``angle_units`` or the default angle. Bare lengths are
+        in the model's axis units.
         """
 
+        count = values.shape[1]
+        physical_axes = ("x", "z") if count == 2 else ("x", "y", "z")
         work = target_units.get("x")
-        native = {
-            name: source_units
-            or self._axis_units_for_sample({}, _SampleAxis(name, name))
-            for name in ("x", "z")
-        }
-        plane_axes = [name.lower() for name in frame.solver_plane_axes()]
-        angular = (
-            {"theta", "phi"} if frame.type in {"cylindrical", "spherical"} else set()
-        )
+        dims = frame.component_dims(count) or ["length"] * count
+        names = frame.component_axes(count)
         q = np.empty_like(values)
-        for column, physical in enumerate(("x", "z")):
-            if plane_axes[column] in angular:
-                q[:, column] = values[:, column]
+        for column in range(count):
+            column_units = given[column]
+            if column_units is not None:
+                column_units = _frame_axis_units(
+                    frame, names[column], column_units, shared=shared, what="Points"
+                )
+            if dims[column] == "angle":
+                q[:, column] = _convert_units(
+                    values[:, column], column_units or frame.bare_angle_units(), "rad"
+                )
             else:
-                q[:, column] = _convert_units(values[:, column], native[physical], work)
+                q[:, column] = _convert_units(
+                    values[:, column],
+                    column_units or native[physical_axes[column]],
+                    work,
+                )
         origin, normal_offset = self._frame_origin(frame, native["x"], work)
 
         if frame.type == "surface":
             points = self._surface_frame_points(frame, q, origin, normal_offset, work)
-        else:
+        elif count == 2:
             points = frame.plane_points_to_global(q, origin)
-        for column, physical in enumerate(("x", "z")):
+        else:
+            points = _frame_points_to_global(frame, q, origin)
+        for column, physical in enumerate(physical_axes):
             points[:, column] = _convert_units(
                 points[:, column], work, target_units.get(physical)
             )

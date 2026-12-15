@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple, TypeVar, Union
 import numpy as np
 from numpy.typing import NDArray
 
+from frequensolve.geometry.frame import _resolve_frame, _unit_dimension
 from frequensolve.units import (
     UnitInputs,
     _derived_inputs,
@@ -79,6 +80,11 @@ def _mesh_bounds_and_units(
         or default_units("length")
     )
     units_expr = unit_expression(target_units)
+    if _unit_dimension(units_expr) != "length":
+        raise ValueError(
+            f"Mesh generator bounds units {units_expr!r} are not a length: the "
+            "bounds are lengths of a box, such as 'm' or 'km'"
+        )
     return (
         _strip_bound_quantities(l_bound, target_units),
         _strip_bound_quantities(u_bound, target_units),
@@ -487,6 +493,15 @@ class HexMeshGenerator(BaseMeshGenerator):
         rel_path = ctx.rel_path if ctx is not None else Path()
         if self.l_bound is None or self.u_bound is None:
             raise ValueError("Mesh generator requires l_bound and u_bound")
+        frame = _resolve_frame(self.system) if self.system is not None else None
+        if frame is not None and frame.has_angles():
+            # The solver reads the bounds as lengths of a Cartesian box.
+            raise ValueError(
+                f"Mesh generator bounds cannot be given in coordinate system "
+                f"{self.system!r}: its {frame.type} axes "
+                f"{frame.storage_axis_names()} include angles, and the bounds "
+                "are lengths of a box. Give l_bound/u_bound in a Cartesian system."
+            )
         l_bound, u_bound, units = _mesh_bounds_and_units(*self._bounds())
 
         if self.n is None:

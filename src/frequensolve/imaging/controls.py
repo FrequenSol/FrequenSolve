@@ -54,7 +54,7 @@ from scipy.sparse.linalg import lsqr
 
 from frequensolve._optional import optional_dependency_error
 from frequensolve._property_names import PROPERTY_UNITS, property_default_units
-from frequensolve.geometry.frame import _is_angle_axis
+from frequensolve.geometry.frame import _axis_dimension
 from frequensolve.imaging._artifacts import (
     WORKSPACE_DEPRECATION,
     ControlRegistryManifest,
@@ -1952,6 +1952,21 @@ def _axis_coordinates(values: Any, label: str, *, breakpoints: bool) -> Any:
     return tuple(float(v) for v in array)
 
 
+def _lattice_frame(ctx: Optional[_BindContext], system: str) -> Any:
+    """Return the simulation's coordinate system ``system`` names, if any.
+
+    ``None`` for the global system, without a simulation, or for a name the
+    simulation does not register (reported where the lattice is bound).
+    """
+
+    if ctx is None or system == "global" or ctx.is_global(system):
+        return None
+    try:
+        return ctx.coordinate_system(system)
+    except KeyError:
+        return None
+
+
 @dataclass(frozen=True)
 class GridParameters(_BlockSpec):
     """Tensor-product hat or B-spline control over a subdomain.
@@ -2199,18 +2214,18 @@ class GridParameters(_BlockSpec):
 
         system = self.coordinate_system or "global"
         axes = tuple(self.nodes)
+        frame = _lattice_frame(ctx, system)
+        angles = [_axis_dimension(frame or system, axis) == "angle" for axis in axes]
         breakpoints: List[Any] = []
         units: List[Optional[str]] = [None] * len(axes)
-        for axis in axes:
+        for k, axis in enumerate(axes):
             values = self.nodes[axis]
             # Angle nodes keep their own units; lengths share the model's.
-            if is_quantity(values) and not _is_angle_axis(axis):
+            if is_quantity(values) and not angles[k]:
                 if ctx is None:
                     raise UnresolvedControlError("unit-bearing nodes need a simulation")
                 values = [ctx.length(value)[0] for value in values]
-                units = [
-                    None if _is_angle_axis(name) else ctx.length_units for name in axes
-                ]
+                units = [None if angle else ctx.length_units for angle in angles]
             breakpoints.append(values)
         if ctx is not None:
             if system == "global":
@@ -2258,12 +2273,19 @@ class GridParameters(_BlockSpec):
                 )
             k = axes.index(axis)
             if is_quantity(values):
+                system = control.coordinate_system or "global"
+                frame = _lattice_frame(ctx, system)
                 if control.axis_units[k] is not None:
                     values = values.to(control.axis_units[k]).magnitude
-                elif _is_angle_axis(axis):
-                    # Bare lattice angles are in the default angle.
+                elif _axis_dimension(frame or system, axis) == "angle":
+                    # Bare lattice angles are in the system's angle_units,
+                    # else the default angle.
                     simulation = None if ctx is None else ctx.simulation
-                    angle = simulation_unit_defaults(simulation).unit_for("angle")
+                    angle = (
+                        frame.angle_units
+                        if frame is not None and frame.angle_units
+                        else simulation_unit_defaults(simulation).unit_for("angle")
+                    )
                     values = values.to(angle).magnitude
                 elif ctx is None:
                     raise UnresolvedControlError(

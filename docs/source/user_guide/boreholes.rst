@@ -162,7 +162,9 @@ inputs. Inline
 variable-radius profiles may be one-dimensional over ``z`` or ``depth``. 3D
 surface profiles may also be two-dimensional when they include one angular
 dimension, ``theta``, ``azimuth``, or ``angle``, and one depth dimension,
-``z`` or ``depth``.
+``z`` or ``depth``. Profiles are written with ``theta`` and ``z`` dimensions
+and units on both: bare angles are in the default angle (degrees unless
+changed) and bare depths in the default length.
 
 Named borehole surfaces are exported as ``inner_surface`` and ``outer_surface``
 aliases on the solver-facing layers. Use explicit surface names when a

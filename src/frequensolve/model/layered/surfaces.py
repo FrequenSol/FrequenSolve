@@ -19,7 +19,7 @@ from numpy.typing import ArrayLike
 
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.model.model import ModelSubdomain
-from frequensolve.model.property import Property, _with_axis_units
+from frequensolve.model.property import Property, _bare_axis_inputs, _with_axis_units
 from frequensolve.units import (
     Q_,
     UnitInputs,
@@ -431,19 +431,6 @@ def _constitutive_si(key: str, value: Any) -> Any:
     )
 
 
-def _bare_coordinates(name: str, prop: Property) -> Iterator[Tuple[str, str, Any]]:
-    """Yield the spatial coordinates of a gridded property that have no units."""
-
-    darr = prop.darr
-    if getattr(prop, "system", None) is not None or not isinstance(darr, xr.DataArray):
-        return
-    for dim in darr.dims:
-        if dim in darr.coords:
-            coord = darr.coords[dim]
-            if not coord.attrs.get("units") and _is_unitless(coord.values):
-                yield f"{name}.coords[{dim!r}]", default_units("length"), coord.values
-
-
 def _grid_length_units(grid: Any) -> str:
     """Return the coordinate units of a grid, the default length without any."""
 
@@ -503,8 +490,7 @@ class SimpleSurface(UnitInputs):
             if isinstance(prop, Property):
                 if prop.units is None and _is_unitless(prop.darr):
                     yield name, length, prop.darr
-                for path, _, values in _bare_coordinates(name, prop):
-                    yield path, length, values
+                yield from _bare_axis_inputs(name, prop.darr, prop.system, defaults)
         for name, dimension, value in self._assumed_units:
             yield name, defaults.unit_for(dimension), value
 
