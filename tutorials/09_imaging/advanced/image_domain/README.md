@@ -2,11 +2,21 @@
 
 The examples use reflection data to estimate a smooth P-wave velocity model. The receiver field is driven by the recorded data themselves. The objective measures focusing of the signed migrated image. No waveform residual or reflectivity inversion is required.
 
-Start with [01 · Transient tomography](01_transient_tomography.ipynb) for the two-anomaly reconstruction. Continue with [02 · Harmonic comparison](02_frequency_comparison.ipynb) to compare signed common-image-point gathers, inspect the gradient checks, and separate image energy from focusing. The experiments use synthetic observations.
+## Start with a survey
+
+The three notebooks below use the public SDK and a configured `fs.Site()`. Each contains its own survey, plotting code and recorded results. Running all cells launches full simulations. Choose a fresh scratch directory and a solver with image-domain tomography. These acoustic surveys use fourth-order elements and at least two elements per wavelength.
+
+1. [Image two velocity anomalies](reproductions/01_anomalies.ipynb) introduces the forward job, observation store, image grid, common image points and illumination.
+2. [Sweep a flat reflector](reproductions/02_reflector.ipynb) requests time and space cuts across nine migration velocities and tests how the scoring window changes the result.
+3. [Recover a Gaussian lens](reproductions/03_lens.ipynb) checks a velocity gradient and runs the same inversion with transient and harmonic simulations. This is the longest example.
+
+## Additional experiments
+
+See [01 · Transient tomography](01_transient_tomography.ipynb) for the two-anomaly reconstruction. Continue with [02 · Harmonic comparison](02_frequency_comparison.ipynb) to compare signed common-image-point gathers, inspect the gradient checks, and separate image energy from focusing. The experiments use synthetic observations.
 
 For higher-resolution image-domain diagnostics, see [05 · Dense Marmousi](05_dense/05_dense_marmousi.ipynb) and [06 · Marine sensitivity](05_dense/06_coupled_sensitivity.ipynb). The former separates control resolution from lag sampling. The latter uses nine shots and 177 receivers to compare physical trace perturbations with migration changes at fixed data. Read the [run requirements and limitations](05_dense/README.md) before starting.
 
-## Run the notebooks
+## Run the additional experiments
 
 **Inspect the saved experiment.** The optional shareable bundle contains executed copies. The source checkout runs live by default. To rerun the plots and calculations, keep the `reference` folder beside the notebooks. Install NumPy, Matplotlib, Jupyter and IPython, open this folder in Jupyter, and choose Run All. No simulation is submitted in replay mode. The reference files contain arrays and figures, without wavefield histories.
 
