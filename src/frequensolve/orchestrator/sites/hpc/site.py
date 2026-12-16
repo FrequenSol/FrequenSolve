@@ -280,8 +280,16 @@ def _quote_runtime_environment_value(value: str) -> str:
 # executables were built against.
 SOLVER_RUNTIME_SCRIPT = PurePosixPath("runtime") / "env.sh"
 
+# How often, and how many seconds apart, a job looks again for a runtime script
+# or solver installation it cannot read before failing: shared cluster file
+# systems drop off single compute nodes for seconds to minutes.
+_SOLVER_RUNTIME_RETRIES = 3
+_SOLVER_RUNTIME_RETRY_SECONDS = 10
 
-def _solver_runtime_command(script: str, fallback: Sequence[str]) -> str:
+
+def _solver_runtime_command(
+    script: str, fallback: Sequence[str], executable: str
+) -> str:
     """Return one shell command that sources ``script`` or runs ``fallback``.
 
     The command is a single line so that login-node probes can chain it with
@@ -290,9 +298,24 @@ def _solver_runtime_command(script: str, fallback: Sequence[str]) -> str:
     status is the script's, so ``set -e`` jobs and ``&&`` chains stop when the
     runtime cannot be selected. The selected runtime is reported on stderr,
     which keeps probe output parseable.
+
+    ``fallback`` serves only an installation that ships no runtime script:
+    its solver ``executable`` is reachable and the script does not exist. A
+    script that exists but cannot be read, or an installation whose
+    executable cannot be reached, is a file system that has dropped off the
+    node; the command looks again a few times, then fails with that reason
+    rather than running the solver under a runtime it was not built for.
     """
 
     quoted = shlex.quote(script)
+    solver = shlex.quote(executable)
+    unreachable = f"[ ! -r {quoted} ] && {{ [ -e {quoted} ] || [ ! -x {solver} ]; }}"
+    wait = (
+        f"fs_runtime_wait=0; while {unreachable} && "
+        f'[ "$fs_runtime_wait" -lt {_SOLVER_RUNTIME_RETRIES} ]; do '
+        f"sleep {_SOLVER_RUNTIME_RETRY_SECONDS}; "
+        "fs_runtime_wait=$((fs_runtime_wait + 1)); done; "
+    )
     selected = (
         f"if [ -r {quoted} ]; then "
         "case $- in *u*) fs_runtime_nounset=1; set +u ;; *) fs_runtime_nounset= ;; esac; "
@@ -301,8 +324,20 @@ def _solver_runtime_command(script: str, fallback: Sequence[str]) -> str:
         f"printf 'FrequenSolve solver runtime: %s\\n' {quoted} >&2; "
         '[ "$fs_runtime_status" -eq 0 ]; '
     )
+    unreadable = (
+        f"elif [ -e {quoted} ]; then "
+        "printf 'FrequenSolve: cannot read the solver runtime %s on %s; "
+        "its file system may be unavailable on this node\\n' "
+        f'{quoted} "$(uname -n)" >&2; false; '
+        f"elif [ ! -x {solver} ]; then "
+        "printf 'FrequenSolve: cannot reach the solver %s on %s; "
+        "its file system may be unavailable on this node\\n' "
+        f'{solver} "$(uname -n)" >&2; false; '
+    )
     otherwise = " && ".join(fallback) if fallback else ":"
-    return f"{selected}else {otherwise}; fi"
+    # The group keeps the retry loop and the selection one command, so a
+    # preceding `&&` still gates all of it.
+    return f"{{ {wait}{selected}{unreadable}else {otherwise}; fi; }}"
 
 
 # ----------------------------------
@@ -3844,7 +3879,9 @@ class SlurmSite(BaseSite):
         lines = (
             list(module_runtime)
             if script is None
-            else [_solver_runtime_command(script, module_runtime)]
+            else [
+                _solver_runtime_command(script, module_runtime, self._get_solver_path())
+            ]
         )
         lines.extend(
             exports({**_HPC_RUNTIME_DEFAULTS, **dict(partition_environment or {})})
