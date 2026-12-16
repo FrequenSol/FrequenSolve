@@ -294,3 +294,54 @@ def test_multifrequency_zero_data_kernel_stacks_native_task_images(tmp_path, sit
     parts = [images.read_images("raw", part=task)["vp"].values for task in (1, 2)]
     assert np.all(np.isfinite(raw)) and np.linalg.norm(raw) > 0
     np.testing.assert_allclose(raw, (parts[0] + parts[1]) / 2, rtol=1e-4, atol=1e-12)
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_phase_reliability_keeps_objective_and_gradient_scale(tmp_path, site, sparse):
+    """Native frozen and SDK-bound reliability agree at the same model."""
+    project = Project(
+        name="phase",
+        path=tmp_path / "project",
+        load_if_exists=False,
+        units={"length": "km", "velocity": "km/s", "density": "g/cm^3"},
+    )
+    truth = _simulation(project, "truth", TRUTH_VP)
+    initial = _simulation(project, "initial", START_VP)
+    if sparse:
+        for sim in (truth, initial):
+            survey = SparseSurvey(
+                "selected",
+                traces=[
+                    SparseTrace(source=1, receiver=r, component="p", trace_id=t)
+                    for r, t in [(1, 3), (9, 1), (17, 2)]
+                ],
+            )
+            sim.acquisition.add_survey(survey)
+            sim.acquisition.receiver_groups[0].sampling = ReceiverSampling.sparse(
+                survey
+            )
+            sim.save()
+    observed = FrequencyDomainJob(
+        "data", truth, [FREQUENCY], phase_derivatives=1, source_derivative="frozen"
+    )
+    site.run(observed, check=True)
+    problem = im.ImagingProblem(
+        initial,
+        site=site,
+        name="confidence",
+        controls=im.DepthProfile("vp", "layer_2", count=4),
+        observed=im.ObservedData(observed, derivatives={"df": observed}),
+        misfit=im.Misfit(
+            comparison=im.Comparison.phase_derivative(
+                relative_amplitude_floor=0.5, reliability="predicted"
+            ),
+            normalization=im.Normalization.explicit(1, reduction="weighted_mean"),
+            include_default_preprocess=False,
+        ),
+    )
+    frozen = problem.freeze_reliability().linearize()
+    direct = problem.linearize()
+    assert frozen.value == pytest.approx(direct.value, rel=5.0e-3)
+    assert np.linalg.norm(
+        frozen.gradient.values - direct.gradient.values
+    ) < 5.0e-3 * np.linalg.norm(direct.gradient.values)

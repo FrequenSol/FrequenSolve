@@ -96,7 +96,7 @@ def _definition(term: Any) -> Any:
         "phase_slope",
         time_scale=float(scale),
         relative_floor=term.comparison.relative_amplitude_floor,
-        confidence_floor=term.comparison.confidence_floor or None,
+        confidence_floor=term.comparison.confidence_floor,
         loss=loss.kind,
         loss_scale=np.sqrt(loss.nu * loss.c2) if loss.kind == "student_t" else 1,
     )

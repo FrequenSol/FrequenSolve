@@ -127,7 +127,9 @@ def test_snapshot_persists_across_trials_and_refresh_changes_identity(tmp_path):
     assert term.comparison.reliability is None
     assert term.comparison.confidence_floor == 0.05
     assert problem.misfit.comparison.reliability == "predicted"
-    rows = term.preprocess[-1].to_fs()["params"]["frequency_weights"]
+    params = term.preprocess[-1].to_fs()["params"]
+    assert params["include_in_normalization"] is False
+    rows = params["frequency_weights"]
     assert [(r["frequency_hz"], r["laplace_hz"]) for r in rows] == [
         (2, -0.5),
         (2, -0.15),
@@ -173,3 +175,49 @@ def test_array_snapshot_preserves_native_comparison_and_freezes_trials(
         assert json.loads(h.attrs["attribute_arrays"])["0"] == array.to_dict()
     assert freeze(frozen, 3) is frozen
     assert freeze(problem, 2).reliability_snapshot != frozen.reliability_snapshot
+
+
+def test_sparse_snapshot_uses_public_trace_ids(tmp_path):
+    class SparseProblem(Problem):
+        def with_misfit(self, misfit):
+            return SparseProblem(self.workdir, misfit)
+
+        def linearize(self, *args, **kwargs):
+            result = super().linearize(*args, **kwargs)
+            for task in (1, 2):
+                path = result.job.state_file(task)
+                manifest = json.loads(path.read_text())
+                term = manifest["terms"][0]
+                term["receiver_layout"] = "sparse"
+                path.write_text(json.dumps(manifest))
+                with h5py.File(path.parent / term["cache"]["file"], "r+") as h:
+                    h["terms/0/coordinate_keys"][:] = [[1, 3, 1], [1, 1, 1]]
+            return result
+
+    snapshot = freeze(SparseProblem(tmp_path))
+    term = snapshot.misfit.objective_terms(["p"])[0]
+    params = term.preprocess[-1].to_fs()["params"]
+    assert params["layout"] == "sparse_trace_id"
+    with h5py.File(snapshot.reliability_snapshot) as h:
+        np.testing.assert_allclose(h["terms/0/frequency_0"][:], [0, 0, 0.5])
+        np.testing.assert_allclose(h["terms/0/frequency_1"][:], [0, 0, 0.8])
+
+
+def test_sparse_confidence_allocates_only_trace_weights(monkeypatch):
+    rows = 4096
+    keys = np.stack(
+        [np.repeat(np.arange(1, 129), 32), np.arange(rows, 0, -1), np.ones(rows)],
+        axis=1,
+    )
+    values = np.ones((rows, 2))
+    floor = np.ones((1, 128))
+    zeros = np.zeros
+
+    def bounded(shape, *args, **kwargs):
+        assert np.prod(shape) <= rows
+        return zeros(shape, *args, **kwargs)
+
+    monkeypatch.setattr(np, "zeros", bounded)
+    weights = point_weights(keys, values, floor, sparse=True)
+    assert weights.shape == (rows,)
+    np.testing.assert_allclose(weights, 2 / 3)

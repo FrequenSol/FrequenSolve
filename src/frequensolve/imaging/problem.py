@@ -1475,7 +1475,10 @@ class ImagingProblem:
         ordinary FWI, Huber/Student-t, normal actions and regularization.
         Call again on the original problem at an accepted model to begin a
         new stage with refreshed confidence; never refresh within a line search.
-        Synthetic arrays use pooled predicted power; patch problems are unsupported.
+        Synthetic arrays use pooled predicted power. Frozen reliability scales
+        the loss and gradient while the static normalization stays unchanged.
+        Sparse receiver weights are stored by public trace ID. Patch problems
+        are unsupported.
         ``relative_floor`` sets confidence independently of attribute stabilization.
         With ``window=im.SyntheticArray.gaussian(sigma=...)``, confidence uses a
         local predicted-power reference (default floor 0.1), instead of the

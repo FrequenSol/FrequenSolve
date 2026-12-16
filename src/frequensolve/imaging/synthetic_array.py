@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from .receiver_pool import ReceiverPool
+from .receiver_pool import ReceiverPool, _labelled_data
 
 
 @dataclass(frozen=True)
@@ -45,6 +45,7 @@ class SyntheticArray:
 
     @staticmethod
     def _length(value: Any) -> Any:
+        value = _labelled_data(value)
         if not hasattr(value, "to"):
             raise TypeError("array lengths require units, e.g. fs.Q_(100, 'm')")
         return value.to("m").magnitude
@@ -91,6 +92,7 @@ class SyntheticArray:
         ``groups`` partitions samples, e.g. by shot, component and survey line.
         One-dimensional coordinates can describe distance along a cable.
         """
+        coordinates = _labelled_data(coordinates)
         if not hasattr(coordinates, "to"):
             raise TypeError("synthetic array coordinates require length units")
         return ReceiverPool.from_coordinates(

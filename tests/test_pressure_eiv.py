@@ -558,3 +558,40 @@ def test_native_times_for_sparse_rows_and_cuts():
     np.testing.assert_array_equal(cuts.coords["time"], [0, 0, 0.002, -0.003])
     with pytest.raises(ValueError, match="sign_convention"):
         im.HalfShifts(time=[0.01], sign_convention="other")
+
+
+@pytest.mark.parametrize("components", [True, False])
+def test_fft_masks_only_overlapping_invalid_samples(monkeypatch, components):
+    from frequensolve.imaging import extended_image as eiv
+
+    rng = np.random.default_rng(37)
+    n = 257
+    shape = (4, 2, n) if components else (4, n)
+    x, y = rng.standard_normal((2, *shape))
+    x[0, ..., 0] = np.nan
+    y[1, ..., -1] = np.nan
+    x[2, ..., 70] = y[2, ..., 200] = np.nan
+    if components:
+        x[0, 1, 9] = np.nan
+    delays = list(range(-n, n + 1)) + [0, -70, -70]
+    plan = eiv._LagFFT.for_delays(n, delays)
+    assert plan is not None
+    fft = eiv.rfft
+    calls = []
+
+    def transform(*args, **kwargs):
+        calls.append(args[0].shape)
+        return fft(*args, **kwargs)
+
+    monkeypatch.setattr(eiv, "rfft", transform)
+    result = plan.correlate(x, y, components=components)
+    assert calls == [shape, shape]
+    for k, lag in enumerate(delays):
+        i, j = max(0, -lag), max(0, lag)
+        count = n - abs(lag)
+        expected = (x[..., i : i + count] * y[..., j : j + count]).sum(
+            axis=(-1, -2) if components else -1
+        )
+        np.testing.assert_allclose(
+            result[..., k], expected, equal_nan=True, atol=1.0e-11
+        )

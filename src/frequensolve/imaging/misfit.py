@@ -576,7 +576,7 @@ class Comparison:
             definition = SpectralAttribute(
                 "phase_slope",
                 relative_floor=self.relative_amplitude_floor,
-                confidence_floor=self.confidence_floor or None,
+                confidence_floor=self.confidence_floor,
             )
         if (
             definition.kind != "phase_slope"

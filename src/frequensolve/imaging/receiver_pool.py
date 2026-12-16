@@ -7,8 +7,39 @@
 from typing import Any
 
 import numpy as np
+import xarray as xr
 from scipy.sparse import csr_matrix, issparse
 from scipy.spatial import cKDTree
+
+from frequensolve.units import Q_, _magnitude_in, is_quantity
+
+
+def _labelled_data(value: Any) -> Any:
+    """Preserve declared xarray units and avoid wrapping an existing quantity."""
+    if not isinstance(value, xr.DataArray):
+        return value
+    unit = value.attrs.get("units")
+    data = value.data
+    if is_quantity(data):
+        return data
+    if not value.ndim:
+        data = data.item()
+    return Q_(data, unit) if unit else data
+
+
+def _receiver_lengths(
+    coordinates: Any, radius: Any, sigma: Any
+) -> tuple[Any, Any, Any]:
+    coordinates, radius, sigma = map(_labelled_data, (coordinates, radius, sigma))
+    if not is_quantity(coordinates) and (is_quantity(radius) or is_quantity(sigma)):
+        raise ValueError(
+            "coordinates and radius must both carry length units when radius or sigma is labelled"
+        )
+    return (
+        _magnitude_in(coordinates, "m", "receiver coordinates"),
+        _magnitude_in(radius, "m", "radius"),
+        _magnitude_in(sigma, "m", "sigma"),
+    )
 
 
 class ReceiverPool:
@@ -120,25 +151,13 @@ class ReceiverPool:
         """Build physical-radius windows once, independently within each group.
 
         Coordinates are ``(sample, dimension)`` or 1D distance along a cable.
-        Supply both coordinates and radius as length quantities, or both as
-        numeric values in the same units. No ordering or regular spacing is
+        Pint quantities and xarray unit attributes are converted to metres.
+        Bare widths with labelled coordinates are metres. Entirely numeric
+        inputs share one length unit. No ordering or regular spacing is
         assumed. ``sample_weights`` can supply nonnegative quadrature weights
         for irregularly sampled arrays. Output centers coincide with samples.
         """
-        quantity = hasattr(coordinates, "to") and hasattr(coordinates, "magnitude")
-        if quantity != (hasattr(radius, "to") and hasattr(radius, "magnitude")):
-            raise ValueError(
-                "coordinates and radius must both carry length units or both be numeric"
-            )
-        if sigma is not None and quantity != hasattr(sigma, "to"):
-            raise ValueError("sigma and coordinates must have matching length units")
-        if quantity:
-            if sigma is not None:
-                sigma = sigma.to("m").magnitude
-            coordinates, radius = (
-                coordinates.to("m").magnitude,
-                radius.to("m").magnitude,
-            )
+        coordinates, radius, sigma = _receiver_lengths(coordinates, radius, sigma)
         if np.iscomplexobj(coordinates) or np.iscomplexobj(radius):
             raise ValueError("pool coordinates and radius must be real")
         coordinates = np.asarray(coordinates, dtype=float)

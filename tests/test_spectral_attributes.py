@@ -204,7 +204,7 @@ def test_joint_curvature_preserves_moment_translation_and_separate_confidence():
 @pytest.mark.parametrize(
     "options",
     [
-        {"confidence_floor": 0},
+        {"confidence_floor": -0.1},
         {"confidence_floor": np.nan},
         {"curvature_regularization": "unknown"},
         {"loss": "unknown"},
@@ -793,3 +793,32 @@ def test_l2_jet_applies_factored_diagonal_to_weighted_complex_rows():
     np.testing.assert_allclose(
         lin.jacobian[..., 1], 1j * factor[:, :, None] * np.eye(5)
     )
+
+
+def test_named_trace_weights_retain_source_receiver_pairs():
+    import xarray as xr
+
+    jets = SpectralJetLinearization.__new__(SpectralJetLinearization)
+    jets.keys = [("p", s, r, 1) for s in (1, 2) for r in (1, 2)]
+    w = xr.DataArray(
+        [[[1.0, 2.0]], [[3.0, 4.0]]], dims=("source", "component", "receiver")
+    )
+    np.testing.assert_array_equal(jets.weights_from_traces(w.T), [1.0, 2.0, 3.0, 4.0])
+
+
+def test_time_scale_converted_before_linearization():
+    import xarray as xr
+
+    from frequensolve import ureg
+
+    x = np.array([[1.0, 0.3], [2.0, 0.2]])
+    y = np.array([[1.0, 0.2], [1.0, 0.4]])
+    ref = SpectralAttribute("phase_slope", time_scale=0.1).linearize(x, y)
+    for t in (100 * ureg.ms, xr.DataArray(100.0, attrs={"units": "ms"})):
+        op = SpectralAttribute("phase_slope", time_scale=t)
+        assert op.time_scale == pytest.approx(0.1)
+        lin = op.linearize(x, y)
+        np.testing.assert_allclose(lin.residual, ref.residual)
+        np.testing.assert_allclose(lin.vjp(lin.residual), ref.vjp(ref.residual))
+    with pytest.raises(ValueError, match="time_scale"):
+        SpectralAttribute("phase_slope", time_scale=10 * ureg.m)

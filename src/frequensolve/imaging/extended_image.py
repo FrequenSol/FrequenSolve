@@ -466,24 +466,37 @@ class _LagFFT:
         self, x: np.ndarray, y: np.ndarray, *, components: bool = False
     ) -> np.ndarray:
         """Return sum_t x(t) y(t+delay), preserving negative and repeated indices."""
-        if not np.isfinite(x).all() or not np.isfinite(y).all():
-            # A missing sample affects only delays whose overlap includes it.
-            subs = "...ct,...ct->..." if components else "...t,...t->..."
-            result = np.zeros((*x.shape[: -2 if components else -1], len(self.indices)))
-            for k in np.flatnonzero(~self.outside):
-                lag = int(self.indices[k])
-                i, j = max(-lag, 0), max(lag, 0)
-                n = x.shape[-1] - abs(lag)
-                result[..., k] = np.einsum(
-                    subs, x[..., i : i + n], y[..., j : j + n], dtype=float
-                )
-            return result
+        # For a missing x[p], the overlap includes p at -p <= lag < n-p.
+        # All such intervals contain zero, so their union needs only two
+        # endpoints. The receiver uses the same test with the opposite lag.
+        invalid = None
+        for side, samples in enumerate((x, y)):
+            missing = ~np.isfinite(samples)
+            if not missing.any():
+                continue
+            if side == 0:
+                x = np.where(missing, 0, x)
+                lag = self.indices
+            else:
+                y = np.where(missing, 0, y)
+                lag = -self.indices
+            if components:
+                missing = missing.any(axis=-2)
+            n = missing.shape[-1]
+            first = np.argmax(missing, axis=-1)[..., None]
+            last = n - 1 - np.argmax(missing[..., ::-1], axis=-1)[..., None]
+            affected = (
+                missing.any(axis=-1)[..., None] & (lag >= -last) & (lag < n - first)
+            )
+            invalid = affected if invalid is None else invalid | affected
         cross = rfft(np.asarray(x, dtype=float), self.size)
         np.conjugate(cross, out=cross)
         cross *= rfft(np.asarray(y, dtype=float), self.size)
         if components:
             cross = cross.sum(axis=-2)
         values = irfft(cross, self.size, overwrite_x=True)[..., self.indices]
+        if invalid is not None:
+            values[invalid] = np.nan
         values[..., self.outside] = 0
         return values
 
