@@ -171,7 +171,10 @@ class Energy:
             raise ValueError("Invalid elastic bulk modulus")
         self.shear_factor = 0.5 / np.where(self.solid, mu, 1.0)
         self.trace_factor = lam / np.where(self.solid, bulk, 1.0)
-        self.traces = tuple(a[..., : self.nnormal, :].sum(axis=-2) for a in self.fields)
+        self.traces = tuple(
+            a[..., : self.nnormal, :].sum(axis=-2, dtype=np.result_type(a.dtype, float))
+            for a in self.fields
+        )
 
     def correlate(
         self,
@@ -198,9 +201,9 @@ class Energy:
                 x, y = x[..., i : i + n], y[..., j : j + n]
             if spectra:
                 return (
-                    np.einsum("...cf,...cf->...f", x.conj(), y)
+                    np.einsum("...cf,...cf->...f", x.conj(), y, dtype=np.complex128)
                     if component is not None
-                    else x.conj() * y
+                    else np.multiply(x.conj(), y, dtype=np.complex128)
                 )
             subs = "...cf,...cf->..." if component is not None else "...f,...f->..."
             values = np.einsum(subs, x.real, y.real, dtype=float)

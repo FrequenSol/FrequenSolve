@@ -143,7 +143,11 @@ sub-millisecond first-sample times survive. ``t0=`` (seconds or a Pint time)
 overrides the header delay. ``write_segy`` writes several shots, or a whole
 ``TraceDataset`` group, to one file with ``FieldRecord`` = source id and
 ``TraceNumber`` = receiver id, which this reader maps back. ``endian="little"`` supports
-little-endian files. Differing per-trace intervals or delays are rejected;
+little-endian files. Both writers use a signed 16-bit delay and a decimal
+time scalar. A 35 s delay, for example, is stored as 3500 with scalar 10.
+If exact encoding is impossible, the writer warns before rounding to whole
+milliseconds within range and raises ``ValueError`` outside that range.
+Differing per-trace intervals or delays are rejected;
 align those recordings explicitly before conversion. Coordinates and amplitudes
 are not rescaled. Verify that SEG-Y channel identifiers match the acquisition's
 receiver numbering, especially when channel numbers restart for each shot.

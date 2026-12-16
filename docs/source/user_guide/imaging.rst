@@ -1456,8 +1456,13 @@ naming the object and the fix. The current scope is:
 - One CPU rank: the problem sets ``procs_per_job=1`` and logs it; an explicit
   ``procs_per_job`` above one raises.
 - Every receiver group uses the same misfit, without weights, normalization,
-  projection or preprocessing hooks; ``band=`` must stay below the Nyquist
-  frequency of the clock.
+  projection or preprocessing hooks. A single shared misfit covers all groups.
+  Explicit terms must include each group exactly once. The upper edge of
+  ``band=`` must stay below the Nyquist frequency of the clock.
+- For an observed ``TransientJob``, group names must be unique and match the
+  inversion acquisition. The SDK matches groups by name, checks coordinates
+  and components, and numbers receivers in the inversion's group order.
+  Keep the same receiver order within each group.
 
 Physics and PML support follow the solver catalog entries
 ``imaging.transient.fwi.<route>.<physics>`` (fixed and free boundaries) and
@@ -2863,14 +2868,19 @@ to export a labeled copy.
   FWI conditions accept a property per image. Migration averages
   shots and sums frequencies with optional real ``weights``. Put the
   source spectrum in the acquisition. Nonzero time shifts require real
-  frequencies.
+  frequencies. To bound the native image accumulator, set
+  ``migration.native_job.extra["extension_workspace_bytes"]`` before submission.
+  The default is 512 MiB divided by the ranks per node. Larger images are
+  written in slabs and updated between source batches. Solver fields and
+  the returned dataset use additional memory.
 * Transient migration supports one CPU rank and one receiver group.
   It uses native pressure in acoustic models or
   ``displacement_correlation`` on a solid-only grid in coupled models.
   It sums shots and weights samples by the step length. Full storage
   retains the forward trajectory for the reverse sweep. The solver
   accumulates the image during that sweep, keeping sampled frames only
-  for the requested lag window. Transient energy and FWI conditions are unavailable.
+  for the requested lag window at the union of valid shifted endpoints.
+  Transient energy and FWI conditions are unavailable.
 
 .. _pressure-eiv:
 

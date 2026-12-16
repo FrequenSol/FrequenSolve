@@ -218,3 +218,41 @@ def test_optimized_slice_and_irregular_midpoints_match(condition, domain):
             rtol=1.0e-12,
             atol=1.0e-12,
         )
+
+
+@pytest.mark.parametrize(
+    "dtype,u,v",
+    [
+        (np.int16, [300, 300], [300, 300]),
+        (np.float32, [4097, 4096], [4097, -4098]),
+        (np.complex64, [1 + 2**-12, 1], [1 + 2**-12, -1 - 2**-11]),
+        (np.float64, [4097, 4096], [4097, -4098]),
+    ],
+)
+@pytest.mark.parametrize("condition", ["pressure_correlation", "energy:acoustic"])
+def test_zero_lag_is_invariant(dtype, u, v, condition):
+    def field(values):
+        pressure = xr.DataArray(
+            np.array([values], dtype=dtype),
+            dims=("x", "frequency"),
+            coords={"x": [0.0], "frequency": [2.0, 4.0]},
+        )
+        if condition == "pressure_correlation":
+            return pressure
+        velocity = xr.zeros_like(pressure).expand_dims(component=["x", "z"])
+        return xr.Dataset({"pressure": pressure, "velocity": velocity})
+
+    material = None if condition == "pressure_correlation" else {"rho": 1.0, "vp": 1.0}
+    expected = np.vdot(np.asarray(u, complex), np.asarray(v, complex)).real
+    results = []
+    for tau, weights in [([0.0], None), ([0.0], [1.0, 1.0]), ([0.0, 0.01], None)]:
+        image = im.eiv(
+            field(u),
+            field(v),
+            im.HalfShifts(time=tau),
+            weights=weights,
+            condition=condition,
+            material=material,
+        )
+        results.append(image.sel(offset_time=0).item())
+    np.testing.assert_allclose(results, expected, atol=0.0, rtol=1e-12)

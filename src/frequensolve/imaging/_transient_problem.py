@@ -39,7 +39,7 @@ import copy
 import dataclasses
 import json
 import logging
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple, cast
@@ -138,6 +138,11 @@ def _misfit_errors(misfit: Misfit, groups: List[str]) -> List[str]:
 
     errors: List[str] = []
     terms = misfit.objective_terms(groups)
+    if Counter(term.receiver_group for term in terms) != Counter(groups):
+        errors.append(
+            "transient FWI applies one objective to all receivers; include each "
+            "receiver group exactly once or use a single shared Misfit"
+        )
     kinds = {term.comparison.kind for term in terms}
     unsupported = sorted(kinds - {"waveform", "wasserstein"})
     if unsupported:
@@ -1470,7 +1475,7 @@ def _observed_store(
     job = observed.transient_job
     time = template.resolved_time
     if job is not None:
-        return _store_from_job(job, time, workdir)
+        return _store_from_job(job, time, workdir, template.effective_simulation)
     groups = observed.resolve(simulation)
     project = _project_path(simulation)
     files = {
@@ -1571,7 +1576,40 @@ def _check_clock(
         )
 
 
-def _store_from_job(job: TransientJob, time: TimeIntegration, workdir: Path) -> Path:
+def _check_receiver_geometry(recorded: Any, target: Any) -> None:
+    """Check the physical positions in group-local receiver order."""
+    from frequensolve.seismic.receivers import CoordsGrid
+    from frequensolve.units import ureg
+
+    def positions(group: Any) -> Tuple[Any, np.ndarray]:
+        coords = group.coordinates
+        points = np.asarray(coords.get(None), dtype=float)
+        # Match the solver export, including per-axis and file-supplied units.
+        if isinstance(coords, CoordsGrid):
+            system, units = coords.grid.system, coords.grid._export_units()
+        else:
+            system, units = coords.system, coords._payload_units()
+        if not isinstance(units, (list, tuple)):
+            units = [units] * points.shape[-1]
+        axes = [ureg.Quantity(1, unit).to_base_units() for unit in units]
+        frame = (system or "global", tuple(axis.units for axis in axes))
+        return frame, points * [axis.magnitude for axis in axes]
+
+    frame, actual = positions(recorded)
+    expected_frame, expected = positions(target)
+    if (
+        frame != expected_frame
+        or actual.shape != expected.shape
+        or not np.allclose(actual, expected, rtol=1e-10, atol=1e-9)
+    ):
+        raise ValueError(
+            f"Observed receiver group {target.name!r} has different coordinates or ordering"
+        )
+
+
+def _store_from_job(
+    job: TransientJob, time: TimeIntegration, workdir: Path, target: SeismicSimulation
+) -> Path:
     """Write the traces of a finished :class:`TransientJob` as one trace store."""
 
     import xarray as xr
@@ -1589,28 +1627,65 @@ def _store_from_job(job: TransientJob, time: TimeIntegration, workdir: Path) -> 
             f"observed TransientJob {job.name!r} has no committed traces ({exc}); "
             "run it to completion first (site.submit(job).wait(check=True))"
         ) from exc
-    group_names = [
-        str(group.name)
-        for group in cast(
-            SeismicSimulation, job.effective_simulation
-        ).acquisition.receiver_groups
-    ]
+    # Sauce numbers receivers consecutively in the inversion acquisition.
+    # Flatten each group independently so unequal component sets stay ragged.
+    recorded = cast(
+        SeismicSimulation, job.effective_simulation
+    ).acquisition.receiver_groups
+    by_name = {group.name: group for group in recorded}
+    groups = target.acquisition.receiver_groups
+    names = [group.name for group in groups]
+    if (
+        not names
+        or len(names) != len(set(names))
+        or len(recorded) != len(by_name)
+        or set(names) != set(by_name)
+    ):
+        raise ValueError(
+            "Observed and target receiver groups must have the same unique names"
+        )
     arrays = []
     offset = 0
-    for name in group_names:
+    for group in groups:
+        name = group.name
+        original = by_name[name]
+        _check_receiver_geometry(original, group)
         data = dataset.read(name)
-        dims = [d for d in ("source", "component", "receiver") if d in data.dims]
         if "receiver" not in data.dims or "time" not in data.dims:
             raise ValueError(
                 f"traces of receiver group {name!r} need receiver and time axes; "
                 "convert them with fs.convert_traces"
             )
-        data = data.transpose(*dims, "time")
         count = data.sizes["receiver"]
-        data = data.assign_coords(receiver=np.arange(offset + 1, offset + count + 1))
+        if group.known_output_size is not None and count != group.known_output_size:
+            raise ValueError(f"Unexpected receiver count in observed group {name!r}")
+        expected = [c.name for c in group.device.output_components()]
+        labels = [c.name for c in original.device.output_components()]
+        if "component" not in data.dims:
+            data = data.expand_dims(component=1)
+        if "component" in data.coords and data.component.dtype.kind not in "iu":
+            labels = data.component.values.tolist()
+        if len(labels) != data.sizes["component"] or Counter(labels) != Counter(
+            expected
+        ):
+            raise ValueError(
+                f"Incompatible components in observed receiver group {name!r}"
+            )
+        if "source" not in data.dims:
+            data = data.expand_dims(source=[1])
+        if "source" not in data.coords:
+            data = data.assign_coords(source=np.arange(1, data.sizes["source"] + 1))
+        data = data.assign_coords(
+            component=labels, receiver=np.arange(offset + 1, offset + count + 1)
+        )
         offset += count
-        arrays.append(data)
-    combined = arrays[0] if len(arrays) == 1 else xr.concat(arrays, dim="receiver")
+        traces = data.reset_coords(drop=True).stack(
+            trace=("source", "component", "receiver"), create_index=False
+        )
+        arrays.append(traces.transpose("trace", "time"))
+    combined = (
+        arrays[0] if len(arrays) == 1 else xr.concat(arrays, dim="trace", join="exact")
+    )
     times = np.asarray(combined.coords["time"].values, dtype=np.float64)
     if times.size < 2:
         raise ValueError(

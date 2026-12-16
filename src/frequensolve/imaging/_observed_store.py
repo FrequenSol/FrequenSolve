@@ -36,10 +36,14 @@ def is_trace_store(h5: h5py.File) -> bool:
     return isinstance(schema, h5py.Dataset) and _STORE_SCHEMA in _strings(schema[()])
 
 
-def _frequency_row(h5: h5py.File, frequency: complex) -> Optional[int]:
+_TRANSFORM_BYTES = 32 * 1024**2
+
+
+def _frequency_rows(h5: h5py.File, frequencies: np.ndarray) -> list[Optional[int]]:
+    """Resolve the frequency cache once, including damping and zero time power."""
     group = h5.get("data/frequency")
     if not isinstance(group, h5py.Group) or "value" not in group:
-        return None
+        return [None] * len(frequencies)
     count = group["value"].shape[1]
     axis = np.asarray(group["frequency"][()], dtype=float).reshape(-1)
     laplace = (
@@ -52,32 +56,68 @@ def _frequency_row(h5: h5py.File, frequency: complex) -> Optional[int]:
         if "time_power" in group
         else np.zeros(count, dtype=int)
     )
-    error = np.maximum(np.abs(axis - frequency.real), np.abs(laplace - frequency.imag))
-    error[power != 0] = np.inf
-    scale = max(1.0, abs(frequency.real), abs(frequency.imag))
-    best = int(np.argmin(error)) if error.size else -1
-    return best if best >= 0 and error[best] <= 1.0e-8 * scale else None
+    valid = np.flatnonzero(power == 0)
+    order = valid[np.argsort(axis[valid], kind="stable")]
+    sorted_axis = axis[order]
+    result: list[Optional[int]] = []
+    for frequency in frequencies:
+        tol = 1.0e-8 * max(1.0, abs(frequency.real), abs(frequency.imag))
+        lo = np.searchsorted(sorted_axis, frequency.real - tol)
+        hi = np.searchsorted(sorted_axis, frequency.real + tol, side="right")
+        candidates = order[lo:hi]
+        error = np.maximum(
+            np.abs(axis[candidates] - frequency.real),
+            np.abs(laplace[candidates] - frequency.imag),
+        )
+        best = int(np.argmin(error)) if error.size else -1
+        result.append(
+            int(candidates[best]) if best >= 0 and error[best] <= tol else None
+        )
+    return result
 
 
-def _time_values(h5: h5py.File, rows: np.ndarray, frequency: complex) -> np.ndarray:
+def _row_selection(rows: np.ndarray) -> slice | np.ndarray:
+    """Use a hyperslab when the active trace rows are consecutive."""
+    if rows[-1] - rows[0] + 1 == rows.size:
+        return slice(int(rows[0]), int(rows[-1]) + 1)
+    return rows
+
+
+def _transform_rows(
+    h5: h5py.File,
+    rows: np.ndarray,
+    frequencies: np.ndarray,
+    bins: np.ndarray,
+    target: np.ndarray,
+    indices: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> None:
+    """Read each selected time trace once and scatter tiles into data-space order."""
+    from frequensolve.seismic.trace_conversion import _FrequencyTransform
+
     values = h5["data/time/value"]
     dt = float(np.asarray(h5["data/time/dt"][()]).reshape(-1)[0])
     t0 = float(np.asarray(h5["data/time/t0"][()]).reshape(-1)[0])
-    if frequency.imag > 0.0:
+    if np.any(frequencies.imag > 0.0):
+        raise ValueError("trace stores need a non-positive Laplace frequency")
+    if frequencies.real.max() > 0.5 / dt * (1.0 + 1.0e-8):
         raise ValueError(
-            f"trace stores need a non-positive Laplace frequency; got {frequency}"
+            f"frequency {frequencies.real.max()} Hz exceeds the store's Nyquist {0.5 / dt} Hz"
         )
-    if frequency.real > 0.5 / dt * (1.0 + 1.0e-8):
-        raise ValueError(
-            f"frequency {frequency.real} Hz exceeds the store's Nyquist {0.5 / dt} Hz"
-        )
-    times = t0 + dt * np.arange(values.shape[1])
-    kernel = np.exp(-2j * np.pi * frequency * times)
-    order = np.argsort(rows)
-    samples = np.asarray(values[np.sort(rows), :], dtype=np.float64)
-    result = np.empty(rows.size, dtype=complex)
-    result[order] = samples @ kernel
-    return result
+    nt = values.shape[1]
+    plan = _FrequencyTransform(
+        nt, frequencies, dt, t0, _TRANSFORM_BYTES // 2, exact_bins=True
+    )
+    # Leave space for double samples, FFT work and the complex product tile.
+    width = min(len(bins), plan.width)
+    batch = max(1, _TRANSFORM_BYTES // (32 * nt + 64 * width))
+    sources, components, receivers = indices
+    for start in range(0, len(rows), batch):
+        slab = slice(start, start + batch)
+        samples = np.asarray(values[_row_selection(rows[slab]), :], dtype=np.float64)
+        for first, last, transformed in plan.blocks(samples):
+            target[
+                bins[first:last, None], sources[slab], components[slab], receivers[slab]
+            ] = transformed.T
 
 
 def read_store_segment(
@@ -132,23 +172,26 @@ def read_store_segment(
                 warnings.warn(message, stacklevel=3)
         if rows.size == 0:
             return block.reshape(-1)
-        has_time = isinstance(h5.get("data/time/value"), h5py.Dataset)
-        for index, frequency in enumerate(frequencies):
-            row = _frequency_row(h5, frequency)
-            if row is not None:
-                order = np.argsort(rows)
-                packed = np.asarray(
-                    h5["data/frequency/value"][np.sort(rows), row, :], dtype=float
-                )
-                values = np.empty(rows.size, dtype=complex)
-                values[order] = packed[:, 0] + 1j * packed[:, 1]
-            elif has_time:
-                values = _time_values(h5, rows, frequency)
-            else:
+        # Filtering preserves increasing record order, as required by h5py.
+        uncached = []
+        selection = _row_selection(rows)
+        for index, row in enumerate(_frequency_rows(h5, frequencies)):
+            if row is None:
+                uncached.append(index)
+                continue
+            packed = np.asarray(
+                h5["data/frequency/value"][selection, row, :], dtype=float
+            )
+            block[index, isrc, icomp, ircv] = packed[:, 0] + 1j * packed[:, 1]
+        if uncached:
+            if not isinstance(h5.get("data/time/value"), h5py.Dataset):
                 raise ValueError(
-                    f"trace store {ref.file} has no data at frequency {frequency}"
+                    f"trace store {ref.file} has no data at frequency {frequencies[uncached[0]]}"
                 )
-            block[index, isrc, icomp, ircv] = values
+            bins = np.asarray(uncached)
+            _transform_rows(
+                h5, rows, frequencies[bins], bins, block, (isrc, icomp, ircv)
+            )
     return block.reshape(-1)
 
 

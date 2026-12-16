@@ -1,5 +1,6 @@
 """Observed data read in Python at complex frequencies and from trace stores."""
 
+import h5py
 import numpy as np
 import pytest
 import xarray as xr
@@ -197,3 +198,72 @@ def test_observed_data_of_a_forward_job_reads_its_packed_traces(tmp_path, monkey
     assert opened == [packed]
     expected = np.asarray([DAMPED[2], DAMPED[0]])[:, None] * (1.0 + np.arange(3))
     np.testing.assert_allclose(values, expected.reshape(-1))
+
+
+@pytest.mark.parametrize("budget", [4096, 32 * 1024**2])
+def test_mixed_cache_and_damped_bins_read_each_trace_once(
+    tmp_path, monkeypatch, budget
+):
+    from frequensolve.imaging import _observed_store
+
+    samples = np.random.default_rng(12).normal(size=(3, 128)).astype(np.float32)
+    dt, t0 = 0.004, -0.003
+    store = fs.convert_traces(
+        samples,
+        tmp_path / "time.h5",
+        dt=dt,
+        t0=t0,
+        component="p",
+        source_ids=1,
+        receiver_ids=[3, 1, 2],
+        frequencies=[7.0],
+    )
+    frequencies = np.asarray([8.0 - 0.1j, 7.0, 2.0, 4.0 - 0.4j, 2.0])
+    with h5py.File(store, "r+") as h5:
+        # A distinct value proves the stored frequency wins over a recomputed sum.
+        h5["data/frequency/value"][:, 0, :] = [31.0, -4.0]
+    original = h5py.Dataset.__getitem__
+    reads = []
+
+    def counted(dataset, key):
+        data = original(dataset, key)
+        if dataset.name == "/data/time/value":
+            reads.append(data.nbytes)
+        return data
+
+    monkeypatch.setattr(_observed_store, "_TRANSFORM_BYTES", budget)
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", counted)
+    actual = observed_vector_values(
+        _space(frequencies), [ObservedGroup("line", TraceStoreRef(store))]
+    )
+    expected = (
+        np.exp(-2j * np.pi * frequencies[:, None] * (t0 + np.arange(128) * dt))
+        @ samples[[1, 2, 0]].T
+    )
+    expected[1] = 31 - 4j
+    np.testing.assert_allclose(actual, expected.ravel(), rtol=1e-12, atol=1e-11)
+    assert sum(reads) == samples.nbytes
+    assert len(reads) == (3 if budget == 4096 else 1)
+
+
+@pytest.mark.parametrize("offset", [0.0, 1e-8])
+def test_observed_unstored_bins_keep_phase_at_nonzero_origin(tmp_path, offset):
+    samples = np.random.default_rng(6).normal(size=(3, 256)).astype(np.float32)
+    dt, t0 = 1 / 256, -0.123
+    store = fs.convert_traces(
+        samples,
+        tmp_path / "samples.h5",
+        dt=dt,
+        t0=t0,
+        component="p",
+        source_ids=1,
+        receiver_ids=[1, 2, 3],
+    )
+    frequencies = np.array([7.0 + offset, 3.0, 9.0, 4.0])
+    actual = observed_vector_values(
+        _space(frequencies), [ObservedGroup("line", TraceStoreRef(store))]
+    )
+    phase = np.exp(-2j * np.pi * frequencies[:, None] * (t0 + np.arange(256) * dt))
+    np.testing.assert_allclose(
+        actual, (phase @ samples.T).ravel(), rtol=1e-12, atol=1e-11
+    )

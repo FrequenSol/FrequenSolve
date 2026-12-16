@@ -152,3 +152,25 @@ def test_bare_coordinates_default_to_the_sdk_length_like_one_shot(tmp_path):
     line = write_segy(gathers, tmp_path / "line.sgy")
     shot = gathers[0].fs.to_segy(tmp_path / "shot.sgy")
     assert receiver_x(line) == receiver_x(shot) == pytest.approx(100.0)
+
+
+@pytest.mark.parametrize(
+    "t0,encoded,scalar",
+    [(32.767, 32767, 0), (-32.768, -32768, 0), (35.0, 3500, 10), (-36.5, -3650, 10)],
+)
+def test_large_signed_delay(tmp_path, t0, encoded, scalar):
+    path = write_segy(_gathers(tmp_path, t0=t0), tmp_path / "line.sgy")
+    with segyio.open(str(path), ignore_geometry=True) as f:
+        assert np.all(f.attributes(segyio.TraceField.DelayRecordingTime)[:] == encoded)
+        assert np.all(f.attributes(segyio.TraceField.ScalarTraceHeader)[:] == scalar)
+    store = convert_traces(path, tmp_path / "data.h5", component="p")
+    with h5py.File(store) as h5:
+        assert h5["data/time/t0"][()] == pytest.approx(t0)
+
+
+@pytest.mark.parametrize("t0", [32.768, -32.769])
+def test_delay_that_cannot_be_scaled_is_rejected_before_writing(tmp_path, t0):
+    path = tmp_path / "line.sgy"
+    with pytest.raises(ValueError, match="t0"):
+        write_segy(_gathers(tmp_path, t0=t0), path)
+    assert not path.exists()

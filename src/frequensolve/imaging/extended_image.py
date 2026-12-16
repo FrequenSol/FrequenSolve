@@ -440,7 +440,7 @@ def eiv(
                 )[..., None]
             elif spectral:
                 cross = (
-                    a[left].conj() * b[right]
+                    np.multiply(a[left].conj(), b[right], dtype=np.complex128)
                     if energy is None
                     else energy.correlate(left, right, mid, spectra=True)
                 )

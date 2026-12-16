@@ -306,9 +306,8 @@ class TraceAccessor:
         coarsest of 1, 0.1, 0.01 or 0.001 output units that holds them,
         recorded by ``SourceGroupScalar`` and ``ElevationScalar``. Depths are
         written positive down to ``SourceDepth`` and
-        ``ReceiverGroupElevation``. SEG-Y stores the first-sample time
-        (``DelayRecordingTime``) in whole milliseconds and the sample interval
-        in whole microseconds; other values are rounded, with a warning.
+        ``ReceiverGroupElevation``. The SEG-Y time scalar preserves fractional
+        and long delays when representable. Sample intervals use whole microseconds.
 
         Args:
             file: Destination SEG-Y file path.
@@ -369,18 +368,13 @@ class TraceAccessor:
         if not np.allclose(np.diff(time_samples), dt, rtol=1e-6, atol=0.0):
             raise ValueError("SEG-Y export requires uniformly sampled time")
         sample_interval = int(round(dt * 1e6))
-        delay_ms = int(round(t0 * 1e3))
+        from frequensolve.seismic.trace_conversion import _segy_delay
+
+        delay_ms, delay_scalar = _segy_delay(t0)
         if abs(sample_interval - dt * 1e6) > 1e-6 * max(1.0, dt * 1e6):
             warnings.warn(
                 f"SEG-Y stores whole microseconds; the {dt:g} s sample interval "
                 f"is written as {sample_interval} us.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-        if abs(delay_ms - t0 * 1e3) > 1e-6:
-            warnings.warn(
-                f"SEG-Y stores the first-sample time in whole milliseconds; "
-                f"t0 = {t0:g} s is written as {delay_ms} ms.",
                 RuntimeWarning,
                 stacklevel=2,
             )
@@ -424,6 +418,7 @@ class TraceAccessor:
                         segyio.TraceField.SourceGroupScalar: scalar,
                         segyio.TraceField.ElevationScalar: scalar,
                         segyio.TraceField.DelayRecordingTime: delay_ms,
+                        segyio.TraceField.ScalarTraceHeader: delay_scalar,
                         segyio.TraceField.SourceX: source_x,
                         segyio.TraceField.SourceY: source_y,
                         segyio.TraceField.SourceDepth: source_depth,

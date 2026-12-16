@@ -505,15 +505,27 @@ class _FrequencyTransform:
     """Reuse a bounded transform plan across trace batches."""
 
     def __init__(
-        self, nt: int, frequencies: np.ndarray, dt: float, t0: float, budget: int
+        self,
+        nt: int,
+        frequencies: np.ndarray,
+        dt: float,
+        t0: float,
+        budget: int,
+        *,
+        exact_bins: bool = False,
     ) -> None:
         self.frequencies = frequencies
         self.nt, self.dt, self.t0 = nt, dt, t0
-        self.bins = np.rint(frequencies * nt * dt).astype(np.int64)
+        self.bins = np.rint(frequencies.real * nt * dt).astype(np.int64)
         bin_frequency = self.bins / (nt * dt)
-        tolerance = np.maximum(1e-8, 1e-8 * np.maximum(1, np.abs(frequencies)))
-        self.fft = len(frequencies) >= 4 and np.all(
-            np.abs(bin_frequency - frequencies) <= tolerance
+        # Float32 cache writes tolerate small bin-rounding errors. Double-precision
+        # observations must evaluate the requested frequency without snapping.
+        tolerance = 0.0 if exact_bins else 1e-8 * np.maximum(1, np.abs(frequencies))
+        self.fft = (
+            len(frequencies) >= 4
+            and not np.any(frequencies.imag)
+            and np.all((self.bins >= 0) & (self.bins <= nt // 2))
+            and np.all(np.abs(bin_frequency - frequencies.real) <= tolerance)
         )
         self.width = max(1, min(256, budget // max(1, nt * 32)))
         self.kernels = None
@@ -522,7 +534,10 @@ class _FrequencyTransform:
 
     def _kernels(self, frequencies: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         t = self.t0 + np.arange(self.nt, dtype=np.float64) * self.dt
-        phase = (-2 * np.pi * t[:, None]) * frequencies[None, :]
+        if np.any(frequencies.imag):
+            kernel = np.exp((-2j * np.pi * t[:, None]) * frequencies[None, :])
+            return np.asfortranarray(kernel.real), np.asfortranarray(kernel.imag)
+        phase = (-2 * np.pi * t[:, None]) * frequencies.real[None, :]
         return np.asfortranarray(np.cos(phase)), np.asfortranarray(np.sin(phase))
 
     def blocks(self, samples: np.ndarray) -> Iterator[tuple[int, int, np.ndarray]]:
@@ -550,7 +565,7 @@ class _FrequencyTransform:
                 real = dgemm(1.0, work, cosine)
                 imag = dgemm(1.0, work, sine)
                 values = real + 1j * imag
-            yield start, stop, _checked_samples(values, "frequency")
+            yield start, stop, values
 
 
 def _write_store(
@@ -712,7 +727,7 @@ def _write_store(
                 assert cached is not None
                 for first, last, transformed in transform.blocks(samples):
                     packed = (
-                        np.ascontiguousarray(transformed)
+                        np.ascontiguousarray(_checked_samples(transformed, "frequency"))
                         .view(np.float32)
                         .reshape(stop - start, last - first, 2)
                     )
@@ -850,20 +865,20 @@ def convert_traces(
 
 
 def _segy_delay(t0: float) -> tuple[int, int]:
-    """Return ``(DelayRecordingTime, ScalarTraceHeader)`` representing ``t0`` seconds.
-
-    Whole milliseconds need no scalar; otherwise the coarsest of 0.1, 0.01 and
-    0.001 ms that holds ``t0`` within the 16-bit field is used.
-    """
+    """Encode an exact signed SEG-Y delay if possible, otherwise round within range."""
 
     milliseconds = t0 * 1e3
-    for scalar, factor in ((0, 1.0), (-10, 10.0), (-100, 100.0), (-1000, 1000.0)):
-        value = milliseconds * factor
-        if abs(value) > 32767:
-            break
-        if abs(value - round(value)) <= 1e-6 * factor:
-            return int(round(value)), scalar
-    whole = int(round(milliseconds))
+    if not np.isfinite(milliseconds):
+        raise ValueError("SEG-Y t0 must be finite")
+    # A negative scalar divides the stored delay. A positive one multiplies it.
+    for scalar in (0, -10, -100, -1000, -10000, 10, 100, 1000, 10000):
+        step = 1.0 / -scalar if scalar < 0 else float(scalar or 1)
+        value = round(milliseconds / step)
+        if -32768 <= value <= 32767 and abs(value * step - milliseconds) <= 1e-6:
+            return value, scalar
+    whole = round(milliseconds)
+    if not -32768 <= whole <= 32767:
+        raise ValueError(f"SEG-Y cannot represent first-sample time t0={t0:g} s")
     warnings.warn(
         f"SEG-Y cannot hold t0 = {t0:g} s exactly; it is written as {whole} ms.",
         RuntimeWarning,
@@ -963,12 +978,7 @@ def write_segy(
             if T_max is not None:
                 gather = gather.sel(time=slice(None, T_max))
             shot = Path(tmp) / f"shot_{index}.sgy"
-            with warnings.catch_warnings():
-                # The first-sample time is rewritten exactly below.
-                warnings.filterwarnings(
-                    "ignore", message="SEG-Y stores the first-sample time"
-                )
-                gather.fs.to_segy(shot, units_in=units_in, units_out=units_out)
+            gather.fs.to_segy(shot, units_in=units_in, units_out=units_out)
             receivers = np.asarray(gather.coords["receiver"].values)
             if not np.issubdtype(receivers.dtype, np.integer):
                 receivers = np.arange(1, gather.sizes["receiver"] + 1)
@@ -977,7 +987,6 @@ def write_segy(
                 if field_records is not None
                 else _source_index(gather)
             )
-            delay, scalar = _segy_delay(float(gather.coords["time"].values[0]))
             with segyio.open(str(shot), mode="r", ignore_geometry=True) as sgy:
                 if index == 0:
                     text = sgy.text[0]
@@ -994,8 +1003,6 @@ def write_segy(
                     header[segyio.TraceField.TraceNumber] = int(
                         receivers[itrace] if itrace < receivers.size else itrace + 1
                     )
-                    header[segyio.TraceField.DelayRecordingTime] = delay
-                    header[segyio.TraceField.ScalarTraceHeader] = scalar
                     headers.append(header)
                     samples.append(np.asarray(sgy.trace[itrace], dtype=np.float32))
 

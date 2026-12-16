@@ -103,13 +103,25 @@ def test_receiver_subsets_and_gather_positions_export_as_read(tmp_path):
         assert header[segyio.TraceField.SourceDepth] == 1200
 
 
-def test_sample_interval_and_delay_are_rounded_not_truncated(tmp_path):
+def test_sample_interval_and_fractional_delay_are_preserved(tmp_path):
     segyio = pytest.importorskip("segyio")
     # 0.1 + 0.2-style float noise must not lose a microsecond.
     time = -0.1 + np.arange(6) * (0.1 + 0.2 - 0.3 + 0.005)
-    with pytest.warns(RuntimeWarning, match="whole milliseconds"):
-        _gather(tmp_path, 1, time=time - 0.0004).fs.to_segy(tmp_path / "late.sgy")
+    late = _gather(tmp_path, 1, time=time - 0.0004).fs.to_segy(tmp_path / "late.sgy")
+    with segyio.open(str(late), ignore_geometry=True) as sgy:
+        assert sgy.header[0][segyio.TraceField.DelayRecordingTime] == -1004
+        assert sgy.header[0][segyio.TraceField.ScalarTraceHeader] == -10
     out = _gather(tmp_path, 1, time=time).fs.to_segy(tmp_path / "shot.sgy")
     with segyio.open(str(out), ignore_geometry=True) as sgy:
         assert sgy.bin[segyio.BinField.Interval] == 5000
         assert sgy.header[0][segyio.TraceField.DelayRecordingTime] == -100
+
+
+def test_inexact_delay_warns_and_rounds_within_the_header_range(tmp_path):
+    segyio = pytest.importorskip("segyio")
+    time = 12.34565 + np.arange(6) * 0.005
+    with pytest.warns(RuntimeWarning, match="cannot hold t0"):
+        out = _gather(tmp_path, 1, time=time).fs.to_segy(tmp_path / "rounded.sgy")
+    with segyio.open(str(out), ignore_geometry=True) as sgy:
+        assert sgy.header[0][segyio.TraceField.DelayRecordingTime] == 12346
+        assert sgy.header[0][segyio.TraceField.ScalarTraceHeader] == 0

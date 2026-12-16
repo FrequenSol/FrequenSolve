@@ -1089,3 +1089,104 @@ def test_progress_skips_clockless_transient_postprocess_jobs():
 
     run = SimpleNamespace(job=SimpleNamespace(workflow="transient"), backend={})
     assert update_progress(run, SimpleNamespace(is_queued=False)) is None
+
+
+@pytest.mark.parametrize(
+    "selection", [("deep",), ("surface", "deep", "surface"), ("deep", "surface")]
+)
+def test_transient_terms_must_cover_each_group_once(tmp_path, selection):
+    simulation = layered_simulation(
+        tmp_path / "project", sources=1, groups=("surface", "deep")
+    )
+    store = fs.convert_traces(
+        np.ones((6, 101)), tmp_path / "obs.h5", dt=DT, component="p"
+    )
+    terms = [
+        im.ObjectiveTerm(group, id=f"term{i}") for i, group in enumerate(selection)
+    ]
+
+    def create():
+        return im.ImagingProblem(
+            simulation,
+            controls=im.DepthProfile("vp", "sediment", count=4),
+            observed=store,
+            time=TIME,
+            source=WAVELET,
+            site=TransientFWISite(),
+            misfit=im.Misfit.terms(*terms),
+        )
+
+    if len(selection) != 2:
+        with pytest.raises(ValueError, match="receiver group exactly once"):
+            create()
+        return
+    problem = create()
+    assert not problem.capabilities()["errors"]
+    assert problem.dry_run()["job"]["control_sensitivities"]["misfit"] == {
+        "comparison": "waveform"
+    }
+
+
+@pytest.mark.parametrize("case", ["reordered", "kilometres", "moved", "component"])
+def test_transient_observations_follow_target_receiver_order(
+    tmp_path, monkeypatch, case
+):
+    import xarray as xr
+
+    target = layered_simulation(
+        tmp_path / "model", sources=1, groups=("surface", "deep"), save=False
+    )
+    survey = layered_simulation(
+        tmp_path / "survey", sources=1, groups=("deep", "surface"), save=False
+    )
+    for sim in (target, survey):
+        for group in sim.acquisition.receiver_groups:
+            group.coordinates.units = "m"
+            if group.name == "deep":
+                group.coordinates.coordinates.values[:, 1] = 110.0
+            if sim is survey and case == "kilometres":
+                group.coordinates.coordinates.values[:] *= 0.001
+                group.coordinates.units = "km"
+    if case == "moved":
+        survey.acquisition.receiver_groups[0].coordinates.coordinates.values[
+            0, 1
+        ] += 1.0
+    survey.save()
+    target.save()
+    job = fs.TransientJob(
+        "obs", survey, time=TIME, source=WAVELET, point_source="dirac"
+    )
+
+    def read(name):
+        return xr.DataArray(
+            np.full((1, 1, 3, 101), {"surface": 1.0, "deep": 2.0}[name]),
+            dims=("source", "component", "receiver", "time"),
+            coords={
+                "time": np.arange(101) * DT,
+                "component": ["vz" if case == "component" else "p"],
+            },
+        )
+
+    reader = SimpleNamespace(read=read)
+    monkeypatch.setattr(
+        type(job), "traces", property(lambda _: SimpleNamespace(open=lambda: reader))
+    )
+
+    def create():
+        return im.ImagingProblem(
+            target,
+            controls=im.DepthProfile("vp", "sediment", count=4),
+            observed=job,
+            site=TransientFWISite(),
+        )
+
+    if case in ("moved", "component"):
+        reason = "deep.*coordinates" if case == "moved" else "Incompatible components"
+        with pytest.raises(ValueError, match=reason):
+            create()
+        return
+    problem = create()
+    with h5py.File(problem.observed_store) as h5:
+        ids = h5["survey/traces/receiver_id"][:]
+        first = h5["data/time/value"][:, 0][np.argsort(ids)]
+    np.testing.assert_array_equal(first, [1, 1, 1, 2, 2, 2])
