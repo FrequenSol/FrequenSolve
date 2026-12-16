@@ -17,6 +17,13 @@ Extended Imaging Functions
    :members:
    :noindex:
 
+Finite-element Image Tomography
+--------------------------------
+
+.. automodule:: frequensolve.imaging.tomography
+   :members:
+   :noindex:
+
 Control Space Classes
 ---------------------
 

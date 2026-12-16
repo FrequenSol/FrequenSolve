@@ -253,8 +253,7 @@ def _validate_model_surface_name(
     if name.lower() not in names:
         available_names = sorted(names.values(), key=str.lower)
         hint = (
-            f"Available solver surface references are: "
-            f"{', '.join(available_names)}."
+            f"Available solver surface references are: {', '.join(available_names)}."
             if names
             else "Attach a model with named surfaces or remove this selection."
         )
@@ -383,7 +382,9 @@ def _validate_wavefield_output(
     _validate_xarray_grid_payload(output.grid, f"{path}.grid", ctx)
 
 
-def _validate_field(field: Any, path: str, ctx: _ValidationContext) -> None:
+def _validate_field(
+    field: Any, path: str, ctx: _ValidationContext, *, receiver: bool = False
+) -> None:
     if field is None:
         ctx.report.error(
             "field.missing",
@@ -414,6 +415,10 @@ def _validate_field(field: Any, path: str, ctx: _ValidationContext) -> None:
             allowed &= {"velocity", "p_velocity", "s_velocity", "strain"}
         elif physics in {"coupled", "coupled_axisym"}:
             allowed &= {"pressure", "velocity", "p_velocity", "s_velocity", "strain"}
+    # A receiver can recover solid motion from harmonic velocity. The
+    # global field list also serves volume writers with different support.
+    if receiver and ctx.simulation.physics in {"elastic", "coupled"}:
+        allowed.add("displacement")
     if ctx.workflow == "transient":
         # Velocity samples the Newmark rate (solids) or the accumulated
         # pressure integral (fluids); harmonic recovery is not used.
@@ -453,8 +458,7 @@ def _validate_field(field: Any, path: str, ctx: _ValidationContext) -> None:
     if value not in allowed and not _is_component_selector(value, allowed):
         ctx.report.error(
             "field.unsupported",
-            f"Field {field!r} is not supported by physics "
-            f"{ctx.simulation.physics!r}.",
+            f"Field {field!r} is not supported by physics {ctx.simulation.physics!r}.",
             path=path,
             hint=f"Allowed fields are: {', '.join(sorted(allowed))}.",
         )

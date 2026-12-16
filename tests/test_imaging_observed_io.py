@@ -197,3 +197,50 @@ def test_observed_data_of_a_forward_job_reads_its_packed_traces(tmp_path, monkey
     assert opened == [packed]
     expected = np.asarray([DAMPED[2], DAMPED[0]])[:, None] * (1.0 + np.arange(3))
     np.testing.assert_allclose(values, expected.reshape(-1))
+
+
+@pytest.mark.parametrize("damping", [0.0, 0.2])
+def test_compensated_tomography_matches_signed_time_sum(tmp_path, damping):
+    from frequensolve.imaging._observed_store import read_store_segment
+
+    # Real, compact signals with guard samples. The odd DFT has no Nyquist bin.
+    n = 127
+    dt = 0.01
+    t = np.arange(n) * dt
+    rng = np.random.default_rng(22)
+    data = np.zeros((3, n), dtype=np.float32)
+    data[:, 20:90] = rng.normal(size=(3, 70))
+    a = np.zeros(n)
+    b = np.zeros(n)
+    a[7:28], b[15:45] = rng.normal(size=21), rng.normal(size=30)
+    path = fs.convert_traces(
+        data[:, 2:], tmp_path / "data.h5", source_ids=1, component="p", dt=dt, t0=2 * dt
+    )
+    f = np.arange(n // 2 + 1) / (n * dt) - 1j * damping
+    space = _space(f)
+    measured = read_store_segment(
+        TraceStoreRef(path), space, space.segments[0], reciprocal=True
+    ).reshape(len(f), 3)
+    kernel = np.exp(-2j * np.pi * f[:, None] * t)
+    reflected = np.convolve(a, b)[:n]
+    pair = ((kernel @ a) * (kernel @ b))[:, None] * measured.conj()
+    weights = np.full(len(f), 2.0 / n)
+    weights[0] *= 0.5
+    for offset in (-11, 0, 15):
+        tau = offset * dt / 2
+        stack = weights @ (pair * np.exp(-4j * np.pi * f[:, None] * tau)).real
+        reference = np.roll(data, -offset, axis=1) @ reflected
+        np.testing.assert_allclose(stack, reference, rtol=1e-11, atol=1e-11)
+
+
+def test_damped_tomography_requires_time_samples(tmp_path):
+    from frequensolve.imaging._observed_store import read_store_segment
+
+    path = _frequency_store(
+        tmp_path / "observed.h5", DAMPED, np.ones((2, 3, 3), complex)
+    )
+    space = _space(DAMPED)
+    with pytest.raises(ValueError, match="original time samples"):
+        read_store_segment(
+            TraceStoreRef(path), space, space.segments[0], reciprocal=True
+        )

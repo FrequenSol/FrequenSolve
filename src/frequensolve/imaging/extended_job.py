@@ -27,7 +27,6 @@ from frequensolve.imaging.jobs import (
 )
 from frequensolve.simulation.jobs.forward import FrequencyDomainJob
 from frequensolve.simulation.jobs.transient import TransientJob
-from frequensolve.simulation.time import _EXPLICIT_SCHEMES
 
 _PRESSURE = "pressure_correlation"
 _DISPLACEMENT = "displacement_correlation"
@@ -115,6 +114,17 @@ def _selection(
     if set(midpoints) - set(axes) or set(shifts.dims) - {*axes, "time"}:
         raise ValueError("Midpoint and shift axes must agree with the image grid")
     chosen = {}
+    paired = [
+        d
+        for d, v in midpoints.items()
+        if isinstance(v, xr.DataArray) and v.dims == ("cip",)
+    ]
+    if paired and (
+        set(paired) != set(axes) or len({midpoints[d].size for d in paired}) != 1
+    ):
+        raise ValueError(
+            "Paired midpoints require one equally sized cip array per spatial axis"
+        )
     for d, labels in midpoints.items():
         units = axes[d].attrs.get("units") or "m"
         a = axes[d].values
@@ -141,7 +151,7 @@ def _selection(
             raise ValueError(f"Midpoints must be grid coordinates on {d}") from exc
         if subset.ndim != 1 or subset.size == 0:
             raise ValueError(f"Invalid midpoint selection on {d}")
-        chosen[d] = subset.values
+        chosen[d] = xr.DataArray(subset.values, dims="cip") if paired else subset.values
     for axis, v in shifts.coords.items():
         d = str(axis)
         if d == "time":
@@ -241,10 +251,11 @@ def _transient_migration(
         template.restart
         or template.source_motion
         or template.time.adapt
+        or template.time.regional is not None
         or template.n_modes
     ):
         raise ValueError(
-            "Extended imaging requires a fixed Cartesian transient template without restart or source motion"
+            "Extended imaging requires a fixed global-step Cartesian transient template without restart or source motion"
         )
     opts: dict[str, Any] = dict(
         grid=grid.to_fs(), backpropagate=mode, extended_image=spec, full_storage=True
@@ -312,6 +323,7 @@ class ExtendedImageJob:
     backpropagate: str
     has_observations: bool
     weights: np.ndarray | None = None
+    contributions: str = field(default="all", init=False)
     images: _Images = field(default_factory=_Images, init=False)
     _trace_job: TransientJob | None = field(default=None, init=False, repr=False)
 
@@ -338,6 +350,7 @@ class ExtendedImageJob:
         backpropagate: str | None = None,
         simulation: Any = None,
         weights: Any = None,
+        imaging_stride: int = 1,
     ) -> ExtendedImageJob:
         """Use a modeling job as a propagation template.
 
@@ -347,22 +360,31 @@ class ExtendedImageJob:
         length units to a CartesianGrid. Optional real weights apply once per frequency.
 
         Args:
-            forward: FrequencyDomainJob or fixed-step implicit TransientJob template.
+            forward: FrequencyDomainJob or fixed-step TransientJob template.
+                Transient jobs use one CPU rank and the forward time integrator.
+                Transient migration uses the global step with pressure receivers
+                in fluids or a directed displacement channel in a pure elastic
+                centered or Radau run. Adaptive stepping and remeshing are unsupported.
             name: Distinct migration job name.
             grid: Reusable CartesianGrid of image samples.
             shifts: Requested HalfShifts, including cuts or selected tuples.
             images: Output names mapped to imaging conditions. The default is
                 pressure correlation, elastic energy for an elastic frequency
-                template or displacement correlation for a coupled transient.
+                template or displacement correlation for a coupled or explicit elastic transient.
                 Frequency jobs also accept (IC, property) pairs, for example
                 ``("fwi:acoustic", "vp")``, ``("fwi:elastic", "vs")`` or
                 ``("fwi:coupled", "rho")``. On coupled models the
                 acoustic and elastic ICs select the respective contributions.
             midpoints: Spatial labels or inclusive slices in grid units.
+                Use DataArrays sharing dimension cip for paired coordinates.
             observed: Recorded traces, a compatible completed forward job or
                 a trace store. Omit to image modeled traces.
             backpropagate: Receiver forcing, either data or residual.
             simulation: Optional replacement simulation for migration.
+            imaging_stride: For centered second-order propagation, retain and
+                correlate every Nth endpoint. N must divide the step count.
+                Twice each half-time must align with that interval. Resolve
+                the signal bandwidth when choosing N. No filter is applied.
             weights: One real weight per frequency in template order. Defaults
                 to a sum. Use 1/N per frequency for the ordinary Cartesian mean.
         """
@@ -390,15 +412,15 @@ class ExtendedImageJob:
         if physics not in ("acoustic", "elastic", "coupled"):
             raise ValueError("Expected acoustic, elastic or coupled physics")
         if transient:
-            if forward.time.method_name in _EXPLICIT_SCHEMES:
+            if physics == "elastic" and forward.resolved_time.method_name not in {
+                "central_difference",
+                "radau3",
+                "radau7",
+            }:
                 raise ValueError(
-                    "Extended RTM requires a fixed-step implicit time scheme"
+                    "Use central_difference, Radau-3 or Radau-7 for pure elastic extended imaging"
                 )
-            if physics == "elastic":
-                raise ValueError(
-                    "Transient RTM supports acoustic and coupled simulations"
-                )
-            default = _DISPLACEMENT if physics == "coupled" else _PRESSURE
+            default = _DISPLACEMENT if physics in {"elastic", "coupled"} else _PRESSURE
             allowed = {default}
         else:
             default = _ELASTIC if physics == "elastic" else _PRESSURE
@@ -408,7 +430,7 @@ class ExtendedImageJob:
                 "coupled": {_PRESSURE, _ACOUSTIC, _ELASTIC},
             }[physics]
         requested = {"image": default} if images is None else dict(images)
-        reserved = {*axes, "offset", *("offset_" + d for d in shifts.dims)}
+        reserved = {*axes, "cip", "offset", *("offset_" + d for d in shifts.dims)}
         if not requested or any(
             not isinstance(k, str) or not k.strip() or k in reserved for k in requested
         ):
@@ -418,7 +440,29 @@ class ExtendedImageJob:
             for k, value in requested.items()
         }
         dt = forward.time.dt if isinstance(forward, TransientJob) else None
-        centers = _selection(axes, midpoints or {}, shifts, dt)
+        if (
+            isinstance(imaging_stride, bool)
+            or not isinstance(imaging_stride, (int, np.integer))
+            or imaging_stride < 1
+        ):
+            raise ValueError("imaging_stride must be a positive integer")
+        stride = int(imaging_stride)
+        if stride > 1:
+            if (
+                not isinstance(forward, TransientJob)
+                or forward.resolved_time.scheme != "central_difference"
+                or dt is None
+            ):
+                raise ValueError(
+                    "imaging_stride requires fixed central_difference steps"
+                )
+            if forward.time.steps % stride:
+                raise ValueError(
+                    "imaging_stride must divide the propagation step count"
+                )
+        centers = _selection(
+            axes, midpoints or {}, shifts, None if dt is None else dt * stride
+        )
         if isinstance(forward, TransientJob):
             if len(_receiver_group_names(sim)) != 1:
                 raise ValueError("Transient RTM requires a single receiver group")
@@ -435,6 +479,10 @@ class ExtendedImageJob:
                 backpropagate,
                 plan(axes, centers, shifts, None),
             )
+            if stride > 1:
+                native.simulation_overrides["Solver"]["transient_rtm"][
+                    "imaging_stride"
+                ] = stride
         else:
             if (
                 forward.patches is not None

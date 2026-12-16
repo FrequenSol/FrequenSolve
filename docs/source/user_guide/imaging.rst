@@ -2828,20 +2828,41 @@ same forcing. There is no illumination normalization or smoothing.
 Use these sampled images for inspection and filtering. For optimizer
 derivatives use the material control basis and the corresponding objective.
 
-For acoustic transient RTM use the same grid and shifts with a fixed-step
-implicit clock. Each full delay (twice the time half-shift) must be an
-integer number of steps. Extended RTM runs on one CPU rank. Automatic
-placement selects the CPU. Forced GPU execution is unsupported.
+For transient RTM use the same grid with a fixed-step implicit or explicit
+clock. Each full delay (twice the time half-shift) must be an integer
+number of steps. By default a positive time half-shift pairs the source with a later
+receiver sample. Automatic placement selects one CPU rank. Forced GPU
+execution is unsupported. Choose a stable step for the forward mesh.
+
+This example migrates recorded pressure data. Omit both ``observed`` and
+``backpropagate`` to use synthetic data. With observations, the default
+is the modeled minus recorded residual.
 
 .. code-block:: python
 
+   clock = fs.TimeIntegration.explicit(
+       0 * u.s, 2 * u.s, dt=0.5 * u.ms, scheme="central_difference",
+       f_max=30 * u.Hz,
+   )
+   # For an implicit solve, use this clock with the same imaging job.
+   # clock = fs.TimeIntegration(0 * u.s, 2 * u.s, dt=2 * u.ms, scheme="gauss", order=4)
    forward = fs.TransientJob("pulse", acoustic_sim, time=clock, source=wavelet)
+   shifts = im.HalfShifts(
+       x=np.arange(-250, 251, 25) * u.m, time=np.arange(-40, 41, 2) * u.ms,
+   )
    migration = im.ExtendedImageJob.from_forward(
        forward, name="pressure", grid=grid, shifts=shifts,
+       observed=recorded_traces, backpropagate="data",
        images={"pressure": "pressure_correlation"},
+       midpoints={"x": 3500 * u.m},
    )
-   site.run(migration, check=True)
+   site.run(migration, procs_per_job=1, check=True)
    pressure = migration.images.open().pressure
+   pressure.sel(offset_time=0).squeeze("x").plot(x="offset_x", y="z", yincrease=False)
+
+Supply a trace store or a completed transient job with samples on every
+step of the chosen clock. For a common-image-point panel, select one depth
+as well and plot ``offset_time`` against ``offset_x``.
 
 Use a Sauce build with native extended imaging. Each frequency task samples
 the incident and receiver fields once per source batch, evaluates all requested
@@ -2864,13 +2885,233 @@ to export a labeled copy.
   shots and sums frequencies with optional real ``weights``. Put the
   source spectrum in the acquisition. Nonzero time shifts require real
   frequencies.
-* Transient migration supports one CPU rank and one receiver group.
-  It uses native pressure in acoustic models or
-  ``displacement_correlation`` on a solid-only grid in coupled models.
-  It sums shots and weights samples by the step length. Full storage
-  retains the forward trajectory for the reverse sweep. The solver
-  accumulates the image during that sweep, keeping sampled frames only
-  for the requested lag window. Transient energy and FWI conditions are unavailable.
+* Transient migration uses one CPU rank, one shot batch, a fixed mesh
+  and one receiver group. It sums shots and weights samples by step
+  length. The two conditions are pressure correlation in acoustic models
+  and ``displacement_correlation`` on a solid-only grid in coupled models.
+  Transient extended energy and FWI conditions are unavailable.
+* Implicit Newmark and generalized-alpha sample endpoints. Gauss 4/6/8
+  and Radau 3/5/7 use interval midpoints. Generalized-alpha requires
+  fixed or free boundaries. Implicit jobs retain the forward trajectory.
+* Explicit jobs use one pressure channel in Pa with a fixed global
+  step. Both centered schemes, explicit generalized-alpha and RK4
+  support acoustic and coupled models. IMEX4 supports acoustic models.
+  Use fixed or free boundaries. Stretched PML is available with
+  second-order centered steps and acoustic RK4. Explicit jobs retain
+  source samples at the required grid points over the record. Selecting
+  midpoints reduces that storage. Both propagators use circular histories
+  for the requested time lags.
+
+.. _image-domain-tomography:
+
+Image-domain velocity inversion
+-------------------------------
+
+For a fixed set of pressure reflections, use
+:class:`~frequensolve.imaging.ImageDomainProblem` to evaluate and differentiate
+an extended pressure image. Use the same :class:`~frequensolve.TransientJob`
+template, observations, site and model controls as transient FWI. The
+receiver wavefield here is driven by the observations themselves. Prepare
+reflections first if the direct arrival would dominate the image.
+
+.. code-block:: python
+
+   import numpy as np
+   import xarray as xr
+   import frequensolve as fs
+   from frequensolve import imaging as im
+
+   u = fs.ureg
+   # forward is a centered, fixed-step acoustic TransientJob.
+   problem = im.ImagingProblem.from_forward(
+       forward,
+       controls=im.MeshParameters("vp", "layer0", frequency=6*u.Hz, epw=4),
+       observed=reflection_store,
+       site=site,
+       submit_options={"procs_per_job": 1},
+   )
+   grid = fs.CartesianGrid(x=np.arange(0, 8001, 50)*u.m,
+                           z=np.arange(0, 2001, 25)*u.m)
+   shifts = im.HalfShifts(x=np.arange(-400, 401, 50)*u.m,
+                          time=np.arange(-80, 81, 8)*u.ms)
+   # Sharing the cip dimension selects these three points in order.
+   picks = {
+       "x": xr.DataArray([3000, 4000, 5000], dims="cip", attrs={"units": "m"}),
+       "z": xr.DataArray([1200, 1200, 1200], dims="cip", attrs={"units": "m"}),
+   }
+   gathers = im.ImageDomainProblem(problem, grid=grid, shifts=shifts, midpoints=picks)
+   image = gathers.image()     # cip, offset_x, offset_time
+   v = problem.state.values.copy()
+   penalty = gathers.dso(3*u.km/u.s) / 400
+   loss = gathers.objective(penalty, normalize=True)
+   value, gradient = loss.value_and_gradient(v)
+
+The grid controls image sampling. The entries of ``v`` and ``gradient``
+follow the mesh control registry, including its units, transform and active
+support. For example an identity mesh perturbation to Vp authored in km/s
+starts at zero and an increment of 0.1 adds 100 m/s. Keep the wave mesh and
+time step fixed over the accepted velocity range.
+
+The solver sums over shots before it computes the penalty. For a diagonal
+operator P, sample weights w and image I, minimize half the sum of
+``w * (P * I)**2``. Normalization divides by the sum of ``w * I**2`` and
+includes the derivative of that denominator. Out-of-grid pairs appear as NaN
+in the image and contribute zero to the functional. Use
+``gathers.adjoint(v, dual)`` to apply the transpose to a signed image dual.
+To maximize energy under a point-spread envelope, form a new objective at
+the start of a stage and hold it fixed during that stage.
+
+.. code-block:: python
+
+   envelope = gathers.illumination(v, sigma=(0.8, 1.2))
+   focus = gathers.objective(envelope / envelope.max(), maximize=True)
+   value, gradient = focus.value_and_gradient(v)
+
+A conventional zero-shift reflectivity image can replace the unit spikes.
+Use ``gathers.point_spread(v, reflectivity=r)`` with one real amplitude
+per midpoint. For the stabilized Yang and Sava illumination ratio,
+compute ``gain = gathers.illumination_gain(v0)`` once and pass
+``weights=gain**2`` to the objective. The estimate sets reflectivity to
+zero outside the selection. It needs a single all-zero shift.
+
+Transient pressure inversion uses one batch of shots, a single pressure
+receiver group and fixed observations. Use meshed Vp at fixed density
+in a lossless acoustic medium. Stretch PML is supported. Keep the objective
+file and observations readable by the solver.
+
+* For ``central_difference``, use a build advertising
+  ``imaging.transient.tomography``. MPI ranks exchange sampled image values
+  in global point order. Set ``checkpoint_interval`` on the image problem
+  to limit the derivative history, or omit it to store every step.
+* For implicit migration, choose ``scheme="radau"`` with ``order=3`` or
+  ``order=7`` in the forward job's ``TimeIntegration`` and use a solver
+  advertising ``imaging.transient.tomography.radau``. Use one rank,
+  ``imaging_stride=1`` and omit ``checkpoint_interval``. The full-history
+  gradient stores two real endpoint components and two complex stage
+  fields per conjugate pair for every element-local row, shot and step.
+  Image-only evaluations store the sampled time series and current step.
+
+The solver stacks the complete image before forming the focusing loads.
+A gradient includes both the source and receiver terms. The two additional
+propagations apply these loads even when the full histories are available.
+
+Elastic and coupled image objectives
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A solver reporting ``imaging.transient.tomography.vector`` or
+``imaging.frequency.tomography.vector`` can migrate fixed observations into
+solid displacement gathers. Use a directed displacement receiver in metres
+with a vector force for an elastic survey. For frequency execution the
+force and receiver directions must match and be constant. For a marine
+survey, use a pressure monopole and one water pressure component in Pa.
+Place the image grid entirely below the seafloor. Use one dense group and
+a single shot batch. Use centered second-order time stepping or pass spectrum and
+weights as in the frequency example below.
+
+.. code-block:: python
+
+   controls = im.ControlSpace(
+       vp=im.MeshParameters("vp", "lower", frequency=6*u.Hz, epw=2),
+       vs=im.MeshParameters("vs", "lower", frequency=6*u.Hz, epw=2),
+   )
+   base = im.ImagingProblem.from_forward(
+       forward, controls=controls, observed=observations, site=site,
+       submit_options={"procs_per_job": 1},
+   )
+   problem = im.ImageDomainProblem(
+       base, grid=grid, shifts=shifts, midpoints=picks, contributions="reflections",
+   )
+   op = problem.dso(2100*u.m/u.s)
+   lin = problem.objective(op, normalize=True).linearize()
+   stack = problem.read_image(lin)
+   vp, vs = lin.gradient["vp"], lin.gradient["vs"]
+
+The image sums matching Cartesian components of source and receiver
+displacement. The material transpose includes both wavefields. In a
+transient gradient the stiffness terms require a third full history.
+The optional ``contributions`` argument also works with acoustic pressure.
+Choose ``"all"`` for the ordinary product, ``"reflections"`` for opposite
+vertical directions and ``"backscattering"`` for matching ones. These are
+kinematic labels. Both include mode conversions and can include multiples.
+Their signed sum recovers the ordinary image before applying any penalty.
+
+Vertical separation uses the full depth range of each selected endpoint
+column and, in time, the full sampled trace. The transforms are zero padded
+and cropped. Allow depth margin around a pick to reduce edge effects.
+Directional transient jobs keep extra source and receiver samples and
+temporary storage for the transpose.
+A directional ``point_spread`` uses the same branch for the adjoint
+and the migration in the reflectivity normal operator.
+
+For coupled frequency imaging the SDK multiplies the conjugated pressure
+data by :math:`(2\pi f)^2` when forming the reciprocal water monopoles.
+This is the transpose of the solid-force to pressure transfer. Keep the
+supplied spectrum and quadrature weights unchanged. Supply velocity
+perturbations in each resolved block's ``value_units``, which can differ
+from the project default if the material had explicit units.
+
+Frequency-domain pressure tomography
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use increasing positive real frequencies and a solver advertising
+``imaging.frequency.tomography``. For a sampled wavelet and a time-domain
+trace store on the same clock, both spectra here use the unscaled DFT.
+
+.. code-block:: python
+
+   f = np.arange(2, 42) / 2.2
+   dt = 0.001
+   time = np.arange(2201) * dt
+   a = (np.pi * 7.5 * (time - 0.24))**2
+   spectrum = np.exp(-2j*np.pi*f[:, None]*time) @ ((1 - 2*a)*np.exp(-a))
+   forward = fs.FrequencyDomainJob("migration", simulation, list(f))
+   base = im.ImagingProblem.from_forward(
+       forward, observed=observations, site=site,
+       controls=im.MeshParameters("vp", "layer0", frequency=6*u.Hz, epw=4),
+       submit_options={"procs_per_job": 1},
+   )
+   gathers = im.ImageDomainProblem(
+       base, grid=grid, shifts=shifts, midpoints=picks, spectrum=spectrum,
+       weights=np.full(len(f), 2*dt**2/2.2),
+   )
+   objective = gathers.objective(gathers.dso(3*u.km/u.s), normalize=True)
+   lin = objective.linearize()
+   image = gathers.read_image(lin)
+   value, gradient = lin.value, lin.gradient.values
+
+The stack weights implement positive-frequency quadrature for this
+example. Supply weights consistent with the transform and the frequency
+spacing of your own data. One uniform pressure monopole per shot, a single
+dense pressure group in Pa and fixed data are required. Each task solves the
+incident and reciprocal conjugated-data sources as one batch. Pack sums
+their signed images. The SDK evaluates the scalar on the completed stack
+and submits the real image dual for a second set of material gradient
+tasks. Point-spread demigration is currently transient only.
+
+For an objective gradient, the SDK saves both native wavefields per frequency
+when the solver advertises ``imaging.frequency.tomography.background`` and the
+site supports background reuse. Independent gradient tasks restore the fields
+from the site's result storage. A missing or corrupt file triggers a paired
+solve for that frequency. The SDK releases these checkpoints after the gradient
+job. Image-only calls, value-only trials and standalone adjoints skip capture.
+Set ``reuse_background=False`` on ``ImageDomainProblem`` to trade recomputation
+for less temporary disk use.
+
+The :download:`two-anomaly example <../../../examples/cascaded.py>` reconstructs
+Figures 1–3 of Díaz and Sava (2017), *Cascaded wavefield tomography and
+inversion using extended common-image-point gathers*. It synthesizes density
+reflections, checks the derivatives and compares three focusing criteria.
+The synthetic acquisition, bandwidth and optimizer are reconstruction
+choices. Use a fresh output path and a double-precision executable.
+
+.. code-block:: bash
+
+   python examples/cascaded.py --solver /path/to/fs2d --output /tmp/cascaded --threads 6
+   python examples/cascaded_figures.py /tmp/cascaded
+
+The :download:`plotting script <../../../examples/cascaded_figures.py>` reads
+the saved arrays. Add ``--filtered`` to the first command to repeat illumination
+focusing after a smoothed second time derivative of the observations.
 
 .. _pressure-eiv:
 
@@ -2905,6 +3146,22 @@ The returned xarray has midpoint dimensions ``x``, ``z`` and offset dimensions
 ``offset_x``, ``offset_time``. A scalar midpoint selection retains a length-one
 dimension. Omit ``midpoints`` for the full image, or use label arrays and
 inclusive slices. Midpoint labels follow the field's native coordinate units.
+
+By default a positive time half-shift pairs an earlier source sample
+with a later receiver sample. To use the opposite convention, set
+``sign_convention="source_later"`` on ``HalfShifts``, ``HalfShifts.cuts``
+or ``HalfShifts.offsets``. For example, this pairs the source at
+:math:`t+\tau` with the receiver at :math:`t-\tau` for every horizontal
+offset. The positions stay at :math:`x-h` and :math:`x+h`.
+
+.. code-block:: python
+
+   shifts = im.HalfShifts(x=dx, time=dt, sign_convention="source_later")
+
+The requested coordinates and their order are unchanged. The time
+coordinate records the convention in ``offset_time.attrs["sign_convention"]``.
+Use ``"receiver_later"`` for the original convention. The same choice
+applies when computing the image, its derivative and the adjoint.
 
 Use a mapping for coordinate names known only at run time. The same
 constructor accepts Cartesian, meridional and other uniformly sampled length
@@ -2953,14 +3210,16 @@ Use matching spatial coordinates and one ``frequency`` or ``time`` dimension.
 Bare shift values use metres and seconds. Field coordinates default to
 metres, seconds and Hz. At a midpoint **m**, pair the source at
 **m** − **h**, *t* − τ with the receiver at **m** + **h**, *t* + τ.
-This convention follows ``HalfLags``. Negate the requested time coordinates
-to reproduce the opposite convention. Transient fields are real with zero
+This is the default convention, which follows ``HalfLags``. Use
+``sign_convention="source_later"`` to reverse the time shifts.
+Transient fields are real with zero
 outside the record. The full delay 2τ must be an integer sample count.
 
 Supply receiver fields in forward physical time. For retained reciprocal
 frequency solutions, restore the RHS scales and conjugate the reciprocal
-field once. For a simple field pair the spectral stack sums the real part of
-``conj(source) * receiver * exp(4j * pi * frequency * tau)``. Optional
+field once. By default the spectral stack sums the real part of
+``conj(source) * receiver * exp(4j * pi * frequency * tau)``. With
+``source_later`` the phase exponent changes sign. Optional
 ``weights`` multiply the frequency bins. No additional wavelet, Fourier
 normalization or illumination compensation is applied.
 

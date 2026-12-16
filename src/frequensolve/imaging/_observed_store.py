@@ -80,8 +80,47 @@ def _time_values(h5: h5py.File, rows: np.ndarray, frequency: complex) -> np.ndar
     return result
 
 
+def _reciprocal_values(h5, rows, frequencies):
+    """Return D(conj(f)) for the reciprocal experiment using the original time record.
+
+    A causal pair at f = nu - i a contributes exp(-2 pi a t) at travel
+    time t. The conjugate of this transform supplies exp(+2 pi a t)
+    on the data. A cached ordinary Fourier-Laplace vector has the wrong sign.
+    """
+    values = h5.get("data/time/value")
+    if not isinstance(values, h5py.Dataset):
+        raise ValueError("Damped tomography requires the original time samples")
+    dt = float(np.asarray(h5["data/time/dt"][()]).reshape(-1)[0])
+    t0 = float(np.asarray(h5["data/time/t0"][()]).reshape(-1)[0])
+    if np.max(frequencies.real) > 0.5 / dt * (1.0 + 1.0e-8):
+        raise ValueError(
+            "Tomography frequency exceeds the time store's Nyquist frequency"
+        )
+    times = t0 + dt * np.arange(values.shape[1])
+    with np.errstate(over="raise", invalid="raise"):
+        try:
+            kernel = np.exp(-2j * np.pi * times[:, None] * frequencies.conj())
+        except FloatingPointError as exc:
+            raise ValueError(
+                "Laplace compensation overflows for this record length"
+            ) from exc
+    order = np.argsort(rows)
+    result = np.empty((len(frequencies), len(rows)), complex)
+    # Read each trace once in bounded groups, irrespective of the stack size.
+    width = max(1, (32 * 1024**2) // (16 * len(times)))
+    for first in range(0, len(rows), width):
+        take = order[first : first + width]
+        samples = np.asarray(values[rows[take], :], dtype=np.float64)
+        result[:, take] = (samples @ kernel).T
+    return result
+
+
 def read_store_segment(
-    ref: "TraceStoreRef", space: "DataSpace", segment: "_DataSegment"
+    ref: "TraceStoreRef",
+    space: "DataSpace",
+    segment: "_DataSegment",
+    *,
+    reciprocal: bool = False,
 ) -> np.ndarray:
     """Return ``segment``'s ``(frequency, source, component, receiver)`` block."""
 
@@ -131,6 +170,9 @@ def read_store_segment(
             if missing in {"warn", "warning"}:
                 warnings.warn(message, stacklevel=3)
         if rows.size == 0:
+            return block.reshape(-1)
+        if reciprocal:
+            block[:, isrc, icomp, ircv] = _reciprocal_values(h5, rows, frequencies)
             return block.reshape(-1)
         has_time = isinstance(h5.get("data/time/value"), h5py.Dataset)
         for index, frequency in enumerate(frequencies):

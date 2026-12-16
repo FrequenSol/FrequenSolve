@@ -88,9 +88,16 @@ Supported fields depend on physics:
    * - Acoustic
      - ``pressure``, ``velocity``
    * - Elastic
-     - ``velocity``, ``stress``, ``strain``, ``pressure``
+     - ``velocity``, ``displacement``, ``stress``, ``strain``, ``pressure``
    * - Poroelastic
      - ``velocity``, ``fluid_flux``, ``stress``, ``pressure``, ``strain``, ``displacement``, ``fluid_displacement``
+
+For Cartesian elastic and coupled surveys, a receiver such as
+``fs.ReceiverComponent(name="uz", field="displacement", direction=[0, 1], units="m")``
+samples solid motion. The qualified name ``elastic:displacement`` selects the
+same field. Use pressure or particle velocity in the fluid. The acoustic
+receiver registry does not expose particle displacement. Receiver support
+is independent of the fields available to a volume writer.
 
 Typed Fields and Material Expressions
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
