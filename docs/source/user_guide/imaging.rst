@@ -1492,6 +1492,15 @@ naming the object and the fix. The current scope is:
   the acquisition's static source weights to physical shots in FWI or
   extended RTM. Pre-encode observations for source convolution filters.
   A completed job with matching source encoding already supplies encoded traces.
+- When using a recorded job, transient FWI and extended RTM compare physical
+  shot order, IDs, geometry and encoding weights, including source filters.
+  A severe ``fs.SolverWarning`` allows execution to continue. The solver
+  still pairs traces by index. Reorder the data or restore the original
+  weights if those indices no longer refer to the same sources.
+  The observation job records compact digests in its Python run state.
+  Earlier recordings may lack enough information to verify external weights.
+  Changing only encoded field labels or moving identical weights to another
+  file leaves the operator unchanged.
 - Observations must have the simulation's sample count. The interval can
   differ by up to one part per million if the first and last sample times
   each agree within one hundredth of a sample. This permits ordinary float32
@@ -2140,7 +2149,11 @@ stages and continues an interrupted one with its remaining budget, and
 rejects a checkpoint of a different problem, block layout, stage active set or
 frequencies. When deliberately changing the survey or propagation mesh,
 use ``run(resume="model")`` to load just the accepted model into compatible
-controls. All stages run again with fresh optimizer history and the next
+controls. A digest for each checkpoint block checks its physical property,
+transform, units and basis locations. Choose the original controls or transfer
+the model explicitly when coefficient meanings change. For older checkpoints
+without digests, start with the original problem. All stages run again with
+fresh optimizer history and the next
 accepted iterate updates the configured checkpoint. Use ``run(resume=False)``
 to start from the current problem state without reading the checkpoint.
 

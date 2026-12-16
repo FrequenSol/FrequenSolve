@@ -703,7 +703,7 @@ class TransientImagingProblem(ImagingProblem):
             step = float(time.dt)
             tol = min(
                 0.01 * step,
-                np.finfo(np.float32).eps
+                float(np.finfo(np.float32).eps)
                 * max(abs(start), abs(end), end - start + step),
             )
             for window in misfit.windows:
@@ -1504,7 +1504,7 @@ def _observed_store(
     job = observed.transient_job
     time = template.resolved_time
     if job is not None:
-        target = template.effective_simulation
+        target = cast(SeismicSimulation, template.effective_simulation)
         physical = _physical_job(job, target)
         return _store_from_job(job, time, workdir, target), physical
     groups = observed.resolve(simulation)
@@ -1643,15 +1643,55 @@ def _physical_basis(physical: bool, target: Any) -> bool:
 
 def _physical_job(job: TransientJob, target: Any) -> bool:
     """A completed job has already applied its own source encoding."""
-    actual = job.effective_simulation.acquisition.source_encoding
-    if actual is None:
+    from frequensolve.seismic._source_basis import source_basis
+    from frequensolve.solver_warnings import SolverWarning, warn
+
+    def severe(code: str, detail: str) -> None:
+        warn(
+            [
+                SolverWarning(
+                    f"Observed job {job.name!r} {detail}. Traces will be paired by index. "
+                    "Check the shot order and weights before interpreting the image or gradient.",
+                    code=code,
+                    severity="severe",
+                )
+            ]
+        )
+
+    recorded = cast(SeismicSimulation, job.effective_simulation).acquisition
+    saved = job.run_state().get("source_basis")
+    actual = saved or source_basis(recorded)
+    expected = source_basis(target.acquisition)
+    if actual.get("shots") is None or expected["shots"] is None:
+        severe("FS_OBSERVED_SHOTS", "has unverifiable physical shot order")
+    elif actual["shots"] != expected["shots"]:
+        severe(
+            "FS_OBSERVED_SHOTS", "has a different physical shot order, IDs or geometry"
+        )
+
+    # Physical traces are intentionally encoded by the target during staging.
+    if actual.get("encoding") == "physical":
         return _physical_basis(True, target)
-    expected = target.acquisition.source_encoding
-    if expected is None or fingerprint(encoding=actual) != fingerprint(
-        encoding=expected
+    if actual.get("encoding") is None or expected["encoding"] is None:
+        severe("FS_OBSERVED_ENCODING", "has an unverifiable source encoding")
+    elif actual["encoding"] != expected["encoding"]:
+        severe(
+            "FS_OBSERVED_ENCODING", "uses a different source encoding from the target"
+        )
+    elif (
+        not saved
+        and recorded.source_encoding is not None
+        and (
+            recorded.source_encoding.file is not None
+            or (
+                recorded.source_encoding.filters is not None
+                and recorded.source_encoding.filters.file is not None
+            )
+        )
     ):
-        raise ValueError(
-            "Observed job uses a different source encoding from the target"
+        severe(
+            "FS_OBSERVED_ENCODING",
+            "has no record of the original external encoding weights",
         )
     return False
 

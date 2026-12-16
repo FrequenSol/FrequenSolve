@@ -1873,10 +1873,25 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             return dict(recorded)
 
     def _refresh_external_input_fingerprint_for_save(self) -> None:
+        # Snapshot the submitted operator before an external file can be
+        # replaced. Publish it only when this attempt produces traces.
+        self._submitted_source_basis = self._recording_basis()
         try:
             self._external_input_fingerprint()
         except FileNotFoundError:
             self._external_input_fingerprint_cache = None
+
+    def _recording_basis(self) -> dict[str, str | None] | None:
+        if (
+            not self.outputs.trace_enabled
+            or self.control_sensitivities is not None
+            or self.n_modes is not None
+        ):
+            return None
+        from frequensolve.seismic._source_basis import source_basis
+
+        acquisition = getattr(self.effective_simulation, "acquisition", None)
+        return source_basis(acquisition) if acquisition is not None else None
 
     def _input_fingerprint_payload(self) -> dict:
         controls = self.control_sensitivities or {}
@@ -2301,6 +2316,21 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 if k not in {"status", "tasks", "fingerprint", "task_summary"}
             }
         )
+        if (
+            complete
+            and self.outputs.trace_enabled
+            and self.control_sensitivities is None
+        ):
+            # Reuse must never stamp today's weights onto yesterday's traces.
+            if status == "skipped":
+                basis = self.run_state().get("source_basis")
+            else:
+                basis = (
+                    getattr(self, "_submitted_source_basis", None)
+                    or self._recording_basis()
+                )
+            if basis is not None:
+                payload["source_basis"] = basis
         self._write_json_file(self.run_state_file, payload)
         return self.run_state_file
 

@@ -870,7 +870,14 @@ def test_regularization_jobs_take_a_transient_source(tmp_path, fake_results):
 
 
 def _bounded_problem(
-    tmp_path, fake_results, boundary, time, operations=None, physics="acoustic"
+    tmp_path,
+    fake_results,
+    boundary,
+    time,
+    operations=None,
+    physics="acoustic",
+    *,
+    controls=None,
 ):
     site = TransientFWISite(operations)
     fake_results.append(site)
@@ -885,7 +892,11 @@ def _bounded_problem(
     simulation.save()
     problem = im.ImagingProblem(
         simulation,
-        controls=im.DepthProfile("vp", "sediment", count=4),
+        controls=(
+            controls
+            if controls is not None
+            else im.DepthProfile("vp", "sediment", count=4)
+        ),
         observed=_store(tmp_path / "observed.h5"),
         time=time,
         source=WAVELET,
@@ -1476,3 +1487,188 @@ def test_rounded_smooth_window_keeps_closed_endpoints(tmp_path, fake_results):
     assert not problem.capabilities()["errors"]
     request = problem.dry_run()["job"]["control_sensitivities"]
     assert request["misfit"]["windows"][0]["taper"] == pytest.approx(0.15)
+
+
+@pytest.mark.parametrize(
+    "prop, layout",
+    [
+        ("rho", {"count": 4}),
+        ("vp", {"count": 4, "transform": "log"}),
+        ("vp", {"nodes": [0, 100, 200, 300]}),
+    ],
+)
+def test_model_restart_requires_same_coefficient_meaning(
+    tmp_path, fake_results, prop, layout
+):
+    sim = layered_simulation(tmp_path / "project", sources=1, groups=("line",))
+    store = _store(tmp_path / "obs.h5")
+
+    def inversion(property_name, **options):
+        site = TransientFWISite()
+        fake_results[:] = [site]
+        problem = im.ImagingProblem(
+            sim,
+            observed=store,
+            time=TIME,
+            source=WAVELET,
+            controls=im.DepthProfile(
+                property_name, "sediment", id="material", **options
+            ),
+            site=site,
+        )
+        site.problem = problem
+        site.target = problem.state.values + np.array([4.0, -2.4, 1.2, -0.8])
+        return (
+            im.FWI(
+                problem,
+                [im.Stage(band=(2, 5), iterations=1)],
+                checkpoint=tmp_path / "run",
+            ),
+            site,
+        )
+
+    original, _ = inversion("vp", count=4)
+    original.run()
+    changed, site = inversion(prop, **layout)
+    before = site.problem.state.values.copy()
+    with pytest.raises(ValueError, match=r"model\.material.*different control basis"):
+        changed.run(resume="model")
+    np.testing.assert_array_equal(site.problem.state.values, before)
+    assert not site.jobs
+
+
+def test_transient_pml_ignores_frequency_snapshots(tmp_path, fake_results):
+    problem, _ = _bounded_problem(
+        tmp_path,
+        fake_results,
+        PML,
+        TIME,
+        NEW | {"imaging.pml.stage_boundary"},
+        controls=im.MeshParameters("vp", "sediment", frequency=8.0, epw=2.0),
+    )
+    stage = im.Stage(band=(2, 5), iterations=1)
+    workflow = im.FWI(problem, [stage])
+    view = stage.view(problem)
+    assert view.frequencies == []
+    assert workflow._match_stage_pml(0, view, resuming=False) is view
+    assert not workflow._pml_stages
+    # Do not even try to open a frequency manifest during a time-domain restart.
+    workflow._pml_stages["0"] = {"manifest": "missing", "identity": "unused"}
+    assert workflow._match_stage_pml(0, view, resuming=True) is view
+
+
+def _recorded_job(simulation, monkeypatch):
+    job = fs.TransientJob("survey", simulation, time=TIME, source=WAVELET)
+    job.save()
+    monkeypatch.setattr(job, "results_exist", lambda: True)
+    job.write_run_state(status="completed")
+    return job
+
+
+def _extended_job(target, observed):
+    return im.ExtendedImageJob.from_forward(
+        fs.TransientJob("template", target, time=TIME, source=WAVELET),
+        observed=observed,
+        grid=fs.CartesianGrid(x=[500, 2000, 3500], z=[40, 100], units="m"),
+        shifts=im.HalfShifts(time=[0]),
+    )
+
+
+def test_observed_shot_permutation_warns_without_rewriting_indices(
+    tmp_path, monkeypatch
+):
+    from frequensolve.imaging._transient_problem import _physical_job
+
+    sim = layered_simulation(tmp_path / "model", sources=2, groups=("line",))
+    job = _recorded_job(sim, monkeypatch)
+    geometry = sim.acquisition.source_geometry.to_fs()
+    geometry["sources"].reverse()
+    sim.acquisition.source_geometry = fs.SourceGeometry.from_fs(geometry)
+    with pytest.warns(fs.SolverWarning, match="physical shot order") as warnings:
+        assert _physical_job(job, sim) is False
+    assert warnings[0].message.severity == "severe"
+    with pytest.warns(fs.SolverWarning, match="paired by index"):
+        assert _extended_job(sim, job).has_observations
+
+
+def test_external_weight_replacement_warns_even_after_skip(tmp_path, monkeypatch):
+    import warnings
+
+    sim = layered_simulation(
+        tmp_path / "model", sources=2, groups=("line",), save=False
+    )
+    path = tmp_path / "encoding.h5"
+
+    def replace(file, values):
+        with h5py.File(file, "w") as h5:
+            h5["weights"] = np.stack([values, np.zeros_like(values)], axis=-1).astype(
+                "f4"
+            )
+        sim.acquisition.source_encoding = fs.SourceEncoding.hdf5(
+            file, dataset="/weights", count=2
+        )
+        sim.save()
+
+    replace(path, np.eye(2))
+    job = fs.TransientJob("survey", sim, time=TIME, source=WAVELET)
+    job.save()
+    monkeypatch.setattr(job, "results_exist", lambda: True)
+    # The submitted input may be replaced before a remote run is collected.
+    replace(path, np.eye(2)[::-1])
+    job.write_run_state(status="completed")
+    basis = job.run_state()["source_basis"]
+    assert len(basis["encoding"]) == 64 and len(basis["shots"]) == 64
+    replace(tmp_path / "copy.h5", np.eye(2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", fs.SolverWarning)
+        _extended_job(sim, job)
+    replace(path, np.eye(2)[::-1])
+    job.save()
+    job.write_run_state(status="skipped")
+    assert job.run_state()["source_basis"] == basis
+    with pytest.warns(fs.SolverWarning, match="different source encoding") as records:
+        assert _extended_job(sim, job).has_observations
+    assert records[0].message.severity == "severe"
+
+
+def test_large_dense_encoding_ignores_labels_but_detects_changed_rows(
+    tmp_path, monkeypatch
+):
+    import warnings
+
+    sim = layered_simulation(
+        tmp_path / "model", sources=17, groups=("line",), save=False
+    )
+    sim.acquisition.source_geometry = fs.SourceGeometry.points(
+        kind="scalar", coords=[[x, 10.0] for x in np.linspace(150, 3800, 17)], units="m"
+    )
+    sim.acquisition.source_encoding = fs.SourceEncoding.dense(np.eye(16, 17))
+    sim.save()
+    job = _recorded_job(sim, monkeypatch)
+    sim.acquisition.source_encoding = fs.SourceEncoding.dense(
+        np.eye(16, 17), name="new", names=[f"row_{i}" for i in range(16)]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", fs.SolverWarning)
+        _extended_job(sim, job)
+    sim.acquisition.source_encoding = fs.SourceEncoding.dense(np.eye(16, 17)[::-1])
+    with pytest.warns(fs.SolverWarning, match="different source encoding"):
+        _extended_job(sim, job)
+
+
+def test_observed_source_filters_compare_taps_and_clock(tmp_path):
+    from frequensolve.seismic._source_basis import source_basis
+
+    sim = layered_simulation(
+        tmp_path / "project", sources=2, groups=("line",), save=False
+    )
+
+    def signature(taps, dt=0.004):
+        sim.acquisition.source_encoding = fs.SourceEncoding.filtered(taps, dt=dt)
+        return source_basis(sim.acquisition)["encoding"]
+
+    taps = [[[1.0, 0.5], [1.0, 0.25]]]
+    original = signature(taps)
+    assert original is not None
+    assert original != signature(taps, dt=0.002)
+    assert original != signature([[[1.0, 0.25], [1.0, 0.5]]])

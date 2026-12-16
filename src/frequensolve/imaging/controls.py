@@ -3831,25 +3831,68 @@ def _check_artifact_basis(file: Any, space: ControlSpace) -> None:
             raise ValueError(f"block {block.name!r} has a different control basis")
 
 
+_BASIS_FIELDS = (
+    "kind",
+    "transform",
+    "dims",
+    "units",
+    "coordinate_system",
+    "source_id",
+    "quantity",
+    "components",
+    "prop",
+    "subdomain",
+)
+
+
+def _basis_control(
+    block: ResolvedBlock, *, for_digest: bool = False
+) -> Optional[Dict[str, Any]]:
+    control = block.control
+    if control is None:
+        return None
+    if for_digest and isinstance(
+        control, (HatControl, BSplineControl, TensorHatControl, TensorBSplineControl)
+    ):
+        # The material exporter expands the entire coefficient grid to a
+        # Python list. Hash the defining parameters directly at checkpoint time.
+        return {
+            item.name: getattr(control, item.name)
+            for item in fields(control)
+            if item.name != "coefficients"
+        }
+    payload = dict(control.to_fs())
+    payload.pop("coefficients", None)
+    # RBF displacement limits constrain optimization, not the map.
+    payload.pop("control", None)
+    return payload
+
+
+def _model_bases(space: ControlSpace) -> Dict[str, str]:
+    """Describe the meaning of saved coefficients independently of the survey."""
+    from ._backend import fingerprint
+
+    return {
+        block.name: fingerprint(
+            **{field: getattr(block, field) for field in _BASIS_FIELDS},
+            size=block.size,
+            complex=block.complex,
+            value_units=block.value_units,
+            coords=block.coords or {},
+            control=_basis_control(block, for_digest=True),
+            basis=block.basis_identity,
+        )
+        for block in space.resolved_blocks
+    }
+
+
 def _same_basis(a: ResolvedBlock, b: ResolvedBlock) -> bool:
     """Compare coefficient meaning independently of authored values/bounds."""
 
     if a.basis_identity and b.basis_identity and a.basis_identity != b.basis_identity:
         return False
 
-    fields = (
-        "kind",
-        "transform",
-        "dims",
-        "units",
-        "coordinate_system",
-        "source_id",
-        "quantity",
-        "components",
-        "prop",
-        "subdomain",
-    )
-    if any(getattr(a, field) != getattr(b, field) for field in fields):
+    if any(getattr(a, field) != getattr(b, field) for field in _BASIS_FIELDS):
         return False
     ac, bc = a.coords or {}, b.coords or {}
     if ac.keys() != bc.keys() or any(
@@ -3859,12 +3902,7 @@ def _same_basis(a: ResolvedBlock, b: ResolvedBlock) -> bool:
     if a.control is None or b.control is None:
         return a.control is None and b.control is None
     try:
-        left, right = dict(a.control.to_fs()), dict(b.control.to_fs())
-        for payload in (left, right):
-            payload.pop("coefficients", None)
-            # RBF displacement limits constrain optimization, not the map.
-            payload.pop("control", None)
-        return left == right
+        return _basis_control(a) == _basis_control(b)
     except Exception:
         return False
 

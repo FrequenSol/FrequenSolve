@@ -97,6 +97,7 @@ from frequensolve.imaging.controls import (
     ControlVector,
     MeshParameters,
     _BlockSpec,
+    _model_bases,
 )
 from frequensolve.imaging.data import DataVector, TraceStoreRef
 from frequensolve.imaging.jobs import ImageKernelJob, ImageSpec, _kernel_derivative
@@ -2636,6 +2637,7 @@ class FWI:
             history=history,
         )
         metadata["state_path"] = str(state_path)
+        metadata["model_bases"] = json.dumps(_model_bases(state.space), sort_keys=True)
         metadata.update(self._stage_declarations(index, stage, view, space))
         record = getattr(view, "_checkpoint_record", None)
         if callable(record):
@@ -2918,6 +2920,19 @@ class FWI:
             raise FileNotFoundError(f"Missing checkpoint control state {state_path}")
         # Resolve the new registry before matching control bases and sizes.
         space = self.problem.full_space.without_support()
+        if "model_bases" in meta:
+            saved = json.loads(meta["model_bases"])
+            for name, digest in _model_bases(space).items():
+                if saved.get(name) != digest:
+                    raise ValueError(
+                        f"Checkpoint block {name!r} has a different control basis. "
+                        "Load the original controls and transfer the model explicitly."
+                    )
+        elif meta.get("identity") != self._identity():
+            raise ValueError(
+                "This older checkpoint lacks control basis information. "
+                "Load it with its original problem before transferring the model."
+            )
         self.problem.state = ControlState.load(state_path, space)
 
     def _resume_plan(self) -> Optional[_ResumePlan]:
