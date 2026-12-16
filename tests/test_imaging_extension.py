@@ -1031,3 +1031,20 @@ def test_extension_workspace_budget_is_deprecated_and_not_emitted():
     with pytest.warns(DeprecationWarning, match="workspace_mb"):
         ext = _extension(workspace_mb=64.0)
     assert "workspace_mb" not in ext.solver_fs()
+
+
+def test_reduced_products_evict_the_least_recent_direction(setup, fake):
+    _, _, problem = setup
+    linearization = problem.linearize()
+    normal = linearization.normal
+    a, b, c = (problem.space.random(seed) for seed in (1, 2, 3))
+    first = (normal @ a).values.copy()
+    normal @ b
+    normal @ a
+    normal @ c
+    assert len(linearization._ops["reduced_normal"]) == problem.cache.capacity == 2
+    count = len(fake.jobs)
+    np.testing.assert_array_equal((normal @ a).values, first)
+    assert len(fake.jobs) == count
+    normal @ b
+    assert len(fake.jobs) > count

@@ -117,7 +117,10 @@ NumPy input defaults to ``(trace, time)``. Use ``dims=("source", "receiver",
 "time")`` for dense cubes, or include a ``component`` dimension. Xarray uses its
 named time/frequency axis and source, receiver, component, or trace dimensions;
 select ``variable="pressure"`` for a Dataset containing multiple variables.
-Time coordinates and ``dt``/``t0`` use seconds; frequency coordinates use Hz.
+Unlabeled time coordinates and numeric ``dt``/``t0`` use seconds. Unlabeled
+frequency and Laplace coordinates use Hz. Conversion honors compatible units
+on xarray coordinates, including ``attrs["units"] = "ms"`` for time or
+``"kHz"`` for frequency. Incompatible units raise an error.
 Frequency gathers may carry scalar or per-frequency ``laplace`` and
 ``time_power`` coordinates, and complex values or a ``complex=["real", "imag"]``
 axis. Time input must be real and uniformly sampled.
@@ -129,8 +132,14 @@ can supply one identifier per trace; the default is one source with sequential
 receivers. Component names come from a coordinate, ``long_name``, the DataArray
 name, or the explicit ``component`` argument. Use ``component_map={"p": 1,
 "vx": 2}`` to match the acquisition's component output numbers. Without a map,
-component numbers follow sorted unique names. IDs must match the separately
-configured Sauce acquisition geometry. The converter does not infer physical
+component numbers follow sorted unique names. When reading observations,
+a channel name that identifies exactly one output takes precedence over
+a conflicting component number. The reader warns on such a conflict.
+Legacy stores without names use the numbers. Source and receiver IDs
+must match the configured Sauce acquisition geometry. A zero in the
+optional ``survey/traces/active`` column marks a trace as missing. The
+reader applies the selected missing-trace policy and retains the original
+row numbers for all other traces. The converter does not infer physical
 units, coordinates, source encoding, or instrument response from sample values.
 
 SEG-Y reads fixed-length traces without assuming a regular inline/crossline

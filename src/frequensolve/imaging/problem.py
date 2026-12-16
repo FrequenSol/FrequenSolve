@@ -291,10 +291,14 @@ def _vector_from_file(file: ControlVectorFile, space: ControlSpace) -> ControlVe
     return space.from_sauce_vector(full)
 
 
-def _observed_descriptor(group: ObservedGroup) -> Dict[str, Any]:
+def _observed_descriptor(
+    group: ObservedGroup, files: Optional[Dict[Path, Dict[str, Any]]] = None
+) -> Dict[str, Any]:
     """Describe one observed group for fingerprinting (content hashes when local)."""
 
     payload: Dict[str, Any] = group.to_fs()
+    if files is None:
+        files = {}
     hashes: Dict[str, Any] = {}
     refs: List[Tuple[str, Any]] = []
     if group.observed is not None:
@@ -303,8 +307,10 @@ def _observed_descriptor(group: ObservedGroup) -> Dict[str, Any]:
         refs.append((f"derivative:{axis}", ref))
     for label, ref in refs:
         path = Path(ref.file) if isinstance(ref, TraceStoreRef) else Path(ref)
-        if path.exists():
-            hashes[label] = content_fingerprint(path)
+        if path not in files and path.exists():
+            files[path] = content_fingerprint(path)
+        if path in files:
+            hashes[label] = files[path]
     if hashes:
         payload["content"] = hashes
     return payload
@@ -514,6 +520,7 @@ class _Shared:
         # simulation (material/interface-only spaces, see ``_sync_simulation``).
         self.installed: Optional[str] = None
         self._identity: Optional[Dict[str, Any]] = None
+        self._source_specs: Dict[str, Optional[Tuple[Any, ...]]] = {}
         # Optimizer coordinate of every ``source.<i>.mechanism`` block:
         # ``physical / s_ref`` with one reference scale per block, fixed for
         # the problem's lifetime (``_Shared.pin_reference``).  Sauce stores
@@ -551,8 +558,31 @@ class _Shared:
             )
         return self._backend
 
+    def external_sources(self) -> Dict[str, Optional[str]]:
+        """Use the same file versions and hashing policy as forward jobs."""
+        from frequensolve.seismic._source_basis import source_basis
+
+        acquisition = getattr(self.identity_simulation, "acquisition", None)
+        if not hasattr(acquisition, "source_geometry"):
+            return {}
+        return source_basis(
+            acquisition, external_only=True, fixed_inputs=self._source_specs
+        )
+
     def identity(self) -> Dict[str, Any]:
-        """Return the state-independent fingerprint parts (computed once)."""
+        """Refresh file versions before cache lookup and checkpoint comparison."""
+        files: Dict[Path, Dict[str, Any]] = {}
+        identity = {
+            **self._static_identity(),
+            "observed": [_observed_descriptor(group, files) for group in self.groups],
+        }
+        external = self.external_sources()
+        if external:
+            identity["external_sources"] = external
+        return identity
+
+    def _static_identity(self) -> Dict[str, Any]:
+        """Serialize the fixed problem and digest inline weights just once."""
 
         if self._identity is None:
             try:
@@ -567,7 +597,6 @@ class _Shared:
                 "simulation": simulation,
                 "misfit": misfit,
                 "kernel_derivative": copy.deepcopy(self.kernel_derivative),
-                "observed": [_observed_descriptor(group) for group in self.groups],
                 "min_support": self.min_support,
                 "smoothing": (
                     None if self.smoothing is None else self.smoothing.to_control_fs()
@@ -1040,7 +1069,7 @@ class ImagingProblem:
             # Explicitly restating the shared misfit does not change the
             # receiver state. Keep equivalent views on the same cache entry.
             if fingerprint(misfit=misfit) != fingerprint(
-                misfit=self._shared.identity()["misfit"]
+                misfit=self._shared._static_identity()["misfit"]
             ):
                 parts["misfit_override"] = misfit
         if "smoothing" in self._overrides:

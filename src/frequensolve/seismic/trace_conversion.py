@@ -29,8 +29,27 @@ def _ids(values: Any, name: str) -> np.ndarray:
     return values.astype(np.int32)
 
 
-def _axis(values: Any, name: str) -> np.ndarray:
+def _axis(values: Any, name: str, *, size: int | None = None) -> np.ndarray:
+    """Normalize labeled trace coordinates before NumPy drops the units."""
+    from frequensolve.units import is_quantity, ureg
+
+    unit = {"time": "s", "time_power": "dimensionless"}.get(name, "Hz")
+    declared = None
+    if isinstance(values, xr.DataArray):
+        declared = values.attrs.get("units")
+        values = values.data
+    try:
+        if is_quantity(values):
+            values = values.to(unit).magnitude
+        elif declared:
+            values = ureg.Quantity(values, declared).to(unit).magnitude
+    except (ValueError, TypeError, LookupError, AttributeError) as error:
+        raise ValueError(
+            f"{name} coordinates must have units compatible with {unit}"
+        ) from error
     values = np.asarray(values, dtype=np.float64)
+    if size is not None:
+        values = np.broadcast_to(values, (size,))
     if values.ndim != 1 or not len(values) or not np.all(np.isfinite(values)):
         raise ValueError(f"{name} must be a nonempty finite numeric axis")
     return values
@@ -59,21 +78,50 @@ def _time_scale(scalar: np.ndarray) -> np.ndarray:
     return np.where(scalar > 0, scalar, 1.0 / divisor)
 
 
+def _uniform_time_step(time: np.ndarray) -> float:
+    """Fit the endpoint clock and bound float32 rounding to 0.01 sample."""
+    step = float(time[-1] - time[0]) / (time.size - 1)
+    expected = np.linspace(time[0], time[-1], time.size)
+    # Endpoint rounding affects the entire fit, including a zero crossing.
+    scale = max(abs(time[0]), abs(time[-1]))
+    tolerance = min(
+        abs(step) * 0.01,
+        max(abs(step) * 1e-5, 2 * np.finfo(np.float32).eps * scale),
+    )
+    if not step or not np.all(np.abs(time - expected) <= tolerance):
+        raise ValueError("time coordinates must be uniformly sampled")
+    return step
+
+
+def _same_time_clock(
+    start: float, step: float, samples: int, reference: float, interval: float
+) -> bool:
+    """Match the solver's interval tolerance and accumulated drift limit."""
+    offset = start - reference
+    drift = step - interval
+    return (
+        abs(drift) <= 1e-6 * abs(interval)
+        and abs(offset) <= 0.01 * abs(interval)
+        and abs(offset + (samples - 1) * drift) <= 0.01 * abs(interval)
+    )
+
+
 def _sampling(time: Any, dt: float | None, t0: float | None) -> tuple[float, float]:
     time = _axis(time, "time") if time is not None else None
     if time is not None:
-        if len(time) > 1:
-            spacing = float(time[1] - time[0])
-            if not np.allclose(np.diff(time), spacing, rtol=1e-7, atol=1e-12):
-                raise ValueError(
-                    "Sauce time stores require uniformly sampled time coordinates"
-                )
-            if dt is not None and not np.isclose(dt, spacing, rtol=1e-7, atol=1e-12):
+        start = float(time[0])
+        spacing = _uniform_time_step(time) if len(time) > 1 else dt
+        if spacing is not None:
+            if t0 is not None and (
+                not np.isfinite(t0) or abs(t0 - start) > 0.01 * abs(spacing)
+            ):
+                raise ValueError("t0 conflicts with time coordinates")
+            if dt is not None and not _same_time_clock(
+                start, spacing, time.size, start if t0 is None else t0, dt
+            ):
                 raise ValueError("dt conflicts with time coordinates")
             dt = spacing
-        if t0 is not None and not np.isclose(t0, time[0], rtol=1e-7, atol=1e-12):
-            raise ValueError("t0 conflicts with time coordinates")
-        t0 = float(time[0])
+        t0 = start
     if dt is None or not np.isfinite(dt) or dt <= 0:
         raise ValueError("A positive dt in seconds is required")
     t0 = 0.0 if t0 is None else float(t0)
@@ -229,7 +277,7 @@ class _ArrayTraces:
         coord = self.data.coords[name]
         if coord.dims not in [(), ("frequency",)]:
             raise ValueError(f"{name} must be scalar or indexed by frequency")
-        return _axis(np.broadcast_to(coord.values, (self.nsample,)), name)
+        return _axis(coord, name, size=self.nsample)
 
     def _column(
         self, start: int, stop: int, name: str, alias: str, override: Any, default: Any

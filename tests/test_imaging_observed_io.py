@@ -267,3 +267,28 @@ def test_observed_unstored_bins_keep_phase_at_nonzero_origin(tmp_path, offset):
     np.testing.assert_allclose(
         actual, (phase @ samples.T).ravel(), rtol=1e-12, atol=1e-11
     )
+
+
+def test_named_channels_take_precedence_without_renumbering_inactive_rows(tmp_path):
+    values = np.array([[1, 2], [10j, 20j]])
+    samples = xr.DataArray(
+        values[..., None],
+        dims=("component", "receiver", "frequency"),
+        coords={"frequency": [4.0], "component": ["vz", "vx"]},
+    )
+    path = fs.convert_traces(samples, tmp_path / "velocity.h5")
+    segment = _DataSegment(
+        group="line", components=("vz", "vx"), sources=(1,), receivers=(1, 2)
+    )
+    space = DataSpace([4.0], [segment])
+    group = ObservedGroup("line", TraceStoreRef(path, missing="zero"))
+    with h5py.File(path, "r+") as h5:
+        h5["survey/traces/active"][1] = 0
+    with pytest.warns(UserWarning, match="conflicting numeric IDs") as caught:
+        vector = observed_vector_values(space, [group])
+    assert len(caught) == 1
+    np.testing.assert_allclose(vector, [1, 0, 10j, 20j])
+    with h5py.File(path, "r+") as h5:
+        del h5["survey/components"]
+        del h5["survey/traces/active"]
+    np.testing.assert_allclose(observed_vector_values(space, [group]), [10j, 20j, 1, 2])

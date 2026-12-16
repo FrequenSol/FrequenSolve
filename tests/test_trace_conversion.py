@@ -455,3 +455,31 @@ def test_frequency_cache_avoids_per_trace_tiny_chunks(tmp_path):
         assert rows >= 1024
         assert frequencies == 1
         assert complex_parts == 2
+
+
+def test_units_and_float32_clocks_are_normalized_before_storage(tmp_path):
+    time = xr.DataArray(
+        np.ones((1, 2001)),
+        dims=("receiver", "time"),
+        coords={
+            "time": ("time", (np.arange(2001) * 3.7).astype("f4"), {"units": "ms"})
+        },
+    )
+    path = convert_traces(time, tmp_path / "time.h5", component="p")
+    with h5py.File(path, "r") as h5:
+        assert h5["data/time/dt"][()] == pytest.approx(0.0037)
+    spectrum = xr.DataArray(
+        np.ones((1, 2), dtype="c8"),
+        dims=("receiver", "frequency"),
+        coords={
+            "frequency": ("frequency", [0.005, 0.02], {"units": "kHz"}),
+            "laplace": ((), -100.0, {"units": "mHz"}),
+        },
+    )
+    path = convert_traces(spectrum, tmp_path / "spectral.h5", component="p")
+    with h5py.File(path, "r") as h5:
+        np.testing.assert_allclose(h5["data/frequency/frequency"][:], [5.0, 20.0])
+        np.testing.assert_allclose(h5["data/frequency/laplace"][:], [-0.1, -0.1])
+    time.time.attrs["units"] = "m"
+    with pytest.raises(ValueError, match="time coordinates"):
+        convert_traces(time, tmp_path / "incompatible.h5", component="p")

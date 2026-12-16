@@ -188,3 +188,45 @@ def test_causal_time_reversal_requires_explicit_time_origin():
         receiver.time_reversed()
     with pytest.raises(ValueError, match="new filter bank"):
         receiver.add_encoding("extra", [1])
+
+
+def test_external_bank_refreshes_coefficients_without_rehashing_inline_weights(
+    tmp_path, monkeypatch
+):
+    import h5py
+
+    from frequensolve.seismic import _source_basis
+
+    path = tmp_path / "taps.h5"
+    with h5py.File(path, "w") as h5:
+        h5["filters"] = np.ones((1, 2, 3))
+    bank = fs.ConvolutionFilters.from_fs(
+        dict(dt=0.004, shape=[1, 2, 3], file=str(path), dataset="filters")
+    )
+    acq = fs.Acquisition()
+    acq.source_encoding = fs.SourceEncoding.dense([[1.0, 1.0]], filters=bank)
+    assert "taps" not in acq.source_encoding.to_fs()["convolution"]
+    first = bank.taps
+    assert bank.taps is first
+    calls = []
+    original = _source_basis._encoding
+
+    def counted(encoding):
+        calls.append(encoding.filters is not None)
+        return original(encoding)
+
+    monkeypatch.setattr(_source_basis, "_encoding", counted)
+    fixed = {}
+
+    def identity():
+        return _source_basis.source_basis(acq, external_only=True, fixed_inputs=fixed)
+
+    before = identity()
+    assert before["encoding"] and identity() == before
+    with h5py.File(path, "r+") as h5:
+        h5["filters"][0, 0, 1] = 0.25
+    assert identity() != before
+    assert bank.taps[0, 0, 1] == 0.25
+    assert first[0, 0, 1] == 1.0
+    # One scope digest for the inline weights and one operator digest per file version.
+    assert calls == [False, True, True]

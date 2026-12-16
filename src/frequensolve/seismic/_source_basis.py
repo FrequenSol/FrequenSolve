@@ -159,16 +159,26 @@ def _external_basis(key: str, value: Any) -> tuple[Any, ...] | None:
 
 
 def source_basis(
-    acquisition: Any, *, external_only: bool = False
+    acquisition: Any,
+    *,
+    external_only: bool = False,
+    fixed_inputs: dict[str, tuple[Any, ...] | None] | None = None,
 ) -> dict[str, str | None]:
-    """Unavailable external inputs leave that part of the comparison unknown."""
+    """Return comparable digests, leaving unavailable inputs unknown.
+
+    A fixed acquisition can retain the dataset selectors and inline part of
+    a mixed operator across evaluations. File versions are always refreshed.
+    """
+    specs = {} if fixed_inputs is None else fixed_inputs
     result: dict[str, str | None] = {}
     for key, compute, value in (
         ("shots", _shots, acquisition.source_geometry),
         ("encoding", _encoding, acquisition.source_encoding),
     ):
         try:
-            external = _external_basis(key, value)
+            if key not in specs:
+                specs[key] = _external_basis(key, value)
+            external = specs[key]
             if external is not None:
                 path, *params = external
                 filters = getattr(value, "filters", None)

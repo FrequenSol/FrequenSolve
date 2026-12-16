@@ -1610,9 +1610,19 @@ The adjoint sweep reads the forward states back from a checkpoint history.
 By default the problem keeps every state in memory when the history fits in
 ``replay_memory`` (25 % of the site's memory, or 2 GiB when the site does not
 report it), so no forward step is recomputed; larger histories keep as many
-states as fit and recompute the rest. The state size is learned from the
-observed job or the previous evaluation. ``slots=`` and ``ram_slots=`` set
-the budget explicitly.
+states as fit and recompute the rest. The planner uses the degrees of
+freedom reported by the observed job or the previous evaluation, and
+counts the fields propagated after source encoding. When either count is
+unknown it leaves the initial plan to Sauce. ``slots=`` and ``ram_slots=``
+set the budget explicitly.
+
+Before reusing evaluations or optimizer checkpoints, the problem refreshes
+observation and external source identities under the configured input
+hashing policy. Unchanged files reuse their cached digests. After changing
+the source operator, use ``run(resume="model")`` to start fresh stages
+from compatible controls. A severe warning indicates a potential mismatch
+with the recorded shots. ``problem.clear_cache()`` drops the in-memory
+evaluations shared by the problem's views.
 
 .. note::
 
@@ -3198,7 +3208,8 @@ in frequency order. Use a solver with native extension packing. The SDK
 reads one packed result for each extended residual gradient, adjoint,
 tap normal, reduced model gradient or reduced normal action. The raw
 adjoint uses unit weights. The other sums apply the objective weights
-once. A forward Jacobian action returns data at each frequency.
+once. Each linearization keeps at most ``cache_capacity`` recent results
+per action, including reduced normal products. A forward Jacobian action returns data at each frequency.
 
 Reading ``lin.value``, ``lin.solve_reports`` or ``lin.gradient`` does
 not download the fitted models. Access ``lin.taps`` or ``xp.solve_all()``

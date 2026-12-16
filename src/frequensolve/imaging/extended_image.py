@@ -10,6 +10,7 @@ from typing import Any, Iterator, Mapping, Sequence
 import numpy as np
 import xarray as xr
 
+from frequensolve.seismic.trace_conversion import _same_time_clock, _uniform_time_step
 from frequensolve.units import is_quantity, ureg
 
 
@@ -188,12 +189,16 @@ def _step(x: np.ndarray, name: str) -> float:
     return float(step)
 
 
-def _index(value: float, step: float, name: str) -> int:
+def _index(value: float, step: float, name: str, *, temporal: bool = False) -> int:
     if not value:
         return 0
     if step:
         k = int(round(value / step))
-        if isclose(k, value / step, rel_tol=0, abs_tol=1e-5):
+        tolerance = 1e-5
+        if temporal:
+            # A rounded sample interval also affects long, integral delays.
+            tolerance = min(0.01, max(tolerance, abs(k) * 1e-6))
+        if isclose(k, value / step, rel_tol=0, abs_tol=tolerance):
             return k
     raise ValueError(f"{name}={value} does not lie on the sample grid")
 
@@ -290,7 +295,7 @@ def _sample_tiles(
             continue
         if dt is not None:
             yield hvec, index, slice(None), None, [
-                _index(2 * lag, dt, "2*time") for lag in tau
+                _index(2 * lag, dt, "2*time", temporal=True) for lag in tau
             ]
             continue
         fits = len(tau) * len(samples) <= _TILE_ELEMENTS
@@ -449,9 +454,17 @@ def eiv(
         centers.append(chosen.values)
         coords[d] = chosen[d]
     samples = _coordinate(a0, sample)
-    if not np.array_equal(samples, _coordinate(b0, sample)):
-        raise ValueError(f"Fields differ on {sample}")
+    other = _coordinate(b0, sample)
     dt = None
+    if not spectral and len(samples) > 1 and samples.shape == other.shape:
+        dt = _uniform_time_step(samples)
+        matches = _same_time_clock(
+            other[0], _uniform_time_step(other), len(samples), samples[0], dt
+        )
+    else:
+        matches = np.array_equal(samples, other)
+    if not matches:
+        raise ValueError(f"Fields differ on {sample}")
     w = None
     if spectral:
         damping = _laplace(a0)
@@ -471,7 +484,8 @@ def eiv(
             raise ValueError(
                 "Transient images require real fields and no spectral weights"
             )
-        dt = _step(samples, sample)
+        if dt is None:
+            dt = _step(samples, sample)
     distances: dict[str, set[int]] = {d: {0} for d in dims}
     for name, col in zip(shifts.dims, shifts._columns):
         coords["offset_" + name] = (
@@ -483,7 +497,7 @@ def eiv(
             distances[name].update(abs(_index(h, steps[name], name)) for h in col)
         elif dt is not None:
             for lag in col:
-                _index(2 * lag, dt, "2*tau")
+                _index(2 * lag, dt, "2*tau", temporal=True)
     trailing = (
         ("offset",) if shifts._paired else tuple("offset_" + d for d in shifts.dims)
     )

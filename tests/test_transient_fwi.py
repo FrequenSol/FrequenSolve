@@ -1563,8 +1563,8 @@ def test_transient_pml_ignores_frequency_snapshots(tmp_path, fake_results):
     assert workflow._match_stage_pml(0, view, resuming=True) is view
 
 
-def _recorded_job(simulation, monkeypatch):
-    job = fs.TransientJob("survey", simulation, time=TIME, source=WAVELET)
+def _recorded_job(simulation, monkeypatch, **kwargs):
+    job = fs.TransientJob("survey", simulation, time=TIME, source=WAVELET, **kwargs)
     job.save()
     monkeypatch.setattr(job, "results_exist", lambda: True)
     job.write_run_state(status="completed")
@@ -1772,3 +1772,144 @@ def test_observation_digest_shared_across_trials(tmp_path, fake_results, monkeyp
     problem.linearize(problem.state.values + 2.0, gradient=False)
     assert len(site.jobs) == 3
     assert len(reads) == 2
+
+
+def test_external_encoding_invalidates_evaluation_and_restart(
+    tmp_path, fake_results, monkeypatch
+):
+    from frequensolve.imaging import _transient_problem
+    from frequensolve.seismic import _source_basis
+
+    sim = layered_simulation(
+        tmp_path / "project", sources=2, groups=("line",), save=False
+    )
+    path = tmp_path / "weights.h5"
+    with h5py.File(path, "w") as h5:
+        h5["weights"] = np.stack([np.eye(2), np.zeros((2, 2))], axis=-1).astype("f4")
+    sim.acquisition.source_encoding = fs.SourceEncoding.hdf5(
+        path, dataset="/weights", count=2
+    )
+    sim.save()
+    reads = []
+    original = _source_basis._encoding
+
+    def counted(encoding):
+        if encoding is not None and encoding.file and Path(encoding.file) == path:
+            reads.append(path)
+        return original(encoding)
+
+    monkeypatch.setattr(_source_basis, "_encoding", counted)
+    job = _recorded_job(sim, monkeypatch, point_source="dirac")
+    store = fs.convert_traces(
+        np.ones((2, 3, 101), dtype="f4"),
+        tmp_path / "observed.h5",
+        dims=("source", "receiver", "time"),
+        dt=TIME.dt,
+        component="p",
+    )
+    monkeypatch.setattr(_transient_problem, "_store_from_job", lambda *args: store)
+    site = TransientFWISite()
+    fake_results.append(site)
+    problem = im.ImagingProblem(
+        sim,
+        observed=job,
+        time=TIME,
+        source=WAVELET,
+        controls=im.DepthProfile("vp", "sediment", count=4),
+        site=site,
+    )
+    site.problem = problem
+    site.target = problem.state.values + np.array([4, -2.4, 1.2, -0.8])
+
+    def inversion():
+        return im.FWI(
+            problem,
+            [im.Stage(band=(2, 5), iterations=1)],
+            checkpoint=tmp_path / "checkpoint",
+        )
+
+    inversion().run()
+    original_value = problem.value()
+    assert problem.value() == original_value
+    assert len(reads) == 1
+    with h5py.File(path, "r+") as h5:
+        h5["weights"][:, :, 0] = np.eye(2)[::-1]
+    site.target = problem.state.values + 2 * (site.target - problem.state.values)
+    with pytest.warns(fs.SolverWarning, match="different source encoding") as caught:
+        assert problem.value() == pytest.approx(4 * original_value)
+        problem.clear_cache()
+        submissions = len(site.jobs)
+        assert problem.value() == pytest.approx(4 * original_value)
+        assert len(site.jobs) == submissions + 1
+        with pytest.raises(ValueError, match="checkpoint identity"):
+            inversion().run()
+        inversion().run(resume="model")
+    assert [
+        notice.message.severity
+        for notice in caught
+        if isinstance(notice.message, fs.SolverWarning)
+    ] == ["severe"]
+    assert len(reads) == 2
+
+
+@pytest.mark.parametrize(
+    "kind, fields",
+    [
+        ("inline", 16),
+        ("external", 16),
+        ("unhinted", 16),
+        ("compressed", 1),
+        ("expanded", 16),
+    ],
+)
+def test_replay_counts_propagated_fields(tmp_path, fake_results, kind, fields):
+    sim = layered_simulation(
+        tmp_path / "project", sources=2, groups=("line",), save=False
+    )
+    points = np.column_stack([np.linspace(200, 3800, 16), np.full(16, 10.0)])
+    if kind in {"external", "unhinted"}:
+        path = tmp_path / "geometry.h5"
+        with h5py.File(path, "w") as h5:
+            h5["points"] = points
+        sim.acquisition.source_geometry = fs.SourceGeometry.hdf5(
+            path,
+            dataset="/points",
+            kind="scalar",
+            units="m",
+            count=16 if kind == "external" else None,
+        )
+    elif kind == "expanded":
+        sim.acquisition.source_encoding = fs.SourceEncoding.dense(
+            np.tile(np.eye(2), (8, 1))
+        )
+    else:
+        sim.acquisition.source_geometry = fs.SourceGeometry.points(
+            kind="scalar", coords=points, units="m"
+        )
+        if kind == "compressed":
+            sim.acquisition.source_encoding = fs.SourceEncoding.dense(np.ones((1, 16)))
+    sim.save()
+    store = fs.convert_traces(
+        np.ones((fields, 3, 101), dtype="f4"),
+        tmp_path / "observed.h5",
+        component="p",
+        dims=("source", "receiver", "time"),
+        dt=TIME.dt,
+    )
+    site = TransientFWISite()
+    fake_results.append(site)
+    problem = im.ImagingProblem(
+        sim,
+        observed=store,
+        time=TIME,
+        source=WAVELET,
+        site=site,
+        controls=im.DepthProfile("vp", "sediment", count=4),
+        replay_memory=512e6,
+    )
+    site.problem = problem
+    site.target = problem.state.values.copy()
+    problem._transient.dofs = 160_000
+    problem.gradient()
+    request = site.jobs[-1].control_sensitivities
+    assert request["slots"] == request["ram_slots"] == (100 if fields == 1 else 6)

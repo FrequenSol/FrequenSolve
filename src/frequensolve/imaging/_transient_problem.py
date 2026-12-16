@@ -70,7 +70,11 @@ from frequensolve.imaging.problem import (
 from frequensolve.imaging.time_window import passband_hz
 from frequensolve.inversion.validation import gradient_taylor_test
 from frequensolve.orchestrator.sites.execution import normalize_rank_options
-from frequensolve.simulation._acquisition_motion import source_points
+from frequensolve.seismic.trace_conversion import (
+    _axis,
+    _same_time_clock,
+    _uniform_time_step,
+)
 from frequensolve.simulation.jobs._transient_fwi import transient_fwi_support
 from frequensolve.simulation.jobs.transient import TransientJob
 from frequensolve.simulation.simulation import SeismicSimulation
@@ -254,6 +258,8 @@ class _TransientContext:
     # Explicit ``slots``/``ram_slots``; ``None`` sizes the budget per job.
     replay: Optional[Dict[str, int]]
     replay_memory: float
+    observed_job: Optional[TransientJob] = None
+    external_sources: Dict[str, Optional[str]] = field(default_factory=dict)
     dofs: Optional[int] = None
     logged_budget: Optional[Dict[str, int]] = None
     cache: "OrderedDict[str, TransientLinearization]" = field(
@@ -435,6 +441,12 @@ class TransientImagingProblem(ImagingProblem):
             missing,
             replay,
             float(budget),
+            observed_job=observed_data.transient_job,
+            external_sources=(
+                shared.external_sources()
+                if observed_data.transient_job is not None
+                else {}
+            ),
             dofs=(
                 None
                 if observed_data.transient_job is None
@@ -624,8 +636,13 @@ class TransientImagingProblem(ImagingProblem):
             "problem for another layout"
         )
 
+    def clear_cache(self) -> None:
+        """Forget evaluations shared by all views of this transient problem."""
+        super().clear_cache()
+        self._transient.cache.clear()
+
     def identity(self) -> Dict[str, Any]:
-        """Include the clock, wavelet, passband, misfit and replay in the identity."""
+        """Include the clock, wavelet, passband and misfit in the identity."""
 
         context = self._transient
         template = context.template
@@ -635,13 +652,12 @@ class TransientImagingProblem(ImagingProblem):
             "time": template._time_payload(),
             "transient_misfit": _misfit_payload(self.misfit, self.band),
         }
-        # A replaced external store must invalidate a cached evaluation even
-        # when the trial model is unchanged. All groups share a single file.
-        observed = content_fingerprint(context.store)
-        identity["observed"] = [
-            {**group, "content": {"observed": observed}}
-            for group in identity["observed"]
-        ]
+        # Construction checked the original pairing. Repeat the advisory only
+        # when an external dependency of the forward operator changes.
+        external = identity.get("external_sources", {})
+        if context.observed_job is not None and external != context.external_sources:
+            _physical_job(context.observed_job, self._shared.identity_simulation)
+            context.external_sources = external
         if self.regularization is not None:
             identity["transient_regularization"] = self.regularization.identity()
         return identity
@@ -985,14 +1001,28 @@ class TransientImagingProblem(ImagingProblem):
             return {}
         template = context.template
         steps = _steps(template.resolved_time)
-        sources = max(
-            1,
-            len(
-                source_points(
-                    cast(SeismicSimulation, template.effective_simulation).acquisition
-                )
-            ),
-        )
+        acquisition = cast(
+            SeismicSimulation, self._shared.identity_simulation
+        ).acquisition
+        # Replay stores one state per propagated RHS. Avoid loading the names
+        # of every shot when no boundary load can share a source field.
+        if acquisition.boundary_loadings:
+            sources = acquisition.known_source_field_count()
+        elif acquisition.source_encoding is not None:
+            sources = acquisition.source_encoding.field_count
+        else:
+            sources = acquisition.known_source_point_count()
+            geometry = acquisition.source_geometry
+            if (
+                sources is None
+                and geometry is not None
+                and geometry.file is not None
+                and Path(geometry.file).is_file()
+            ):
+                with h5py.File(geometry.file, "r") as store:
+                    sources = len(store[geometry.dataset])
+        if not sources:
+            return {}
         state = float(context.dofs) * sources * 8.0 * _STATE_PLANES
         slots = int(min(steps + 1, max(1, context.replay_memory // state)))
         budget = {"slots": slots, "ram_slots": slots}
@@ -1635,15 +1665,8 @@ def _check_clock(
         return
     expected = _steps(time) + 1
     step = float(time.dt)
-    # Match Sauce's time reader. A rounded interval must not accumulate
-    # more than one hundredth of a sample of drift over the record.
-    start_error = t0 - float(time.start)
-    step_error = dt - step
-    if not (
-        samples == expected
-        and abs(step_error) <= 1e-6 * step
-        and abs(start_error) <= 0.01 * step
-        and abs(start_error + (samples - 1) * step_error) <= 0.01 * step
+    if samples != expected or not _same_time_clock(
+        t0, dt, samples, float(time.start), step
     ):
         raise ValueError(
             f"{label} is sampled every {dt * 1e3:g} ms from {t0:g} s ({samples} "
@@ -1861,17 +1884,18 @@ def _job_traces(
     combined = (
         arrays[0] if len(arrays) == 1 else xr.concat(arrays, dim="trace", join="exact")
     )
-    times = np.asarray(combined.coords["time"].values, dtype=np.float64)
+    times = _axis(combined.coords["time"], "time")
     if times.size < 2:
         raise ValueError(
             f"observed TransientJob {job.name!r} recorded fewer than two samples"
         )
-    dt = float(np.mean(np.diff(times)))
-    if not np.allclose(np.diff(times), dt, rtol=1e-6, atol=0.0):
+    try:
+        dt = _uniform_time_step(times)
+    except ValueError as error:
         raise ValueError(
             f"observed TransientJob {job.name!r} recorded irregular samples; record "
             "every step (default trace schedule)"
-        )
+        ) from error
     _check_clock(
         f"observed TransientJob {job.name!r}", float(times[0]), dt, times.size, time
     )

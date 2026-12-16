@@ -40,6 +40,7 @@ import itertools
 import json
 import math
 import warnings
+from collections import OrderedDict
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -1453,7 +1454,7 @@ class ExtensionLinearization:
         self._jacobian: Optional[ExtensionJacobian] = None
         self._tap_normal: Optional[ExtensionNormal] = None
         self._normal: Optional[ReducedNormal] = None
-        self._ops: Dict[Tuple[str, str], Any] = {}
+        self._ops: Dict[str, OrderedDict[str, Any]] = {}
         self._counter = itertools.count(1)
 
     def __repr__(self) -> str:
@@ -1780,10 +1781,16 @@ class ExtensionLinearization:
         return path
 
     def _memo(self, action: str, digest: str, compute: Callable[[], Any]) -> Any:
-        key = (action, digest)
-        if key not in self._ops:
-            self._ops[key] = compute()
-        return self._ops[key]
+        # A Krylov solve may use many distinct directions at a fixed model.
+        # Bound each action separately so adjoints do not evict forward work.
+        recent = self._ops.setdefault(action, OrderedDict())
+        if digest in recent:
+            recent.move_to_end(digest)
+        else:
+            recent[digest] = compute()
+            if len(recent) > self.view.cache.capacity:
+                recent.popitem(last=False)
+        return recent[digest]
 
     def _action_job(self, action: str, **options: Any) -> FWIOperatorJob:
         """Build the one ``action`` job over every saved task of this point.

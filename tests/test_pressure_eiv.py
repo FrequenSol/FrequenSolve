@@ -270,3 +270,25 @@ def test_sparse_spectral_tiles_match_direct_weighted_sum(monkeypatch, paired, ti
         result.values[:-1].reshape(expected.shape), expected, atol=1e-12
     )
     assert np.isnan(result.values[-1]).all()
+
+
+def test_float32_time_coordinates_allow_rounding_but_reject_drift_and_jitter():
+    times = np.arange(2001) * 0.004
+    a = xr.DataArray(
+        np.ones((2, times.size)),
+        dims=("x", "time"),
+        coords={"x": [0, 1], "time": times},
+    )
+    shifts = im.HalfShifts(time=[0, 0.002])
+    b = a.assign_coords(time=times.astype("f4"))
+    np.testing.assert_allclose(im.eiv(a, b, shifts), im.eiv(b, b, shifts))
+    rounded = a.assign_coords(time=np.arange(2001, dtype="f4") * np.float32(0.004))
+    long_lag = im.HalfShifts(time=[2.0])
+    np.testing.assert_allclose(im.eiv(rounded, a, long_lag), im.eiv(a, a, long_lag))
+    with pytest.raises(ValueError, match="differ on time"):
+        im.eiv(a, a.assign_coords(time=times * 1.0001), shifts)
+    times = times.copy()
+    times[800] += 0.001
+    irregular = a.assign_coords(time=times)
+    with pytest.raises(ValueError, match="uniformly sampled"):
+        im.eiv(irregular, irregular, shifts)

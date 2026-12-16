@@ -120,6 +120,37 @@ def _transform_rows(
             ] = transformed.T
 
 
+def _resolve_components(
+    h5: h5py.File, component: np.ndarray, labels: tuple[str, ...]
+) -> np.ndarray:
+    """Prefer an unambiguous output name, retaining legacy numeric channels."""
+    catalog = h5.get("survey/components")
+    if catalog is None or "component" not in catalog or "component_name" not in catalog:
+        return component
+    ids = catalog["component"][()].reshape(-1)
+    names = _strings(catalog["component_name"][()])
+    # Select from the original IDs throughout, including for a two-way swap.
+    resolved = component
+    for number, name in zip(ids, names):
+        name = name.rstrip()
+        if not name or labels.count(name) != 1:
+            continue
+        index = labels.index(name) + 1
+        if index == number:
+            continue
+        rows = component == number
+        if np.any(rows):
+            if resolved is component:
+                resolved = component.copy()
+                warnings.warn(
+                    "Matched channel names over conflicting numeric IDs in "
+                    f"trace store {h5.filename}.",
+                    stacklevel=3,
+                )
+            resolved[rows] = index
+    return resolved
+
+
 def read_store_segment(
     ref: "TraceStoreRef", space: "DataSpace", segment: "_DataSegment"
 ) -> np.ndarray:
@@ -148,6 +179,7 @@ def read_store_segment(
             trace_rows = np.flatnonzero(active)
         else:
             trace_rows = np.arange(source.size)
+        component = _resolve_components(h5, component, segment.components)
         wanted = (
             (source >= 1)
             & (source <= n_src)

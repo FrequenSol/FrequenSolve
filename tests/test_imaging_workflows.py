@@ -2291,3 +2291,37 @@ def test_trial_values_defer_adjoints_without_changing_proximal_steps(problem):
     lazy[4].gradient(lazy[0].model)
     lazy[4].value(lazy[0].model)
     assert len(lazy[2]) == count
+
+
+@pytest.mark.parametrize("limit, expected_reads", [(8, 2), (7, 0)])
+def test_frequency_cache_tracks_observation_versions(
+    tmp_path, monkeypatch, limit, expected_reads
+):
+    from frequensolve.simulation.jobs.serialization import JobSerializationMixin
+
+    monkeypatch.setenv("FS_INPUT_HASHING", "auto")
+    monkeypatch.setenv("FS_INPUT_HASH_MAX_BYTES", str(limit))
+    site = FakeImagingSite(seed=11)
+    problem = _problem(tmp_path, site)
+    observed = tmp_path / "observed.h5"
+    original = JobSerializationMixin._sha256_file
+    reads = []
+
+    def counted(path):
+        if path == observed:
+            reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(JobSerializationMixin, "_sha256_file", staticmethod(counted))
+    first = problem.linearize()
+    assert problem.linearize() is first
+    before = problem.identity()
+    observed.write_bytes(b"replaced")  # Same length, same filename.
+    second = problem.linearize()
+    assert second is not first
+    assert second.fingerprint != first.fingerprint
+    assert before != problem.identity()
+    problem.clear_cache()
+    assert problem.linearize().fingerprint == second.fingerprint
+    assert len(site.submissions) == 3
+    assert reads == [observed] * expected_reads
