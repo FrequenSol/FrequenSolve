@@ -9,6 +9,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
 import xarray as xr
+from scipy.fft import irfft, next_fast_len, rfft
 
 from frequensolve.geometry.grids import _grid_tolerance, _uniform_step
 from frequensolve.seismic.trace_conversion import (
@@ -323,6 +324,56 @@ def _pressure_product(a: np.ndarray, b: np.ndarray, delay: int = 0) -> np.ndarra
     if np.iscomplexobj(a) and np.iscomplexobj(b):
         v += np.einsum("...f,...f->...", a.imag, b.imag, dtype=float)
     return v
+
+
+@dataclass(frozen=True)
+class _LagFFT:
+    """Linear correlation on a bounded spatial tile, shared by all requested delays."""
+
+    size: int
+    indices: np.ndarray
+    outside: np.ndarray
+
+    @classmethod
+    def for_delays(cls, n: int, delays: list[int]) -> _LagFFT | None:
+        # Compare the actual overlapping samples to three transform passes.
+        # Widely separated, sparse delays can still be cheaper as direct sums.
+        if len(delays) < 32:
+            return None
+        lags = np.asarray(delays)
+        outside = np.abs(lags) >= n
+        inside = np.abs(lags[~outside])
+        if not inside.size:
+            return None
+        size = next_fast_len(n + int(inside.max()), real=True)
+        if np.sum(n - inside, dtype=np.float64) < 3 * size * np.log2(size):
+            return None
+        return cls(size, np.where(outside, 0, lags).astype(np.intp), outside)
+
+    def correlate(
+        self, x: np.ndarray, y: np.ndarray, *, components: bool = False
+    ) -> np.ndarray:
+        """Return sum_t x(t) y(t+delay), preserving negative and repeated indices."""
+        if not np.isfinite(x).all() or not np.isfinite(y).all():
+            # A missing sample affects only delays whose overlap includes it.
+            subs = "...ct,...ct->..." if components else "...t,...t->..."
+            result = np.zeros((*x.shape[: -2 if components else -1], len(self.indices)))
+            for k in np.flatnonzero(~self.outside):
+                lag = int(self.indices[k])
+                i, j = max(-lag, 0), max(lag, 0)
+                n = x.shape[-1] - abs(lag)
+                result[..., k] = np.einsum(
+                    subs, x[..., i : i + n], y[..., j : j + n], dtype=float
+                )
+            return result
+        cross = rfft(np.asarray(x, dtype=float), self.size)
+        np.conjugate(cross, out=cross)
+        cross *= rfft(np.asarray(y, dtype=float), self.size)
+        if components:
+            cross = cross.sum(axis=-2)
+        values = irfft(cross, self.size, overwrite_x=True)[..., self.indices]
+        values[..., self.outside] = 0
+        return values
 
 
 # A complex128 phase tile occupies at most 4 MiB. Bound the cross spectrum
@@ -805,7 +856,15 @@ def eiv(
     view = out.reshape(*shape, *shifts.shape) if contiguous else out
     for hvec, selection, bins, phase, delays in _sample_tiles(shifts, samples, w, dt):
         offsets = [_index(hvec.get(d, 0), steps[d], d) for d in dims]
-        if phase is None and not delays and contiguous:
+        lag_fft = _LagFFT.for_delays(len(samples), delays) if delays else None
+        if lag_fft is not None:
+            components = 1 if energy is None else energy.velocity[0].shape[-2]
+            if energy is not None and energy.elastic:
+                components = max(components, energy.nnormal)
+            block = max(
+                1, _TILE_ELEMENTS // max(len(delays), lag_fft.size * components)
+            )
+        elif phase is None and not delays and contiguous:
             block = _TILE_ELEMENTS
         else:
             width = (
@@ -850,6 +909,12 @@ def eiv(
                     ]
                 else:
                     values = (cross @ phase).real
+            elif lag_fft is not None:
+                values = (
+                    lag_fft.correlate(a[left], b[right])
+                    if energy is None
+                    else energy.correlate(left, right, mid, mask=mask, lag_fft=lag_fft)
+                )
             else:
                 values = np.stack(
                     [

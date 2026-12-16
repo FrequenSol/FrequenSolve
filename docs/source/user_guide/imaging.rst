@@ -2780,6 +2780,11 @@ from PDE field retention: the native VJP may replay the forward solve.
 The focus is invariant to a common complex amplitude factor per source;
 relative receiver amplitudes and phases still affect it.
 
+The lag window accepts bare seconds or a scalar with time units. Aperture
+lengths and bounds accept Pint quantities and labelled xarray scalars.
+Aperture node counts round to the nearest integer number of steps per
+half-width. A half-step tie rounds to the even integer across length units.
+
 :class:`~frequensolve.imaging.SourceAperture` softens the focus spatially with
 a cosine-tapered node grid around every source (one physical source per
 right-hand side with a real encoding weight):
@@ -2949,6 +2954,14 @@ same forcing. There is no illumination normalization or smoothing.
 Use these sampled images for inspection and filtering. For optimizer
 derivatives use the material control basis and the corresponding objective.
 
+For ordinary ``ImageKernelJob`` stacks, omitting ``weights`` takes the frequency
+mean. Explicit nonnegative weights form a weighted sum before smoothing,
+including illumination and per-image extensions. For example, ``[0.25, 0.75]``
+gives the second frequency three times the contribution of the first.
+Direct imaging, smoothing and control jobs align labelled arrays by frequency
+and Laplace damping. Supply positional lists in job order. Packed
+``ExtendedImageJob`` products also accept signed coefficients.
+
 For acoustic transient RTM use the same grid and shifts with a fixed-step
 implicit clock. Each full delay (twice the time half-shift) must be an
 integer number of steps. Extended RTM runs on one CPU rank. Automatic
@@ -3026,6 +3039,10 @@ vectors request all combinations. Omitted components are zero.
    dt = np.arange(-80, 80) * 2.5 * u.ms
    shifts = im.HalfShifts(x=dx, time=dt)
    point = im.eiv(source, receiver, shifts, midpoints={"x": 2250, "z": 400})
+
+For transient sampled pressure and energy, short lag lists use direct
+correlation. Wide windows use zero-padded FFTs on spatial tiles. The result
+keeps the requested lag order and has zero overlap beyond the recording.
 
 The returned xarray has midpoint dimensions ``x``, ``z`` and offset dimensions
 ``offset_x``, ``offset_time``. A scalar midpoint selection retains a length-one
@@ -4091,7 +4108,9 @@ Bare frequency and lag arrays use Hz and seconds. Pint quantities and xarray
 unit attributes can specify other compatible units. Labelled quadrature weights
 are matched by frequency and Laplace damping. Supply an unlabelled vector in
 band order. A rounded float32 band uses the corresponding solver frequencies
-when each bin matches unambiguously.
+when each bin matches unambiguously. A unique central lag within floating-point
+roundoff of zero is treated as the zero tap, with a cap of 0.1% of the local
+lag spacing.
 
 AWI sizes trace batches from the frequency and lag counts to limit temporary
 matrix storage. Each trace uses the full requested lag support, and the trace

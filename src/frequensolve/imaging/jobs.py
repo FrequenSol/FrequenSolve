@@ -59,6 +59,7 @@ from frequensolve.imaging._artifacts import (
     qualified_block_name,
     unqualified_block_name,
 )
+from frequensolve.seismic.trace_conversion import _ordered_weights
 from frequensolve.simulation.jobs.artifacts import TraceOutputSpec
 from frequensolve.simulation.jobs.base import BaseJob
 from frequensolve.simulation.outputs import JobOutputs, Output
@@ -376,18 +377,18 @@ def _spatial_window(value: Optional[Mapping[str, Any]]) -> Optional[Dict[str, An
 
 
 def _frequency_weights(
-    values: Optional[Sequence[float]], n_tasks: int, *, label: str
+    values: Optional[Sequence[float]], frequencies: Sequence[complex], *, label: str
 ) -> Optional[List[float]]:
     """Validate one nonnegative per-frequency weight list."""
 
     if values is None:
         return None
-    weights = np.asarray(values)
+    weights = np.asarray(_ordered_weights(values, frequencies))
     if np.iscomplexobj(weights):
         raise ValueError(f"{label} weights must be real")
     weights = np.asarray(weights, dtype=np.float64).reshape(-1)
     if (
-        weights.size != n_tasks
+        weights.size != len(frequencies)
         or not np.all(np.isfinite(weights))
         or np.any(weights < 0.0)
     ):
@@ -1723,7 +1724,7 @@ class FWIOperatorJob(_ImagingJobBase):
         )
         self.smoothing = control_smoothing(smoothing)
         self.weights = _frequency_weights(
-            weights, self.n_tasks, label="control-gradient"
+            weights, self.f_list, label="control-gradient"
         )
         self.control_active = _active_controls(control_active)
         if gram_derivative is not None and gram_derivative not in {"frozen", "total"}:
@@ -3278,7 +3279,7 @@ class ControlGradientJob(_ImagingJobBase):
         )
         self.misfit = misfit
         self.weights = _frequency_weights(
-            weights, self.n_tasks, label="control-gradient"
+            weights, self.f_list, label="control-gradient"
         )
         self.smoothing = control_smoothing(smoothing)
         self.raw_gradient = _output_path(raw_gradient, result_dir)
@@ -3920,7 +3921,9 @@ class ImageKernelJob(_ImagingJobBase):
         observed: ``None`` for zero-data sensitivity kernels, one path for
             every receiver group, or a ``group -> path`` mapping.
         misfit: ``Imaging.misfit`` mapping or object with ``to_fs``.
-        weights: Optional per-frequency weights.
+        weights: Nonnegative per-frequency coefficients. Omit for the
+            Cartesian frequency mean. Explicit weights give a weighted sum.
+            Labelled arrays align to the physical frequency and damping bins.
         wavelet: Optional wavelet whose spectrum supplies ``weights``.
         smoothing: Optional :class:`SmoothingConfig` or ``Imaging.Smoothing``
             mapping applied while stacking shards.
@@ -4007,7 +4010,7 @@ class ImageKernelJob(_ImagingJobBase):
                 float(spectrum[int(np.abs(frequencies - np.real(f)).argmin())])
                 for f in self.f_list
             ]
-        self.weights = _frequency_weights(weights, self.n_tasks, label="imaging")
+        self.weights = _frequency_weights(weights, self.f_list, label="imaging")
         if isinstance(smoothing, Mapping):
             self.smoothing: Optional[Union[SmoothingConfig, Dict[str, Any]]] = dict(
                 smoothing
@@ -4509,7 +4512,7 @@ class SmoothJob(_ImagingJobBase):
             config = control_smoothing(smoothing)
             assert config is not None
             self.smoothing = config
-        self.weights = _frequency_weights(weights, self.n_tasks, label="smoothing")
+        self.weights = _frequency_weights(weights, self.f_list, label="smoothing")
         self.input_vector: Optional[Path] = None
         self.gradient: Optional[Path] = None
         self.control_active: Optional[List[str]] = None

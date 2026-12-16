@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from frequensolve import imaging as im
 from frequensolve.imaging.focusing import (
@@ -639,6 +640,33 @@ def test_focusing_cache_is_bounded_and_recomputes_evicted_results(tmp_path):
     assert recomputed is not first
     assert recomputed.value == pytest.approx(first.value)
     np.testing.assert_allclose(recomputed.gradient.values, first.gradient.values)
+
+
+def test_labelled_focusing_window_and_aperture_lengths():
+    labelled = xr.DataArray(50.0, attrs={"units": "ms"})
+    assert im.Focusing(window=labelled).window == pytest.approx(0.05)
+    km = xr.DataArray(0.15, attrs={"units": "km"})
+    m = xr.DataArray(100.0, attrs={"units": "m"})
+    aperture = im.SourceAperture(km, m, bounds=[(None, km), (None, None)])
+    offsets, _, _ = aperture.nodes(np.array([[100.0, 100.0]]), "m")
+    assert offsets.shape == (6, 2)
+    with pytest.raises(ValueError):
+        im.Focusing(window=m)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_aperture_count_is_stable_at_a_half_cell(dtype):
+    from frequensolve.units import Q_
+
+    ap = im.SourceAperture(Q_(150, "m"), Q_(100, "m"))
+    offsets, weights = ap.offsets(2, "m")
+    assert offsets.shape == (9, 2)
+    for other in (ap, im.SourceAperture(Q_(dtype(0.15), "km"), Q_(dtype(0.1), "km"))):
+        points, taper = other.offsets(2, "km")
+        np.testing.assert_allclose(points * 1000, offsets, rtol=2e-7)
+        np.testing.assert_allclose(taper, weights)
+    assert len(im.SourceAperture(149.99, 100.0).offsets(2, "m")[0]) == 1
+    assert len(im.SourceAperture(150.01, 100.0).offsets(2, "m")[0]) == 9
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])

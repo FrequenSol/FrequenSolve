@@ -650,6 +650,28 @@ def test_source_export_shares_slices_and_expands_only_requested_rows(
     )
 
 
+def test_pack_indexes_source_names_once(simulation, monkeypatch):
+    space = im.ControlSpace(
+        src=im.SourceParameters(signature=True, position=True)
+    ).bind(simulation)
+    vector = space.random(seed=4)
+    blocks = vector.blocks()
+    select = im.ControlSpace._select
+    calls = []
+
+    def counted(self, key):
+        calls.append(key)
+        return select(self, key)
+
+    monkeypatch.setattr(im.ControlSpace, "_select", counted)
+    np.testing.assert_array_equal(space.pack(blocks).values, vector.values)
+    assert calls == []
+    np.testing.assert_array_equal(space.pack({"src": blocks}).values, vector.values)
+    assert calls == ["src"]
+    with pytest.raises(KeyError, match="does not address one block"):
+        space.pack({"src": {"position": [1.0, 2.0]}})
+
+
 def test_pack_and_unpack_round_trip_with_complex_source_blocks(simulation):
     bound = _full_space().bind(simulation).restrict(["src", "vp"])
     assert bound.block("source.1.signature").complex

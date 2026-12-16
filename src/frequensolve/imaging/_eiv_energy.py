@@ -9,6 +9,7 @@ import xarray as xr
 
 from frequensolve.imaging.extended_image import (
     _coordinate,
+    _LagFFT,
     _magnitudes,
     _PointWindow,
     _same_grid,
@@ -211,6 +212,7 @@ class Energy:
         spectra: bool = False,
         bins: slice = slice(None),
         delay: int = 0,
+        lag_fft: _LagFFT | None = None,
     ) -> np.ndarray:
         """Contract matching endpoint views with coefficients at the midpoint.
 
@@ -223,6 +225,8 @@ class Energy:
             y = pair[1][(*right, ..., bins)]
             if component is not None:
                 x, y = x[..., component, :], y[..., component, :]
+            if lag_fft is not None:
+                return lag_fft.correlate(x, y, components=component is not None)
             if delay:
                 n = max(0, x.shape[-1] - abs(delay))
                 i, j = max(-delay, 0), max(delay, 0)
@@ -239,8 +243,10 @@ class Energy:
                 values += np.einsum(subs, x.imag, y.imag, dtype=float)
             return values
 
+        keep_axis = spectra or lag_fft is not None
+
         def factor(a: np.ndarray) -> np.ndarray:
-            return a[mid][..., None] if spectra else a[mid]
+            return a[mid][..., None] if keep_axis else a[mid]
 
         velocity = dot(self.velocity, slice(None))
         if not self.elastic:
@@ -255,4 +261,4 @@ class Energy:
         )
         if mask is None:
             return result
-        return np.where(mask[..., None] if spectra else mask, result, 0.0)
+        return np.where(mask[..., None] if keep_axis else mask, result, 0.0)

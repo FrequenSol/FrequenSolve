@@ -174,6 +174,20 @@ class AWI:
                 lags = _axis(self.filter_lags, "time")
             except ValueError as exc:
                 raise ValueError(f"Invalid AWI filter_lags: {exc}") from exc
+            # A symmetric arange can accumulate roundoff at its central tap.
+            # Snap only an unambiguous zero, well inside its neighboring cell.
+            if lags.size >= 3 and not np.any(lags == 0):
+                center = int(np.argmin(np.abs(lags)))
+                if 0 < center < lags.size - 1:
+                    gap = min(
+                        lags[center] - lags[center - 1], lags[center + 1] - lags[center]
+                    )
+                    pad = min(
+                        0.001 * gap, 4 * np.finfo(np.float32).eps * np.max(np.abs(lags))
+                    )
+                    if abs(lags[center]) <= pad:
+                        lags = lags.copy()
+                        lags[center] = 0.0
             if (
                 lags.ndim != 1
                 or len(lags) < 3

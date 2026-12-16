@@ -437,3 +437,44 @@ def test_pressure_units(axis):
         result = im.pressure_eiv(data, v.assign_attrs(units="Pa"), shifts)
         xr.testing.assert_allclose(result, ref)
         assert result.attrs["units"] == "Pa^2"
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_wide_transient_lags_are_linear_and_bounded(monkeypatch, missing):
+    from frequensolve.imaging import extended_image as eiv
+
+    n = 257
+    rng = np.random.default_rng(241)
+    left, right = (
+        xr.DataArray(
+            rng.normal(size=(7, n)).astype("f4"),
+            dims=("x", "time"),
+            coords={"x": np.arange(7), "time": np.arange(n) * 0.002},
+        )
+        for _ in range(2)
+    )
+    if missing:
+        left.values[1, 0] = np.nan
+    lags = np.r_[np.arange(-n - 1, n + 2), [0, -5, 25, 25]]
+    shifts = im.HalfShifts.offsets(
+        np.column_stack([np.ones(len(lags)), lags * 0.001]), dims=("x", "time")
+    )
+    original = eiv.rfft
+    shapes = []
+
+    def record(x, *args, **kwargs):
+        shapes.append(x.shape)
+        return original(x, *args, **kwargs)
+
+    monkeypatch.setattr(eiv, "rfft", record)
+    monkeypatch.setattr(eiv, "_TILE_ELEMENTS", 1200)
+    out = im.pressure_eiv(left, right, shifts, midpoints={"x": [2, 5, 3, 1]})
+    for row, j in enumerate([2, 5, 3, 1]):
+        full = np.correlate(
+            right.values[j + 1].astype(float), left.values[j - 1].astype(float), "full"
+        )
+        ref = np.zeros(len(lags))
+        inside = np.abs(lags) < n
+        ref[inside] = full[lags[inside] + n - 1]
+        np.testing.assert_allclose(out.values[row], ref, atol=1.0e-11, equal_nan=True)
+    assert shapes and max(shape[0] for shape in shapes) <= 2

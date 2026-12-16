@@ -206,6 +206,10 @@ def frequency_weights(
     values = job.weights if weights is None else weights
     if values is None:
         return np.ones(job.n_tasks, dtype=np.float64)
+    if weights is not None:
+        from frequensolve.seismic.trace_conversion import _ordered_weights
+
+        values = _ordered_weights(weights, job.f_list)
     array = np.asarray(values, dtype=np.float64).reshape(-1)
     if array.size != job.n_tasks:
         raise ValueError(

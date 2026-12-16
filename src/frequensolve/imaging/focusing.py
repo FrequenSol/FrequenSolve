@@ -46,8 +46,9 @@ from uuid import uuid4
 
 import h5py
 import numpy as np
+import xarray as xr
 
-from frequensolve.units import simulation_default_units
+from frequensolve.units import Q_, is_quantity, simulation_default_units
 
 from .controls import (
     _MATERIAL_KINDS,
@@ -68,11 +69,21 @@ def _magnitude(
 ) -> float:
     """Return ``value`` in ``units``; plain numbers are in ``default`` (or ``units``)."""
 
-    if hasattr(value, "to") and hasattr(value, "magnitude"):
-        number = float(value.to(units).magnitude)
+    if isinstance(value, xr.DataArray):
+        if value.size != 1:
+            raise ValueError(f"{name} must be a scalar")
+        declared = value.attrs.get("units")
+        value = value.data
+        if not is_quantity(value):
+            value = np.asarray(value).item()
+            if declared:
+                value = Q_(value, declared)
+    if is_quantity(value):
+        try:
+            number = float(np.asarray(value.to(units).magnitude).item())
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must have units compatible with {units}") from exc
     elif default is not None and default != units:
-        from frequensolve.units import Q_
-
         number = float(Q_(float(value), default).to(units).magnitude)
     else:
         number = float(value)
@@ -237,9 +248,15 @@ class SourceAperture:
 
         h = _magnitude(self.half_width, units, "half_width", default_units)
         step = _magnitude(self.spacing, units, "spacing", default_units)
-        if h <= 0 or step <= 0 or step > h:
+        if h <= 0 or step <= 0:
             raise ValueError("aperture needs 0 < spacing <= half_width")
-        n = int(round(h / step))
+        ratio = h / step
+        # Keep round-to-even at half-cell ties across units and float32 inputs.
+        pad = min(0.005, 2 * float(np.finfo(np.float32).eps) * max(1.0, ratio))
+        if ratio < 1.0 - pad:
+            raise ValueError("aperture needs 0 < spacing <= half_width")
+        tie = np.floor(ratio) + 0.5
+        n = int(round(tie if abs(ratio - tie) <= pad else ratio))
         axis = np.arange(-(n - 1), n) * (h / n)
         grids = np.meshgrid(*([axis] * dim), indexing="ij")
         offsets = np.stack([g.ravel() for g in grids], 1)

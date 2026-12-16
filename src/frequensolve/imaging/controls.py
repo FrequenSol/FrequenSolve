@@ -3766,25 +3766,35 @@ class ControlSpace(UnitInputs):
         full = np.zeros(self.full_size, dtype=np.float64)
         seen: set = set()
         slices = self.full_slices
+        # A typical round trip supplies one qualified key for every source.
+        # Build the index once, retaining the normal selector for aliases.
+        by_name = {block.name: block for block in self._resolved()}
         for name, block_values in values.items():
-            blocks = self._select(name)
-            if len(blocks) > 1:
-                if not isinstance(block_values, Mapping):
-                    raise ValueError(
-                        f"{name!r} addresses {len(blocks)} blocks; pass a mapping"
-                    )
-                for sub_name, sub_values in block_values.items():
-                    sub_blocks = [
-                        b
-                        for b in blocks
-                        if sub_name in {b.name, b.address, b.address.split(".", 1)[-1]}
-                    ]
-                    if len(sub_blocks) != 1:
-                        raise KeyError(f"{name}.{sub_name} does not address one block")
-                    self._assign_block(full, slices, sub_blocks[0], sub_values, seen)
+            if name in by_name:
+                self._assign_block(full, slices, by_name[name], block_values, seen)
                 continue
-            self._assign_block(full, slices, blocks[0], block_values, seen)
-        missing = [b.name for b in self._resolved() if b.name not in seen]
+            blocks = self._select(name)
+            if len(blocks) == 1:
+                self._assign_block(full, slices, blocks[0], block_values, seen)
+                continue
+            if not isinstance(block_values, Mapping):
+                raise ValueError(
+                    f"{name!r} addresses {len(blocks)} blocks; pass a mapping"
+                )
+            members: Dict[str, Optional[ResolvedBlock]] = {}
+            for block in blocks:
+                for alias in {
+                    block.name,
+                    block.address,
+                    block.address.split(".", 1)[-1],
+                }:
+                    members[alias] = None if alias in members else block
+            for sub_name, sub_values in block_values.items():
+                member = members.get(sub_name)
+                if member is None:
+                    raise KeyError(f"{name}.{sub_name} does not address one block")
+                self._assign_block(full, slices, member, sub_values, seen)
+        missing = [name for name in by_name if name not in seen]
         if missing:
             raise ValueError(f"pack is missing block(s) {missing}")
         return self.from_sauce_vector(full)

@@ -644,6 +644,22 @@ def test_array_binding_keeps_shots_and_components_separate(tmp_path):
     np.testing.assert_allclose(restricted._bind_array(collection).apply(labels), labels)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_symmetric_lag_grid_accepts_only_roundoff_at_zero(dtype):
+    values = np.arange(-0.1, 0.101, 0.004, dtype=dtype)
+    original = values.copy()
+    settings = dict(
+        frequencies=np.arange(2.0, 12.0),
+        quadrature_weights=np.ones(10),
+        formulation="finite_filter",
+    )
+    band = config(**settings, filter_lags=values)
+    assert band.filter_lags[25] == 0.0
+    np.testing.assert_array_equal(values, original)
+    with pytest.raises(ValueError, match="zero lag"):
+        config(**settings, filter_lags=values + 0.001)
+
+
 def test_physical_band_lags_and_quadrature_alignment():
     import xarray as xr
 

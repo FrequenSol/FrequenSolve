@@ -358,3 +358,26 @@ def test_joint_energy_donors_match_dense_grid(condition, domain):
     sel = {"x": [2], "z": [3]}
     got = im.eiv(s, r, shifts, midpoints=sel, **opts)
     xr.testing.assert_allclose(got, ref.sel(sel))
+
+
+@pytest.mark.parametrize("condition", ["energy:acoustic", "energy:elastic"])
+def test_wide_time_lags_match_direct_energy_with_material_mask(condition, monkeypatch):
+    from frequensolve.imaging.extended_image import _LagFFT
+
+    def field(seed):
+        return (
+            dataset(seed)
+            .isel(time=np.arange(257) % 7)
+            .assign_coords(time=np.arange(257) * 0.002)
+        )
+
+    a, b = field(11), field(12)
+    shifts = im.HalfShifts(time=np.arange(-130, 132) * 0.001, x=[1, 0])
+    opts = dict(
+        condition=condition,
+        material={"rho": 2.0 + a.x / 10, "vp": 4.0, "vs": xr.where(a.x == 0, 0.0, 1.0)},
+    )
+    got = im.eiv(a, b, shifts, **opts)
+    monkeypatch.setattr(_LagFFT, "for_delays", staticmethod(lambda *args: None))
+    ref = im.eiv(a, b, shifts, **opts)
+    xr.testing.assert_allclose(got, ref, atol=1.0e-9, rtol=1.0e-10)

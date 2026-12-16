@@ -4,6 +4,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pytest
+import xarray as xr
 from jsonschema import Draft202012Validator
 from referencing import Registry, Resource
 
@@ -2678,6 +2679,67 @@ def test_smooth_job_wraps_fwi_covector_parts(tmp_path):
     assert smooth.gradient_file(raw=True) == source.covector_file(raw=True)
     loaded = _round_trip(smooth)
     assert isinstance(loaded.source_job, FWIOperatorJob)
+
+
+def test_direct_imaging_jobs_align_labelled_frequency_weights(tmp_path):
+    sim = _saved_simulation(tmp_path / "acoustic")
+    elastic = _elastic_simulation(tmp_path / "elastic")
+    grid = CartesianGrid(n=[3, 2], x0=[0.0, 0.0], x1=[1.0, 1.0])
+    weights = xr.DataArray(
+        [1.25, 0.25],
+        dims="frequency",
+        coords={
+            "frequency": (
+                "frequency",
+                np.array([0.006, 0.004], dtype="f4"),
+                {"units": "kHz"},
+            )
+        },
+    )
+    f = [4.0, 6.0]
+    image = ImageKernelJob(
+        "rtm",
+        elastic,
+        f,
+        grid=grid,
+        images={"vp": ("fwi:elastic", "vp")},
+        weights=weights,
+    )
+    smooth = SmoothJob(image, smoothing=SmoothingConfig(kind="tv"), weights=weights)
+    control = ControlGradientJob(
+        "gradient",
+        sim,
+        f,
+        kind="rtm",
+        observed="obs.h5",
+        gradient="gradient.h5",
+        active=["vp"],
+        weights=weights,
+    )
+    fwi = FWIOperatorJob(
+        "linearize",
+        sim,
+        f,
+        action="linearize",
+        active=["model.acoustic_vp"],
+        state="state.json",
+        covector="gradient.h5",
+        control_active=["vp"],
+        weights=weights,
+    )
+    for job, section in (
+        (image, "Imaging"),
+        (smooth, "Imaging"),
+        (control, "control_sensitivities"),
+        (fwi, "control_sensitivities"),
+    ):
+        assert job.to_fs()[section]["weights"] == [0.25, 1.25]
+    with pytest.raises(ValueError, match="frequency labels"):
+        SmoothJob(
+            image,
+            smoothing=SmoothingConfig(kind="tv"),
+            weights=weights.assign_coords(frequency=[1.0, 2.0]),
+        )
 
 
 def test_smooth_job_wraps_cartesian_images(tmp_path):
