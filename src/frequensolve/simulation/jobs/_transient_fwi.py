@@ -77,12 +77,31 @@ def transient_fwi_support(
         for _, conditions in entries
         for condition in conditions
     )
-    if report is not None:
-        legacy = not lists_fwi_support(report)
-        return _errors(entries, time, physics, route, pml, report, legacy), []
-    errors = _errors(entries, time, physics, route, pml, None, False)
+    legacy = report is not None and not lists_fwi_support(report)
+    errors = _errors(entries, time, physics, route, pml, report, legacy)
     warnings: List[str] = []
-    if not errors and _errors(entries, time, physics, route, pml, None, True):
+    solver = getattr(simulation, "solver", None)
+    if getattr(solver, "execution", "auto") == "gpu":
+        operation = f"{FWI_CAPABILITY}.{route}.gpu"
+        if time.scheme in {"gauss", "radau"}:
+            operation += ".collocation"
+        message = f"GPU {route} transient FWI needs a solver advertising {operation}"
+        if route == "explicit" and time.scheme not in {
+            "central_difference",
+            "central_difference4",
+        }:
+            errors.append(
+                "Explicit GPU transient FWI requires central_difference or central_difference4"
+            )
+        elif report is None:
+            warnings.append(message)
+        elif not report.supports(operation):
+            errors.append(message)
+    if (
+        report is None
+        and not errors
+        and _errors(entries, time, physics, route, pml, None, True)
+    ):
         warnings.append(
             f"{_setup(route, physics, pml)} needs a Sauce build that advertises "
             f"{fwi_capability(route, physics, pml)}"

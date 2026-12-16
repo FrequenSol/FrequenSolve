@@ -52,6 +52,7 @@ from frequensolve.orchestrator.sites.curvature import (
     read_request,
     single_rank,
 )
+from frequensolve.orchestrator.sites.execution import normalize_rank_options
 from frequensolve.orchestrator.sites.local.config import LocalSiteConfig
 from frequensolve.orchestrator.sites.local.dask_logging import (
     configure_dependency_logging,
@@ -1129,7 +1130,7 @@ class LocalSite(BaseSite):
 
         Args:
             job: The simulation job to run
-            **kwargs: Additional arguments for task configuration. Pass
+            **kwargs: Use ``ranks_per_task`` to set the MPI ranks per task. Pass
                 ``check=True`` to make ``wait()`` raise by default for failed
                 runs, or ``validate=False`` to skip SDK pre-run validation.
                 ``postprocess_only=True`` runs only the solver postprocess
@@ -2115,7 +2116,7 @@ class LocalSite(BaseSite):
             task_plan = job.task_run_plan(reuse=False, force=True)
             pending_indices = list(task_plan["pending_indices"])
 
-        n_ranks = kwargs.get("procs_per_job", 1)
+        n_ranks = normalize_rank_options(kwargs).get("ranks_per_task") or 1
         max_ranks = getattr(job, "max_ranks_per_task", None)
         if max_ranks is not None and n_ranks > max_ranks:
             raise ValueError(
@@ -2262,7 +2263,7 @@ class LocalSite(BaseSite):
         Keys are zero-based task indices. Sauce reads a saved input that
         records its rank partition (see
         :mod:`frequensolve.orchestrator.sites.partition`) only on the rank
-        count that wrote it, so these tasks ignore ``procs_per_job``.
+        count that wrote it, so these tasks ignore ``ranks_per_task``.
 
         Raises:
             ValueError: If a required count exceeds ``max_ranks_per_task``.

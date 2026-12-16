@@ -599,7 +599,10 @@ def test_shared_fit_poll_does_not_hide_worker_failure(monkeypatch):
 
 
 @pytest.mark.parametrize("threads", [2, 8])
-def test_shared_fit_submission_is_one_indivisible_band(monkeypatch, tmp_path, threads):
+@pytest.mark.parametrize("key", ["ranks_per_task", "procs_per_job"])
+def test_shared_fit_submission_is_one_indivisible_band(
+    monkeypatch, tmp_path, threads, key
+):
     site, _ = make_site(monkeypatch)
     site.executable = "/solver"
     site.threads_per_worker = threads
@@ -628,12 +631,14 @@ def test_shared_fit_submission_is_one_indivisible_band(monkeypatch, tmp_path, th
 
     site._dask_client = FakeClient()
     monkeypatch.setattr(site, "_ensure_dask_for_tasks", lambda count: None)
+    with pytest.raises(ValueError, match="Pass either"):
+        site._submit_local_tasks(BandJob(), ranks_per_task=2, procs_per_job=1)
     if threads < 4:
         with pytest.raises(ValueError, match="at least 4"):
-            site._submit_local_tasks(BandJob(), procs_per_job=2)
+            site._submit_local_tasks(BandJob(), **{key: 2})
         assert not calls  # Refuse insufficient resources before even meshing.
         return
-    submission = site._submit_local_tasks(BandJob(), procs_per_job=2)
+    submission = site._submit_local_tasks(BandJob(), **{key: 2})
     assert submission.task_plan["pending_indices"] == [0, 1]
     assert len(submission.futures) == 1
     assert [task for task, _ in calls] == [local_module.MESH_TASK_ID, 0]

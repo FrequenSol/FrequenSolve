@@ -143,7 +143,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     to compute a lossless acoustic, elastic or coupled objective and a native
     model-control covector (the low-level form of transient FWI; see
     ``imaging.ImagingProblem`` for the workflow API). This route uses fixed
-    acquisition, Dirac sources, and CPU checkpoint replay. Coupled physics and
+    acquisition, Dirac sources and host checkpoint storage. Acoustic and elastic
+    solves accept multiple MPI ranks. GPU builds can accelerate implicit stage
+    solves and explicit centered wave volumes. Coupled physics and
     PML layers need a solver that advertises
     ``imaging.transient.fwi.<route>.<physics>[.pml]``; sites with a known
     catalog reject other setups before the run. Optional keys are
@@ -172,6 +174,16 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     frequency_independent = True
     supports_trace_packing = False
     config_key = "Time"
+
+    @property
+    def max_ranks_per_task(self) -> int | None:
+        """The coupled material transpose requires the entire interface on one rank."""
+        if (
+            self.control_sensitivities is not None
+            and self.effective_simulation.physics == "coupled"
+        ):
+            return 1
+        return None
 
     def __init__(
         self,

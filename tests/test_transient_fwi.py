@@ -218,10 +218,12 @@ def _store(path: Path, *, dt: float = DT, samples: int = 101) -> Path:
     )
 
 
-def _problem(tmp_path, fake_results, *, operations=None, **options):
+def _problem(tmp_path, fake_results, *, operations=None, solver=None, **options):
     site = TransientFWISite(operations)
     fake_results.append(site)
     simulation = layered_simulation(tmp_path / "project")
+    if solver is not None:
+        simulation.solver = solver
     options.setdefault("misfit", im.Misfit.l2())
     problem = im.ImagingProblem(
         simulation,
@@ -238,17 +240,37 @@ def _problem(tmp_path, fake_results, *, operations=None, **options):
     return problem, site
 
 
-def test_time_traces_build_a_transient_problem(tmp_path, fake_results, caplog):
-    with caplog.at_level(logging.INFO):
-        problem, _ = _problem(tmp_path, fake_results)
+def test_time_traces_build_a_transient_problem(tmp_path, fake_results):
+    problem, _ = _problem(tmp_path, fake_results)
     assert isinstance(problem, im.TransientImagingProblem)
     assert problem.propagation_domain == "time"
     assert problem.frequencies == []
     assert problem.band is None
-    assert "procs_per_job=1" in caplog.text
     report = problem.capabilities()
+    assert report["procs_per_job"] is None
     assert report["ok"], report["errors"]
     assert report["route"] is None
+
+
+@pytest.mark.parametrize("ranks", [0, -1, True, 2.5])
+def test_invalid_transient_rank_count(tmp_path, fake_results, ranks):
+    with pytest.raises(ValueError, match="procs_per_job"):
+        _problem(tmp_path, fake_results, submit_options={"procs_per_job": ranks})
+
+
+@pytest.mark.parametrize("key", ["ranks_per_task", "procs_per_job"])
+def test_distributed_value_and_gradient(tmp_path, fake_results, key):
+    problem, site = _problem(
+        tmp_path,
+        fake_results,
+        operations={"imaging.transient.waveform"},
+        submit_options={key: 2},
+    )
+    assert problem.dry_run()["capabilities"]["procs_per_job"] == 2
+    view = problem.restrict(band=(2, 8))
+    view.value()
+    view.gradient()
+    assert [opts[key] for opts in site.options] == [2, 2]
 
 
 def test_gradient_and_value_follow_the_solver_route(tmp_path, fake_results):
@@ -261,7 +283,7 @@ def test_gradient_and_value_follow_the_solver_route(tmp_path, fake_results):
     assert request["misfit"] == {"comparison": "waveform", "band_hz": [2.0, 8.0]}
     assert request["active"] == ["vp"]
     assert "value_only" not in request
-    assert site.options[-1]["procs_per_job"] == 1
+    assert {"procs_per_job", "ranks_per_task"}.isdisjoint(site.options[-1])
     # The cached full evaluation answers the value at the same point.
     count = len(site.jobs)
     assert view.value() == pytest.approx(0.5 * float(gradient.values @ gradient.values))
@@ -324,7 +346,7 @@ def test_unsupported_stage_settings_fail_before_any_job(
 ):
     problem, site = _problem(tmp_path, fake_results)
     with pytest.raises(ValueError, match=match):
-        problem.restrict(band=change.pop("band", None), **change)
+        problem.restrict(**{"band": None, **change})
     assert site.jobs == []
 
 
@@ -332,7 +354,6 @@ def test_unsupported_stage_settings_fail_before_any_job(
     "options, match",
     [
         (dict(frequencies=[4.0]), "omit frequencies="),
-        (dict(submit_options={"procs_per_job": 4}), "one CPU rank"),
         (dict(point_source="gaussian"), "point_source='dirac'"),
     ],
 )
@@ -890,6 +911,89 @@ NEW = OLD | {
     for physics in ("acoustic", "elastic", "coupled")
     for pml in (False, True)
 }
+
+
+def test_distributed_fwi_respects_coupled_transpose_limit(tmp_path, fake_results):
+    sim = layered_simulation(tmp_path / "project")
+    sim.physics = "coupled"
+    with pytest.raises(
+        ValueError, match="Coupled transient FWI requires one MPI rank per task"
+    ):
+        im.ImagingProblem(
+            sim,
+            controls=im.DepthProfile("vp", "sediment", count=4),
+            observed=_store(tmp_path / "observed.h5"),
+            time=TIME,
+            source=WAVELET,
+            site=TransientFWISite(NEW),
+            submit_options={"procs_per_job": 2},
+        )
+
+
+@pytest.mark.parametrize(
+    "physics, limit", [("acoustic", None), ("elastic", None), ("coupled", 1)]
+)
+def test_transient_task_limit_only_applies_to_coupled_fwi(tmp_path, physics, limit):
+    sim = layered_simulation(tmp_path / "project")
+    sim.physics = physics
+    options = dict(time=TIME, source=WAVELET, point_source="dirac")
+    assert fs.TransientJob("forward", sim, **options).max_ranks_per_task is None
+    job = fs.TransientJob(
+        "gradient",
+        sim,
+        control_sensitivities={
+            "observed": _store(tmp_path / "obs.h5"),
+            "active": ["vp"],
+        },
+        **options,
+    )
+    assert job.max_ranks_per_task == limit
+
+
+def test_gpu_fwi_requires_the_selected_backend(tmp_path, fake_results):
+    op = "imaging.transient.fwi.implicit.gpu"
+    problem, site = _problem(
+        tmp_path,
+        fake_results,
+        solver=fs.SolverConfig(execution="gpu"),
+        operations=NEW | {op},
+        submit_options={"procs_per_job": 2},
+    )
+    site.operations = NEW
+    with pytest.raises(ValueError, match=op):
+        problem.gradient()
+    assert not site.jobs
+    site.operations = NEW | {op}
+    problem.gradient()
+    assert site.jobs[-1].effective_simulation.solver.execution == "gpu"
+    assert site.options[-1]["procs_per_job"] == 2
+
+
+def test_gpu_fwi_complex_stages_have_a_separate_capability():
+    sim = SimpleNamespace(
+        physics="acoustic", BCs=[], solver=fs.SolverConfig(execution="gpu")
+    )
+    time = fs.TimeIntegration(0, 0.4, dt=DT, scheme="gauss", order=4)
+    op = "imaging.transient.fwi.implicit.gpu"
+    real = SolverCapabilities("fs2d_s", NEW | {op})
+    assert transient_fwi_support(sim, TIME, real) == ([], [])
+    errors, _ = transient_fwi_support(sim, time, real)
+    assert op + ".collocation" in " ".join(errors)
+    full = SolverCapabilities("fs2d_s", NEW | {op, op + ".collocation"})
+    assert transient_fwi_support(sim, time, full) == ([], [])
+
+
+def test_gpu_fwi_unqueried_catalog_and_explicit_schemes():
+    sim = SimpleNamespace(
+        physics="acoustic", BCs=[], solver=fs.SolverConfig(execution="gpu")
+    )
+    op = "imaging.transient.fwi.explicit.gpu"
+    errors, warnings = transient_fwi_support(sim, EXPLICIT, None)
+    assert not errors and op in " ".join(warnings)
+    report = SolverCapabilities("fs2d_s", NEW | {op})
+    assert transient_fwi_support(sim, EXPLICIT, report) == ([], [])
+    errors, _ = transient_fwi_support(sim, SimpleNamespace(scheme="rk4"), report)
+    assert "central_difference" in " ".join(errors)
 
 
 @pytest.mark.parametrize(

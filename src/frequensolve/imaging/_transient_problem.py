@@ -69,6 +69,7 @@ from frequensolve.imaging.problem import (
 )
 from frequensolve.imaging.time_window import passband_hz
 from frequensolve.inversion.validation import gradient_taylor_test
+from frequensolve.orchestrator.sites.execution import normalize_rank_options
 from frequensolve.simulation._acquisition_motion import source_points
 from frequensolve.simulation.jobs._transient_fwi import transient_fwi_support
 from frequensolve.simulation.jobs.transient import TransientJob
@@ -285,6 +286,9 @@ class TransientImagingProblem(ImagingProblem):
         source: Source wavelet; defaults to the observed job's.
         point_source: ``"dirac"`` (required by transient FWI); defaults to the
             observed job's.
+        submit_options: Optional keyword arguments passed to the site's
+            ``submit`` method for every evaluation, as in frequency-domain FWI.
+            The site chooses the rank count unless explicitly overridden.
         slots, ram_slots: Checkpoint budget of the adjoint replay. By
             default the whole state history is kept in memory (no forward
             recomputation) when it fits in ``replay_memory``; above it the
@@ -350,16 +354,6 @@ class TransientImagingProblem(ImagingProblem):
             raise TypeError(
                 "misfit must be im.Misfit.l2(), a robust loss or im.Misfit.wasserstein()"
             )
-        options = dict(submit_options or {})
-        ranks = options.get("procs_per_job", 1)
-        if ranks != 1:
-            raise ValueError(
-                f"transient FWI runs on one CPU rank, but submit_options sets "
-                f"procs_per_job={ranks}; remove it"
-            )
-        if "procs_per_job" not in options:
-            logger.info("transient FWI runs on one CPU rank: pinned procs_per_job=1")
-        options["procs_per_job"] = 1
         observed_data = (
             observed if isinstance(observed, ObservedData) else ObservedData(observed)
         )
@@ -388,7 +382,7 @@ class TransientImagingProblem(ImagingProblem):
             workdir=root,
             name=name,
             min_support=min_support,
-            submit_options=options,
+            submit_options=submit_options,
             cache_capacity=cache_capacity,
             time_domain=True,
         )
@@ -662,7 +656,16 @@ class TransientImagingProblem(ImagingProblem):
         if extension is not None:
             errors.append("transient FWI updates material controls; remove extension")
         report = self._solver_catalog()
-        support, notes = transient_fwi_support(simulation, template.time, report)
+        ranks = normalize_rank_options(shared.submit_options).get("ranks_per_task")
+        if (
+            ranks is not None
+            and ranks > 1
+            and shared.identity_simulation.physics == "coupled"
+        ):
+            errors.append("Coupled transient FWI requires one MPI rank per task")
+        support, notes = transient_fwi_support(
+            shared.identity_simulation, template.time, report
+        )
         errors.extend(support)
         warnings.extend(notes)
         model = getattr(simulation, "model", None)
@@ -760,6 +763,7 @@ class TransientImagingProblem(ImagingProblem):
             "errors": errors,
             "warnings": warnings,
             "domain": "time",
+            "procs_per_job": ranks,
             "blocks": list(self.space.blocks),
             "kinds": sorted({block.kind for block in blocks}),
             "comparisons": [_loss_and_comparison(misfit)[1]],
@@ -782,7 +786,7 @@ class TransientImagingProblem(ImagingProblem):
             return None
         from frequensolve.solver import solver_backend_selection
 
-        report = query(**solver_backend_selection(self.simulation))
+        report = query(**solver_backend_selection(self._shared.identity_simulation))
         if report is None or getattr(report, "operations", None) is None:
             return None
         return report

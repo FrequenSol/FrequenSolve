@@ -34,6 +34,7 @@ from frequensolve.orchestrator.sites.curvature import (
     read_request,
     single_rank,
 )
+from frequensolve.orchestrator.sites.execution import normalize_rank_options
 from frequensolve.orchestrator.sites.hpc.curvature import SlurmCurvatureRunner
 from frequensolve.orchestrator.sites.hpc.site import (
     _job_requires_postprocess,
@@ -1382,6 +1383,7 @@ class AllocationSession(BaseSite):
         """Queue work in this allocation; return an independently cancellable run."""
         with self._lock:
             self._require_ready()
+            options = normalize_rank_options(options)
             mode = options.pop("mode", "auto")
             if mode not in {"auto", "session", "attached"}:
                 raise ValueError("an explicit session cannot submit new batch jobs")
@@ -1454,7 +1456,6 @@ class AllocationSession(BaseSite):
             limit = min(job_limit, self._config["scheduler"]["max_ranks_per_task"])
             minimum = min(self.workers.min_ranks, job_limit)
             if rank_override is not None:
-                rank_override = positive_count(rank_override, "ranks_per_task")
                 if rank_override > limit:
                     raise ValueError("ranks_per_task exceeds the worker rank limit")
                 minimum = rank_override

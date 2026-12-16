@@ -1453,8 +1453,23 @@ naming the object and the fix. The current scope is:
   ``smoothing=`` of kind ``"tv"``/``"tgv"``) need a solver that advertises
   ``imaging.transient.proximal_regularization``. One native term per stage;
   sums and scaled terms are not supported.
-- One CPU rank: the problem sets ``procs_per_job=1`` and logs it; an explicit
-  ``procs_per_job`` above one raises.
+- Acoustic and elastic FWI use the site's MPI rank policy. Coupled
+  acoustic–elastic FWI requires one rank. As in frequency-domain FWI,
+  ``ImagingProblem`` forwards optional ``submit_options`` to each
+  ``site.submit`` call. Omit them to inherit the site settings. A single
+  transient SLURM batch task uses all available ranks up to the job and
+  worker limits. Local runs and persistent sessions support an explicit
+  ``ranks_per_task`` override.
+- To use a GPU, set ``simulation.solver.execution = "gpu"`` before creating
+  the problem and select a single-precision GPU solver on the site. This
+  also works with MPI on supported backends. Reserve GPUs through the site.
+  Automatic placement keeps FWI on CPU.
+- Implicit GPU FWI uses a resident iterative solver for forward, replay and
+  adjoint stages. Gauss and Radau need complex stage support (Metal).
+  Explicit GPU FWI accelerates the centered second- and fourth-order wave
+  operators. Wave states, checkpoints, receiver objectives and material
+  gradient accumulation remain on the host. A forced GPU request fails if
+  the selected backend lacks the requested operation.
 - Every receiver group uses the same misfit, without weights, normalization,
   projection or preprocessing hooks. A single shared misfit covers all groups.
   Explicit terms must include each group exactly once. The upper edge of

@@ -628,7 +628,13 @@ available budget are rejected before workers start. Container detection follows
 the installed Dask/distributed version; unusual scheduler or cgroup layouts may
 still require explicit worker settings.
 
-A task submitted with ``procs_per_job`` greater than one runs under
+Local and SLURM sites accept ``ranks_per_task`` on both ``site.run`` and
+``site.submit``. Existing calls using ``procs_per_job`` or ``procs_per_task``
+continue to work. Workflows that submit a series of jobs forward these same
+keywords from ``submit_options``. Omit the rank count to use the site's
+default. Managed Cloud chooses its own task placement.
+
+Locally the default is one rank. A task with multiple ranks runs under
 ``mpirun`` with ``-nthreads`` set to its share of the worker thread budget.
 Open MPI would bind each rank, and all of its threads, to a single core, and
 concurrent tasks to the same cores, so local multi-rank launches set
@@ -895,9 +901,13 @@ The generated profile is equivalent to this minimal configuration:
    * - ``ranks_per_node`` / ``ranks_per_task``
      - MPI rank layout for solver runs. ``procs_per_node`` and
        ``procs_per_task`` remain compatibility aliases. Batch jobs and
-       persistent sessions size each task's ranks from its memory estimate;
-       ``ranks_per_task`` passed to ``session.submit`` sets each task's
-       minimum. Tasks that read a linearization's saved inputs
+       persistent sessions size frequency tasks from their memory estimates.
+       In a persistent session, ``ranks_per_task`` sets the minimum for
+       frequency tasks and the requested count for transient trajectories.
+       A transient SLURM batch job uses the full available rank allowance
+       even if ``ranks_per_task`` is smaller, so a single trajectory keeps
+       the allocation busy. Job limits and partition bindings still apply.
+       Tasks that read a linearization's saved inputs
        run on the rank count that wrote them; a job whose tasks all do so
        skips sizing (see `Partitioned Solver Inputs`_).
    * - ``notify_on`` / ``notify_email``
