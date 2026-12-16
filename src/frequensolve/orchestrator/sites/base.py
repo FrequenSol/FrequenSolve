@@ -1047,7 +1047,9 @@ class RunHandle:
         ):
             return
         try:
-            result.solver_warnings = tuple(collect(self.job))
+            result.solver_warnings = tuple(
+                item for item in collect(self.job) if item.severity != "diagnostic"
+            )
         except Exception as exc:
             logging.getLogger(__name__).debug(
                 "Could not collect solver warnings for run %s: %s", self.id, exc

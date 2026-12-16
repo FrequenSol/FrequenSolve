@@ -330,8 +330,16 @@ solver reported it:
 
    run.py:12: SolverWarning: Property above soft_max: rho 2000 g/cc > 25 g/cc in layer: sediment (8 times in tasks 1-8)
 
-They stay available as ``result.solver_warnings``, and the usual warning
-filters apply to the category:
+Set ``FS_WARNING_LEVEL`` to ``info``, ``warning`` (the default) or ``severe`` to
+choose the minimum level displayed. For example, ``severe`` highlights risks
+to the interpretation of results. The SDK reads the setting in your notebook
+or terminal. Sauce reads it in the solver process. ``result.solver_warnings``
+keeps all three levels, including those below the display threshold.
+
+Internal ``diagnostic`` records, such as properties ignored by the chosen
+physics, stay in the solver's per-rank JSON logs. They never appear in SDK
+warnings or run results, even at ``info``. Python warning filters apply to
+the three visible levels.
 
 .. code-block:: python
 
@@ -339,7 +347,7 @@ filters apply to the category:
 
    warnings.filterwarnings("error", category=fs.SolverWarning)  # stop on any
    for warning in result.solver_warnings:
-       print(warning.code, warning.count, warning.sources, warning.message)
+       print(warning.severity, warning.code, warning.count, warning.sources, warning.message)
 
 Skipped and timed-out runs report none; a failed run reports its warnings
 before ``RunFailedError`` is raised.

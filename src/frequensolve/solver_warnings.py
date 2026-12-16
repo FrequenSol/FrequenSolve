@@ -7,15 +7,15 @@ run finishes, sites collect these files and the run handle emits each
 distinct message once as a :class:`SolverWarning`, with how often and where
 the solver reported it.
 
-Solver warnings that only confirm an explicit choice are kept on the run result
-but not emitted. A simulation's ``physics`` uses the material properties it
-needs and ignores the rest (``vs`` in an acoustic copy of an elastic
-simulation), so models stay portable across physics.
+The minimum display level is set by ``FS_WARNING_LEVEL`` (info, warning or
+severe). It defaults to warning. Diagnostic entries stay in the native log
+and never enter the SDK warning stream or run results.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import warnings
@@ -36,9 +36,18 @@ _WARNING_FILE = re.compile(_RUN_DIRECTORY + r"/warnings(?:_R[0-9]+)?\.json")
 _RESULT_FILE = re.compile(_RUN_DIRECTORY + r"/result\.json")
 _TASK_SOURCE = re.compile(r"task ([0-9]+)")
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
-# Codes reporting the documented effect of an explicit SDK choice, not a
-# problem: the requested physics ignores material properties it does not use.
-_CONFIRMATION_CODES = frozenset({"FS_MATERIAL_PHYSICS_SUPERSET"})
+_DISPLAY_LEVELS = {"info": 1, "warning": 2, "severe": 3}
+# Older solvers logged these internal details as ordinary warnings or info.
+_LEGACY_DIAGNOSTICS = frozenset(
+    {"FS_MATERIAL_PHYSICS_SUPERSET", "FS_GPU_GEMM_BATCHING"}
+)
+
+
+def _level(value: object, code: str = "") -> str:
+    level = str(value).strip().lower()
+    if level == "diagnostic" or (code in _LEGACY_DIAGNOSTICS and level != "severe"):
+        return "diagnostic"
+    return level if level in _DISPLAY_LEVELS else "warning"
 
 
 class SolverWarning(UserWarning):
@@ -56,14 +65,14 @@ class SolverWarning(UserWarning):
 
     The same objects are available afterwards from
     :attr:`RunResult.solver_warnings
-    <frequensolve.orchestrator.sites.base.RunResult.solver_warnings>`, which
-    also lists the warnings that only confirm an explicit choice and are not
-    emitted, such as material properties the simulation's physics ignores
-    (code ``"FS_MATERIAL_PHYSICS_SUPERSET"``).
+    <frequensolve.orchestrator.sites.base.RunResult.solver_warnings>`, including
+    warnings below the display threshold. Diagnostic records stay in the
+    solver's per-rank JSON files.
 
     Args:
         message: Warning text written by the solver.
         code: Solver diagnostic code, such as ``"FS_WARNING"``.
+        severity: Diagnostic (log only), info, warning or severe.
         count: How many times the solver reported the message in the run.
         sources: Where the solver reported it: operation names such as
             ``"init"`` and task labels such as ``"task 3"``.
@@ -74,11 +83,13 @@ class SolverWarning(UserWarning):
         message: str,
         *,
         code: str = "",
+        severity: str = "warning",
         count: int = 1,
         sources: Sequence[str] = (),
     ) -> None:
         self.message = message
         self.code = code
+        self.severity = _level(severity, code)
         self.count = count
         self.sources = tuple(sources)
         where = _describe_sources(self.sources)
@@ -86,6 +97,8 @@ class SolverWarning(UserWarning):
             where = f"{count} times in {where}" if where else f"{count} times"
         elif where:
             where = f"in {where}"
+        if self.severity != "warning":
+            message = f"{self.severity.capitalize()}: {message}"
         super().__init__(f"{message} ({where})" if where else message)
 
     def __reduce__(self) -> Tuple[Any, Tuple[()]]:
@@ -94,6 +107,7 @@ class SolverWarning(UserWarning):
                 type(self),
                 self.message,
                 code=self.code,
+                severity=self.severity,
                 count=self.count,
                 sources=self.sources,
             ),
@@ -103,20 +117,21 @@ class SolverWarning(UserWarning):
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SolverWarning):
             return NotImplemented
-        return (self.message, self.code, self.count, self.sources) == (
+        return (self.message, self.code, self.severity, self.count, self.sources) == (
             other.message,
             other.code,
+            other.severity,
             other.count,
             other.sources,
         )
 
     def __hash__(self) -> int:
-        return hash((self.message, self.code, self.count, self.sources))
+        return hash((self.message, self.code, self.severity, self.count, self.sources))
 
     def __repr__(self) -> str:
         return (
             f"{type(self).__name__}({self.message!r}, code={self.code!r}, "
-            f"count={self.count!r}, sources={self.sources!r})"
+            f"severity={self.severity!r}, count={self.count!r}, sources={self.sources!r})"
         )
 
 
@@ -162,36 +177,41 @@ def read_solver_warnings(
         of first appearance.
     """
 
-    found: Dict[Tuple[str, str], Tuple[int, List[str]]] = {}
+    found: Dict[Tuple[str, str], Tuple[int, List[str], str]] = {}
     for directory, source in _run_directories(Path(result_path) / "_fs_run"):
         started = _run_start(directory)
         for path in sorted(directory.glob("warnings*.json")):
-            for code, message, stamp in _entries(path):
-                # Older solvers recorded these profiling counters as warnings.
-                if code == "FS_GPU_GEMM_BATCHING":
+            for code, message, stamp, severity in _entries(path):
+                # Exclude log-only details before counting messages across ranks.
+                if severity == "diagnostic":
                     continue
                 if started is not None and stamp is not None and stamp < started:
                     continue
-                count, sources = found.get((code, message), (0, []))
+                count, sources, previous = found.get((code, message), (0, [], severity))
                 if source not in sources:
                     sources.append(source)
-                found[(code, message)] = (count + 1, sources)
+                # Identical diagnostics on several ranks surface once at the highest level.
+                highest = max(previous, severity, key=_DISPLAY_LEVELS.__getitem__)
+                found[(code, message)] = (count + 1, sources, highest)
     return tuple(
-        SolverWarning(message, code=code, count=count, sources=sources)
-        for (code, message), (count, sources) in found.items()
+        SolverWarning(
+            message, code=code, severity=severity, count=count, sources=sources
+        )
+        for (code, message), (count, sources, severity) in found.items()
     )
 
 
 def warn(solver_warnings: Iterable[SolverWarning]) -> None:
     """Emit solver warnings at the first caller outside FrequenSolve.
 
-    Warnings that only confirm an explicit choice, such as material properties
-    the requested physics ignores, are not emitted.
+    The minimum display level follows the native solver's FS_WARNING_LEVEL.
     """
 
+    level = os.getenv("FS_WARNING_LEVEL", "").strip().lower()
+    threshold = _DISPLAY_LEVELS.get(level, _DISPLAY_LEVELS["warning"])
     stacklevel = _external_stacklevel()
     for warning in solver_warnings:
-        if warning.code not in _CONFIRMATION_CODES:
+        if _DISPLAY_LEVELS.get(warning.severity, 0) >= threshold:
             warnings.warn(warning, stacklevel=stacklevel)
 
 
@@ -220,7 +240,7 @@ def _run_start(directory: Path) -> Optional[datetime]:
     return _timestamp(timestamps.get("start"))
 
 
-def _entries(path: Path) -> Iterator[Tuple[str, str, Optional[datetime]]]:
+def _entries(path: Path) -> Iterator[Tuple[str, str, Optional[datetime], str]]:
     payload = _read_json(path)
     entries = payload.get("warnings") if payload else None
     if not isinstance(entries, list):
@@ -231,7 +251,8 @@ def _entries(path: Path) -> Iterator[Tuple[str, str, Optional[datetime]]]:
         message = str(entry.get("message") or "").strip()
         if message:
             code = str(entry.get("code") or "")
-            yield code, message, _timestamp(entry.get("timestamp"))
+            severity = _level(entry.get("severity"), code)
+            yield code, message, _timestamp(entry.get("timestamp")), severity
 
 
 def _read_json(path: Path) -> Optional[Dict[str, Any]]:

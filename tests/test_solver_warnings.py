@@ -23,6 +23,7 @@ from frequensolve.solver_warnings import (
     SolverWarning,
     read_solver_warnings,
     select_warning_files,
+    warn,
 )
 
 pytestmark = pytest.mark.unit
@@ -203,18 +204,20 @@ def test_failed_run_reports_warnings_before_raising(results):
     assert len(emitted) == 2
 
 
-def test_ignored_material_properties_are_kept_but_not_emitted(tmp_path):
+@pytest.mark.parametrize("severity", [None, "warning", "info", "diagnostic"])
+def test_ignored_material_properties_are_log_only(tmp_path, monkeypatch, severity):
+    monkeypatch.setenv("FS_WARNING_LEVEL", "info")
     root = tmp_path / "results"
     ignored = (
         "Material layer 'overburden' provides properties unsupported by requested "
         "physics 'acoustic'. Active properties: vp, rho, vs. Using physics kind: "
         "'acoustic' and ignoring unsupported properties: vs."
     )
+    detail = entry(ignored, code="FS_MATERIAL_PHYSICS_SUPERSET")
+    if severity is not None:
+        detail["severity"] = severity
     for task in (1, 2):
-        record(
-            task_dir(root, task),
-            [entry(ignored, code="FS_MATERIAL_PHYSICS_SUPERSET"), entry(SOFT_MAX)],
-        )
+        record(task_dir(root, task), [detail, entry(SOFT_MAX)])
 
     with pytest.warns(SolverWarning) as emitted:
         result = local_run(root).wait()
@@ -222,10 +225,7 @@ def test_ignored_material_properties_are_kept_but_not_emitted(tmp_path):
     assert [str(item.message) for item in emitted] == [
         f"{SOFT_MAX} (2 times in tasks 1-2)"
     ]
-    assert [warning.code for warning in result.solver_warnings] == [
-        "FS_MATERIAL_PHYSICS_SUPERSET",
-        "FS_WARNING",
-    ]
+    assert [warning.code for warning in result.solver_warnings] == ["FS_WARNING"]
 
 
 def test_grouped_gemm_profiling_is_excluded_from_user_warnings(tmp_path):
@@ -372,3 +372,66 @@ def test_aws_site_lists_run_prefixes_and_downloads_warning_objects(results):
     assert [warning.count for warning in warnings_read] == [1, 8]
     assert len(downloaded) == 18
     assert all(key.endswith(("warnings.json", "result.json")) for key in downloaded)
+
+
+@pytest.mark.parametrize(
+    "threshold, shown",
+    [
+        ("info", ["info", "warning", "severe"]),
+        ("warning", ["warning", "severe"]),
+        ("severe", ["severe"]),
+        ("unknown", ["warning", "severe"]),
+        ("diagnostic", ["warning", "severe"]),
+    ],
+)
+def test_display_threshold_preserves_user_warnings_and_excludes_diagnostics(
+    tmp_path, monkeypatch, threshold, shown
+):
+    monkeypatch.setenv("FS_WARNING_LEVEL", threshold)
+    levels = ["info", "warning", "severe"]
+    record(
+        task_dir(tmp_path, 1),
+        [dict(entry(s), severity=s) for s in ["diagnostic", *levels]],
+    )
+    with pytest.warns(SolverWarning) as emitted:
+        result = local_run(tmp_path).wait()
+    assert [w.message.severity for w in emitted] == shown
+    assert [w.severity for w in result.solver_warnings] == levels
+    assert pickle.loads(pickle.dumps(result.solver_warnings)) == result.solver_warnings
+
+
+def test_diagnostic_is_never_emitted_even_by_a_custom_site(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("FS_WARNING_LEVEL", "info")
+    detail = SolverWarning("kernel detail", severity="diagnostic")
+    run = local_run(tmp_path)
+    monkeypatch.setattr(run.site, "_solver_warnings", lambda job: (detail,))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SolverWarning)
+        warn([detail])
+        result = run.wait()
+    assert result.solver_warnings == ()
+    out, err = capsys.readouterr()
+    assert "kernel detail" not in out + err
+
+
+def test_diagnostic_does_not_change_public_rank_counts(tmp_path):
+    root = task_dir(tmp_path, 1)
+    record(root, [dict(entry("risk"), severity="diagnostic")])
+    record(root, [dict(entry("risk"), severity="severe")], name="warnings_R00001.json")
+    (warning,) = read_solver_warnings(tmp_path)
+    assert (warning.severity, warning.count) == ("severe", 1)
+
+
+def test_aggregation_keeps_most_severe_rank(tmp_path):
+    for rank, level in enumerate(("info", "severe", "warning")):
+        record(
+            task_dir(tmp_path, 1),
+            [dict(entry("risk"), severity=level)],
+            name=f"warnings_R{rank:05d}.json",
+        )
+    with pytest.warns(SolverWarning, match="Severe: risk") as emitted:
+        local_run(tmp_path).wait()
+    assert len(emitted) == 1
+    assert emitted[0].message.count == 3
