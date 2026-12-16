@@ -15,9 +15,11 @@ def reconstruct_azimuthal_pressure(modes: Mapping, delta_theta: Any = 0.0) -> An
     ``modes`` maps every integer order 0..M to an equally shaped real array,
     or to xarray DataArrays with identical dimensions and coordinates. Each
     simulation uses the same physical source strength at the same (r,z).
-    ``delta_theta`` is the receiver angle minus source angle in radians, either
-    a scalar or a one-dimensional array. An angle array adds a leading angle
-    axis (named ``azimuth`` for xarray). Existing sample/source axes are retained.
+    ``delta_theta`` is the receiver angle minus source angle, either a scalar
+    or a one-dimensional array: Pint angles, or bare numbers in the default
+    angle (degrees unless the project or simulation in scope sets another).
+    An angle array adds a leading angle axis (named ``azimuth`` for xarray,
+    in radians). Existing sample/source axes are retained.
 
     Inputs must contain signed pressure, never magnitudes or energies. Apply
     source-specific angular offsets separately when sources have different
@@ -32,16 +34,7 @@ def reconstruct_azimuthal_pressure(modes: Mapping, delta_theta: Any = 0.0) -> An
     orders = sorted(modes)
     if orders != list(range(len(orders))):
         raise ValueError("Provide every angular mode from 0 through M")
-    angles = np.asarray(delta_theta)
-    if (
-        angles.ndim > 1
-        or angles.size == 0
-        or not np.issubdtype(angles.dtype, np.number)
-        or np.iscomplexobj(angles)
-    ):
-        raise ValueError(
-            "delta_theta must be a real scalar or nonempty vector in radians"
-        )
+    angles = _angles_in_radians(delta_theta)
     if not np.all(np.isfinite(angles)):
         raise ValueError("Angles must be finite")
     values = [modes[m] for m in orders]
@@ -94,3 +87,34 @@ def reconstruct_azimuthal_pressure(modes: Mapping, delta_theta: Any = 0.0) -> An
     else:
         output.attrs["delta_theta_radians"] = float(angles)
     return output
+
+
+def _angles_in_radians(delta_theta: Any) -> np.ndarray:
+    """Return a scalar or vector angle in radians; bare numbers use the default."""
+
+    from frequensolve.units import _angle_in, is_quantity
+
+    message = "delta_theta must be a real angle scalar or nonempty vector"
+    if is_quantity(delta_theta):
+        shape = np.shape(delta_theta.magnitude)
+        items = [delta_theta] if not shape else list(delta_theta)
+    elif isinstance(delta_theta, (list, tuple)) and any(
+        is_quantity(item) for item in delta_theta
+    ):
+        # A list mixing quantities and bare numbers: one angle per item.
+        if any(np.ndim(getattr(item, "magnitude", item)) for item in delta_theta):
+            raise ValueError(message)
+        shape, items = (len(delta_theta),), list(delta_theta)
+    else:
+        values = np.asarray(delta_theta)
+        if not np.issubdtype(values.dtype, np.number) or np.iscomplexobj(values):
+            raise ValueError(message)
+        shape = values.shape
+        items = [values.item()] if not shape else values.reshape(-1).tolist()
+    if len(shape) > 1 or 0 in shape:
+        raise ValueError(message)
+    try:
+        radians = [_angle_in(item, "rad", "delta_theta") for item in items]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(message) from exc
+    return np.asarray(radians if shape else radians[0], dtype=float)

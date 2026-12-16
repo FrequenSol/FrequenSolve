@@ -23,7 +23,12 @@ from frequensolve.seismic.spectra import (
 )
 from frequensolve.seismic.wavelet import Wavelet
 from frequensolve.simulation.sampling import UniformSweepSampling, _sweep_step
-from frequensolve.units import _magnitude_in
+from frequensolve.units import (
+    LEGACY_DEFAULT_UNITS,
+    UnitDefaults,
+    _magnitude_in,
+    using_unit_defaults,
+)
 from frequensolve.util.fft import get_fft_backend
 
 __all__: list[str] = []
@@ -544,9 +549,17 @@ def _stored_receiver_positions(
 
 
 def _receiver_position_coords(
-    h5: Any, group: str, n_receiver: int, receiver_group: Any = None
+    h5: Any,
+    group: str,
+    n_receiver: int,
+    receiver_group: Any = None,
+    defaults: Any = None,
 ) -> Dict[str, Any]:
-    """Return ``x``/``y``/``z`` (and DAS ``distance``) receiver coordinates."""
+    """Return ``x``/``y``/``z`` (and DAS ``distance``) receiver coordinates.
+
+    ``defaults`` are the default units of the simulation that defined
+    ``receiver_group``: its bare lengths are read in them.
+    """
 
     from frequensolve.seismic.trace_geometry import receiver_position_coords
 
@@ -554,9 +567,29 @@ def _receiver_position_coords(
     if stored is None:
         return {}
     values, axes, units = stored
-    return receiver_position_coords(
-        values, axes=axes, units=units, receiver_group=receiver_group
-    )
+    with using_unit_defaults(defaults):
+        return receiver_position_coords(
+            values, axes=axes, units=units, receiver_group=receiver_group
+        )
+
+
+def _simulation_file_unit_defaults(simulation: Any) -> Optional[UnitDefaults]:
+    """Return the defaults bare numbers of a saved simulation file are read in.
+
+    A file saved before default units reads them in
+    :data:`~frequensolve.units.LEGACY_DEFAULT_UNITS`; files saved since give
+    their lengths units. ``None`` keeps the defaults in effect.
+    """
+
+    from frequensolve.simulation._legacy_units import is_legacy_simulation_file
+
+    if simulation is None:
+        return None
+    try:
+        legacy = is_legacy_simulation_file(Path(simulation))
+    except (OSError, TypeError, ValueError):
+        return None
+    return UnitDefaults(legacy=LEGACY_DEFAULT_UNITS) if legacy else None
 
 
 def _receiver_group_from_simulation(
@@ -2041,7 +2074,11 @@ class TraceStore:
         if "receiver" not in fd.dims:
             return fd
         coords = _receiver_position_coords(
-            h5, group, fd.sizes["receiver"], self._receiver_definition(group)
+            h5,
+            group,
+            fd.sizes["receiver"],
+            self._receiver_definition(group),
+            _simulation_file_unit_defaults(self.metadata.get("simulation")),
         )
         return fd.assign_coords(coords) if coords else fd
 

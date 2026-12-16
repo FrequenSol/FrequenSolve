@@ -11,11 +11,13 @@ from typing import (
     Any,
     Dict,
     Iterable,
+    Iterator,
     List,
     Literal,
     Mapping,
     Optional,
     Sequence,
+    Tuple,
     Type,
     Union,
     cast,
@@ -36,6 +38,7 @@ from frequensolve.seismic.receivers import (
     ReceiverDevice,
 )
 from frequensolve.units import (
+    UnitDefaults,
     UnitInputs,
     _as_unit_defaults,
     _frequencies_in_hz,
@@ -801,7 +804,7 @@ _VTK_EXECUTE_ON = {"solve", "final", "adapt", "initial", "special", "none"}
 
 
 @dataclass(kw_only=True)
-class VtkOutput(Output):
+class VtkOutput(UnitInputs, Output):
     """VTK/ParaView visualization output request.
 
     The public API intentionally exposes the common cases only: solution fields
@@ -1009,6 +1012,36 @@ class VtkOutput(Output):
                 )
             kwargs["execute_on"] = stage
         self._init_extra(None, **kwargs)
+
+    def _unitless_inputs(self, defaults: Any) -> Any:
+        """Report grid coordinates and plane mappings given without units."""
+
+        defaults = _as_unit_defaults(defaults)
+        if isinstance(self.grid_spec, Mapping):
+            yield from _bare_grid_inputs("grid_spec", self.grid_spec, defaults)
+        if isinstance(self.target, Mapping):
+            if isinstance(self.target.get("grid"), Mapping):
+                yield from _bare_grid_inputs(
+                    "target['grid']", self.target["grid"], defaults
+                )
+            for index, item in enumerate(self.target.get("selection") or []):
+                if isinstance(item, Mapping) and item.get("kind") == "plane":
+                    yield from _bare_plane_inputs(
+                        f"target['selection'][{index}]", item, defaults
+                    )
+        for index, plane in enumerate(self._planes):
+            if isinstance(plane, Mapping):
+                yield from _bare_plane_inputs(f"planes[{index}]", plane, defaults)
+        for index, surface in enumerate(self.surfaces or []):
+            if isinstance(surface, Mapping) and (
+                surface.get("kind") == "plane" or {"axis", "value"} <= set(surface)
+            ):
+                yield from _bare_plane_inputs(f"surfaces[{index}]", surface, defaults)
+
+    def _unit_children(self) -> Any:
+        planes = [plane for plane in self._planes if isinstance(plane, UnitInputs)]
+        if planes:
+            yield "planes", planes
 
     @classmethod
     def property_mesh(
@@ -1565,19 +1598,7 @@ class WavefieldOutput(UnitInputs, Output):
 
         if self.grid is None:
             return
-        defaults = _as_unit_defaults(defaults)
-        system = self.grid.get("system")
-        for dim in _bare_grid_axes(self.grid):
-            dimension = _axis_dimension(system, dim)
-            yield (
-                f"grid.coords[{dim!r}]",
-                (
-                    _axis_default_units(system, dim)
-                    if dimension == "angle"
-                    else defaults.unit_for(dimension)
-                ),
-                self.grid["coords"][dim].get("data"),
-            )
+        yield from _bare_grid_inputs("grid", self.grid, _as_unit_defaults(defaults))
 
     @property
     def component_names(self) -> List[str]:
@@ -1694,6 +1715,55 @@ def _vtk_grid_payload(grid: Mapping[str, Any], ctx: Any = None) -> Dict[str, Any
         payload = CartesianGrid.from_fs(dict(grid)).to_fs(ctx)
         return {**dict(grid), **payload}
     return copy.deepcopy(dict(grid))
+
+
+def _bare_grid_inputs(
+    name: str, grid: Mapping[str, Any], defaults: UnitDefaults
+) -> Iterator[Tuple[str, str, Any]]:
+    """Yield ``check_units`` entries for a grid mapping's coordinates without units.
+
+    ``dims``/``coords`` grids report their bare axes; ``n``/``x0``/``x1``
+    (CartesianGrid) mappings report as that grid does.
+    """
+
+    if "dims" in grid and "coords" in grid:
+        system = grid.get("system")
+        for dim in _bare_grid_axes(grid):
+            dimension = _axis_dimension(system, dim)
+            yield (
+                f"{name}.coords[{dim!r}]",
+                (
+                    _axis_default_units(system, dim)
+                    if dimension == "angle"
+                    else defaults.unit_for(dimension)
+                ),
+                grid["coords"][dim].get("data"),
+            )
+    elif grid.get("_type") == "CartesianGrid" or {"n", "x0", "x1"} <= set(grid):
+        cartesian = CartesianGrid.from_fs(dict(grid))
+        for item, units, value in cartesian._unitless_inputs(defaults):
+            yield f"{name}[{item!r}]", units, value
+
+
+def _bare_plane_inputs(
+    name: str, plane: Mapping[str, Any], defaults: UnitDefaults
+) -> Iterator[Tuple[str, str, Any]]:
+    """Yield ``check_units`` entries for a plane mapping's bare value and tolerance.
+
+    As :class:`AxisAlignedPlane` reports them.
+    """
+
+    system = plane.get("system", "global")
+    axis = plane.get("axis")
+    dimension = _axis_dimension(system, axis)
+    units = (
+        _axis_default_units(system, axis)
+        if dimension == "angle"
+        else defaults.unit_for(dimension)
+    )
+    for key, units_key in (("value", "units"), ("tolerance", "tolerance_units")):
+        if plane.get(units_key) is None and _is_unitless(plane.get(key)):
+            yield f"{name}[{key!r}]", units, plane.get(key)
 
 
 def _bare_grid_axes(grid: Mapping[str, Any]) -> List[str]:

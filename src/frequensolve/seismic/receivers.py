@@ -1611,7 +1611,7 @@ class ReceiverCoords(TypeTaggedMixin, ABC):
 
 @register_class
 @dataclass(kw_only=True)
-class CoordsFromFile(ReceiverCoords):
+class CoordsFromFile(UnitInputs, ReceiverCoords):
     """Receiver coordinates stored in a file.
 
     Args:
@@ -1844,6 +1844,16 @@ class CoordsFromFile(ReceiverCoords):
                 f"attribute {file_units!r} of {self._local_file(ctx)}"
             )
         return written
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        """Report the file's coordinates when neither they nor ``units`` have units.
+
+        They are then written in the default length (:meth:`_payload_units`),
+        also when the file cannot be read here.
+        """
+
+        if self.units is None and self._hdf5_dataset_info()[0] is None:
+            yield "file", _as_unit_defaults(defaults).unit_for("length"), None
 
     def _fill_metadata_from_file(self, ctx=None) -> None:
         if self.units is not None and self.system is not None:
@@ -2157,12 +2167,16 @@ class CoordsGrid(ReceiverCoords):
         )
 
 
-class CoordsSurfaceCarpet(ReceiverCoords):
+class CoordsSurfaceCarpet(UnitInputs, ReceiverCoords):
     """Receiver coordinates on a surface-relative tensor-product carpet.
 
     The carpet is kept in compact axis form until values are explicitly
-    requested or exported to HDF5.
+    requested or exported to HDF5. Quantities set the carpet's ``units``;
+    without any, the bare axes and offset are read in the simulation's
+    default length when exported.
     """
+
+    _unit_inputs = {"x": "length", "y": "length", "offset": "length"}
 
     def __init__(
         self,

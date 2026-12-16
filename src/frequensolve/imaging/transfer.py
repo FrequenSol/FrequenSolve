@@ -7,7 +7,7 @@ from math import isfinite
 from numbers import Real
 from typing import Any, Optional
 
-from frequensolve.units import Q_, is_quantity, simulation_default_units
+from frequensolve.units import Q_, UnitInputs, is_quantity, simulation_default_units
 
 from ._artifacts import validate_mesh_transfer
 
@@ -15,7 +15,7 @@ __all__ = ["Transfer"]
 
 
 @dataclass(frozen=True)
-class Transfer:
+class Transfer(UnitInputs):
     """Immutable material transfer policy, shared by problems and stages.
 
     Use :meth:`l2` for integral projection with optional variational smoothing,
@@ -31,6 +31,8 @@ class Transfer:
     smoothing_length: Any = 0.0
     smoothing_wavelengths: Optional[float] = None
     frequency: Optional[float] = None
+
+    _unit_inputs = {"smoothing_length": "length"}
 
     def __post_init__(self) -> None:
         length: Any = self.smoothing_length

@@ -376,7 +376,7 @@ def _source_basis_to_fs(value: Mapping[str, Any]) -> Dict[str, Any]:
     return payload
 
 
-def _basis_to_fs(
+def _basis_fields(
     *,
     kind: Optional[str] = None,
     direction: Any = None,
@@ -384,18 +384,28 @@ def _basis_to_fs(
     mechanism: Any = None,
     extra: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
+    """Return the source-basis fields as authored, not yet serialized.
+
+    Bare mechanism angles stay bare here: they are read in the default angle
+    of the simulation that exports them.
+    """
+
     payload: Dict[str, Any] = {}
     if kind is not None:
         payload["kind"] = kind
     if direction is not None:
-        payload["direction"] = direction
+        payload["direction"] = copy.deepcopy(direction)
     if amplitude is not None:
-        payload["amplitude"] = amplitude
+        payload["amplitude"] = copy.deepcopy(amplitude)
     if mechanism is not None:
-        payload["mechanism"] = mechanism
+        payload["mechanism"] = copy.deepcopy(mechanism)
     if extra:
         payload.update(copy.deepcopy(dict(extra)))
-    return _source_basis_to_fs(payload)
+    return payload
+
+
+def _basis_to_fs(**fields: Any) -> Dict[str, Any]:
+    return _source_basis_to_fs(_basis_fields(**fields))
 
 
 def _source_kind(kind: str) -> str:
@@ -1162,6 +1172,29 @@ class PointSource(UnitInputs, ExtraFieldsMixin):
         return merge_extra(payload, self.extra, "PointSource")
 
 
+_POINT_BASIS_ATTRIBUTES = ("kind", "direction", "amplitude", "mechanism")
+
+
+def _point_basis(point: PointSource, key: str) -> Any:
+    """Return a point's own source-basis field, or ``None``."""
+
+    if key in _POINT_BASIS_ATTRIBUTES and getattr(point, key) is not None:
+        return getattr(point, key)
+    return point.extra.get(key)
+
+
+def _set_point_basis(point: PointSource, key: str, value: Any) -> None:
+    """Set (or, for ``None``, clear) a point's own source-basis field."""
+
+    point.extra.pop(key, None)
+    if key in _POINT_BASIS_ATTRIBUTES:
+        if key == "kind" and value is not None:
+            value = _source_kind(value)
+        setattr(point, key, value)
+    elif value is not None:
+        point.extra[key] = value
+
+
 @dataclass
 class _InlineSourceGeometry:
     sources: List[PointSource]
@@ -1244,9 +1277,31 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
                 defaults,
                 storage.frame,
             )
+        elif self._file_coordinates_unitless():
+            # File coordinates without units are written in the default length.
+            name = "file" if isinstance(storage, _HDF5SourceGeometry) else "source_file"
+            yield name, defaults.unit_for("length"), None
         yield from _bare_mechanism_angles(
             "defaults.mechanism", self.defaults.get("mechanism"), defaults
         )
+
+    def _file_coordinates_unitless(self) -> bool:
+        """Whether file coordinates are read in the default length at export.
+
+        HDF5 coordinates are unless ``units`` or the dataset's ``units``
+        attribute gives theirs (a file that cannot be read here counts as
+        without); SPS coordinates are unless ``units`` is set.
+        """
+
+        storage = self._storage
+        if isinstance(storage, _HDF5SourceGeometry):
+            return (
+                storage.units is None
+                and _hdf5_dataset_has_units(storage.file, storage.dataset) is not True
+            )
+        if isinstance(storage, _SPSSourceGeometry):
+            return storage.units is None
+        return False
 
     def _unit_children(self) -> Iterator[Tuple[str, Any]]:
         if isinstance(self._storage, _InlineSourceGeometry):
@@ -1389,12 +1444,15 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
                 if not np.all(np.isfinite(direction_array)):
                     raise ValueError("direction must be finite")
                 direction_rows = np.asarray(direction_array, dtype=np.float64)
-        default_payload = _basis_to_fs(
+        default_payload = _basis_fields(
             direction=None if direction_rows is not None else direction,
             amplitude=amplitude,
             mechanism=mechanism,
             extra=defaults,
         )
+        # Check the fields now; they are serialized when the simulation is
+        # exported, so bare angles take its default angle.
+        _source_basis_to_fs(default_payload)
         geometry = cls.__new__(cls)
         geometry.kind = _source_kind(kind)
         geometry.name = name
@@ -1665,9 +1723,11 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
                 payload["units"] = _one_coordinate_unit(
                     self.units, self.system, what="HDF5 source geometry"
                 )
-            elif _hdf5_dataset_has_units(self.file, self.dataset) is False:
+            elif self._file_coordinates_unitless():
                 # Bare file coordinates are read in the default length; angles
-                # in the coordinate system's angle_units.
+                # in the coordinate system's angle_units. A dataset that cannot
+                # be read here gets it too: the solver checks it against the
+                # dataset's units attribute.
                 payload["units"] = default_units("length")
             if self.count is not None:
                 payload["count"] = self.count
@@ -1949,24 +2009,23 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
             return True
         if set(self.defaults) - set(_SHAPE_KEYS) - set(_STRENGTH_KEYS):
             return False
-        defaults = _source_basis_to_fs(self.defaults)
+        defaults = self.defaults
         points = []
         for source in self.sources:
-            row = source.to_fs()
-            if not any(key in row for key in _SHAPE_TRIGGER_KEYS):
+            # The values move as authored, so bare coordinates and angles are
+            # still read in the defaults of the simulation that exports them.
+            point = copy.copy(source)
+            point.extra = dict(source.extra)
+            if not any(
+                _point_basis(point, key) is not None for key in _SHAPE_TRIGGER_KEYS
+            ):
                 for key in _SHAPE_KEYS:
-                    row.pop(key, None)
+                    _set_point_basis(point, key, copy.deepcopy(defaults.get(key)))
+            if not any(_point_basis(point, key) is not None for key in _STRENGTH_KEYS):
+                for key in _STRENGTH_KEYS:
                     if key in defaults:
-                        row[key] = copy.deepcopy(defaults[key])
-            if not any(key in row for key in _STRENGTH_KEYS):
-                row.update(
-                    {
-                        key: copy.deepcopy(defaults[key])
-                        for key in _STRENGTH_KEYS
-                        if key in defaults
-                    }
-                )
-            points.append(PointSource.from_fs(row))
+                        _set_point_basis(point, key, copy.deepcopy(defaults[key]))
+            points.append(point)
         self._storage = _InlineSourceGeometry(points)
         self.defaults = {}
         return True
@@ -2076,13 +2135,23 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
 
 
 @dataclass
-class EncodedSource:
-    """One encoded solver source field over physical source points."""
+class EncodedSource(UnitInputs):
+    """One encoded solver source field over physical source points.
+
+    Bare ``reference_coordinates`` are read in the simulation's default length.
+    """
+
+    _unit_inputs = {"reference_coordinates": "length"}
 
     name: Optional[str] = None
     terms: Dict[str, Any] = field(default_factory=dict)
     coefficients: Optional[Union[Sequence[Any], np.ndarray]] = None
     reference_coordinates: Optional[Any] = None
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        # A CoordinateValue reports its components itself.
+        if not isinstance(self.reference_coordinates, CoordinateValue):
+            yield from super()._unitless_inputs(defaults)
 
     @classmethod
     def named(cls, name: str, terms: Mapping[str, Any]) -> "EncodedSource":
@@ -2262,7 +2331,7 @@ def _frequency_axis_in_hz(frequencies: Any) -> np.ndarray:
 
 
 @dataclass(init=False)
-class SourceEncoding(ExtraFieldsMixin):
+class SourceEncoding(UnitInputs, ExtraFieldsMixin):
     """Optional source encoding with one concrete storage representation."""
 
     name: Optional[str]
@@ -2270,6 +2339,10 @@ class SourceEncoding(ExtraFieldsMixin):
     extra: Dict[str, Any]
     _storage: SourceEncodingStorage
     filters: Optional[ConvolutionFilters]
+
+    def _unit_children(self) -> Iterator[Tuple[str, Any]]:
+        if self.fields:
+            yield "fields", self.fields
 
     def __init__(
         self,

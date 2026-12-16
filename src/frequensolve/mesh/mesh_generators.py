@@ -3,7 +3,7 @@
 from abc import ABC
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple, TypeVar, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple, TypeVar, Union
 
 import numpy as np
 from numpy.typing import NDArray
@@ -450,6 +450,19 @@ class HexMeshGenerator(BaseMeshGenerator):
     triangulate_strips: Optional[bool] = None
     horizontal_spacing: Optional[Union[HorizontalSpacing, Dict[str, Any]]] = None
     core_type: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        # A spacing mapping becomes the policy object, so check_units reports
+        # its bare control lengths as refine_around_borehole's do.
+        if isinstance(self.horizontal_spacing, Mapping):
+            self.horizontal_spacing = HorizontalSpacing.from_fs(self.horizontal_spacing)
+
+    def _unit_children(self) -> Iterator[Tuple[str, Any]]:
+        # A mapping assigned after construction reports as its policy object.
+        if isinstance(self.horizontal_spacing, Mapping):
+            yield "horizontal_spacing", HorizontalSpacing.from_fs(
+                self.horizontal_spacing
+            )
 
     def _with_model_box(self: _HexT, box: _ModelBox) -> _HexT:
         """Take the bounds and units from a model's box; see :meth:`_bounds`."""

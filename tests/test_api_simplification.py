@@ -594,15 +594,15 @@ def test_property_expression_evaluates_solver_sqrt_and_log10_operations():
 def test_branch_property_expression_exports_case_ast():
     vp = sp.Symbol("Vp")
     qp = sp.Piecewise(
-        (140.0, vp > 4.5),
-        (90.0, (vp >= 3.5) & (vp < 4.5)),
+        (140.0, vp > 4500.0),
+        (90.0, (vp >= 3500.0) & (vp < 4500.0)),
         (60.0, True),
         evaluate=False,
     )
     subdomain = ModelSubdomain(
         mesh_block_id=1,
         properties={
-            "Vp": 4.0,
+            "Vp": 4000.0,
             "Qp": qp,
         },
     )
@@ -616,7 +616,7 @@ def test_branch_property_expression_exports_case_ast():
                 {
                     "if": {
                         "op": ">",
-                        "args": [{"ref": "vp"}, {"value": 4.5}],
+                        "args": [{"ref": "vp"}, {"value": 4500.0, "units": "m/s"}],
                     },
                     "then": {"value": 140.0},
                 },
@@ -626,11 +626,17 @@ def test_branch_property_expression_exports_case_ast():
                         "args": [
                             {
                                 "op": ">=",
-                                "args": [{"ref": "vp"}, {"value": 3.5}],
+                                "args": [
+                                    {"ref": "vp"},
+                                    {"value": 3500.0, "units": "m/s"},
+                                ],
                             },
                             {
                                 "op": "<",
-                                "args": [{"ref": "vp"}, {"value": 4.5}],
+                                "args": [
+                                    {"ref": "vp"},
+                                    {"value": 4500.0, "units": "m/s"},
+                                ],
                             },
                         ],
                     },

@@ -21,6 +21,7 @@ from frequensolve.imaging._artifacts import (
     unpack_support_mask,
     unqualified_block_name,
 )
+from frequensolve.units import ureg
 
 CONTRACT_ROOT = (
     Path(__file__).parent / "contracts" / "sauce-f533e6f" / "trunk" / "contracts"
@@ -843,7 +844,10 @@ def test_smoothing_config_control_and_image_contracts():
     assert "illumination_normalization" not in control
 
     scaled = SmoothingConfig(
-        kind="tgv", wavelength_fraction=0.5, reference_wavelength=3.0, tgv_ratio=2.0
+        kind="tgv",
+        wavelength_fraction=0.5,
+        reference_wavelength=3.0 * ureg.km,
+        tgv_ratio=2.0,
     )
     control = scaled.to_control_fs()
     assert control["reference_wavelength"] == pytest.approx(3.0)
@@ -855,7 +859,7 @@ def test_smoothing_config_control_and_image_contracts():
     tik = SmoothingConfig(
         kind="l2",
         wavelength_fraction=0.5,
-        reference_wavelength=3.0,
+        reference_wavelength=3.0 * ureg.km,
         derivative_order=2,
     )
     assert tik.kind == "tikhonov"
@@ -877,13 +881,18 @@ def test_smoothing_config_control_and_image_contracts():
 def test_smoothing_reference_length_matches_sauce_without_two_pi():
     # Sauce: L = lambda*reference_wavelength (no 2*pi), alpha = L**(2p),
     # TGV (L, tgv_ratio*L**2).
-    tv = SmoothingConfig(kind="tv", wavelength_fraction=0.25, reference_wavelength=4.0)
+    tv = SmoothingConfig(
+        kind="tv", wavelength_fraction=0.25, reference_wavelength=4.0 * ureg.km
+    )
     assert tv.reference_length() == pytest.approx(1.0)
     assert tv.resolved_alpha() == pytest.approx(1.0)
     assert tv.to_image_fs()["alpha"] == pytest.approx(1.0)
     assert tv.resolved_alpha() != pytest.approx((1.0 / (2.0 * np.pi)) ** 2)
     tgv = SmoothingConfig(
-        kind="tgv", wavelength_fraction=0.25, reference_wavelength=4.0, tgv_ratio=3.0
+        kind="tgv",
+        wavelength_fraction=0.25,
+        reference_wavelength=4.0 * ureg.km,
+        tgv_ratio=3.0,
     )
     assert tgv.resolved_tgv_weights() == pytest.approx((1.0, 3.0))
 

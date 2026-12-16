@@ -7,13 +7,21 @@ import functools
 import hashlib
 import json
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Mapping, Optional, Union
+from typing import Any, Mapping, Optional, Tuple, Union
 
 import numpy as np
 
+from frequensolve._property_names import property_default_units
 from frequensolve.inversion.optimization import _shares_arrays
+from frequensolve.units import (
+    Q_,
+    UnitDefaults,
+    _assumed_inputs,
+    is_quantity,
+    simulation_unit_defaults,
+)
 
 from ._artifacts import (
     ControlVectorFile,
@@ -51,17 +59,18 @@ class NativeRegularization(Regularization):
     wavespeed of that model, largest frequency, no ``2*pi``).
     ``reference`` is an optional complete ControlState; fixed DOFs contribute
     their actual values to the energy. Without it, the model itself is regularized.
-    ``fractional_scales={"ss": 0.8, "sp": 0.4, "rho": 2.0}`` optionally
-    evaluates each named block's energy on its coefficients divided by that
-    fixed positive reference scale. A scale is in the block's control-vector
-    units, the units its property is written in: a property authored with
-    units keeps them (a ``kg/m**3`` density needs ``"rho": 2000.0``), and a
-    bare controlled property is written in the solver's registered units
-    (``km/s``, ``s/km``, ``g/cm**3``, ``GPa``; that density needs
-    ``"rho": 2.0``, as in the example). This overrides amplitude
-    normalization for named blocks and is frozen in the native context.
-    Unlisted blocks retain their existing scaling; log controls already
-    represent relative changes and normally need no extra scale.
+    ``fractional_scales={"ss": Q_(800, "m/s"), "rho": Q_(2000, "kg/m**3")}``
+    optionally evaluates each named block's energy on its coefficients
+    divided by that fixed positive reference scale. A scale has the units of
+    the block's coefficients: the property's for ``identity`` blocks, their
+    reciprocal for ``inverse`` ones, none for ``log`` and ``logit`` ones. A
+    quantity is converted into the block's units when the regularization
+    binds; a bare number is read in the simulation's default units of the
+    property (SI unless ``Project(units=...)`` says otherwise, so the bare
+    density above is ``2000.0``). This overrides amplitude normalization for
+    named blocks and is frozen in the native context. Unlisted blocks retain
+    their existing scaling; log controls already represent relative changes
+    and normally need no extra scale.
     """
 
     smoothing: Any = None
@@ -69,13 +78,15 @@ class NativeRegularization(Regularization):
     iterations: int = 1000
     relative_tolerance: float = 1e-4
     absolute_tolerance: float = 1e-8
-    fractional_scales: Optional[Mapping[str, float]] = None
+    fractional_scales: Optional[Mapping[str, Any]] = None
 
     def __post_init__(self) -> None:
         config = control_smoothing(self.smoothing or SmoothingConfig())
         object.__setattr__(self, "smoothing", config)
         object.__setattr__(
-            self, "fractional_scales", _fractional_scales(self.fractional_scales)
+            self,
+            "fractional_scales",
+            _fractional_scales(self.fractional_scales, quantities=True),
         )
         if self.reference is not None and not isinstance(self.reference, ControlState):
             raise TypeError(
@@ -101,6 +112,109 @@ class NativeRegularization(Regularization):
         return BoundNativeRegularization(self, space, problem, linearization)
 
 
+def _scale_dimension(block: Any) -> Optional[str]:
+    """Return the dimension (as an SI unit) of a bare fractional scale.
+
+    That of the block's coefficients: the property's for ``identity``
+    blocks, its reciprocal for ``inverse`` ones; ``None`` when they have no
+    units (``log``, ``logit``, unregistered properties).
+    """
+
+    transform = getattr(block, "transform", "identity")
+    prop = getattr(block, "prop", None)
+    if transform in ("log", "logit") or prop is None or not block.value_units:
+        return None
+    units = property_default_units(prop, UnitDefaults())
+    if not units:
+        return None
+    return f"1/({units})" if transform == "inverse" else units
+
+
+def _material_blocks(space: Any) -> dict[str, Any]:
+    return {
+        unqualified_block_name(block.name): block
+        for block in getattr(space, "resolved_blocks", ())
+        if block.name.startswith("model.")
+    }
+
+
+def _scale_in(
+    name: str,
+    scale: Any,
+    block: Any,
+    defaults: UnitDefaults,
+    what: str = "fractional scale",
+) -> float:
+    """Return one material scale in the units of its block's coefficients."""
+
+    target = getattr(block, "value_units", None)
+    if not is_quantity(scale):
+        dimension = _scale_dimension(block)
+        if dimension is None:
+            return float(scale)
+        scale = Q_(float(scale), defaults.unit_for(dimension))
+    if not target:
+        raise ValueError(
+            f"{what} of {name!r} has units but its block's " "coefficients have none"
+        )
+    try:
+        return float(scale.to(target).magnitude)
+    except Exception as exc:
+        raise ValueError(f"{what} of {name!r} must be in units of {target}") from exc
+
+
+def resolve_native_units(
+    specification: NativeRegularization, space: ControlSpace, simulation: Any
+) -> NativeRegularization:
+    """Return ``specification`` with its dimensional inputs in contract units.
+
+    A bare ``reference_wavelength`` becomes a length in the simulation's
+    default length, and each fractional scale a number in its block's
+    coefficient units (bare ones read in the default units of the block's
+    property, or of its reciprocal for ``inverse`` blocks).
+    """
+
+    defaults = simulation_unit_defaults(simulation)
+    blocks = _material_blocks(space)
+    scales = {
+        name: _scale_in(name, scale, blocks.get(name), defaults)
+        for name, scale in (specification.fractional_scales or {}).items()
+    }
+    return replace(
+        specification,
+        smoothing=specification.smoothing.with_default_length(
+            defaults.unit_for("length")
+        ),
+        fractional_scales=scales,
+    )
+
+
+def bare_native_inputs(
+    specification: NativeRegularization, space: ControlSpace
+) -> Tuple[Tuple[str, str, Any], ...]:
+    """Return the ``(path, dimension, value)`` bare inputs of ``specification``.
+
+    Jobs carry the resolved values (:func:`resolve_native_units`), so they
+    report these with their own (see :func:`~frequensolve.units._assumed_inputs`).
+    """
+
+    blocks = _material_blocks(space)
+    rows = [
+        (
+            "regularization.smoothing.reference_wavelength",
+            "length",
+            specification.smoothing.reference_wavelength,
+        )
+    ]
+    for name, scale in (specification.fractional_scales or {}).items():
+        dimension = _scale_dimension(blocks.get(name))
+        if dimension is not None:
+            rows.append(
+                (f"regularization.fractional_scales[{name!r}]", dimension, scale)
+            )
+    return _assumed_inputs(*rows)
+
+
 class BoundNativeRegularization(BoundRegularization):
     """Fixed native context and explicit full-state value/proximal requests."""
 
@@ -113,11 +227,6 @@ class BoundNativeRegularization(BoundRegularization):
         problem: Any,
         linearization: Any,
     ) -> None:
-        self.regularization = specification
-        self.space = space
-        self.problem = problem
-        self.baseline: ControlState = linearization.state
-        self.factor = 1.0
         known = {
             unqualified_block_name(n) for n in space.blocks if n.startswith("model.")
         }
@@ -126,6 +235,16 @@ class BoundNativeRegularization(BoundRegularization):
             raise ValueError(
                 f"fractional scales refer to inactive material blocks: {sorted(unknown)}"
             )
+        # Requests are built outside a job's serialization: fix the bare
+        # lengths and scales in the simulation's units once, here.
+        self.regularization = resolve_native_units(
+            specification, space, problem.simulation
+        )
+        self._assumed_units = bare_native_inputs(specification, space)
+        self.space = space
+        self.problem = problem
+        self.baseline: ControlState = linearization.state
+        self.factor = 1.0
         self.reference = np.zeros_like(self.baseline.values)
         if specification.reference is not None:
             reference = specification.reference
@@ -295,6 +414,7 @@ class BoundNativeRegularization(BoundRegularization):
             absolute_tolerance=spec.absolute_tolerance,
             name=self.problem.backend.job_name("regularization_" + operation),
         )
+        job._assumed_units = (*job._assumed_units, *self._assumed_units)
         self.problem.backend.run(job, postprocess_only=True)
         return job
 

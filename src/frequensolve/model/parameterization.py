@@ -1456,7 +1456,15 @@ class ParameterizedProperty(Property):
         )
 
     def with_coefficients(self, coefficients: ArrayLike) -> "ParameterizedProperty":
-        """Return a deep copy with replacement control coefficients."""
+        """Return a deep copy with replacement control coefficients.
+
+        Identity coefficients are in the property's units and inverse
+        coefficients in their reciprocal; for a property without units, those
+        are the default units of its dimension where the simulation is
+        exported (``m/s`` and ``s/m`` for a velocity with SI defaults), which
+        the solver input converts together with the reference. Log and logit
+        coefficients are dimensionless.
+        """
 
         return ParameterizedProperty(
             copy.deepcopy(self.reference),

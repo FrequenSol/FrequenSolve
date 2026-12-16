@@ -236,10 +236,20 @@ class Motion(UnitInputs):
         No second source wavelet should be applied during reconstruction. Check
         quadrature, bandwidth and frequency-spacing convergence. FrequencyDomainJob
         accepts source/source_motion directly and manages this compilation.
-        """
-        from frequensolve.simulation._frequency_motion import frequency_acquisition
 
-        return frequency_acquisition(
+        Bare positions, planar angles and source mechanism angles are read in
+        the default units in scope when this is called: the job's simulation
+        inside a job, else the built-in table; wrap a direct call in
+        ``fs.using_unit_defaults(project)`` to use a project's. The returned
+        acquisition reports them to ``check_units`` and refuses export under
+        other defaults.
+        """
+        from frequensolve.simulation._frequency_motion import (
+            bare_template_angles,
+            frequency_acquisition,
+        )
+
+        result = frequency_acquisition(
             self,
             acquisition,
             source=source,
@@ -251,6 +261,19 @@ class Motion(UnitInputs):
             ),
             physics=physics,
         )
+        result._record_bare_inputs(
+            [
+                *(
+                    (f"source_motion.{name}", dimension, value)
+                    for name, dimension, value in self._assumed_units
+                ),
+                ("source_motion.dt", "time", dt),
+                ("source_motion.frequencies", "frequency", frequencies),
+                *bare_template_angles(acquisition),
+            ],
+            "call Motion.frequency_acquisition()",
+        )
+        return result
 
     def to_fs(self) -> dict:
         # fs-time-domain-1 holds source_motion times in seconds, positions in

@@ -5,6 +5,53 @@ prepared.
 
 ## 0.9.2 (unreleased)
 
+- **More inputs follow the default units and reach the solver in them.**
+  **Breaking for bare numbers** that relied on these per-input conventions:
+  - `MeshManager.set_adapt(hmax=, hmin=, geometry_error=)` lengths are
+    written with units; bare values were read as km.
+  - Property expressions: a plain-number result carries the property's
+    units, literals added to, compared with or selected against property
+    values carry matching units, and coordinate symbols carry the axis
+    default. Bare values were read in the solver's registered units
+    (km/s, g/cm^3, GPa) or in nondimensional coordinates.
+  - `ParameterizedProperty` with a bare reference: identity and inverse
+    control coefficients are in the reference's units and converted with
+    it. They were written unconverted, so 2000 m/s with `[100]` reached the
+    solver as 102 km/s. Imaging installs its block values accordingly.
+  - `RadialModel` lengths resolve in the simulation's default length at
+    export instead of metres fixed at construction, and
+    `add_inclusion(properties=)` values follow the property defaults.
+    Bare `ModelSubdomain(fields=)` that an expression uses as a property's
+    value are written in that property's units.
+  - `reconstruct_azimuthal_pressure` and `read(delta_theta=)` read bare
+    angles in the default angle (degrees) instead of radians; quantities
+    keep their units instead of being stripped.
+  - DAS gauge centres read bare fiber paths in the default length (were km);
+    source and receiver coordinate files without units get the default length.
+  - Source mechanism angles from `add_sources(mechanism=, defaults=)` and
+    `SourceGeometry.points(mechanism=)` are read at export, in the
+    simulation's default angle.
+  - `SmoothingConfig(reference_wavelength=)` is a length in the default
+    units and accepts quantities (bare values were km).
+  - `NativeRegularization(fractional_scales=)` and
+    `ReceiverBlockDiagonal(scales=)` read bare scales in the property's
+    default units (the reciprocal for inverse blocks), accept quantities and
+    convert to the block's units; bare scales were in the registered units.
+  - `MeshParameters(limits=)` converts its bounds like other material bounds,
+    `MeshAdaptationJob(smoothing_length=)` and illumination half-widths use
+    the default length, and `HVAttribute` gains a unit-neutral `sigma`.
+  - Lengths with units combined with bare depths in `SimpleSurface.perturb`,
+    `Layer.perturb` and `sampling_grid`, and bare `Motion.frequency_acquisition`
+    inputs, raise when exported under another default length instead of
+    being silently rescaled.
+- **`check_units` reaches more inputs.** It now reports bare receiver-carpet
+  axes, coordinate files without units, encoded-source reference
+  coordinates, VTK output grids and planes, `horizontal_spacing` mappings,
+  transducer start angles, implicit-surface shapes, imaging control spaces
+  (block spacing, limits, displacement and feasibility bands), misfit
+  preprocessing, gradient tapers and windows, extensions, transfer and stage
+  smoothing lengths, HV scales, illumination widths and HV-attribute
+  coordinates. `ImagingProblem.check_units()` reports a problem's inputs.
 - **Mesh generator bounds are global.** The solver meshes `l_bound`/`u_bound`
   as a box in the global frame and ignores a generator `system`, so a
   generator `system` other than `"global"` is now a validation and export
@@ -279,15 +326,24 @@ prepared.
   a known catalog raise before any job runs, naming the missing entry and what
   works instead; `TransientJob(control_sensitivities=...)` accepts coupled
   physics.
-- Submitting a job reports dimensional inputs given as bare numbers, such as
-  a material density, an adaptivity frequency or a source position, with the
-  units the solver will read each one in. `Project(missing_units=...)` picks
+- Submitting a job reports dimensional inputs given as bare numbers whose
+  units nothing declared, such as a material density or a source position
+  in a dimension the project and simulation set no default for, with the
+  built-in units the solver will read each one in. Bare numbers read in a
+  declared default (`Project(units=...)`, `simulation.units.defaults`) and
+  times and frequencies (always s and Hz) are not flagged, so a project that
+  declares its units needs no `"assume"` and still hears about a dimension
+  it left out. Material values that are implausible in SI (wave speeds
+  below 20 m/s, densities below 25 kg/m^3 and the like) make the table name
+  the km, km/s, g/cm^3 units bare numbers had before 0.9.2 and the
+  `Project(units=...)` that declares them. `Project(missing_units=...)` picks
   what happens: `"warn"` (default) issues a `MissingUnitsWarning` with the
   table, `"error"` raises `MissingUnitsError` before anything is saved, and
-  `"assume"` accepts the assumed units. `simulation.check_units()` and
-  `job.check_units()` return the report ahead of time. The setting is saved
-  with the project only when it is not the default; solver inputs and task
-  fingerprints are unchanged.
+  `"assume"` accepts the built-in units. `simulation.check_units()` and
+  `job.check_units()` list every bare input ahead of time;
+  `report.undeclared` holds the ones the setting applies to. The setting is
+  saved with the project only when it is not the default; solver inputs and
+  task fingerprints are unchanged.
 - Model authoring takes tabulated depths with units directly:
   `model.add_surface(name="dome", x=x, depth=depth)` with Pint arrays, or
   `fs.depth_curve(x, depth)` for any depth or aperture `DataArray` (also

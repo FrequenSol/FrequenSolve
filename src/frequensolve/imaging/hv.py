@@ -21,7 +21,14 @@ if TYPE_CHECKING:
 
 import numpy as np
 
-from frequensolve.units import Q_, is_quantity, simulation_default_units
+from frequensolve.units import (
+    Q_,
+    UnitInputs,
+    UnitReport,
+    _assumed_inputs,
+    is_quantity,
+    simulation_default_units,
+)
 
 from ._artifacts import ControlVectorFile
 from ._backend import fingerprint
@@ -34,7 +41,7 @@ __all__ = ["HV", "HVProblem", "HVLinearization"]
 
 
 @dataclass(frozen=True)
-class HV:
+class HV(UnitInputs):
     """HV auxiliary problem settings.
 
     ``scale`` is a fixed positive pressure amplitude: a quantity, or a bare
@@ -59,6 +66,8 @@ class HV:
     max_iterations: int = 150
     relative_energy_tolerance: float = 1e-6
     relative_stationarity_tolerance: float = 1e-4
+
+    _unit_inputs = {"scale": "pressure"}
 
     def __post_init__(self) -> None:
         Normalization.explicit(self.scale, reduction="sum")
@@ -249,6 +258,9 @@ class HVProblem:
                 )
         if any(group.survey is not None for group in sim.acquisition.receiver_groups):
             raise ValueError("HV requires dense receiver sampling")
+        # Reported by check_units and by every HV job.
+        self._assumed_units = _assumed_inputs(("hv.scale", "pressure", hv.scale))
+        self._authored_hv = hv
         if not is_quantity(hv.scale) and not isinstance(hv.scale, Mapping):
             # A bare scale is in the simulation's default pressure.
             units = simulation_default_units(sim, "pressure")
@@ -281,6 +293,16 @@ class HVProblem:
     def identity(self) -> dict[str, Any]:
         return {**self._problem.identity(), "hv": self.hv.to_dict()}
 
+    def check_units(self) -> UnitReport:
+        """Find inputs of this problem given as bare numbers, ``hv.scale`` included."""
+
+        from .problem import _check_authored
+
+        return _check_authored(
+            (("hv", self._authored_hv), *self._problem._authored_inputs()),
+            self.simulation,
+        )
+
     def restrict(
         self,
         *args: Any,
@@ -293,7 +315,7 @@ class HVProblem:
             raise ValueError(
                 "HV's objective cannot be replaced or smoothed; use model regularization in FWI"
             )
-        view = HVProblem(self._problem.restrict(*args, **kwargs), self.hv)
+        view = HVProblem(self._problem.restrict(*args, **kwargs), self._authored_hv)
         view._cache = self._cache
         return view
 
@@ -356,6 +378,8 @@ class HVProblem:
                 weights=base.weights,
                 preserve_task_outputs=True,
             )
+            # The payload carries the resolved scale; report the authored one.
+            job._assumed_units = (*job._assumed_units, *self._assumed_units)
             base.backend.run(job)
             failures = job.failed_tasks()
             if failures:

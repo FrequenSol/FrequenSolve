@@ -137,7 +137,7 @@ from frequensolve.inversion.trust_region import (
     GaussNewtonResult,
     minimize_gauss_newton_trust_region,
 )
-from frequensolve.units import _frequencies_in_hz
+from frequensolve.units import UnitInputs, _frequencies_in_hz
 from frequensolve.util.atomic import atomic_output_path
 
 __all__ = [
@@ -413,7 +413,7 @@ def curvature_scaling(
 
 
 @dataclass(frozen=True)
-class Stage:
+class Stage(UnitInputs):
     """One continuation stage of an inversion.
 
     Args:
@@ -489,6 +489,8 @@ class Stage:
     curvature: Optional[CurvatureTransfer] = None
     penalty: Optional[float] = None
     band: Any = None
+
+    _unit_inputs = {"mesh_smoothing_length": "length"}
 
     def __post_init__(self) -> None:
         if self.penalty is not None:

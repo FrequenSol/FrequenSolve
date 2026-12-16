@@ -133,7 +133,7 @@ def test_pint_inputs_ignore_defaults(tmp_path):
     assert (list(mesh["u_bound"]), mesh["units"]) == ([2000, 1000], "m")
 
 
-def test_report_and_warning_name_the_default_and_its_source(tmp_path):
+def test_report_names_declared_defaults_and_submitting_accepts_them(tmp_path):
     project = fs.Project(name="p", path=tmp_path, units={"length": "km"})
     sim = _simulation(project)
     sim.units.defaults["density"] = "g/cm^3"
@@ -153,11 +153,12 @@ def test_report_and_warning_name_the_default_and_its_source(tmp_path):
     assert "mesh.mesh.u_bound" in table and "project" in table
     assert "Project(units=" in table
 
-    with pytest.warns(MissingUnitsWarning, match="simulation"):
-        report.enforce("warn")
+    # Both defaults were declared, so submitting reads them as written.
+    assert not report.undeclared
     with warnings.catch_warnings():
         warnings.simplefilter("error", MissingUnitsWarning)
-        report.enforce("assume")
+        report.enforce("warn")
+        report.enforce("error")
 
 
 def test_job_payload_uses_the_simulation_defaults(tmp_path):

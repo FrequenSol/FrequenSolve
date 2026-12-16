@@ -4,12 +4,18 @@
 
 """Experimental amplitude-insensitive HV composed with native spectral jets."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 import numpy as np
 
-from frequensolve.units import Q_, is_quantity, simulation_default_units
+from frequensolve.units import (
+    Q_,
+    UnitInputs,
+    _assumed_inputs,
+    is_quantity,
+    simulation_default_units,
+)
 
 from ._hv_research import HVResearchSolver, endpoint_projection
 from .receiver_pool import ReceiverPool
@@ -17,7 +23,7 @@ from .spectral_attributes import SpectralAttribute, SpectralJetLinearization
 
 
 @dataclass(frozen=True)
-class HVAttribute:
+class HVAttribute(UnitInputs):
     """Research settings; endpoints use seconds and physical receiver distances.
 
     ``traveltime`` compares pooled Re(M1/M0); ``compressed_traveltime`` applies
@@ -33,6 +39,12 @@ class HVAttribute:
     local-floor Student-t weights centers uniformly, like the HV variants.
     This uses an independent Q1 auxiliary discretization, not native HV's
     adaptive high-order solver. No qualified Hessian approximation is exposed.
+
+    The receiver pooling width is ``sigma``: a length quantity, or a bare
+    number in the simulation's default length (``m`` unless
+    ``Project(units=...)`` says otherwise), resolved by
+    :class:`HVAttributeProblem`. Without it, ``sigma_m`` gives the width in
+    metres (a length quantity is converted).
     """
 
     kind: str = "traveltime"
@@ -46,8 +58,19 @@ class HVAttribute:
     lambda_: float = 0.01
     epsilon: float = 0.001
     loss_scale: float = 0.03223448807274354
+    sigma: Any = None
+
+    _unit_inputs = {"sigma": "length"}
 
     def __post_init__(self) -> Any:
+        if is_quantity(self.sigma_m):
+            object.__setattr__(self, "sigma_m", float(self.sigma_m.to("m").magnitude))
+        if self.sigma is not None:
+            width = (
+                self.sigma.to("m").magnitude if is_quantity(self.sigma) else self.sigma
+            )
+            if not np.isfinite(width) or width <= 0:
+                raise ValueError("sigma must be finite and positive")
         if self.kind not in {
             "traveltime",
             "compressed_traveltime",
@@ -162,7 +185,7 @@ class HVAttributeProblem:
     VJPs. Shared raw problems reuse the forward jets across attribute variants.
     Coordinates must identify every physical output receiver: length
     quantities, or bare numbers in the simulation's default length (``m``
-    unless ``Project(units=...)`` says otherwise). ``sigma_m`` is in metres.
+    unless ``Project(units=...)`` says otherwise), like ``config.sigma``.
     Restriction retains the objective; use first-order optimization only.
     """
 
@@ -173,8 +196,16 @@ class HVAttributeProblem:
             raise ValueError("HV attributes require independent physical shots")
         if not isinstance(config, HVAttribute):
             raise TypeError("config must be HVAttribute")
+        # Authored inputs, kept for check_units and restricted views.
+        self._authored = (config, coordinates)
+        self._assumed_units = _assumed_inputs(("coordinates", "length", coordinates))
+        units = simulation_default_units(problem.simulation, "length")
+        if config.sigma is not None:
+            sigma = config.sigma
+            if not is_quantity(sigma):
+                sigma = Q_(float(sigma), units)
+            config = replace(config, sigma_m=float(sigma.to("m").magnitude), sigma=None)
         if not is_quantity(coordinates):
-            units = simulation_default_units(problem.simulation, "length")
             coordinates = Q_(np.asarray(coordinates, dtype=float), units)
         x = np.asarray(coordinates.to("m").magnitude, float)
         if x.ndim == 1:
@@ -217,10 +248,21 @@ class HVAttributeProblem:
             "coordinates_m": np.asarray(self.coordinates.to("m").magnitude).tolist(),
         }
 
-    def restrict(self, **kwargs: Any) -> Any:
-        return type(self)(
-            self.raw.restrict(**kwargs), self.config, coordinates=self.coordinates
+    def check_units(self) -> Any:
+        """Find inputs of this problem given as bare numbers, coordinates included."""
+
+        from .problem import _check_authored
+
+        authored = getattr(self.raw, "_authored_inputs", None)
+        return _check_authored(
+            (("config", self._authored[0]), *(authored() if authored else ())),
+            self.raw.simulation,
+            assumed=self._assumed_units,
         )
+
+    def restrict(self, **kwargs: Any) -> Any:
+        config, coordinates = self._authored
+        return type(self)(self.raw.restrict(**kwargs), config, coordinates=coordinates)
 
     def linearize(self, v: Any = None, *, gradient: Any = True) -> Any:
         point = self.raw.vector(None if v is None else self.raw.state_from(v))

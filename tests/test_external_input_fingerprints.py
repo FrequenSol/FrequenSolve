@@ -627,6 +627,7 @@ def test_job_saves_write_each_simulation_content_once(tmp_path, monkeypatch):
         ParameterizedProperty,
     )
     from frequensolve.simulation import simulation as module
+    from frequensolve.units import ureg
     from tests.imaging_fakes import layered_simulation
 
     simulation = layered_simulation(tmp_path / "project", save=False)
@@ -637,7 +638,11 @@ def test_job_saves_write_each_simulation_content_once(tmp_path, monkeypatch):
         coefficients=np.arange(12.0),
     )
     sediment = next(s for s in simulation.model.subdomains if s.name == "sediment")
-    sediment.properties["vp"] = ParameterizedProperty(1900.0, id="vp", control=control)
+    # A reference in km/s keeps the coefficients in km/s as written.
+    reference = 1.9 * ureg.km / ureg.s
+    sediment.properties["vp"] = ParameterizedProperty(
+        reference, id="vp", control=control
+    )
     written = []
     write = module.atomic_write_json
     monkeypatch.setattr(

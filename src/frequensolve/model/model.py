@@ -3,7 +3,7 @@
 import copy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Mapping, Optional, Union
+from typing import Any, Dict, Iterator, List, Literal, Mapping, Optional, Tuple, Union
 
 import xarray as xr
 
@@ -20,11 +20,12 @@ from frequensolve.model.parameterization import MeshPropertySpace
 from frequensolve.model.property import (
     Property,
     PropertyMap,
+    _expression_field_units,
     _write_default_units,
     canonical_property_name,
 )
 from frequensolve.model.regions import ModelRegion
-from frequensolve.units import UnitInputs, default_units
+from frequensolve.units import UnitInputs, _is_unitless, default_units
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.mixins import (
     ExportContext,
@@ -62,8 +63,14 @@ def _saved_property_payload(name: str, value: Any) -> Any:
 
 
 @dataclass(kw_only=True)
-class ModelSubdomain(ExtraFieldsMixin):
+class ModelSubdomain(UnitInputs, ExtraFieldsMixin):
     """Material subdomain associated with one mesh block.
+
+    A field that a property expression takes as the property's value (a
+    ``case`` branch, an addend, a scaled operand) is in that property's units:
+    a bare field is written in the property's units, else in the default units
+    of its dimension, and :func:`~frequensolve.units.check_units` reports it.
+    Other bare fields are written as they are.
 
     Args:
         mesh_block_id: Solver mesh-block identifier. ``-1`` may be used for
@@ -195,6 +202,27 @@ class ModelSubdomain(ExtraFieldsMixin):
 
         return self.properties[key].get()
 
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        units = _expression_field_units(self.properties)
+        for name, prop in self.fields.items():
+            field_units, assumed = units.get(name, (None, False))
+            if not assumed or prop.units is not None:
+                continue
+            if prop.expression is None and _is_unitless(prop.darr):
+                yield f"fields[{name!r}]", field_units, prop.darr
+
+    def _fields_to_fs(self, ctx: ExportContext, **factories: Any) -> Dict[str, Any]:
+        """Serialize the fields, giving bare property-valued fields units."""
+
+        payload = self.fields.to_fs(
+            ctx=ctx, preserve_inline_coordinates=True, **factories
+        )
+        for name, (units, _) in _expression_field_units(self.properties).items():
+            item = payload.get(name)
+            if isinstance(item, dict) and "units" not in item:
+                _write_default_units(item, units)
+        return payload
+
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
         """Serialize the subdomain for solver input.
 
@@ -236,11 +264,10 @@ class ModelSubdomain(ExtraFieldsMixin):
             ),
             **(
                 {
-                    "fields": self.fields.to_fs(
-                        ctx=ctx,
+                    "fields": self._fields_to_fs(
+                        ctx,
                         file_factory=field_file if ctx.path is not None else None,
                         dataset_factory=field_dataset,
-                        preserve_inline_coordinates=True,
                     )
                 }
                 if self.fields

@@ -23,6 +23,7 @@ from typing import (
     Any,
     ClassVar,
     Dict,
+    Iterator,
     List,
     Literal,
     Mapping,
@@ -38,6 +39,9 @@ import xarray as xr
 from frequensolve.imaging.data import ObservedGroup
 from frequensolve.imaging.time_window import TimeWindow, time_windows
 from frequensolve.units import (
+    UnitInputs,
+    _as_unit_defaults,
+    _is_unitless,
     _with_units,
     is_quantity,
     unit_expression,
@@ -1084,12 +1088,18 @@ _DIMENSIONAL_HOOK_PARAMS: Dict[str, Dict[str, str]] = {
 }
 
 
+def _dimensional_params(kind: str, params: Mapping[str, Any]) -> Dict[str, str]:
+    """Return ``{parameter: dimension}`` of a hook's dimensional parameters."""
+
+    if kind == "offset_taper" and params.get("scale") == "domain_fraction":
+        return {}
+    return _DIMENSIONAL_HOOK_PARAMS.get(kind, {})
+
+
 def _with_default_units(kind: str, params: Dict[str, Any]) -> None:
     """Write bare dimensional parameters of a hook with their default units."""
 
-    if kind == "offset_taper" and params.get("scale") == "domain_fraction":
-        return
-    for key, dimension in _DIMENSIONAL_HOOK_PARAMS.get(kind, {}).items():
+    for key, dimension in _dimensional_params(kind, params).items():
         value = params.get(key)
         if value is not None and not isinstance(value, Mapping):
             params[key] = _with_units(value, dimension)
@@ -1137,7 +1147,7 @@ def _stage(stage: str) -> str:
 
 
 @dataclass(frozen=True)
-class Preprocess:
+class Preprocess(UnitInputs):
     """One ``fs-preprocess-hook-1`` object.
 
     Use the classmethods, one per Sauce built-in hook kind, to author hooks
@@ -1160,6 +1170,16 @@ class Preprocess:
     )
 
     _MAX_INLINE_TRACE_WEIGHTS: ClassVar[int] = 256
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        """Yield the bare dimensional parameters, read in the default units."""
+
+        yield from super()._unitless_inputs(defaults)
+        defaults = _as_unit_defaults(defaults)
+        for key, dimension in _dimensional_params(self.kind, self.params).items():
+            value = self.params.get(key)
+            if _is_unitless(value):
+                yield f"params[{key!r}]", defaults.unit_for(dimension), value
 
     def __post_init__(self) -> None:
         kind = str(self.kind).strip()
@@ -1951,7 +1971,7 @@ class ObjectiveTerm:
         )
 
 
-class Misfit:
+class Misfit(UnitInputs):
     """Data misfit: objective terms plus receiver-group and hook settings.
 
     Build one with the constructors :meth:`l2`, :meth:`huber`,
@@ -2047,6 +2067,14 @@ class Misfit:
             str(name): _hooks(hooks)
             for name, hooks in dict(group_preprocess or {}).items()
         }
+
+    def _unit_children(self) -> Iterator[Tuple[str, Any]]:
+        """Yield the hooks and terms, whose bare dimensional parameters are reported."""
+
+        yield "preprocess", self.preprocess
+        yield "group_preprocess", self.group_preprocess
+        if self._terms is not None:
+            yield "terms", self._terms
 
     @staticmethod
     def _normalize_weights(weights: Any) -> Any:

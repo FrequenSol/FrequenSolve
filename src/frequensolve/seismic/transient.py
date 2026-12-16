@@ -36,6 +36,17 @@ def _job_receiver_group(job: Any, group: Any) -> Any:
     return next((g for g in groups if g.name == group), None)
 
 
+def _job_unit_defaults(job: Any) -> Any:
+    """Return the default units the job's simulation reads bare numbers in."""
+    from frequensolve.units import simulation_unit_defaults
+
+    try:
+        simulation = job.effective_simulation
+    except Exception:
+        simulation = None
+    return simulation_unit_defaults(simulation)
+
+
 # Per-sample shards (fs-time-step-1) and held block shards (fs-time-steps-1),
 # whose payloads carry a leading sample axis matching the time_step vector.
 _TIME_SCHEMAS = ("fs-time-step-1", "fs-time-steps-1")
@@ -305,6 +316,7 @@ class TransientDataset:
                         group,
                         output.sizes["receiver"],
                         _job_receiver_group(self.job, group),
+                        _job_unit_defaults(self.job),
                     )
                 )
                 from frequensolve.simulation._acquisition_motion import (
@@ -475,10 +487,18 @@ class ModalTransientDataset:
         return values
 
     def read(self, group: Any, *, steps: Any = None, delta_theta: Any = 0.0) -> Any:
-        """Reconstruct pressure at receiver-minus-source angle(s), in radians."""
-        from frequensolve.seismic.azimuthal import reconstruct_azimuthal_pressure
+        """Reconstruct pressure at receiver-minus-source angle(s).
 
-        return reconstruct_azimuthal_pressure(self._read(group, steps), delta_theta)
+        ``delta_theta`` takes Pint angles; bare numbers are read in the job
+        simulation's default angle (degrees unless its project or simulation
+        sets another).
+        """
+        from frequensolve.seismic.azimuthal import reconstruct_azimuthal_pressure
+        from frequensolve.units import using_unit_defaults
+
+        values = self._read(group, steps)
+        with using_unit_defaults(_job_unit_defaults(self.job)):
+            return reconstruct_azimuthal_pressure(values, delta_theta)
 
     def time_domain(
         self,
