@@ -272,7 +272,7 @@ class ImageDomainProblem:
             for offsets, _, _ in self.shifts._groups()
         ):
             raise ValueError("Include zero spatial shift for point-spread imaging")
-        options = {"action": "point_spread"}
+        options: dict[str, Any] = {"action": "point_spread"}
         if reflectivity is not None:
             r = _numbers(reflectivity, "")
             if r.shape != self._shape or not np.all(np.isfinite(r)):

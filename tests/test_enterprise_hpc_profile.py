@@ -772,7 +772,9 @@ def test_backend_probe_reads_the_dispatcher_routing_directory(
 
     root = tmp_path / "bundle"
     (root / "bin").mkdir(parents=True)
-    (root / "bin" / "FS_seismic").write_bytes(b"dispatcher")
+    dispatcher = root / "bin" / "FS_seismic"
+    dispatcher.write_bytes(b"dispatcher")
+    dispatcher.chmod(0o755)
     installed = {}
     for name in ("fs2d_s", "fs3d"):
         (root / "bin" / name).write_bytes(name.encode())
@@ -788,7 +790,7 @@ def test_backend_probe_reads_the_dispatcher_routing_directory(
     (elsewhere / "fs2d_s").write_bytes(b"fs2d_s")
     site = _Site(
         config=SlurmSiteConfig(hostname="login.example.invalid", queue="q"),
-        solver=str(root / "bin" / "FS_seismic"),
+        solver=str(dispatcher),
         work_dir="/synthetic/work",
         environment={"FS_SOLVER_PATH": str(elsewhere)} if override else None,
     )

@@ -52,6 +52,7 @@ def endpoints(
         if "midpoints" in spec
         else np.arange(np.prod(n))
     )
+    ids: np.ndarray
     if len(center) == np.prod(n):
         ids = np.arange(len(center))
     else:

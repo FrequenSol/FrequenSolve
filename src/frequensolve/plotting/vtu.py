@@ -6,6 +6,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1216,8 +1217,6 @@ def _tessellated(mesh: pv.DataSet) -> pv.DataSet:
     error 16 times smaller, below a pixel at ordinary sizes.
     """
 
-    from importlib import import_module
-
     vtk = import_module("vtkmodules.vtkCommonDataModel")
 
     types = getattr(mesh, "celltypes", None)
@@ -1235,7 +1234,7 @@ def _clip_actors_to_box(actors, box: Sequence[float], scale: Sequence[float]) ->
     clipping planes trim what is drawn to the window itself.
     """
 
-    from vtkmodules.vtkCommonDataModel import vtkPlane
+    vtk = import_module("vtkmodules.vtkCommonDataModel")
 
     for actor in actors:
         mapper = actor.GetMapper()
@@ -1244,7 +1243,7 @@ def _clip_actors_to_box(actors, box: Sequence[float], scale: Sequence[float]) ->
             if low == high:
                 continue
             for value, sign in ((low, 1.0), (high, -1.0)):
-                plane = vtkPlane()
+                plane = vtk.vtkPlane()
                 origin = [0.0, 0.0, 0.0]
                 origin[axis] = value * scale[axis]
                 normal = [0.0, 0.0, 0.0]

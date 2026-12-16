@@ -191,7 +191,10 @@ def _frequency_indices(available: np.ndarray, targets: np.ndarray) -> np.ndarray
 
 
 def _ordered_weights(
-    weights: Any, frequencies: Sequence[complex], *, quadrature: bool = False
+    weights: Any,
+    frequencies: Sequence[complex] | np.ndarray,
+    *,
+    quadrature: bool = False,
 ) -> Any:
     """Align labelled weights before callers strip coordinates or validate values."""
     labelled = isinstance(weights, xr.DataArray)

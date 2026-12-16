@@ -559,11 +559,11 @@ def _paired_windows(
     volume = max(_window_size(left, shape), _window_size(right, shape))
     if prod(map(len, centers)) >= volume:
         return left, right, material
-    offsets = np.zeros((int(valid.sum()), len(dims)), dtype=np.intp)
+    all_offsets = np.zeros((int(valid.sum()), len(dims)), dtype=np.intp)
     for i, d in enumerate(dims):
         if d in shifts:
-            offsets[:, i] = np.asarray(shifts[d])[valid]
-    offsets = np.unique(offsets, axis=0)
+            all_offsets[:, i] = np.asarray(shifts[d])[valid]
+    offsets = np.unique(all_offsets, axis=0)
     # Bound the planning work by the number of rows we would otherwise read.
     # Dense or highly overlapping apertures keep cheap rectangular views.
     if len(offsets) * prod(map(len, centers)) >= volume:
