@@ -13,7 +13,7 @@ import xarray as xr
 # exports during initialization.
 import frequensolve.seismic.trace_record as _trace_record  # noqa: F401
 from frequensolve.geometry.grids import CartesianGrid
-from frequensolve.units import _magnitude_in
+from frequensolve.units import LEGACY_DEFAULT_UNITS, _magnitude_in
 
 
 @dataclass(frozen=True)
@@ -280,13 +280,20 @@ def fiber_channel_centres(
         units: Length units of ``starts``.
         receiver_group: Receiver group that defined the fiber.
 
+    The fiber's bare lengths (path coordinates without units, gauge length,
+    channel spacing) are read in the default length in scope: wrap the call
+    in :func:`~frequensolve.units.using_unit_defaults` with the simulation
+    that defined the group.
+
     Returns:
         ``(centres, distance)`` in ``units``: centre positions and the arc
         length from the start of the cable to each centre. ``None`` when the
-        group is not a plain fiber, when its lengths lack units, or when the
-        stored positions do not start at the authored cable path (so the
-        convention cannot be confirmed); the stored positions then stand.
+        group is not a plain fiber, or when the stored positions do not start
+        at the authored cable path (so the convention cannot be confirmed);
+        the stored positions then stand.
     """
+
+    from frequensolve.units import default_units
 
     device = _fiber_device(receiver_group)
     if device is None or any(
@@ -296,11 +303,12 @@ def fiber_channel_centres(
     starts = np.asarray(starts, dtype=float)
     if starts.ndim != 2 or len(starts) < 2 or not units:
         return None
+    length = default_units("length")
     coordinates: Any = getattr(receiver_group, "coordinates", None)
     try:
         path = _length_quantity(
             np.asarray(coordinates.get(None), dtype=float),
-            getattr(coordinates, "units", None) or "km",
+            getattr(coordinates, "units", None) or length,
         )
         path = np.asarray(path.to(units).magnitude, dtype=float)
     except Exception:
@@ -309,7 +317,7 @@ def fiber_channel_centres(
         return None
     chords = np.linalg.norm(np.diff(starts, axis=0), axis=1)
     distance_along = np.concatenate([[0.0], np.cumsum(chords)])
-    gauge = _length_quantity(device.gauge_length, None)
+    gauge = _length_quantity(device.gauge_length, length)
 
     if device.coordinate_mode == "gauge_centers":
         # The authored points are the centres; the stored starts sit half a
@@ -323,15 +331,13 @@ def fiber_channel_centres(
     tolerance = 1e-6 * max(float(np.median(chords)), 1.0)
     if np.linalg.norm(starts[0] - path[0]) > tolerance:
         return None
-    # Half a gauge in channel spacings: unit-free when both lengths are bare.
-    spacing = device.channel_spacing
+    # Half a gauge in channel spacings.
+    spacing = _length_quantity(device.channel_spacing, length)
     ratio = 0.5
     if spacing is not None:
-        if (gauge is None) != (_length_quantity(spacing, None) is None):
+        if gauge is None:
             return None
-        gauge_length = _length_quantity(device.gauge_length, "m")
-        spacing_length = _length_quantity(spacing, "m")
-        ratio = 0.5 * float((gauge_length / spacing_length).to("").magnitude)
+        ratio = 0.5 * float((gauge / spacing).to("").magnitude)
     at = np.arange(len(starts), dtype=float) + ratio
     distance = _extend_linear(distance_along, at)
     if gauge is not None:
@@ -502,7 +508,10 @@ def _source_coordinate_in(
             return None
         if isinstance(source_units, (list, tuple)):
             source_units = source_units[axis]
-        return float(Q_(values[axis], str(source_units or "km")).to(units).magnitude)
+        # Trace stores written since default units carry their units; older
+        # ones held bare source coordinates in the legacy default length.
+        source_units = source_units or LEGACY_DEFAULT_UNITS["length"]
+        return float(Q_(values[axis], str(source_units)).to(units).magnitude)
     except Exception:
         return None
 
@@ -549,7 +558,13 @@ def _group_definition_axis(
             f"the gather {count}"
         )
     stored = getattr(coordinates, "units", None)
-    stored_units = unit_expression(stored) if stored is not None else "km"
+    # Simulation files written since default units give receiver coordinates
+    # their units; older ones held bare coordinates in the legacy length.
+    stored_units = (
+        unit_expression(stored)
+        if stored is not None
+        else LEGACY_DEFAULT_UNITS["length"]
+    )
     if units:
         try:
             values = np.asarray(Q_(values, stored_units).to(units).magnitude)

@@ -65,6 +65,7 @@ from frequensolve.imaging.problem import (
     _project_path,
     _resolve_path,
     _Shared,
+    _smoothing_identity,
     _vector_from_file,
 )
 from frequensolve.imaging.time_window import passband_hz
@@ -738,9 +739,7 @@ class TransientImagingProblem(ImagingProblem):
             "band": band,
             "route": route,
             "frequencies": [],
-            "smoothing": (
-                None if self.smoothing is None else self.smoothing.to_control_fs()
-            ),
+            "smoothing": _smoothing_identity(self.smoothing, self.simulation),
             "regularization": (
                 None if self.regularization is None else self.regularization.payload()
             ),
@@ -973,6 +972,11 @@ class TransientImagingProblem(ImagingProblem):
         )
         if hasattr(template, "_imported_point_source"):
             job._imported_point_source = copy.deepcopy(template._imported_point_source)
+        if "Regularization" in request and self.regularization is not None:
+            job._assumed_units = (
+                *job._assumed_units,
+                *getattr(self.regularization, "_assumed_units", ()),
+            )
         return job
 
     def dry_run(self, v: Any = None) -> Dict[str, Any]:
@@ -1149,7 +1153,8 @@ class TransientRegularization:
         problem: "TransientImagingProblem",
         state: ControlState,
     ) -> None:
-        self.regularization = regularization
+        from ._native_regularization import bare_native_inputs, resolve_native_units
+
         space = problem.space
         self.active = [
             unqualified_block_name(name)
@@ -1164,6 +1169,13 @@ class TransientRegularization:
             raise ValueError(
                 f"fractional scales refer to inactive material blocks: {sorted(unknown)}"
             )
+        # Requests are built outside a job's serialization: fix the bare
+        # lengths and scales in the simulation's units once, here.
+        self.regularization = resolve_native_units(
+            regularization, space, problem.simulation
+        )
+        # Jobs carry the resolved values; they report the authored bare ones.
+        self._assumed_units = bare_native_inputs(regularization, space)
         full = problem._shared.space
         self._model_digest = block_digest(np.ascontiguousarray(state.values))
         self._reference_digest: Optional[str] = None

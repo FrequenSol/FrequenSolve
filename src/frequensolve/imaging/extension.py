@@ -110,6 +110,9 @@ from frequensolve.imaging.operators import (
 from frequensolve.inversion.validation import gradient_taylor_test, real_adjoint_test
 from frequensolve.solver import EXTENSION_HALF_LAGS, INNER_FIT_RELATIVE_DAMPING
 from frequensolve.units import (
+    UnitInputs,
+    _as_unit_defaults,
+    _assumed_inputs,
     default_units,
     is_quantity,
     simulation_default_units,
@@ -381,7 +384,7 @@ def Lags(*args: Any, **kwargs: Any) -> NoReturn:  # noqa: N802 - removed class n
 
 
 @dataclasses.dataclass(frozen=True)
-class HalfOffsets:
+class HalfOffsets(UnitInputs):
     """Spatial half-offset axis on one material control.
 
     Args:
@@ -403,6 +406,9 @@ class HalfOffsets:
     artifact: Optional[Union[str, Path]] = None
 
     axis: str = dataclasses.field(default="offset", init=False, repr=False)
+
+    # Reported while ``units`` is unset (bare numbers in the default length).
+    _unit_inputs = {"half_offsets": "length"}
 
     def __post_init__(self) -> None:
         control = str(self.control).strip()
@@ -526,7 +532,7 @@ def _unconverged_detail(report: Any, extension: "Extension") -> str:
 
 
 @dataclasses.dataclass(frozen=True)
-class Extension:
+class Extension(UnitInputs):
     """Auxiliary model extension: fields plus the inner-solve settings.
 
     The inner fit solves ``(BᴴWB + lambda I + P) t = BᴴW r`` for the taps
@@ -821,6 +827,25 @@ class Extension:
                 0
             ]
         )
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        """Yield a bare ``offset_scale`` (read in the default length)."""
+
+        yield from super()._unitless_inputs(defaults)
+        for name, units, value in self._bare_lengths():
+            yield name, _as_unit_defaults(defaults).unit_for(units), value
+
+    def _bare_lengths(self) -> Tuple[Tuple[str, str, Any], ...]:
+        """Return the ``(path, "length", value)`` inputs without units.
+
+        Paths are relative to this extension; half-offset fields report
+        their own when walked.
+        """
+
+        scale = self.offset_scale
+        if scale is None or scale.get("units") is not None:
+            return ()
+        return _assumed_inputs(("offset_scale", "length", scale["value"]))
 
     def offset_scale_meters(self) -> Optional[float]:
         if self.offset_scale is None:
@@ -2019,9 +2044,22 @@ class ExtendedProblem:
         if not isinstance(extension, Extension):
             raise TypeError("extension must be an Extension")
         self._problem = problem
-        # Bare extension lengths are in the simulation's default length.
+        # The authored extension keeps its bare lengths for check_units; the
+        # bound one reads them in the simulation's default length.
+        self._authored_extension = extension
         self.extension = extension.with_default_length(
             simulation_default_units(problem.simulation, "length")
+        )
+        self._assumed_units = _assumed_inputs(
+            *(
+                (f"extension.fields[{i}].half_offsets", "length", f.half_offsets)
+                for i, f in enumerate(extension.fields)
+                if isinstance(f, HalfOffsets) and f.units is None
+            ),
+            *(
+                (f"extension.{name}", dimension, value)
+                for name, dimension, value in extension._bare_lengths()
+            ),
         )
         self._damping_store = (
             DampingStore(Path(problem.workdir) / "extension")
@@ -2161,9 +2199,22 @@ class ExtendedProblem:
 
         return ExtendedProblem(
             self._problem.restrict(*args, **kwargs),
-            self.extension,
+            self._authored_extension,
             _cache=self._cache,
             _damping_store=self._damping_store,
+        )
+
+    def check_units(self) -> Any:
+        """Find inputs of this problem given as bare numbers, the extension's included."""
+
+        from .problem import _check_authored
+
+        return _check_authored(
+            (
+                ("extension", self._authored_extension),
+                *self._problem._authored_inputs(),
+            ),
+            self.simulation,
         )
 
     # -- damping ----------------------------------------------------------------
@@ -2356,7 +2407,7 @@ class ExtendedProblem:
     ) -> FWIOperatorJob:
         problem = self._problem
         shared = problem._shared
-        return FWIOperatorJob(
+        job = FWIOperatorJob(
             shared.backend.job_name("xlinearize"),
             shared.simulation,
             list(problem.frequencies),
@@ -2379,6 +2430,9 @@ class ExtendedProblem:
                 "stack_weights": _weights(self, len(problem.frequencies)).tolist(),
             },
         )
+        # The request carries the bound lengths; report the authored bare ones.
+        job._assumed_units = (*job._assumed_units, *self._assumed_units)
+        return job
 
     def _linearize_state(self, state: Optional[ControlState]) -> ExtensionLinearization:
         problem = self._problem

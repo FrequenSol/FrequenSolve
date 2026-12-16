@@ -24,6 +24,7 @@ from frequensolve.model.property import (
     _coord_units,
     _coords_in_data_units,
     _interp_holding_edges,
+    _record_bare_lengths,
     canonical_property_name,
 )
 from frequensolve.units import (
@@ -280,7 +281,12 @@ class LayeredSamplingMixin:
             # A tiny tolerance keeps an exact division from adding a sample.
             counts.append(max(2, int(np.ceil((high - low) / step - 1e-9)) + 1))
         samples = self._uniform_samples(counts, axes, axes_units)
-        return samples.copy(data=np.zeros(samples.shape))
+        grid = samples.copy(data=np.zeros(samples.shape))
+        if target is None and any(is_quantity(value) for value in values):
+            # Spacings with units were converted to the default length here;
+            # a perturbation on the grid checks it again on export.
+            _record_bare_lengths(grid, spacing_units)
+        return grid
 
     def smooth(self, n: ArrayLike, sigma, **kwargs):
         """Smooth sampled material properties and write them back to each layer.

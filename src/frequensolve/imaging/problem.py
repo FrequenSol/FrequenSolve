@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import hashlib
 import itertools
 import json
@@ -58,6 +59,7 @@ from typing import (
     Callable,
     Dict,
     Iterable,
+    Iterator,
     List,
     Mapping,
     Optional,
@@ -115,6 +117,7 @@ from frequensolve.imaging.controls import (
     MeshParameters,
     ResolvedBlock,
     SupportMask,
+    _model_coefficient_factor,
     _same_basis,
     source_metres_per_unit,
 )
@@ -142,7 +145,10 @@ from frequensolve.solver import (
 )
 from frequensolve.units import (
     UnitDefaults,
+    UnitInputs,
+    UnitReport,
     _solver_frequencies_in_hz,
+    check_units,
     simulation_unit_defaults,
     using_unit_defaults,
 )
@@ -150,6 +156,62 @@ from frequensolve.units import (
 __all__ = ["ImagingProblem", "Linearization"]
 
 _VectorLike = Union[ControlVector, np.ndarray, Sequence[float]]
+
+
+class _AuthoredInputs(UnitInputs):
+    """Named authoring objects checked together by :func:`check_units`.
+
+    ``assumed`` holds ``(path, dimension, value)`` bare inputs that no object
+    keeps (see :func:`~frequensolve.units._assumed_inputs`).
+    """
+
+    def __init__(
+        self,
+        *items: Tuple[str, Any],
+        assumed: Sequence[Tuple[str, str, Any]] = (),
+    ) -> None:
+        self._items = tuple((name, value) for name, value in items if value is not None)
+        self._assumed_units = tuple(assumed)
+
+    def _unit_children(self) -> Iterator[Tuple[str, Any]]:
+        return iter(self._items)
+
+
+def _check_authored(
+    items: Sequence[Tuple[str, Any]],
+    simulation: Any,
+    *,
+    assumed: Sequence[Tuple[str, str, Any]] = (),
+) -> UnitReport:
+    """Check named authoring inputs in ``simulation``'s default units."""
+
+    with using_unit_defaults(simulation_unit_defaults(simulation)):
+        return check_units(_AuthoredInputs(*items, assumed=assumed))
+
+
+def _control_unit_sources(
+    family: Sequence["_Shared"], job: Any
+) -> Tuple[Tuple[str, Any], ...]:
+    """Return the control space a family member built ``job`` on.
+
+    Jobs run the member's bound simulation copy; the space's block specs
+    hold the bare lengths and limits that no job field keeps.
+    """
+
+    simulation = getattr(job, "simulation", None)
+    for member in family:
+        if member.simulation is simulation:
+            return (("controls", member.space),)
+    return ()
+
+
+def _smoothing_identity(smoothing: Any, simulation: Any) -> Any:
+    """Return the control smoothing payload with bare lengths in ``simulation``'s units."""
+
+    if smoothing is None:
+        return None
+    with using_unit_defaults(simulation_unit_defaults(simulation)):
+        return smoothing.to_control_fs()
 
 
 class _Unset:
@@ -337,12 +399,17 @@ def _misfit_with_loss(misfit: Misfit, loss: Any) -> Misfit:
     )
 
 
-class _MisfitPayload:
+class _MisfitPayload(UnitInputs):
     """``Imaging.misfit`` adapter with the job's ``to_fs(ctx)`` calling convention.
 
     Bare dimensional misfit inputs (e.g. offset-taper distances) are written
-    with ``unit_defaults``, the simulation's default units.
+    with ``unit_defaults``, the simulation's default units, and a job's
+    :meth:`~frequensolve.simulation.jobs.base.BaseJob.check_units` reports
+    them as the misfit's.
     """
+
+    def _unit_children(self) -> Iterator[Tuple[str, Any]]:
+        return self.misfit._unit_children()
 
     def __init__(
         self,
@@ -538,6 +605,9 @@ class _Shared:
                 submit_options=self.submit_options,
                 prefix=self.name,
             )
+            self._backend.unit_sources = functools.partial(
+                _control_unit_sources, self.family
+            )
         return self._backend
 
     def identity(self) -> Dict[str, Any]:
@@ -558,9 +628,7 @@ class _Shared:
                 "kernel_derivative": copy.deepcopy(self.kernel_derivative),
                 "observed": [_observed_descriptor(group) for group in self.groups],
                 "min_support": self.min_support,
-                "smoothing": (
-                    None if self.smoothing is None else self.smoothing.to_control_fs()
-                ),
+                "smoothing": _smoothing_identity(self.smoothing, self.simulation),
             }
         return self._identity
 
@@ -968,6 +1036,31 @@ class ImagingProblem:
             return self._overrides["smoothing"]
         return self._shared.smoothing
 
+    def check_units(self) -> UnitReport:
+        """Find inputs of this problem given as bare numbers.
+
+        Covers the control blocks (``controls``), the misfit, the gradient
+        smoothing and the simulation, read in the simulation's default units.
+        Jobs the problem submits report the same inputs, and submission
+        applies the project's ``missing_units`` setting to them.
+
+        Returns:
+            Report of each dimensional input without units, the units
+            assumed for it and where they come from.
+        """
+
+        return _check_authored(self._authored_inputs(), self.simulation)
+
+    def _authored_inputs(self) -> Tuple[Tuple[str, Any], ...]:
+        """Return the ``(name, object)`` authoring inputs :meth:`check_units` walks."""
+
+        return (
+            ("controls", self._shared.space),
+            ("misfit", self.misfit),
+            ("smoothing", self.smoothing),
+            ("simulation", self._shared.source_simulation),
+        )
+
     @property
     def kernel_derivative(self) -> Optional[Dict[str, Any]]:
         """Return the spectral-data selection, copied to keep cache identity stable."""
@@ -1026,9 +1119,8 @@ class ImagingProblem:
             ):
                 parts["misfit_override"] = misfit
         if "smoothing" in self._overrides:
-            smoothing = self._overrides["smoothing"]
-            parts["smoothing_override"] = (
-                None if smoothing is None else smoothing.to_control_fs()
+            parts["smoothing_override"] = _smoothing_identity(
+                self._overrides["smoothing"], self.simulation
             )
         if "min_support" in self._overrides:
             parts["min_support_override"] = self._overrides["min_support"]
@@ -2919,12 +3011,25 @@ def _same_layout(a: ResolvedBlock, b: ResolvedBlock) -> bool:
 
 
 def _install_material(simulation: Any, block_id: str, values: np.ndarray) -> None:
+    """Author block coefficients (in the block's units) in the model.
+
+    A bare controlled property's block is in its registered units, while the
+    model reads its bare coefficients in the default units
+    (:func:`~frequensolve.imaging.controls._model_coefficient_factor`).
+    """
+
     from frequensolve.model.parameterization import ParameterizedProperty
 
     for subdomain in simulation.model.subdomains:
         for name, prop in list(subdomain.properties.items()):
             if isinstance(prop, ParameterizedProperty) and prop.id == block_id:
-                subdomain.properties[name] = prop.with_coefficients(values)
+                factor = _model_coefficient_factor(
+                    name,
+                    prop.reference,
+                    prop.transform,
+                    simulation_unit_defaults(simulation),
+                )
+                subdomain.properties[name] = prop.with_coefficients(values * factor)
                 return
     raise KeyError(f"no parameterized property carries block id {block_id!r}")
 

@@ -9,7 +9,7 @@ import frequensolve as fs
 
 def test_angular_pressure_interference():
     modes = {0: np.array([1.0, 2.0]), 1: np.array([3.0, -4.0]), 2: np.array([5.0, 6.0])}
-    result = fs.reconstruct_azimuthal_pressure(modes, [0.0, np.pi / 2, np.pi])
+    result = fs.reconstruct_azimuthal_pressure(modes, [0.0, 90.0, 180.0])
     np.testing.assert_allclose(result, [[17.0, 6.0], [-9.0, -10.0], [5.0, 22.0]])
     np.testing.assert_allclose(fs.reconstruct_azimuthal_pressure(modes), result[0])
 
@@ -18,7 +18,9 @@ def test_reconstruction_preserves_samples_and_rejects_misalignment():
     first = xr.DataArray(
         [1.0, 2.0], dims="time", coords={"time": [0.0, 0.1]}, attrs={"units": "Pa"}
     )
-    result = fs.reconstruct_azimuthal_pressure({0: first, 1: 2 * first}, [0.0, np.pi])
+    result = fs.reconstruct_azimuthal_pressure(
+        {0: first, 1: 2 * first}, [0.0, np.pi] * fs.ureg.rad
+    )
     assert result.dims == ("azimuth", "time")
     assert result.attrs["units"] == "Pa"
     np.testing.assert_allclose(result.values, [[5.0, 10.0], [-3.0, -6.0]])
@@ -159,7 +161,7 @@ def test_mode_loading_reconstruction_and_partial_retry(tmp_path):
     modes = data.read_modes("pressure", steps=[2, 7])
     assert modes.dims[0] == "mode"
     np.testing.assert_array_equal(modes.mode, [0, 1, 2])
-    p = data.read("pressure", steps=[2, 7], delta_theta=[0, np.pi])
+    p = data.read("pressure", steps=[2, 7], delta_theta=[0, 180])
     np.testing.assert_allclose(p.values[:, :, 0, 0, 0], [[22, 77], [6, 21]])
     np.testing.assert_allclose(
         job.traces.open(mode=1).read("pressure", steps=[2]).values, 4

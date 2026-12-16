@@ -74,11 +74,14 @@ class Project:
         path: Project root directory. ``~`` is expanded and the result is
             resolved during initialization.
         version: FrequenSolve SDK version that saved the project.
-        missing_units: What submitting a job does with dimensional inputs
-            given as bare numbers: ``"warn"`` (default) warns with a table of
-            those inputs and the units assumed for them, ``"error"`` raises
+        missing_units: What submitting a job does with bare numbers whose
+            units nothing declared, read in the built-in SI table because
+            neither ``units`` here nor the simulation's ``units.defaults``
+            covers their dimension: ``"warn"`` (default) warns with a table of
+            those inputs and the units they are read in, ``"error"`` raises
             ``MissingUnitsError`` with the table, and ``"assume"`` accepts the
-            assumed units.
+            built-in units. Bare numbers in a declared default, times and
+            frequencies are not checked.
         units: Default units for bare numbers in every simulation of the
             project, by dimension, e.g. ``{"length": "km", "velocity":
             "km/s", "density": "g/cm^3", "pressure": "GPa"}``. Values may be

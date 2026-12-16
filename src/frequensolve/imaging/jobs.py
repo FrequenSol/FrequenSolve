@@ -36,6 +36,7 @@ from typing import (
     ClassVar,
     Dict,
     Iterable,
+    Iterator,
     List,
     Literal,
     Mapping,
@@ -64,6 +65,7 @@ from frequensolve.simulation.outputs import JobOutputs, Output
 from frequensolve.simulation.simulation import BaseSimulation
 from frequensolve.units import (
     Q_,
+    _assumed_inputs,
     _solver_frequencies_in_hz,
     default_units,
     is_quantity,
@@ -300,6 +302,21 @@ def _with_window_units(value: Mapping[str, Any]) -> Dict[str, Any]:
     """Return a taper or window request with its units, the default if unset."""
 
     return {**value, "units": value.get("units") or default_units("length")}
+
+
+def _bare_window_lengths(
+    name: str, value: Optional[Mapping[str, Any]]
+) -> Tuple[Tuple[str, str, Any], ...]:
+    """Return the ``(path, "length", value)`` inputs of a validated taper or
+    window without units, for :func:`~frequensolve.units._assumed_inputs`."""
+
+    if value is None or value.get("units") is not None:
+        return ()
+    return tuple(
+        (f"{name}[{key!r}]", "length", value[key])
+        for key in ("d0", "d1", "minimum", "maximum", "taper")
+        if key in value
+    )
 
 
 def _source_taper(value: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -684,6 +701,17 @@ def _kernel_window_fingerprint(
 
 class _ImagingJobBase(BaseJob):
     """Shared serialization behavior for the imaging job family."""
+
+    def _unit_children(self) -> Iterator[Tuple[str, Any]]:
+        """Yield the job's inputs, then the authored inputs it was built from.
+
+        An imaging problem's backend records the problem's control space
+        (``_unit_sources``), whose bare block lengths and limits no job
+        field keeps, so :meth:`check_units` reports them on every job.
+        """
+
+        yield from super()._unit_children()
+        yield from self.__dict__.get("_unit_sources", ())
 
     def _check_inversion_controls(self) -> None:
         """Keep active tensor bases out of solver jobs, including older solvers."""
@@ -3243,6 +3271,11 @@ class ControlGradientJob(_ImagingJobBase):
         self.active = _active_controls(active)
         self.source_taper = _source_taper(source_taper)
         self.spatial_window = _spatial_window(spatial_window)
+        # Bare lengths are written in the simulation's default length.
+        self._assumed_units = _assumed_inputs(
+            *_bare_window_lengths("source_taper", self.source_taper),
+            *_bare_window_lengths("spatial_window", self.spatial_window),
+        )
         self.misfit = misfit
         self.weights = _frequency_weights(
             weights, self.n_tasks, label="control-gradient"
@@ -4724,7 +4757,7 @@ class MeshAdaptationJob(SmoothJob):
         frequency: float,
         averaging_wavelengths: float = 0.5,
         transfer: str = "nodal",
-        smoothing_length: float = 0.0,
+        smoothing_length: Any = 0.0,
         smoothing_wavelengths: Optional[float] = None,
         smoothing_frequency: Optional[float] = None,
         gradient: Union[str, Path] = "transferred.h5",
@@ -4752,14 +4785,16 @@ class MeshAdaptationJob(SmoothJob):
             )
         from .transfer import Transfer
 
-        # A bare smoothing length is in metres, the request's contract unit.
-        if not is_quantity(smoothing_length):
-            smoothing_length = Q_(float(smoothing_length), "m")
+        # A bare smoothing length is in the simulation's default length; the
+        # request carries metres (``smoothing_length_m``).
+        self._assumed_units = _assumed_inputs(
+            ("smoothing_length", "length", smoothing_length)
+        )
         policy = Transfer(
             transfer, smoothing_length, smoothing_wavelengths, smoothing_frequency
         )
         self.transfer = policy.method
-        self.smoothing_length = policy.smoothing_length_m()
+        self.smoothing_length = policy.smoothing_length_m(self.simulation)
         self.smoothing_wavelengths = policy.smoothing_wavelengths
         self.smoothing_frequency = policy.frequency
         self.result = self._result_path / "mesh_adaptation.json"
@@ -4824,7 +4859,7 @@ class MeshAdaptationJob(SmoothJob):
             property_spaces=request["model"]["property_spaces"],
             source_identity=request["source_identity"],
             transfer=request.get("transfer", "nodal"),
-            smoothing_length=request.get("smoothing_length_m", 0.0),
+            smoothing_length=Q_(float(request.get("smoothing_length_m", 0.0)), "m"),
             smoothing_wavelengths=request.get("smoothing_wavelengths"),
             smoothing_frequency=request.get("smoothing_frequency_hz"),
             frequency=request["frequency"],

@@ -1851,21 +1851,29 @@ class FakeImagingSite(BaseSite):
         """Return ``model.<id> -> authored coefficients`` of the installed controls.
 
         Mirrors Sauce, whose registry baseline covers every parameterized
-        property and controlled rbf surface of the simulation.
+        property and controlled rbf surface of the simulation, in the units
+        the coefficients are written in (a bare reference's registered units).
         """
 
+        from frequensolve.imaging.controls import _model_coefficient_factor
         from frequensolve.model.parameterization import ParameterizedProperty
+        from frequensolve.units import simulation_unit_defaults
 
         baselines: Dict[str, np.ndarray] = {}
         model = getattr(simulation, "model", None)
+        defaults = simulation_unit_defaults(simulation)
         for subdomain in getattr(model, "subdomains", None) or []:
-            for prop in subdomain.properties.values():
+            for name, prop in subdomain.properties.items():
                 if isinstance(prop, ParameterizedProperty):
                     coefficients = prop.control.coefficients
+                    factor = _model_coefficient_factor(
+                        name, prop.reference, prop.transform, defaults
+                    )
                     baselines[f"model.{prop.id}"] = (
                         np.zeros(prop.control.size)
                         if coefficients is None
                         else np.asarray(coefficients, dtype=np.float64).reshape(-1)
+                        / factor
                     )
         for surface in getattr(model, "implicit_surfaces", None) or []:
             control = getattr(surface, "control", None)

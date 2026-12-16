@@ -5,7 +5,7 @@ import warnings
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from shutil import copy2
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple, Union
 
 from frequensolve.units import (
     UnitInputs,
@@ -154,8 +154,41 @@ def _serialize_adapt_extra(extra: Mapping[str, Any], ctx=None) -> Dict[str, Any]
         if key == "hp":
             payload[key] = _serialize_hp_payload(value, ctx)
         else:
-            payload[key] = _serialize_adapt_value(_guided_lower_bound(key, value), ctx)
+            value = _adapt_lengths(key, _guided_lower_bound(key, value))
+            payload[key] = _serialize_adapt_value(value, ctx)
     return payload
+
+
+# Element-size bounds Sauce reads under Mesh/adapt with read_length_arg, which
+# accepts {value, units}; a bare number there would be read in km.
+_ADAPT_LENGTH_KEYS = ("hmin", "hmax")
+_GEOMETRY_ERROR_LENGTH_KEYS = ("absolute_tolerance",)
+
+
+def _adapt_length_inputs(extra: Mapping[str, Any]) -> Iterator[Tuple[str, Any]]:
+    """Yield ``(path, value)`` for the lengths among :meth:`set_adapt` extras."""
+
+    for key in _ADAPT_LENGTH_KEYS:
+        if extra.get(key) is not None:
+            yield f"extra[{key!r}]", extra[key]
+    block = extra.get("geometry_error")
+    if isinstance(block, Mapping):
+        for key in _GEOMETRY_ERROR_LENGTH_KEYS:
+            if block.get(key) is not None:
+                yield f"extra['geometry_error'][{key!r}]", block[key]
+
+
+def _adapt_lengths(key: str, value: Any) -> Any:
+    """Return an adapt extra with its lengths written with their units."""
+
+    if key in _ADAPT_LENGTH_KEYS and value is not None:
+        return _with_units(value, "length")
+    if key == "geometry_error" and isinstance(value, Mapping):
+        value = dict(value)
+        for name in _GEOMETRY_ERROR_LENGTH_KEYS:
+            if value.get(name) is not None:
+                value[name] = _with_units(value[name], "length")
+    return value
 
 
 # Guided-wave sizing blocks Sauce reads under Mesh/adapt/<name>: the keys of
@@ -784,7 +817,9 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
         source_grading: Optional distance grading around sources.
         receiver_grading: Optional distance grading around receivers.
         surface_gradings: Optional surface grading rules.
-        extra: Additional solver-facing adaptivity fields.
+        extra: Additional solver-facing adaptivity fields. ``hmin``,
+            ``hmax`` and ``geometry_error["absolute_tolerance"]`` are lengths:
+            Pint quantities, or bare numbers in the default length.
         **kwargs: Additional solver-facing adaptivity fields.
 
     Raises:
@@ -799,7 +834,7 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
     }
 
     def _unitless_inputs(self, defaults: Any) -> Any:
-        """Also report bare guided-wave ``lower_bound`` speeds in ``extra``."""
+        """Also report bare ``lower_bound`` speeds and adapt lengths in ``extra``."""
 
         defaults = _as_unit_defaults(defaults)
         yield from super()._unitless_inputs(defaults)
@@ -809,6 +844,9 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
                 if _is_unitless(value):
                     name = f"extra[{key!r}]['lower_bound']"
                     yield name, defaults.unit_for("velocity"), value
+        for name, value in _adapt_length_inputs(self.extra):
+            if _is_unitless(value):
+                yield name, defaults.unit_for("length"), value
 
     elems_per_wave: Union[float, Dict[str, float]]
     order: Any = 3
@@ -1279,7 +1317,10 @@ class MeshManager:
                 replaces an earlier receiver grading.
             surface_gradings: Optional surface grading rules, added to earlier
                 surface gradings.
-            **kwargs: Additional solver-facing adaptivity fields.
+            **kwargs: Additional solver-facing adaptivity fields. ``hmin``,
+                ``hmax`` and ``geometry_error["absolute_tolerance"]`` are
+                lengths: Pint quantities, or bare numbers in the default
+                length.
 
         Raises:
             TypeError: If no elements-per-wave value or alias is supplied.

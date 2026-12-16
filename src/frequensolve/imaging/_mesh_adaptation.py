@@ -6,6 +6,8 @@ import dataclasses
 import json
 from typing import Any
 
+from frequensolve.units import Q_
+
 from ._artifacts import ControlVectorFile
 from .controls import ControlSpace, MeshParameters
 from .jobs import MeshAdaptationJob
@@ -19,7 +21,7 @@ def adapt_meshes(
     mesh_keys: set[str],
     *,
     transfer: str = "nodal",
-    smoothing_length: float = 0.0,
+    smoothing_length: float = 0.0,  # metres
     smoothing_wavelengths: float | None = None,
     smoothing_frequency: float | None = None,
 ) -> tuple[ControlSpace, ControlVectorFile]:
@@ -99,7 +101,7 @@ def adapt_meshes(
         frequency=max(v["frequency"] for v in definitions.values()),
         averaging_wavelengths=averaging_wavelengths,
         transfer=transfer,
-        smoothing_length=smoothing_length,
+        smoothing_length=Q_(smoothing_length, "m"),
         smoothing_wavelengths=smoothing_wavelengths,
         smoothing_frequency=smoothing_frequency,
         name=problem.backend.job_name("mesh_adaptation"),

@@ -10,7 +10,8 @@ dimension. One table, :data:`BUILTIN_DEFAULT_UNITS` (SI), gives the defaults;
 each resolved value into the solver input with its units, so the solver never
 guesses. :func:`check_units` finds bare numbers and names the unit each is read
 in and where that unit came from; ``Project(missing_units=...)`` decides
-whether submitting a job with such inputs raises, warns, or accepts them.
+whether submitting a job raises, warns, or accepts bare numbers whose units
+nothing declared, which are read in the built-in table.
 """
 
 from __future__ import annotations
@@ -673,22 +674,38 @@ def _angle_in(value: Any, units: str, name: str) -> float:
         raise ValueError(f"{name} must be an angle") from exc
 
 
-def _check_bare_angle_units(assumed: Optional[str], what: str, fix: str) -> None:
-    """Reject geometry built from bare angles read in another angle unit.
+def _check_bare_units(
+    dimension: str, assumed: Optional[str], what: str, fix: str
+) -> None:
+    """Reject inputs built from bare numbers read in another default unit.
 
-    Helpers that consume a bare angle when called record the unit they read
-    it in; exporting under a simulation whose default angle differs raises.
+    Helpers that consume a bare number when called (sampling a surface,
+    expanding a motion) record the unit they read it in; exporting under a
+    simulation whose default for that dimension differs raises.
+
+    Args:
+        dimension: Dimension name, such as ``"length"`` or ``"angle"``.
+        assumed: Unit the bare numbers were read in, or ``None``.
+        what: The object, for the message, such as ``"Surface 'top'"``.
+        fix: What to redo, for the message, such as ``"sample the surface"``.
     """
 
     if not assumed:
         return
-    current = default_units("angle")
+    current = default_units(dimension)
     if not np.isclose(float(Q_(1.0, assumed).to(current).magnitude), 1.0):
+        noun = f"{dimension}s"
         raise ValueError(
-            f"{what} was built from bare angles read in {assumed}, but this "
-            f"simulation reads bare angles in {current}. Give the angles "
+            f"{what} was built from bare {noun} read in {assumed}, but this "
+            f"simulation reads bare {noun} in {current}. Give the {noun} "
             f"units, or {fix} inside fs.using_unit_defaults(project)."
         )
+
+
+def _check_bare_angle_units(assumed: Optional[str], what: str, fix: str) -> None:
+    """Reject geometry built from bare angles read in another angle unit."""
+
+    _check_bare_units("angle", assumed, what, fix)
 
 
 def _with_units(value: Any, dimension: str, units: Any = None) -> Any:
@@ -936,10 +953,15 @@ class UnitConfig:
 # --- Missing units ----------------------------------------------------------
 
 MissingUnits = Literal["error", "warn", "assume"]
-"""What submitting a job does with dimensional inputs given as bare numbers.
+"""What submitting a job does with bare numbers whose units nothing declared.
 
+The setting applies to :attr:`UnitReport.undeclared`: dimensional inputs given
+as bare numbers in a dimension for which neither the simulation nor its
+project sets a default, so they are read in :data:`BUILTIN_DEFAULT_UNITS`.
 ``"error"`` raises :class:`MissingUnitsError`, ``"warn"`` emits a
-:class:`MissingUnitsWarning`, and ``"assume"`` accepts the assumed units.
+:class:`MissingUnitsWarning`, and ``"assume"`` accepts the built-in units.
+Bare numbers read in a declared default pass, as do times and frequencies,
+which are always seconds and hertz.
 """
 
 MISSING_UNITS_DEFAULT: MissingUnits = "warn"
@@ -947,11 +969,11 @@ _MISSING_UNITS_CHOICES = ("error", "warn", "assume")
 
 
 class MissingUnitsWarning(UserWarning):
-    """Dimensional inputs were given as bare numbers; their units are assumed."""
+    """Bare numbers are read in built-in units that nothing declared."""
 
 
 class MissingUnitsError(ValueError):
-    """Dimensional inputs were given as bare numbers under ``missing_units="error"``.
+    """Bare numbers would be read in undeclared built-in units under ``missing_units="error"``.
 
     Attributes:
         report: The :class:`UnitReport` listing the inputs.
@@ -1216,6 +1238,64 @@ class UnitReport:
     def __repr__(self) -> str:
         return self.table()
 
+    @property
+    def undeclared(self) -> "UnitReport":
+        """The inputs read in built-in units that nothing declared.
+
+        These are bare numbers of a dimension for which neither the simulation
+        nor its project sets a default, so they are read in
+        :data:`BUILTIN_DEFAULT_UNITS`. Bare numbers read in a declared default
+        or in a saved file's units are read as written, and times and
+        frequencies are always seconds and hertz, so none of those are
+        listed. The project's ``missing_units`` setting applies to these
+        inputs only.
+        """
+
+        return UnitReport(
+            tuple(
+                item
+                for item in self.missing
+                if item.source == "built-in" and item.dimension not in FIXED_DIMENSIONS
+            )
+        )
+
+    def likely_units(self) -> Dict[str, str]:
+        """Return the older units the undeclared inputs look written in.
+
+        Before FrequenSolve 0.9.2 bare numbers meant km, km/s, s/km, g/cm^3
+        and GPa (:data:`LEGACY_DEFAULT_UNITS`). Read in SI instead, material
+        properties written that way give wave speeds below 20 m/s,
+        slownesses above 0.05 s/m, densities below 25 kg/m^3 and moduli
+        below 1 kPa, which no rock or fluid has. A length alone cannot be
+        judged, so lengths are listed only with speeds or slownesses that
+        look like km/s or s/km.
+
+        Returns:
+            ``{dimension: units}``, such as ``{"length": "km", "velocity":
+            "km/s"}``; empty when nothing looks out of place.
+        """
+
+        magnitudes: Dict[str, List[np.ndarray]] = {}
+        for item in self.undeclared:
+            dimension = item.dimension
+            if dimension != "length" and not _MATERIAL_PATH.search(item.path):
+                continue
+            numbers = _numbers(item.value)
+            if numbers is None:
+                continue
+            values = np.abs(numbers[np.isfinite(numbers)])
+            if np.any(values > 0):
+                magnitudes.setdefault(dimension, []).append(values[values > 0])
+        likely: Dict[str, str] = {}
+        for dimension, looks_older in _OLDER_UNIT_MAGNITUDES.items():
+            if dimension in magnitudes and looks_older(
+                np.concatenate(magnitudes[dimension])
+            ):
+                likely[dimension] = LEGACY_DEFAULT_UNITS[dimension]
+        if "length" in magnitudes and {"velocity", "slowness"} & set(likely):
+            likely = {"length": LEGACY_DEFAULT_UNITS["length"], **likely}
+        return likely
+
     def table(self, policy: Optional[MissingUnits] = None) -> str:
         """Return the report as a table.
 
@@ -1245,6 +1325,15 @@ class UnitReport:
         for row in rows:
             cells = [cell.ljust(width) for cell, width in zip(row, widths)]
             lines.append("  " + "  ".join(cells + [row[4]]).rstrip())
+        likely = self.likely_units()
+        if likely:
+            names = ", ".join(likely.values())
+            declared = ", ".join(f"{key!r}: {units!r}" for key, units in likely.items())
+            lines.append(
+                f"These values look like {names}, the units bare numbers had "
+                "before FrequenSolve 0.9.2. If they are, declare them: "
+                f"fs.Project(..., units={{{declared}}})."
+            )
         lines.append(
             "Give them units, e.g. 1500 * u.m / u.s with "
             "`from frequensolve.units import ureg as u`, or attrs['units'] on a DataArray."
@@ -1254,26 +1343,30 @@ class UnitReport:
             "project's Project(units={...}), else SI (built-in)."
         )
         if policy != "assume":
-            lines.append('Project(missing_units="assume") accepts the assumed units.')
+            lines.append('Project(missing_units="assume") accepts the built-in units.')
         return "\n".join(lines)
 
     def enforce(self, policy: MissingUnits) -> None:
-        """Raise, warn, or do nothing about the listed inputs.
+        """Raise, warn, or do nothing about the :attr:`undeclared` inputs.
 
         Args:
             policy: ``"error"``, ``"warn"``, or ``"assume"``.
 
         Raises:
-            MissingUnitsError: If ``policy`` is ``"error"`` and inputs lack units.
+            MissingUnitsError: If ``policy`` is ``"error"`` and inputs are
+                read in built-in units that nothing declared.
         """
 
         policy = missing_units_policy(policy)
-        if not self.missing or policy == "assume":
+        undeclared = self.undeclared
+        if not undeclared or policy == "assume":
             return
         if policy == "error":
-            raise MissingUnitsError(self)
+            raise MissingUnitsError(undeclared)
         warnings.warn(
-            self.table(policy), MissingUnitsWarning, stacklevel=_caller_stacklevel()
+            undeclared.table(policy),
+            MissingUnitsWarning,
+            stacklevel=_caller_stacklevel(),
         )
 
 
@@ -1386,6 +1479,18 @@ def _dimension_name(units: str) -> str:
 
 
 _LIST_INDEX = re.compile(r"\[\d+\]")
+
+# Material inputs: model and region properties and raw subdomain fields.
+_MATERIAL_PATH = re.compile(r"(^|\.)(properties|fields)\[")
+
+# Magnitudes, in SI, that no rock or fluid has but that values written in
+# LEGACY_DEFAULT_UNITS take when read in SI (see UnitReport.likely_units).
+_OLDER_UNIT_MAGNITUDES = {
+    "velocity": lambda values: values.max() < 20.0,
+    "slowness": lambda values: values.min() > 0.05,
+    "density": lambda values: values.max() < 25.0,
+    "pressure": lambda values: values.max() < 1.0e3,
+}
 
 
 def _value_summary(values: List[Any]) -> str:

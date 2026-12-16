@@ -604,6 +604,12 @@ class Backend:
         self._recorders: Dict[int, List[BaseJob]] = {}
         # Every job of this backend shares one notebook progress display.
         self.progress = ProgressGroup(f"FrequenSolve runs: {self.prefix}")
+        # ``job -> ((name, authored inputs), ...)``: inputs a job was built
+        # from without keeping them (a problem's control space), reported
+        # with the job's own when the site checks its units at submission.
+        self.unit_sources: Optional[Callable[[BaseJob], Sequence[Tuple[str, Any]]]] = (
+            None
+        )
 
     @property
     def site(self) -> BaseSite:
@@ -759,12 +765,22 @@ class Backend:
             raise NotImplementedError(
                 "This site does not yet launch shared-frequency workers; use LocalSite or the native --frequency-groups launcher"
             )
+        self._attach_unit_sources(job)
         self._stage_remote_inputs(job)
         handle = self.site.submit(
             job, **self._options(postprocess_only=postprocess_only)
         )
         self._record(job)
         return handle
+
+    def _attach_unit_sources(self, job: BaseJob) -> None:
+        """Record the authored inputs behind ``job`` for its unit check."""
+
+        if self.unit_sources is None or "_unit_sources" in vars(job):
+            return
+        sources = tuple(self.unit_sources(job))
+        if sources:
+            job.__dict__["_unit_sources"] = sources
 
     def _stage_remote_inputs(self, job: BaseJob) -> None:
         """Upload operator inputs written on this machine to a remote site.
@@ -854,6 +870,7 @@ class Backend:
         extra = {"shutdown_on_completion": False} if keep_cluster else {}
         try:
             for job in jobs:
+                self._attach_unit_sources(job)
                 self._stage_remote_inputs(job)
             handles = [
                 site.submit(job, **self._options(postprocess_only=False), **extra)
@@ -872,6 +889,7 @@ class Backend:
 
     def run_preparation(self, job: BaseJob, *, check: bool = True) -> RunResult:
         """Account geometry-only preparation with the site's default rank profile."""
+        self._attach_unit_sources(job)
         with self.progress:
             handle = self.site.submit(job)
             self._record(job)

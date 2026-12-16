@@ -1577,23 +1577,23 @@ profiles. Use ``regularization=`` on ``FWI``, ``Stage`` or
    )
    result = im.FWI(problem, stages, regularization=regularization).run()
 
-To regularize fractional material changes, supply fixed reference scales in
-each control vector's units. Sauce keeps a material control vector in the
-units its property is written in: a property authored with units keeps them,
-and a bare controlled property is written in the solver's registered units
-(``km/s``, ``s/km``, ``g/cm**3``, ``GPa``). For a model authored with bare
-SI numbers (``Ss``/``Sp`` in s/m, ``Rho`` in kg/m³), the blocks are in s/km
-and g/cm³:
+To regularize fractional material changes, supply a fixed reference scale for
+each controlled property. Bare scales are read in the property's default units
+(SI unless ``Project(units=...)`` says otherwise; the reciprocal for
+``inverse`` blocks) and Pint quantities keep their own units. FrequenSolve
+converts each scale to the units Sauce keeps that control vector in (a
+property authored with units keeps them; a bare controlled property is held
+in the solver's registered ``km/s``, ``s/km``, ``g/cm**3``, ``GPa``), so the
+same scales work however the model was written:
 
 .. code-block:: python
 
    regularization = im.NativeRegularization(
        im.Smoothing(kind="tikhonov", alpha=alpha),
-       fractional_scales={"ss": 0.8, "sp": 0.4, "rho": 2.0},
+       fractional_scales={"ss": 0.8 * u.s / u.km, "sp": 0.4 * u.s / u.km, "rho": 2000.0},
    )
 
-Had the same density been authored as ``2000 * u.kg / u.m**3``, its block would
-be in kg/m³ and need ``"rho": 2000.0``.
+Here the bare density scale is 2000 kg/m³.
 
 Sauce evaluates each named block's energy on ``u / scale`` and freezes the
 scales in the prepared stage context. Tikhonov, TV and TGV all support this
@@ -1628,8 +1628,11 @@ is the job's largest frequency; there is no :math:`2\pi`. Tikhonov and TV use
 so smoothing is stronger in fast regions and weaker in slow ones. Sauce
 evaluates these weights itself; FrequenSolve passes ``lambda`` through. A
 ``reference_wavelength`` instead gives the uniform length
-:math:`L = \lambda\,\mathrm{reference\_wavelength}`, and explicit ``alpha``
-(or ``alpha1``/``alpha2``) override the wavelength weights.
+:math:`L = \lambda\,\mathrm{reference\_wavelength}`; a bare
+``reference_wavelength`` is a length in the simulation's default length (m
+unless ``Project(units=...)`` says otherwise), and a Pint quantity keeps its
+units. Explicit ``alpha`` (or ``alpha1``/``alpha2``) override the wavelength
+weights and are passed to Sauce unchanged.
 
 .. note::
 
@@ -2438,17 +2441,17 @@ resolved native coarse space; construct it using the normal mesh adaptation API:
        key: im.MeshParameters(prop, "solid", frequency=4, epw=0.5)
        for key, prop in {"ss": "Ss", "sp": "Sp", "rho": "Rho"}.items()
    })
-   # Scales in the blocks' units: bare Ss, Sp, Rho are written in s/km, g/cm³.
+   # Bare scales are in the default units (SI); quantities keep theirs.
+   scales = {"ss": 0.8 * u.s / u.km, "sp": 0.4 * u.s / u.km, "rho": 2000.0}
    local = im.ReceiverBlockDiagonal(
-       controls=("ss", "sp", "rho"), probe_count=16,
-       scales={"ss": 0.8, "sp": 0.4, "rho": 2.0},
+       controls=("ss", "sp", "rho"), probe_count=16, scales=scales,
    )
    coarse = im.CoarseCorrection(coarse_problem.space, local=local)
    solve = im.LSRTM(
        problem, method="cg", iterations=100,
        regularization=im.NativeRegularization(
            im.Smoothing(kind="tikhonov", alpha=0.02),
-           fractional_scales={"ss": 0.8, "sp": 0.4, "rho": 2.0},
+           fractional_scales=scales,
        ),
        preconditioner=coarse,
    )

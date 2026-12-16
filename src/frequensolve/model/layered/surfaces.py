@@ -19,7 +19,14 @@ from numpy.typing import ArrayLike
 
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.model.model import ModelSubdomain
-from frequensolve.model.property import Property, _bare_axis_inputs, _with_axis_units
+from frequensolve.model.property import (
+    _BARE_LENGTH_UNITS,
+    Property,
+    _bare_axis_inputs,
+    _check_bare_lengths,
+    _record_bare_lengths,
+    _with_axis_units,
+)
 from frequensolve.units import (
     Q_,
     UnitInputs,
@@ -432,13 +439,52 @@ def _constitutive_si(key: str, value: Any) -> Any:
 
 
 def _grid_length_units(grid: Any) -> str:
-    """Return the coordinate units of a grid, the default length without any."""
+    """Return the coordinate units of a grid.
+
+    Bare coordinates are in the length that lengths with units were converted
+    to on the grid (see :func:`_record_bare_lengths`), else in the default
+    length.
+    """
 
     if isinstance(grid, xr.DataArray):
         for dim in grid.dims:
             if dim in grid.coords and grid.coords[dim].attrs.get("units"):
                 return unit_expression(grid.coords[dim].attrs["units"])
+        recorded = grid.attrs.get(_BARE_LENGTH_UNITS)
+        if recorded:
+            return str(recorded)
     return default_units("length")
+
+
+def _bare_grid(grid: Any) -> bool:
+    """Whether ``grid`` is a DataArray whose coordinates carry no units."""
+
+    return isinstance(grid, xr.DataArray) and not any(
+        dim in grid.coords and grid.coords[dim].attrs.get("units") for dim in grid.dims
+    )
+
+
+def _any_units(value: Any) -> bool:
+    """Whether ``value``, or an item of it, is a length with units."""
+
+    if isinstance(value, (list, tuple)):
+        return any(_any_units(item) for item in value)
+    if isinstance(value, Mapping):
+        return value.get("units") is not None
+    return is_quantity(value)
+
+
+def _grid_records(grid: Any, L0: Any) -> Tuple[Optional[str], ...]:
+    """Return the length units a perturbation on bare ``grid`` combined.
+
+    A bare grid's recorded units, and the units a correlation length with
+    units was converted to, are recorded on the perturbed values.
+    """
+
+    if not _bare_grid(grid):
+        return ()
+    converted = _grid_length_units(grid) if _any_units(L0) else None
+    return (grid.attrs.get(_BARE_LENGTH_UNITS), converted)
 
 
 def _correlation_wavenumbers(L0: Any, grid: Any) -> List[float]:
@@ -574,6 +620,7 @@ class SimpleSurface(UnitInputs):
         """
 
         _check_bare_angles(self.name, self.depth.darr)
+        _check_bare_lengths(f"Surface {self.name!r}", self.depth.darr)
         data: Dict[str, Any] = {
             "name": self.name,
             "interface": self.interface,
@@ -642,7 +689,10 @@ class SimpleSurface(UnitInputs):
         Args:
             std: Standard deviation of the perturbation, in the depth units
                 (a Pint quantity, or a bare number in the depth's units; bare
-                depths and a bare ``std`` share the default length).
+                depths and a bare ``std`` share the default length). A
+                quantity added to bare depths is converted to the default
+                length here, and exporting the surface where bare lengths are
+                read in another unit raises.
             grid: Optional grid used to generate the stochastic field.
             L0: Characteristic length scale or one value per dimension, as Pint
                 quantities or bare numbers in the grid's coordinate units (the
@@ -660,8 +710,17 @@ class SimpleSurface(UnitInputs):
         if "xarr" in kwargs:
             grid = kwargs.pop("xarr")
 
-        k0 = _correlation_wavenumbers(L0, grid if grid is not None else self.depth.darr)
-        std = _scalar_in_units(std, self.depth.units or default_units("length"), "std")
+        field_grid = grid if grid is not None else self.depth.darr
+        k0 = _correlation_wavenumbers(L0, field_grid)
+        records = list(_grid_records(field_grid, L0))
+        length = self.depth.units
+        if length is None:
+            # Bare depths: a std with units is converted to the length the
+            # depths were already combined in, else to the default length.
+            recorded = getattr(self.depth.darr, "attrs", {}).get(_BARE_LENGTH_UNITS)
+            length = recorded or default_units("length")
+            records.append(length if _any_units(std) else None)
+        std = _scalar_in_units(std, length, "std")
         self.depth.stochastic_perturbation(
             std=std,
             method="von_karman",
@@ -671,6 +730,7 @@ class SimpleSurface(UnitInputs):
             seed=seed,
             type="additive",
         )
+        _record_bare_lengths(self.depth.darr, *records)
 
     def plot(self, limits: Dict[str, ArrayLike], **kwargs: Any) -> None:
         """Plot the surface over the provided coordinate limits.
@@ -815,9 +875,8 @@ class Layer(ModelSubdomain):
         for name in property_names:
             if name not in self.properties:
                 raise ValueError(f"Property '{name}' not found in layer")
-            k0 = _correlation_wavenumbers(
-                L0, grid if grid is not None else self.properties[name].darr
-            )
+            field_grid = grid if grid is not None else self.properties[name].darr
+            k0 = _correlation_wavenumbers(L0, field_grid)
 
             if anisotropy is None:
                 anisotropy = [1.0] * len(self.properties[name].data.dims)
@@ -830,6 +889,9 @@ class Layer(ModelSubdomain):
                 anisotropy=anisotropy,
                 seed=seed,
                 type="multiplicative",
+            )
+            _record_bare_lengths(
+                self.properties[name].darr, *_grid_records(field_grid, L0)
             )
 
     def set_property(self, key: str, value: Union[float, xr.DataArray]) -> None:

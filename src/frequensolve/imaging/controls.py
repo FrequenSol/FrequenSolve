@@ -85,6 +85,9 @@ from frequensolve.model.representation import (
 from frequensolve.units import (
     Q_,
     UnitDefaults,
+    UnitInputs,
+    _as_unit_defaults,
+    _is_unitless,
     is_quantity,
     simulation_unit_defaults,
     unit_expression,
@@ -638,9 +641,17 @@ def _block_property_units(
     default units of ``prop``. The block, its coefficients and its limits are
     in the units the property is written in: the reference's own units, else
     the solver's registered units (km/s, g/cm^3, GPa), in which a bare
-    controlled property is written. Both are ``None`` for dimensionless and
-    unregistered properties.
+    controlled property is written and Sauce keeps its states and covectors.
+    Both are ``None`` for dimensionless and unregistered properties.
     """
+
+    return _property_units(prop, reference, ctx.unit_defaults)
+
+
+def _property_units(
+    prop: str, reference: Any, defaults: UnitDefaults
+) -> Tuple[Optional[str], Optional[str]]:
+    """:func:`_block_property_units` with explicit default units."""
 
     own = getattr(reference, "units", None)
     data = getattr(reference, "darr", None)
@@ -652,7 +663,36 @@ def _block_property_units(
     registered = PROPERTY_UNITS.get(canonical_property_name(prop))
     if registered is None:
         return None, None
-    return property_default_units(prop, ctx.unit_defaults), registered
+    return property_default_units(prop, defaults), registered
+
+
+def _model_coefficient_factor(
+    prop: str, reference: Any, transform: str, defaults: UnitDefaults
+) -> float:
+    """Return the factor taking block coefficients to a model's coefficients.
+
+    A block holds a bare controlled property's coefficients in the registered
+    units the property is written in (:func:`_block_property_units`), like
+    Sauce's states. The model reads bare coefficients in the property's
+    default units (their reciprocal for ``inverse``) and converts them with
+    the reference on export
+    (:meth:`~frequensolve.model.parameterization.ParameterizedProperty.with_coefficients`).
+    So identity coefficients are divided by the default-to-registered factor
+    and inverse ones multiplied by it; log and logit coefficients, and those
+    of properties with units, are the same in both.
+
+    Args:
+        prop: Property name.
+        reference: The parameterized property's reference.
+        transform: The control transform.
+        defaults: The simulation's default units.
+    """
+
+    if transform not in ("identity", "inverse"):
+        return 1.0
+    default, units = _property_units(prop, reference, defaults)
+    factor = _unit_factor(default, units)
+    return 1.0 / factor if transform == "identity" else factor
 
 
 def _unit_factor(source: Optional[str], target: Optional[str]) -> float:
@@ -1610,10 +1650,37 @@ class _BindContext:
 # ---------------------------------------------------------------------------
 
 
-class _BlockSpec:
-    """Common behaviour of the frozen block dataclasses."""
+class _BlockSpec(UnitInputs):
+    """Common behaviour of the frozen block dataclasses.
+
+    Bare lengths (``_unit_inputs``) and bare ``limits`` are read in the bound
+    simulation's default units, so :func:`~frequensolve.units.check_units`
+    reports them here: a bare limit in the default units of its property.
+    """
 
     id: Optional[str]
+
+    def _limit_properties(self) -> Tuple[str, ...]:
+        """Return the properties whose values ``limits`` bound."""
+
+        prop = getattr(self, "prop", None)
+        return (prop,) if prop else tuple(getattr(self, "props", ()) or ())
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        yield from super()._unitless_inputs(defaults)
+        limits = getattr(self, "limits", None)
+        if limits is None or getattr(self, "transform", None) == "logit":
+            return  # logit limits are fractions
+        bare = [v for v in limits if v is not None and not is_quantity(v)]
+        if not _is_unitless(bare):
+            return
+        defaults = _as_unit_defaults(defaults)
+        seen = set()
+        for prop in self._limit_properties():
+            units = property_default_units(prop, defaults)
+            if units and units not in seen:
+                seen.add(units)
+                yield "limits", units, bare
 
     def default_key(self) -> str:  # pragma: no cover - overridden
         raise NotImplementedError
@@ -1686,6 +1753,9 @@ class DepthProfile(_BlockSpec):
     degree: Optional[int] = None
     id: Optional[str] = None
     extrapolate: str = "zero"
+
+    # Bare nodes are reported on the bound control, which keeps them bare.
+    _unit_inputs = {"spacing": "length"}
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "prop", str(self.prop).strip())
@@ -2061,6 +2131,10 @@ class GridParameters(_BlockSpec):
     degree: Any = 1
     coordinate_system: Optional[str] = None
     pin_zero: Any = None
+
+    # Spacing lattices cover the global (length) axes. Bare nodes are
+    # reported on the bound control, which keeps them bare.
+    _unit_inputs = {"spacing": "length"}
 
     def __post_init__(self) -> None:
         props = self.props
@@ -2521,14 +2595,22 @@ class MeshParameters(_BlockSpec):
         )
         lower, upper = (-math.inf, math.inf)
         if self.limits is not None:
-            reference = _constant_value(existing)
-            if reference is None:
+            if _constant_value(existing) is None:
                 raise ValueError(
                     f"limits of mesh block 'model.{block_id}' need a constant "
                     "reference property: mesh nodes are only known to Sauce"
                 )
-            lower, upper = _optimizer_bounds(
-                self.transform, self.limits, reference, existing.units
+            # Limits and reference in the block's units, as for every other
+            # material block; bare limits use the property's default units.
+            lower, upper = _material_bounds(
+                ctx,
+                f"model.{block_id}",
+                self.subdomain,
+                self.prop,
+                existing,
+                self.transform,
+                self.limits,
+                control,
             )
         # Size unknown until Sauce writes the artifact; ``ControlSpace`` keeps
         # the block pending and ``with_manifest`` fills it in.
@@ -2558,10 +2640,11 @@ class InterfaceParameters(_BlockSpec):
 
     Args:
         surface: Name of the rbf surface on the model.
-        maximum_displacement: Step limiter, in model length units (Sauce
-            defaults to 0.25 x support radius).
-        feasibility_band: Feasibility band (Sauce defaults to the support
+        maximum_displacement: Step limiter, a length quantity or a number in
+            the simulation's default length (Sauce defaults to 0.25 x support
             radius).
+        feasibility_band: Feasibility band, a length like
+            ``maximum_displacement`` (Sauce defaults to the support radius).
         id: Control id (``model.<id>``); defaults to the surface's existing
             control id, else the space key, as for every other block:
             ``ControlSpace(salt=InterfaceParameters("salt_boundary"))`` names
@@ -2572,6 +2655,8 @@ class InterfaceParameters(_BlockSpec):
     maximum_displacement: Any = None
     feasibility_band: Any = None
     id: Optional[str] = None
+
+    _unit_inputs = {"maximum_displacement": "length", "feasibility_band": "length"}
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "surface", str(self.surface).strip())
@@ -3142,15 +3227,21 @@ class SupportMask(Mapping[str, np.ndarray]):
 # ---------------------------------------------------------------------------
 
 
-class ControlSpace:
+class ControlSpace(UnitInputs):
     """Ordered collection of control blocks defining an optimizer vector space.
 
     Construct from keyword blocks (``ControlSpace(vp=DepthProfile(...))``),
     a single positional block, or :meth:`from_manifest`.  Layout-dependent
     members (``size``, ``slices``, ``zeros`` ...) require every block to be
     resolved; blocks that depend on a simulation resolve through
-    :meth:`bind`.
+    :meth:`bind`. :func:`~frequensolve.units.check_units` reports the bare
+    lengths and limits of its blocks under their keys.
     """
+
+    def _unit_children(self) -> Iterator[Tuple[str, Any]]:
+        """Yield ``(key, block spec)``; the bare inputs live on the specs."""
+
+        return iter(dict(getattr(self, "_specs", None) or {}).items())
 
     def __init__(self, *blocks: Any, **named: Any):
         specs: Dict[str, Any] = {}

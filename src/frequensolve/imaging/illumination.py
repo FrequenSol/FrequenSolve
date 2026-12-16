@@ -14,6 +14,7 @@ import numpy as np
 import xarray as xr
 
 from frequensolve.model.parameterization import TensorBSplineControl
+from frequensolve.units import Q_, UnitInputs, simulation_default_units
 
 from .controls import ControlVector
 from .statistics import _linear_materials
@@ -43,12 +44,13 @@ def _lattice_spacing(block: Any, dim: str) -> float:
 
 
 @dataclass(frozen=True)
-class ReferenceIllumination:
+class ReferenceIllumination(UnitInputs):
     """Rickett reference-image envelope calibration.
 
     ``reference`` is a ControlVector, a same-space array, or a DataArray for a
     single block. ``smoothing`` maps physical axis names to box half-widths
-    (quantities or values in model length units), applied over coefficient
+    (length quantities, or numbers in the simulation's default length: ``m``
+    unless ``Project(units=...)`` says otherwise), applied over coefficient
     indices with the lattice's node or breakpoint spacing; tensor B-spline
     lattices need uniform breakpoints (Greville abscissae of open knots are
     closer near the ends). Relative damping is a fraction of the maximum
@@ -59,6 +61,8 @@ class ReferenceIllumination:
     smoothing: Mapping[str, Any] = field(default_factory=dict)
     relative_damping: float = 0.01
     padding: Any = "reflect"
+
+    _unit_inputs = {"smoothing": "length"}
 
     def __post_init__(self) -> None:
         if not np.isfinite(self.relative_damping) or self.relative_damping < 0:
@@ -116,6 +120,7 @@ class IlluminationCalibration:
             )
         self._blocks = []
         axes_used = set()
+        default_length = simulation_default_units(lin.problem.simulation, "length")
         for name in self.space.blocks:
             block = self.space.block(name)
             if (
@@ -131,6 +136,9 @@ class IlluminationCalibration:
             for dim, length in zip(block.dims, block.shape):
                 coordinate = np.asarray(block.coords[dim], dtype=float)
                 distance = config.smoothing.get(dim, 0.0)
+                if not hasattr(distance, "to") and block.units is not None:
+                    # A bare half-width is in the simulation's default length.
+                    distance = Q_(float(distance), default_length)
                 if hasattr(distance, "to"):
                     if block.units is None:
                         raise ValueError(

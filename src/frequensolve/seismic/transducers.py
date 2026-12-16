@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from frequensolve.units import Q_, _angle_in, _is_unitless, default_units
+from frequensolve.units import Q_, _angle_in
 from frequensolve.util.mixins import ExportContext
 
 if TYPE_CHECKING:
@@ -130,9 +130,12 @@ class CircularTransducerArray:
         acquisition = Acquisition(
             max_batch=int(self.count), extra={"equivalent_sources": self.to_fs()}
         )
-        if _is_unitless(self.start_angle):
-            # The apertures are placed now; export checks the angle unit.
-            acquisition._bare_angle_units = default_units("angle")
+        # The apertures are placed now: check_units reports a bare start angle
+        # on the acquisition, and export checks the angle unit it was read in.
+        acquisition._record_bare_inputs(
+            [("equivalent_sources.start_angle", "angle", self.start_angle)],
+            "call CircularTransducerArray.acquisition()",
+        )
         # Zero-strength catalog points provide stable RHS identities, not point loads.
         catalog = self.center + 0.99 * (self.centers - self.center)
         acquisition.add_sources(

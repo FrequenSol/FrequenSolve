@@ -19,7 +19,7 @@ operator and workflow layers can read artifacts without building jobs.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import (
     Any,
@@ -36,6 +36,15 @@ from typing import (
 
 import h5py
 import numpy as np
+
+from frequensolve.units import (
+    Q_,
+    UnitInputs,
+    contract_quantity,
+    contract_value,
+    default_units,
+    is_quantity,
+)
 
 __all__ = [
     "CONTROL_VECTOR_SCHEMA",
@@ -136,25 +145,37 @@ def _is_qualified(name: str) -> bool:
     return name.startswith(_QUALIFIED_PREFIXES)
 
 
-def _fractional_scales(value: Optional[Mapping[str, float]]) -> Dict[str, float]:
-    """Validate fixed positive native control scales and normalize block names."""
+def _fractional_scales(
+    value: Optional[Mapping[str, Any]], *, quantities: bool = False
+) -> Dict[str, Any]:
+    """Validate fixed positive native control scales and normalize block names.
+
+    With ``quantities`` a scale may be a Pint quantity (or a value/units
+    mapping, read as one), kept until it is converted into its block's units;
+    otherwise every scale is a number already in those units.
+    """
     if value is None:
         return {}
     if not isinstance(value, Mapping):
         raise TypeError(
             "fractional_scales must map material block names to reference scales"
         )
-    result = {}
+    result: Dict[str, Any] = {}
     for name, scale in value.items():
         name = unqualified_block_name(name)
         if name in result:
             raise ValueError(f"duplicate fractional scale for {name!r}")
-        if isinstance(scale, (bool, np.bool_)):
+        if quantities and isinstance(scale, Mapping) and "value" in scale:
+            units = scale.get("units")
+            scale = Q_(scale["value"], units) if units else scale["value"]
+        quantity = quantities and is_quantity(scale)
+        magnitude = scale.magnitude if quantity else scale
+        if isinstance(magnitude, (bool, np.bool_)) or np.ndim(magnitude) != 0:
             raise ValueError("fractional reference scales must be finite and positive")
-        scale = float(scale)
-        if not np.isfinite(scale) or scale <= 0:
+        number = float(magnitude)
+        if not np.isfinite(number) or number <= 0:
             raise ValueError("fractional reference scales must be finite and positive")
-        result[name] = scale
+        result[name] = Q_(number, scale.units) if quantity else number
     return result
 
 
@@ -2074,8 +2095,50 @@ def _decode_attr(value: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _authored_length(value: Any, name: str) -> Any:
+    """Validate an optional positive scalar length as authored.
+
+    Quantities and value/units mappings become Pint lengths; a bare number
+    stays a float, read in the default length when it is used.
+    """
+
+    if value is None:
+        return None
+    if isinstance(value, Mapping) and "value" in value:
+        if set(value) - {"value", "units"}:
+            raise ValueError(f"{name} requires a value/units mapping")
+        value = (
+            Q_(value["value"], value["units"]) if value.get("units") else value["value"]
+        )
+    quantity = is_quantity(value)
+    magnitude = value.magnitude if quantity else value
+    if isinstance(magnitude, (bool, np.bool_)) or np.ndim(magnitude) != 0:
+        raise ValueError(f"{name} must be finite and positive")
+    number = float(magnitude)
+    if not np.isfinite(number) or number <= 0.0:
+        raise ValueError(f"{name} must be finite and positive")
+    if not quantity:
+        return number
+    length = Q_(number, value.units)
+    try:
+        length.to("m")
+    except Exception as exc:
+        raise ValueError(f"{name} must be a length") from exc
+    return length
+
+
+def _length_in(value: Any, units: str) -> Optional[float]:
+    """Return an authored length in ``units``; bare ones use the default length."""
+
+    if value is None:
+        return None
+    if not is_quantity(value):
+        value = Q_(float(value), default_units("length"))
+    return float(value.to(units).magnitude)
+
+
 @dataclass(frozen=True)
-class SmoothingConfig:
+class SmoothingConfig(UnitInputs):
     """Representation-independent variational smoothing configuration.
 
     ``to_control_fs`` emits native control regularization settings. SmoothJob
@@ -2090,9 +2153,22 @@ class SmoothingConfig:
     velocity. Tikhonov/TV use ``alpha(x) = L(x)**(2*derivative_order)`` and TGV
     ``alpha1(x) = L(x)``, ``alpha2(x) = tgv_ratio*L(x)**2``. A
     ``reference_wavelength`` replaces ``L(x)`` by the uniform
-    ``lambda*reference_wavelength``. Values tuned against the former
-    ``lambda*v_min/(2*pi*f)`` length must be scaled by ``1/(2*pi)``.
+    ``lambda*reference_wavelength``; it is a length quantity, or a number in
+    the simulation's default length (``m`` unless ``Project(units=...)`` says
+    otherwise), read when a job is written. Explicit ``alpha``, ``alpha1`` and
+    ``alpha2`` are Sauce's regularization coefficients, passed through
+    unchanged: Sauce's control coordinates are in km, so the length-derived
+    weights above are ``km**(2*derivative_order)``, ``km`` and ``km**2``
+    (:meth:`resolved_alpha`, :meth:`resolved_tgv_weights`). Values tuned
+    against the former ``lambda*v_min/(2*pi*f)`` length must be scaled by
+    ``1/(2*pi)``.
+
+    A mapping given to :meth:`from_value` in Sauce's spelling (with
+    ``"type"``) is a solver payload: a bare ``reference_wavelength`` there is
+    in its contract unit, km.
     """
+
+    _unit_inputs = {"reference_wavelength": "length"}
 
     kind: str = "tikhonov"
     wavelength_fraction: float = 1.0
@@ -2100,7 +2176,7 @@ class SmoothingConfig:
     alpha1: Optional[float] = None
     alpha2: Optional[float] = None
     tgv_ratio: float = 1.0
-    reference_wavelength: Optional[float] = None
+    reference_wavelength: Any = None
     derivative_order: int = 1
     epsilon: float = 1.0e-3
     iterations: int = 5
@@ -2119,10 +2195,8 @@ class SmoothingConfig:
         alpha1 = None if self.alpha1 is None else float(self.alpha1)
         alpha2 = None if self.alpha2 is None else float(self.alpha2)
         tgv_ratio = float(self.tgv_ratio)
-        reference_wavelength = (
-            None
-            if self.reference_wavelength is None
-            else float(self.reference_wavelength)
+        reference_wavelength = _authored_length(
+            self.reference_wavelength, "smoothing reference wavelength"
         )
         epsilon = float(self.epsilon)
         derivative_order = int(self.derivative_order)
@@ -2149,12 +2223,6 @@ class SmoothingConfig:
             raise ValueError("TGV smoothing uses alpha1 and alpha2 rather than alpha")
         if kind != "tgv" and alpha1 is not None:
             raise ValueError("alpha1 and alpha2 are only valid for TGV smoothing")
-        if reference_wavelength is not None and (
-            not np.isfinite(reference_wavelength) or reference_wavelength <= 0.0
-        ):
-            raise ValueError(
-                "smoothing reference wavelength must be finite and positive"
-            )
         if not np.isfinite(epsilon) or epsilon <= 0.0:
             raise ValueError("smoothing epsilon must be finite and positive")
         if derivative_order not in {1, 2}:
@@ -2202,22 +2270,47 @@ class SmoothingConfig:
             return self.alpha1 is None
         return self.alpha is None
 
-    def reference_length(self) -> float:
-        """Return the uniform smoothing length ``lambda*reference_wavelength``.
+    def with_default_length(self, units: str) -> "SmoothingConfig":
+        """Return a copy whose bare ``reference_wavelength`` is in ``units``.
 
-        This is Sauce's ``L = lambda*v/f`` with the fixed wavelength ``v/f``
-        replaced by ``reference_wavelength`` (no ``2*pi``). Without a reference
-        wavelength the length is local, ``L(x) = lambda*v(x)/f``, and only Sauce
-        can evaluate it from the material model.
+        Binders pass the simulation's default length, so requests built
+        outside a job's serialization keep the authored meaning.
         """
 
-        if self.reference_wavelength is None:
+        if self.reference_wavelength is None or is_quantity(self.reference_wavelength):
+            return self
+        return replace(
+            self, reference_wavelength=Q_(float(self.reference_wavelength), units)
+        )
+
+    def reference_wavelength_km(self) -> Optional[float]:
+        """Return ``reference_wavelength`` in km, Sauce's contract unit.
+
+        A bare value is read in the default length in effect: the
+        simulation's while a job is written (``m`` unless
+        ``Project(units=...)`` says otherwise).
+        """
+
+        return _length_in(self.reference_wavelength, "km")
+
+    def reference_length(self) -> float:
+        """Return the uniform smoothing length ``lambda*reference_wavelength`` in km.
+
+        This is Sauce's ``L = lambda*v/f`` with the fixed wavelength ``v/f``
+        replaced by ``reference_wavelength`` (no ``2*pi``), in km like Sauce's
+        control coordinates (see :meth:`reference_wavelength_km`). Without a
+        reference wavelength the length is local, ``L(x) = lambda*v(x)/f``,
+        and only Sauce can evaluate it from the material model.
+        """
+
+        wavelength = self.reference_wavelength_km()
+        if wavelength is None:
             raise ValueError(
                 "a scalar smoothing length requires reference_wavelength; pass "
                 "lambda to Sauce, which sets L(x) = lambda*v(x)/f from the local "
                 "wavespeed of the material model"
             )
-        return self.wavelength_fraction * self.reference_wavelength
+        return self.wavelength_fraction * wavelength
 
     def resolved_alpha(self) -> float:
         """Return the scalar Tikhonov/TV coefficient Sauce would use.
@@ -2266,8 +2359,10 @@ class SmoothingConfig:
         _require_control_smoothing(self)
         payload = self._common_fs()
         payload["input_role"] = self.input_role
-        if self.reference_wavelength is not None:
-            payload["reference_wavelength"] = self.reference_wavelength
+        wavelength = self.reference_wavelength_km()
+        if wavelength is not None:
+            # Sauce reads a bare number in km (control_gradient_smoothing).
+            payload["reference_wavelength"] = contract_quantity(wavelength, "km")
         if self.normalize_amplitude is not None:
             payload["normalize_amplitude"] = self.normalize_amplitude
         return payload
@@ -2310,6 +2405,11 @@ class SmoothingConfig:
         if hasattr(value, "to_control_fs") and not isinstance(value, Mapping):
             value = value.to_control_fs()  # type: ignore[union-attr]
         payload = dict(value)
+        if "type" in payload and payload.get("reference_wavelength") is not None:
+            # A Sauce payload: its bare reference wavelength is in km.
+            payload["reference_wavelength"] = Q_(
+                float(contract_value(payload["reference_wavelength"], "km")), "km"
+            )
         if "type" in payload and "kind" not in payload:
             payload["kind"] = payload.pop("type")
         if "lambda" in payload and "wavelength_fraction" not in payload:

@@ -253,6 +253,94 @@ def test_submit_accepts_assumed_units_when_asked(monkeypatch, tmp_path):
         _submit(monkeypatch, job)
 
 
+def test_declared_defaults_times_and_frequencies_pass_the_submit_gate(
+    monkeypatch, tmp_path
+):
+    _, sim = _simulation(tmp_path, rho=2.0, missing_units="error", density="g/cm^3")
+    sim.mesh.mesh = HexMeshGenerator(l_bound=[0, 0], u_bound=[1, 0.5], n=[2, 1])
+    sim.mesh.set_adapt(elems_per_wave=2.0, order=3, f_low=5.0, f_high=30.0)
+    job = fs.FrequencyDomainJob("freq", sim, [10.0, 20.0])
+
+    report = job.check_units()
+
+    # Every bare input is listed, but none is read in an undeclared default.
+    assert {m.path: m.source for m in report} == {
+        "f_list": "built-in",
+        "simulation.model.subdomains['sed'].properties['rho']": "simulation",
+        "simulation.mesh.mesh.u_bound": "built-in",
+        "simulation.mesh.adapt.f_low": "built-in",
+        "simulation.mesh.adapt.f_high": "built-in",
+    }
+    assert [m.path for m in report.undeclared] == ["simulation.mesh.mesh.u_bound"]
+
+    sim.mesh.mesh.units = "km"
+    assert not job.check_units().undeclared
+    _submit(monkeypatch, job)
+    assert job.job_file.exists()
+
+
+def test_a_dimension_the_project_did_not_declare_still_warns(monkeypatch, tmp_path):
+    project = fs.Project(
+        name="p", path=tmp_path / "p", units={"length": "km", "velocity": "km/s"}
+    )
+    sim = project.new_simulation(name="sim", physics="acoustic", dimension=2)
+    model = fs.LayeredModel(name="model", dimension=2, x_limits=[0, 1])
+    model.add_surface(name="top", depth=0)
+    model.add_layer(name="sed", properties={"vp": 1.8, "rho": 2000.0})
+    model.add_surface(name="bottom", depth=0.5)
+    sim += model
+    sim += model.hex_mesh_generator([2, 1])
+    job = fs.FrequencyDomainJob("freq", sim, [10.0])
+
+    with pytest.warns(MissingUnitsWarning) as caught:
+        _submit(monkeypatch, job)
+
+    message = str(caught[0].message)
+    assert message.splitlines()[0] == '1 input has no units (missing_units="warn"):'
+    assert "properties['rho']  density   kg/m^3   built-in  2000" in message
+    assert "look like" not in message
+
+
+def test_values_written_in_older_units_are_named_in_the_warning(monkeypatch, tmp_path):
+    project = fs.Project(name="p", path=tmp_path / "p")
+    sim = project.new_simulation(name="sim", physics="acoustic", dimension=2)
+    model = fs.LayeredModel(name="model", dimension=2, x_limits=[0, 1.2])
+    model.add_surface(name="top", depth=0)
+    model.add_layer(name="water", properties={"vp": 1.5, "rho": 1.0})
+    model.add_surface(name="bottom", depth=0.85)
+    sim += model
+    sim += model.hex_mesh_generator([2, 1])
+    job = fs.FrequencyDomainJob("freq", sim, [10.0])
+
+    assert job.check_units().likely_units() == {
+        "length": "km",
+        "velocity": "km/s",
+        "density": "g/cm^3",
+    }
+    with pytest.warns(MissingUnitsWarning, match="look like km, km/s, g/cm\\^3"):
+        _submit(monkeypatch, job)
+
+
+@pytest.mark.parametrize(
+    ("properties", "likely"),
+    [
+        ({"vp": 1500.0, "rho": 1000.0}, {}),
+        ({"vp": 1500.0, "rho": 1.0}, {"density": "g/cm^3"}),
+        ({"vp": 1.5, "rho": 1000.0}, {"length": "km", "velocity": "km/s"}),
+        ({"vp": 1500.0, "rho": 1000.0, "k": 2.25}, {"pressure": "GPa"}),
+        ({"sp": 0.66, "rho": 1000.0}, {"length": "km", "slowness": "s/km"}),
+    ],
+    ids=["si", "density", "velocity", "modulus", "slowness"],
+)
+def test_older_units_are_named_only_for_implausible_si_materials(properties, likely):
+    model = fs.LayeredModel(name="model", dimension=2, x_limits=[0, 1000])
+    model.add_surface(name="top", depth=0)
+    model.add_layer(name="water", properties=properties)
+    model.add_surface(name="bottom", depth=850)
+
+    assert fs.check_units(model).likely_units() == likely
+
+
 def test_table_gives_list_items_one_row():
     report = fs.UnitReport(
         tuple(

@@ -725,8 +725,8 @@ For an existing acoustic axisymmetric simulation and configured site:
    site.run(job, check=True)
 
    fields = job.wavefields.open()
-   pressure = fields.read("pressure", delta_theta=0.7)
-   around_borehole = fields.read("pressure", delta_theta=[0, 1.57, 3.14])
+   pressure = fields.read("pressure", delta_theta=40)
+   around_borehole = fields.read("pressure", delta_theta=[0, 90, 180])
    coefficients = fields.read_modes("pressure")  # leading mode dimension
    mode_two = job.wavefields.open(mode=2).read("pressure")
 
@@ -748,8 +748,10 @@ Omitting ``n_modes`` preserves the original single-task layout. The low-level
 ``simulation.azimuthal_mode`` selector remains available for individual-mode
 experiments, but cannot be combined with job-owned ``n_modes``.
 
-``delta_theta`` is receiver azimuth minus source azimuth, in radians. The reader
-computes ``P0 + 2*sum(Pm*cos(m*delta_theta))`` using signed real pressure samples.
+``delta_theta`` is receiver azimuth minus source azimuth. Bare angles are in the
+simulation's default angle (degrees unless ``Project(units={"angle": ...})``
+says otherwise); Pint quantities such as ``np.pi * u.rad`` keep their units. The
+reader computes ``P0 + 2*sum(Pm*cos(m*delta_theta))`` using signed real pressure samples.
 The standalone ``fs.reconstruct_azimuthal_pressure`` helper also accepts NumPy
 arrays or aligned xarray DataArrays; an angle vector adds a
 leading ``azimuth`` dimension. It rejects missing modes, complex fields and

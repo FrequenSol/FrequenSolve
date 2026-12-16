@@ -305,20 +305,33 @@ are read as given in every row.
 Missing Units
 -------------
 
-Submitting a job lists every bare dimensional input with the units it will be
-read in and where those units come from. Items of one list share a row, so bare
-coordinates on 300 sources appear once as ``sources[*].coordinates`` with
-their range:
+Submitting a job checks for bare dimensional inputs whose units nothing
+declared: their dimension has no default on the simulation or its project, so
+they are read in the built-in SI table. Bare numbers read in a declared
+default (``Project(units=...)`` or ``simulation.units.defaults``) are read as
+you declared them, and times and frequencies are always seconds and hertz, so
+neither is flagged. A project that declares only some dimensions is still told
+about the others. Items of one list share a row, so bare coordinates on 300
+sources appear once as ``sources[*].coordinates`` with their range:
 
 .. code-block:: text
 
-   2 inputs have no units (missing_units="warn"):
-     path                                                  expected   assumed  from      values
-     simulation.model.subdomains['sed'].properties['rho']  density    kg/m^3   built-in  2000
-     simulation.mesh.mesh.u_bound                          length     km       project   2 .. 1
+   1 input has no units (missing_units="warn"):
+     path                                                  expected  assumed  from      values
+     simulation.model.subdomains['sed'].properties['rho']  density   kg/m^3   built-in  2000
    Give them units, e.g. 1500 * u.m / u.s with `from frequensolve.units import ureg as u`, or attrs['units'] on a DataArray.
    Bare numbers are read in the simulation's units.defaults, else the project's Project(units={...}), else SI (built-in).
-   Project(missing_units="assume") accepts the assumed units.
+   Project(missing_units="assume") accepts the built-in units.
+
+Before FrequenSolve 0.9.2 bare numbers meant km, km/s, s/km, g/cm^3 and GPa.
+Material values written that way are implausible in SI (wave speeds below
+20 m/s, slownesses above 0.05 s/m, densities below 25 kg/m^3, moduli below
+1 kPa), and the table then names the older units and the project setting
+that declares them:
+
+.. code-block:: text
+
+   These values look like km, km/s, g/cm^3, the units bare numbers had before FrequenSolve 0.9.2. If they are, declare them: fs.Project(..., units={'length': 'km', 'velocity': 'km/s', 'density': 'g/cm^3'}).
 
 The project's ``missing_units`` setting decides what happens next:
 
@@ -339,9 +352,11 @@ The project's ``missing_units`` setting decides what happens next:
 
    project = fs.Project(name="survey", path="./survey", missing_units="error")
 
-``simulation.check_units()`` and ``job.check_units()`` return the same report
-before submitting; print it to see the table, or iterate over it for each
-input's ``path``, ``dimension``, ``assumed`` units, ``source`` and ``value``.
+``simulation.check_units()`` and ``job.check_units()`` list every bare input,
+declared or not; print the report to see the table, or iterate over it for
+each input's ``path``, ``dimension``, ``assumed`` units, ``source`` and
+``value``. ``report.undeclared`` holds the inputs the setting applies to, and
+``report.likely_units()`` the older units they look written in.
 Zero is never reported, since it reads the same in every unit.
 
 Coordinate Systems

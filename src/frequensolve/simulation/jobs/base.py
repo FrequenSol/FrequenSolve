@@ -759,7 +759,7 @@ class BaseJob(
         """Find inputs of this job and its simulation given as bare numbers.
 
         Submitting the job applies the project's ``missing_units`` setting to
-        this report.
+        the report's :attr:`~frequensolve.units.UnitReport.undeclared` inputs.
 
         Returns:
             Report of each dimensional input without units, the units

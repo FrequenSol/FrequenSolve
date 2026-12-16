@@ -40,7 +40,13 @@ from frequensolve.seismic.sparse_survey import (
     SparseSurvey,
     SparseTrace,
 )
-from frequensolve.units import _check_bare_angle_units
+from frequensolve.units import (
+    FIXED_DIMENSIONS,
+    UnitInputs,
+    _assumed_inputs,
+    _check_bare_units,
+    default_units,
+)
 from frequensolve.util.mixins import (
     ExportContext,
     ExtraFieldsMixin,
@@ -59,6 +65,19 @@ def _coerce_source_geometry(value: Any) -> Optional[SourceGeometry]:
     if isinstance(value, Mapping):
         return SourceGeometry.from_fs(value)
     raise TypeError(f"Cannot convert {type(value).__name__} to SourceGeometry")
+
+
+def _same_defaults(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    """Return whether two source-geometry defaults are the same authored values.
+
+    Values that cannot be compared (arrays, quantities of other dimensions)
+    count as different.
+    """
+
+    try:
+        return bool(left == right)
+    except (TypeError, ValueError):
+        return False
 
 
 def _coerce_source_encoding(value: Any) -> Optional[SourceEncoding]:
@@ -118,7 +137,7 @@ def _loading_boundary_name(loading: Any) -> Optional[str]:
 
 
 @dataclass(init=False)
-class Acquisition(ExtraFieldsMixin):
+class Acquisition(UnitInputs, ExtraFieldsMixin):
     """Physical sources, optional RHS encoding, receivers, and surveys.
 
     ``write_vtk`` controls the source and receiver schematic the solver writes
@@ -126,6 +145,13 @@ class Acquisition(ExtraFieldsMixin):
     ``VtkOutput`` requests. When omitted, the solver writes it for surveys with
     fewer than one million source and receiver points; pass ``write_vtk=False``
     to skip it.
+
+    Helpers that build an acquisition from bare numbers when called, such as
+    :meth:`CircularTransducerArray.acquisition` and
+    :meth:`Motion.frequency_acquisition`, read them in the default units in
+    scope then. :func:`~frequensolve.units.check_units` reports those inputs
+    on the acquisition, and exporting it under a simulation whose default
+    units differ raises.
     """
 
     source_geometry: Optional[SourceGeometry] = None
@@ -155,7 +181,6 @@ class Acquisition(ExtraFieldsMixin):
         extra: Optional[Mapping[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
-        self._bare_angle_units: str
         if source_geometry is not None and sources is not None:
             raise TypeError("Use either source_geometry or sources, not both")
         if source_groups is not None and (
@@ -200,6 +225,36 @@ class Acquisition(ExtraFieldsMixin):
             self.source_geometry, self.source_encoding = (
                 _legacy_sources.migrate_source_groups(source_groups)
             )
+
+    def _record_bare_inputs(self, inputs: Iterable[Any], fix: str) -> None:
+        """Record ``(name, dimension, value)`` inputs a helper read when called.
+
+        The bare ones are reported by ``check_units`` and remember the units
+        they were read in; :meth:`to_fs` raises when the simulation exporting
+        this acquisition reads that dimension in other units.
+
+        Args:
+            inputs: ``(name, dimension, raw value)`` triples, before
+                conversion.
+            fix: What to call again inside ``fs.using_unit_defaults(project)``,
+                for the error message.
+        """
+
+        assumed = _assumed_inputs(*inputs)
+        if not assumed:
+            return
+        self._assumed_units = tuple(self._assumed_units) + assumed
+        self._bare_input_units = tuple(getattr(self, "_bare_input_units", ())) + tuple(
+            (dimension, default_units(dimension), fix)
+            for _, dimension, _ in assumed
+            if dimension not in FIXED_DIMENSIONS
+        )
+
+    def _check_bare_input_units(self) -> None:
+        """Reject inputs read when built in units other than the current defaults."""
+
+        for dimension, units, fix in getattr(self, "_bare_input_units", ()):
+            _check_bare_units(dimension, units, "This acquisition", fix)
 
     @property
     def sources(self) -> Optional[SourceGeometry]:
@@ -305,11 +360,7 @@ class Acquisition(ExtraFieldsMixin):
             JSON-compatible acquisition block.
         """
 
-        _check_bare_angle_units(
-            getattr(self, "_bare_angle_units", None),
-            "This acquisition",
-            "call CircularTransducerArray.acquisition()",
-        )
+        self._check_bare_input_units()
         all_boundary_loadings = [
             *self.boundary_loadings,
             *_coerce_boundary_loadings(boundary_loadings),
@@ -684,7 +735,7 @@ class Acquisition(ExtraFieldsMixin):
             raise ValueError("All source points in one geometry must share a kind")
         if current.domain != geometry.domain:
             raise ValueError("All source points in one geometry must share a domain")
-        if current.defaults != geometry.defaults:
+        if not _same_defaults(current.defaults, geometry.defaults):
             # Differing amplitudes or mechanisms become per-point fields.
             if not (
                 current.fold_defaults_into_points()

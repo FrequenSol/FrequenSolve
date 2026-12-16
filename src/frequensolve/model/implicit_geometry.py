@@ -89,6 +89,25 @@ IMPLICIT_SURFACE_TYPES: FrozenSet[str] = frozenset(
     }
 )
 
+#: Length fields of each implicit-surface kind, read in the surface's
+#: ``units``, else in the model's default length (``smooth_*`` blend widths
+#: ``k`` are inverse lengths and are not listed).
+_LENGTH_FIELDS: Mapping[str, Tuple[str, ...]] = {
+    "plane": ("p0",),
+    "sphere": ("c", "r"),
+    "ellipsoid": ("center", "radii"),
+    "cone": ("apex",),
+    "cylinder": ("center", "radius", "half_length"),
+    "torus": ("center", "c", "major_radius", "minor_radius", "major", "minor"),
+    "box": ("center", "half_size"),
+    "capsule": ("a", "b", "r"),
+    "transform": ("t",),
+    "offset": ("delta",),
+    "abs": ("eps",),
+    "repeat": ("period", "shift"),
+    "angular_repeat": ("center", "pz", "z0"),
+}
+
 #: Compact Wendland-C2 expansion kinds that may carry a coefficient control.
 RBF_SURFACE_TYPES: FrozenSet[str] = frozenset({"rbf", "rbf_level_set"})
 
@@ -423,6 +442,10 @@ class ImplicitSurface(UnitInputs):
     operators (``plane``, ``sphere``, ``union`` and so on). Kind-specific
     fields are kept verbatim in ``fields`` and validated by the Sauce schema,
     not by FrequenSolve. Use :class:`RBFSurface` for controllable surfaces.
+    Lengths (a sphere's ``c`` and ``r``, a cylinder's ``radius`` and
+    ``half_length``, ...) are in ``fields["units"]``, else in the model's
+    default length, and :func:`~frequensolve.units.check_units` reports them
+    then.
 
     Args:
         name: Stable surface name referenced by other surfaces and regions.
@@ -453,6 +476,14 @@ class ImplicitSurface(UnitInputs):
         for key in ("_type", "type", "name"):
             merged.pop(key, None)
         self.fields = merged
+        if merged.get("units") is None:
+            self._assumed_units = _assumed_inputs(
+                *(
+                    (key, "length", merged[key])
+                    for key in _LENGTH_FIELDS.get(self.type, ())
+                    if key in merged
+                )
+            )
 
     @classmethod
     def graph(
