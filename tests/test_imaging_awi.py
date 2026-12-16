@@ -642,3 +642,65 @@ def test_array_binding_keeps_shots_and_components_separate(tmp_path):
     restricted = view.restrict(active=["vp"])
     assert restricted.synthetic_array == array
     np.testing.assert_allclose(restricted._bind_array(collection).apply(labels), labels)
+
+
+def test_physical_band_lags_and_quadrature_alignment():
+    import xarray as xr
+
+    import frequensolve as fs
+
+    f = np.array([2.0, 3.0, 4.0])
+    q = xr.DataArray(
+        [1.0, 2.0, 3.0],
+        dims="frequency",
+        coords={
+            "frequency": ("frequency", f / 1000, {"units": "kHz"}),
+            "laplace": -0.1,
+        },
+        attrs={"units": "Hz"},
+    )
+    cfg = config(
+        frequencies=fs.Q_((f - 0.1j) / 1000, "kHz"),
+        quadrature_weights=q[::-1],
+        formulation="finite_filter",
+        filter_lags=xr.DataArray([-50.0, 0.0, 50.0], attrs={"units": "ms"}),
+    )
+    np.testing.assert_allclose(cfg.frequencies, f - 0.1j)
+    assert cfg.quadrature_weights == (1, 2, 3)
+    assert cfg.filter_lags == (-0.05, 0, 0.05)
+    for bad in (
+        q.assign_coords(laplace=-0.2),
+        q.assign_coords(frequency=[2, 3, 3]),
+        q.assign_coords(frequency=[2, 3, 4.001]),
+    ):
+        with pytest.raises(ValueError, match="frequency labels"):
+            config(frequencies=f - 0.1j, quadrature_weights=bad)
+    with pytest.raises(ValueError, match="units"):
+        config(quadrature_weights=fs.Q_(f, "m"))
+    with pytest.raises(ValueError, match="units"):
+        config(formulation="finite_filter", filter_lags=fs.Q_([-1, 0, 1], "m"))
+
+
+def test_awi_binds_rounded_band_to_problem_axis(tmp_path):
+    import frequensolve as fs
+    from tests.imaging_fakes import FakeImagingSite
+    from tests.test_imaging_problem import _problem
+
+    f = [2.1, 3.2, 4.3]
+    _, base = _problem(tmp_path, FakeImagingSite(seed=7), frequencies=f)
+
+    def finite(axis):
+        return config(
+            frequencies=axis, formulation="finite_filter", filter_lags=[-0.01, 0, 0.01]
+        )
+
+    raw = finite(np.asarray(f, dtype="f4"))
+    view = im.AWIProblem(base, raw)
+    assert view.config.frequencies == tuple(f) != raw.frequencies
+    assert (
+        view.restrict(frequencies=fs.Q_(np.array(f) / 1000, "kHz")).config
+        == view.config
+    )
+    for axis in ([2.1, 3.2, 4.301], np.asarray(f) - 1e-4j):
+        with pytest.raises(ValueError, match="band"):
+            im.AWIProblem(base, finite(axis))

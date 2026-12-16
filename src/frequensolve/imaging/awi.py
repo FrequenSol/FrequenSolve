@@ -14,15 +14,19 @@ from __future__ import annotations
 
 import shutil
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, NoReturn
-
-if TYPE_CHECKING:
-    from .problem import ImagingProblem
 from uuid import uuid4
 
 import numpy as np
+
+from frequensolve.seismic.trace_conversion import (
+    _axis,
+    _frequency_indices,
+    _ordered_weights,
+)
+from frequensolve.units import _frequencies_in_hz, is_quantity
 
 from ._artifacts import ControlVectorFile
 from ._backend import fingerprint
@@ -32,7 +36,25 @@ from .jobs import FWIOperatorJob
 from .misfit import Loss, Misfit, Normalization
 from .problem import _observed_descriptor, _vector_from_file
 
+if TYPE_CHECKING:
+    from .problem import ImagingProblem
+
 __all__ = ["AWI", "AWIProblem", "AWILinearization"]
+
+
+def _band(values: Any) -> np.ndarray:
+    """Read positive-frequency samples without discarding their Laplace line."""
+    if isinstance(values, (tuple, list)) and any(is_quantity(v) for v in values):
+        values = _frequencies_in_hz(values)
+    return _axis(values, "frequency").astype(complex, copy=False)
+
+
+def _same_band(requested: Any, canonical: Any) -> bool:
+    """Accept rounded representations only for a unique, ordered bin match."""
+    axis = _band(canonical)
+    return np.array_equal(
+        _frequency_indices(axis, _band(requested)), np.arange(len(axis))
+    )
 
 
 @dataclass(frozen=True)
@@ -41,7 +63,8 @@ class AWI:
 
     ``frequencies`` are strictly increasing positive real Hz, optionally on
     one constant, nonpositive imaginary-frequency line. ``quadrature_weights``
-    are positive integration weights (not ordinary FWI task weights).
+    are positive integration weights, dimensionless or in frequency units.
+    Labelled weights are aligned by frequency and damping.
     ``relative_floor`` is a positive fraction of each observed trace's
     quadrature-mean power: ``lambda = relative_floor * mean_q(|d|²)``.
     It is fixed with respect to both model and frequency within that trace.
@@ -61,8 +84,10 @@ class AWI:
     deconvolution diagnostic; it has known identity bias and notch sensitivity.
     ``minimum_filter_energy`` is a positive threshold on filter energy:
     a degenerate matching filter raises an error rather than returning a
-    spurious zero objective. Zero-observation traces must be explicitly masked
-    with zero ``trace_weights``. Remaining weights are normalized globally
+    spurious zero objective. Mask zero-power observations with zero
+    ``trace_weights``. For pooled AWI these weights select array centers.
+    A masked center may still contribute to a neighboring array.
+    Remaining weights are normalized globally
     across all groups. ``source_derivative`` is explicitly 'total' or 'frozen'.
     """
 
@@ -89,8 +114,11 @@ class AWI:
             raise ValueError("AWI filter options require finite_filter")
         if self.formulation != "finite_filter" and self.loss.kind != "l2":
             raise ValueError("robust AWI losses require finite_filter")
-        f = np.asarray(self.frequencies, dtype=complex)
-        q = np.asarray(self.quadrature_weights, dtype=float)
+        f = _band(self.frequencies)
+        q = np.asarray(
+            _ordered_weights(self.quadrature_weights, tuple(f), quadrature=True),
+            dtype=np.float64,
+        )
         if f.ndim != 1 or len(f) < 2 or not np.isfinite(f).all():
             raise ValueError("AWI requires at least two finite frequency samples")
         if np.any(f.real <= 0) or np.any(np.diff(f.real) <= 0):
@@ -121,7 +149,10 @@ class AWI:
         if self.formulation == "spectral_moment" and self.filter_lags is not None:
             raise ValueError("spectral_moment does not use filter_lags")
         if self.filter_lags is not None:
-            lags = np.asarray(self.filter_lags, dtype=float)
+            try:
+                lags = _axis(self.filter_lags, "time")
+            except ValueError as exc:
+                raise ValueError(f"Invalid AWI filter_lags: {exc}") from exc
             if (
                 lags.ndim != 1
                 or len(lags) < 3
@@ -557,8 +588,11 @@ class AWIProblem:
                 "AWI df derived from a time-domain observed store requires "
                 "source_derivative='total'"
             )
-        if tuple(map(complex, problem.frequencies)) != config.frequencies:
-            raise ValueError("AWI band must exactly match the problem frequencies")
+        if not _same_band(config.frequencies, problem.frequencies):
+            raise ValueError("AWI band must match the problem frequencies in order")
+        canonical = tuple(map(complex, problem.frequencies))
+        if config.frequencies != canonical:
+            config = replace(config, frequencies=canonical)
         if problem.weights is not None:
             raise ValueError(
                 "put AWI band weights in quadrature_weights, not FWI task weights"
@@ -683,9 +717,8 @@ class AWIProblem:
             raise ValueError(
                 "AWI stages retain their objective and explicit quadrature; no misfit/weights/smoothing overrides"
             )
-        if (
-            frequencies is not None
-            and tuple(map(complex, frequencies)) != self.config.frequencies
+        if frequencies is not None and not _same_band(
+            frequencies, self.config.frequencies
         ):
             raise ValueError(
                 "create a new AWI configuration to change the integration band"

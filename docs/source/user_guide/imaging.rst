@@ -797,7 +797,9 @@ arrivals, or eikonal receiver times (transpose the source-major eikonal array)::
    }
 
 ``delay_seconds`` has shape ``(global_receiver, source_field)``. An HDF5 dataset
-can be passed directly; preparation streams bounded receiver/source blocks.
+can be passed directly. Preparation streams bounded receiver/source blocks.
+Bare picks are seconds. Pint quantities and picks with xarray or HDF5 ``units``
+attributes are converted to seconds before expanding the polynomial.
 The default polynomial is ``(t-delay)**4``; ``coefficients=[...]`` shifts any
 common polynomial of degree at most four. The helper creates a new file and
 never overwrites existing objective data. This adds no propagation stages.
@@ -4063,6 +4065,12 @@ a robust loss to the filter RMS lag (seconds), including its exact pullback.
 The squared scale ``c2`` therefore has units of seconds squared. The legacy
 ``formulation="spectral_moment"`` is retained for reproduction only; it has
 identity bias and spectral-notch sensitivity and does not support robust losses.
+
+Bare frequency and lag arrays use Hz and seconds. Pint quantities and xarray
+unit attributes can specify other compatible units. Labelled quadrature weights
+are matched by frequency and Laplace damping. Supply an unlabelled vector in
+band order. A rounded float32 band uses the corresponding solver frequencies
+when each bin matches unambiguously.
 
 Optional ``regularization="gain_invariant"`` leaves zero-lag gain unpenalized
 and scales the other tap penalties with predicted power, including its derivative.

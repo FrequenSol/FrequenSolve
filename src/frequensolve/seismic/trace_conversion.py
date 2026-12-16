@@ -190,11 +190,14 @@ def _frequency_indices(available: np.ndarray, targets: np.ndarray) -> np.ndarray
     return result
 
 
-def _ordered_weights(weights: Any, frequencies: Sequence[complex]) -> Any:
+def _ordered_weights(
+    weights: Any, frequencies: Sequence[complex], *, quadrature: bool = False
+) -> Any:
     """Align labelled weights before callers strip coordinates or validate values."""
-    if not isinstance(weights, xr.DataArray):
+    labelled = isinstance(weights, xr.DataArray)
+    if not labelled and not quadrature:
         return weights
-    if "frequency" in weights.coords:
+    if labelled and "frequency" in weights.coords:
         if weights.dims != ("frequency",):
             raise ValueError("Labelled weights must be indexed by frequency")
         bins = _spectral_coordinates(weights)
@@ -210,16 +213,21 @@ def _ordered_weights(weights: Any, frequencies: Sequence[complex]) -> Any:
                 "Weight frequency labels must match the requested frequencies and damping uniquely"
             )
         weights = weights.isel(frequency=indices)
-    elif "laplace" in weights.coords:
+    elif labelled and "laplace" in weights.coords:
         raise ValueError("Labelled damping requires frequency coordinates")
     from frequensolve.units import is_quantity, ureg
 
-    data = weights.data
-    unit = weights.attrs.get("units")
-    if unit and not is_quantity(data):
-        data = ureg.Quantity(data, unit)
-    if is_quantity(data):
-        data = data.to("dimensionless").magnitude
+    data = weights.data if labelled else weights
+    unit = weights.attrs.get("units") if labelled else None
+    try:
+        if unit and not is_quantity(data):
+            data = ureg.Quantity(data, unit)
+        if is_quantity(data):
+            target = "Hz" if quadrature and not data.dimensionless else "dimensionless"
+            data = data.to(target).magnitude
+    except (TypeError, ValueError, LookupError, AttributeError) as exc:
+        expected = "dimensionless or frequency" if quadrature else "dimensionless"
+        raise ValueError(f"Frequency weights require {expected} units") from exc
     if np.iscomplexobj(data):
         raise ValueError("Frequency weights must be real")
     return data

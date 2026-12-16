@@ -126,3 +126,17 @@ def test_nonphysical_coordinates_and_invalid_partitions_are_rejected():
         im.SpectralAttribute("phase_slope").linearize(
             np.ones((2, 2)), np.ones((2, 2)), groups=[0, np.nan]
         )
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_closed_radius_in_kilometres(dtype):
+    x = np.arange(11) * 100.0
+    array = im.SyntheticArray.uniform(radius=fs.Q_(100, "m"))
+    exact = array.bind(fs.Q_(x, "m"))
+    km = array.bind(fs.Q_((x / 1000).astype(dtype), "km"))
+    assert km.nnz == exact.nnz == 31
+    signal = x**2
+    np.testing.assert_array_equal(km.apply(signal), exact.apply(signal))
+    assert array.bind(fs.Q_([0, 100.01], "m")).nnz == 2
+    # Large origin must not widen a footprint by a whole channel.
+    assert array.bind(fs.Q_(1e7 + np.array([0, 1, 101.01]), "m")).nnz == 5
