@@ -3421,3 +3421,47 @@ def test_spectral_field_storage_roundtrip(tmp_path, storage):
                 {**request, "field_memory_fraction": fraction},
                 residuals=("derivative",),
             )
+
+
+def test_load_images_opens_one_task_index_for_all_frequencies(tmp_path, monkeypatch):
+    from frequensolve.simulation.task_index import TaskIndex
+    from tests.test_operation_artifact_contract import (
+        _operation,
+        _write,
+        operation_result_path,
+    )
+    from tests.test_task_index import _write_index
+
+    job = ImageKernelJob(
+        "rtm",
+        _elastic_simulation(tmp_path),
+        [1.0, 2.0, 3.0],
+        grid=CartesianGrid(n=[3, 2], x0=[0.0, 0.0], x1=[1.0, 1.0]),
+        images={"vp": ("fwi:elastic", "vp")},
+    )
+    root = Path(job._result_path)
+    index = _write_index(root, count=3)
+    with h5py.File(index, "a") as h5:
+        h5["artifacts/role"][:] = ["image"] * 3
+        h5["artifacts/representation"][:] = ["hdf5"] * 3
+    _write(operation_result_path(root, "smooth"), _operation())
+    (root / "payloads").mkdir()
+    (root / "payloads/gradient.h5").touch()
+    (root / "opaque").mkdir()
+    for task in (1, 3):
+        (root / f"opaque/task-{task}.h5").write_bytes(b"payload")
+    original = TaskIndex.read
+    reads = []
+
+    def read(path):
+        reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(TaskIndex, "read", read)
+    images = job.load_images()
+    assert len(reads) == 1
+    assert images.image_file() == root / "payloads/gradient.h5"
+    for task in (1, 3):
+        assert images.image_file(task) == root / f"opaque/task-{task}.h5"
+    with pytest.raises(FileNotFoundError):
+        images.image_file(2)

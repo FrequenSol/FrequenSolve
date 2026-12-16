@@ -95,6 +95,8 @@ def _magnitude(
 def lag_kernel(frequencies: Sequence[Any], window: float) -> np.ndarray:
     """Return ``K_ff' = exp(-2 pi^2 sigma^2 (f - f')^2)`` on the real frequency parts."""
 
+    if window == 0:
+        return np.broadcast_to(1.0, (len(frequencies), len(frequencies)))
     f = np.array([complex(value).real for value in frequencies], dtype=np.float64)
     return np.exp(-2.0 * np.pi**2 * window**2 * (f[:, None] - f[None, :]) ** 2)
 
@@ -105,6 +107,8 @@ def coherent_focus(
     rows: Sequence[Tuple[np.ndarray, np.ndarray]],
     kernel: np.ndarray,
     source_weights: Optional[np.ndarray] = None,
+    *,
+    frequency_weights: Optional[Sequence[float]] = None,
 ) -> Tuple[float, np.ndarray, np.ndarray]:
     """Return ``(J, G, ratio)`` of the coherent focus over modeled/observed rows.
 
@@ -112,24 +116,46 @@ def coherent_focus(
         d, o: Modeled and observed values in one row ordering.
         rows: Per frequency ``(indices, source)`` with zero-based source ids.
         kernel: Lag kernel over the same frequencies.
+        source_weights: Relative weights in the mean over sources.
+        frequency_weights: Measure for the cross spectrum and both energies.
 
     ``G = 2 dJ/d conj(d)``; sources with no modeled or observed energy do not
     enter the mean.
     """
 
     n_f = len(rows)
+    band = (
+        np.ones(n_f)
+        if frequency_weights is None
+        else np.asarray(frequency_weights, float)
+    )
+    if band.shape != (n_f,) or not np.all(np.isfinite(band)) or np.any(band < 0):
+        raise ValueError(
+            "frequency weights must be finite, nonnegative and match the band"
+        )
     n_s = 1 + max(int(source.max()) for _, source in rows if source.size)
     C = np.zeros((n_f, n_s), complex)
     Nd = np.zeros(n_s)
     No = np.zeros(n_s)
     for t, (index, source) in enumerate(rows):
-        np.add.at(C[t], source, np.conj(d[index]) * o[index])
-        np.add.at(Nd, source, np.abs(d[index]) ** 2)
-        np.add.at(No, source, np.abs(o[index]) ** 2)
+        if not band[t]:
+            continue
+        dt, ot = d[index], o[index]
+        np.add.at(C[t], source, band[t] * np.conj(dt) * ot)
+        np.add.at(Nd, source, band[t] * np.abs(dt) ** 2)
+        np.add.at(No, source, band[t] * np.abs(ot) ** 2)
     valid = (Nd > 0) & (No > 0)
     if not np.any(valid):
         raise ValueError("focusing needs nonzero modeled and observed data")
-    KC = kernel @ C
+    # The broadcast kernel at zero window has identical rows and columns.
+    if (
+        isinstance(kernel, np.ndarray)
+        and kernel.strides == (0, 0)
+        and kernel.shape == (n_f, n_f)
+    ):
+        KC = np.broadcast_to(kernel[0, 0] * C.sum(axis=0), C.shape)
+    else:
+        KC = kernel @ C
     E = np.real(np.sum(np.conj(C) * KC, axis=0))
     c = np.where(valid, Nd * No, 1.0)
     ratio = np.where(valid, E / c, 0.0)
@@ -151,11 +177,15 @@ def coherent_focus(
     scale = -2.0 * weights
     G = np.zeros_like(d)
     for t, (index, source) in enumerate(rows):
+        if not band[t]:
+            continue
         ok = valid[source]
         s = source[ok]
         idx = index[ok]
-        G[idx] = scale[s] * (
-            np.conj(KC[t, s]) * o[idx] / c[s] - ratio[s] * d[idx] / Nd[s]
+        G[idx] = (
+            band[t]
+            * scale[s]
+            * (np.conj(KC[t, s]) * o[idx] / c[s] - ratio[s] * d[idx] / Nd[s])
         )
     # Clamp roundoff at the mathematical bounds, after using the exact derivative.
     ratio = np.clip(ratio, 0.0, 1.0)
@@ -803,8 +833,21 @@ class FocusingProblem:
                     result[index] = table[row_key]
         return result
 
-    def _kernel(self) -> np.ndarray:
-        return lag_kernel(self._problem.frequencies, self.focusing.window)
+    def _evaluate_focus(
+        self,
+        lin: Any,
+        observed: np.ndarray,
+        source_weights: Optional[np.ndarray] = None,
+    ) -> Tuple[float, np.ndarray, np.ndarray]:
+        # Aperture jobs supply the rows. The active stage sets the frequency measure.
+        return coherent_focus(
+            lin.simulated().values,
+            observed,
+            _rows(lin),
+            lag_kernel(lin.frequencies, self.focusing.window),
+            source_weights,
+            frequency_weights=self._problem.weights,
+        )
 
     def _on_space(self, vector: ControlVector) -> ControlVector:
         """Map an auxiliary problem's covector onto this view's space (material blocks)."""
@@ -825,9 +868,7 @@ class FocusingProblem:
         # Only the receiver state is needed here; the material gradient comes
         # from the focusing dual below, not the baseline L2 objective.
         lin = self._problem.linearize(state, gradient=False)
-        J, G, ratio = coherent_focus(
-            lin.simulated().values, lin.observed().values, _rows(lin), self._kernel()
-        )
+        J, G, ratio = self._evaluate_focus(lin, lin.observed().values)
         grad = lin.modeled_vjp(G) if gradient else None
         return FocusingLinearization(
             self, state=state, value=J, gradient=grad, ratio=ratio
@@ -955,9 +996,7 @@ class FocusingProblem:
 
     def _linear(self, state: ControlState, gradient: bool) -> FocusingLinearization:
         lin = self._extended(state)
-        J, G, ratio = coherent_focus(
-            lin.simulated().values, self._observations(lin), _rows(lin), self._kernel()
-        )
+        J, G, ratio = self._evaluate_focus(lin, self._observations(lin))
         grad = self._on_space(lin.modeled_vjp(G)) if gradient else None
         return FocusingLinearization(
             self, state=state, value=J, gradient=grad, ratio=ratio
@@ -990,13 +1029,10 @@ class FocusingProblem:
         g = self._geometry()
         R, Kc = len(g["source"]), len(g["coarse"])
         coarse = self._coarse(state)
-        dc = coarse.simulated().values
         observed = self._observations(coarse, repeats=Kc)
         # Integrating interpolated ratios is equivalent to this coarse quadrature.
         weights = (g["w"] / g["w"].sum()) @ g["interp"]
-        J, G, ratios = coherent_focus(
-            dc, observed, _rows(coarse), self._kernel(), np.tile(weights, R)
-        )
+        J, G, ratios = self._evaluate_focus(coarse, observed, np.tile(weights, R))
         grad = self._on_space(coarse.modeled_vjp(G)) if gradient else None
         ratio = ratios.reshape(R, Kc) @ g["interp"].T
         return FocusingLinearization(

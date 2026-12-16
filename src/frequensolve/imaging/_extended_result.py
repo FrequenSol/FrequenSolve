@@ -108,6 +108,9 @@ def open_image(job: ExtendedImageJob, site: Any) -> xr.Dataset:
     shape = tuple(len(coords[d][1]) for d in spatial)
     for axis, a in shifts.coords.items():
         d = str(axis)
+        if d == "offset":
+            coords[d] = a
+            continue
         coords["offset_" + d] = (
             "offset" if shifts._paired else "offset_" + d,
             a.values,

@@ -3719,6 +3719,15 @@ class ControlSpace(UnitInputs):
         if not isinstance(values, xr.DataArray):
             return _block_magnitudes(values, None, units)
         data = values
+        # Combined exports qualify dimensions only where blocks use different grids.
+        aliases = {
+            dim: data.coords[dim].attrs["control_axis"]
+            for dim in data.dims
+            if dim in data.coords
+            and data.coords[dim].attrs.get("control_axis") in block.dims
+        }
+        if aliases:
+            data = data.rename(aliases)
         if block.coords and data.ndim:
             dims = [d for d in block.dims if d in data.dims]
             if len(dims) != data.ndim:
@@ -5010,6 +5019,23 @@ class ControlVector:
             raise ValueError("the space has no xarray-representable blocks")
         if key is not None and len(arrays) == 1:
             return next(iter(arrays.values()))
+        # Dataset construction otherwise takes the union of incompatible
+        # indexes, padding coefficients with NaNs and dropping auxiliary axes.
+        axes: Dict[str, xr.Variable] = {}
+        for name, array in arrays.items():
+            rename = {}
+            for coord_key, coord in array.coords.items():
+                axis = str(coord_key)
+                if axis in axes and not axes[axis].identical(coord.variable):
+                    rename[axis] = f"{name}__{axis}"
+                else:
+                    axes[axis] = coord.variable
+            if rename:
+                qualified = array.rename(rename)
+                for original, unique in rename.items():
+                    if original in array.dims:
+                        qualified.coords[unique].attrs["control_axis"] = original
+                arrays[name] = qualified
         return xr.Dataset(arrays)
 
     def _xarray_names(self) -> List[str]:

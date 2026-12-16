@@ -132,8 +132,9 @@ def _selection(
         if subset.ndim != 1 or subset.size == 0:
             raise ValueError(f"Invalid midpoint selection on {d}")
         chosen[d] = subset.values
-    for axis, v in shifts.coords.items():
-        d = str(axis)
+    shift_coords = shifts.coords
+    for d in shifts.dims:
+        v = shift_coords[d]
         if d == "time":
             if dt is not None:
                 for t in v.values:

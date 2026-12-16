@@ -67,15 +67,19 @@ class HalfShifts:
     dims: tuple[str, ...]
     _columns: tuple[tuple[float, ...], ...]
     _paired: bool
+    _labels: tuple[Any, ...] | None
 
     def __init__(self, coords: Mapping[str, Any] | None = None, **kwargs: Any):
         if coords is not None and kwargs:
             raise ValueError("Supply a coordinate mapping or named coordinates")
         axes = kwargs if coords is None else coords
+        if isinstance(coords, xr.Coordinates) and "offset" in coords:
+            axes = {str(d): v for d, v in coords.items() if d != "offset"}
         if not axes:
             raise ValueError("Specify at least one half-shift coordinate")
         columns = []
         paired = []
+        index = None
         for name, value in axes.items():
             if (
                 not isinstance(name, str)
@@ -89,6 +93,19 @@ class HalfShifts:
                     raise ValueError(f"Use dimension {name!r} or 'offset' for {name}")
                 value = xr.DataArray(xr.Variable(*value))
             vector = isinstance(value, xr.DataArray) and value.dims == ("offset",)
+            if vector and "offset" in value.coords:
+                labels = value.get_index("offset")
+                if not labels.is_unique:
+                    raise ValueError("Paired offset labels must be unique")
+                if index is None:
+                    index = labels
+                elif not labels.equals(index):
+                    order = labels.get_indexer(index)
+                    if len(labels) != len(index) or np.any(order < 0):
+                        raise ValueError(
+                            "Paired offset labels must match across columns"
+                        )
+                    value = value.isel(offset=order)
             axis = np.atleast_1d(_numbers(value, _unit(name)))
             if axis.ndim != 1:
                 raise ValueError(f"{name} must be a one-dimensional axis")
@@ -103,11 +120,13 @@ class HalfShifts:
         object.__setattr__(self, "dims", tuple(axes))
         object.__setattr__(self, "_columns", tuple(columns))
         object.__setattr__(self, "_paired", all(paired))
+        object.__setattr__(self, "_labels", None if index is None else tuple(index))
 
     @classmethod
     def offsets(cls, values: Any, *, dims: Sequence[str]) -> HalfShifts:
         """Evaluate only the given tuples in order, including repeated rows."""
-        a = _numbers(values, "")
+        units = {_unit(d) for d in dims}
+        a = _numbers(values, units.pop() if len(units) == 1 else "")
         if (
             isinstance(dims, str)
             or len(set(dims)) != len(dims)
@@ -116,6 +135,19 @@ class HalfShifts:
         ):
             raise ValueError(
                 "Supply an (n, len(dims)) table with distinct dimension names"
+            )
+        if (
+            isinstance(values, xr.DataArray)
+            and values.dims[0] == "offset"
+            and "offset" in values.coords
+        ):
+            return cls(
+                {
+                    d: xr.DataArray(
+                        col, dims="offset", coords={"offset": values["offset"]}
+                    )
+                    for d, col in zip(dims, a.T)
+                }
             )
         return cls({d: ("offset", col) for d, col in zip(dims, a.T)})
 
@@ -140,12 +172,13 @@ class HalfShifts:
     @property
     def coords(self) -> xr.Coordinates:
         """A copy of the half-shift coordinates in SI units."""
-        return xr.Coordinates(
-            {
-                d: ("offset" if self._paired else d, np.array(c), {"units": _unit(d)})
-                for d, c in zip(self.dims, self._columns)
-            }
-        )
+        coords: dict[str, Any] = {
+            d: ("offset" if self._paired else d, np.array(c), {"units": _unit(d)})
+            for d, c in zip(self.dims, self._columns)
+        }
+        if self._labels is not None:
+            coords["offset"] = ("offset", list(self._labels))
+        return xr.Coordinates(coords)
 
     def _groups(self) -> Iterator[tuple[dict[str, float], np.ndarray, Any]]:
         # Group lags by spatial displacement. Never expand a dense shift grid
@@ -791,6 +824,8 @@ def eiv(
             )
         if dt is None:
             dt = _step(samples, sample)
+    if shifts._labels is not None:
+        coords["offset"] = ("offset", list(shifts._labels))
     displacements: dict[str, list[int]] = {}
     for name, col in zip(shifts.dims, shifts._columns):
         coords["offset_" + name] = (
@@ -853,6 +888,8 @@ def eiv(
             material_window,
             condition == "energy:elastic",
         )
+        if energy.units:
+            attrs["units"] = energy.units
     view = out.reshape(*shape, *shifts.shape) if contiguous else out
     for hvec, selection, bins, phase, delays in _sample_tiles(shifts, samples, w, dt):
         offsets = [_index(hvec.get(d, 0), steps[d], d) for d in dims]

@@ -2323,3 +2323,22 @@ def test_plot_draws_tensor_bspline_blocks_at_their_greville_nodes(tmp_path, plt)
     (mesh,) = ax.collections
     assert mesh.get_array().size == 32
     assert ax.yaxis_inverted()
+
+
+@pytest.mark.parametrize("count", [4, 5])
+def test_dataset_preserves_independent_control_grids(simulation, count):
+    space = im.ControlSpace(
+        vp=im.DepthProfile("vp", "sediment", count=5),
+        rho=im.DepthProfile("rho", "sediment", count=count),
+    ).bind(simulation)
+    vector = space.random(seed=3)
+    ds = vector.to_xarray()
+    assert ds.rho.size == count
+    assert (ds.vp.dims == ds.rho.dims) == (count == 5)
+    for key, arr in ds.data_vars.items():
+        coord = arr.coords[arr.dims[0]]
+        assert coord.attrs["units"] == "m"
+        np.testing.assert_array_equal(coord, vector.to_xarray(key).depth)
+    np.testing.assert_array_equal(space.pack(ds).values, vector.values)
+    varied = ds.isel({ds.rho.dims[0]: slice(None, None, -1)})
+    np.testing.assert_array_equal(space.pack(varied).values, vector.values)

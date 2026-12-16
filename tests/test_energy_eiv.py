@@ -381,3 +381,37 @@ def test_wide_time_lags_match_direct_energy_with_material_mask(condition, monkey
     monkeypatch.setattr(_LagFFT, "for_delays", staticmethod(lambda *args: None))
     ref = im.eiv(a, b, shifts, **opts)
     xr.testing.assert_allclose(got, ref, atol=1.0e-9, rtol=1.0e-10)
+
+
+@pytest.mark.parametrize("physics,unit", [("acoustic", "Pa^2"), ("elastic", "Pa")])
+def test_sampled_energy_declares_physical_units(physics, unit):
+    a, b = dataset(0), dataset(1)
+    props = {"rho": 2000.0, "vp": 2000.0}
+    if physics == "elastic":
+        props["vs"] = 1000.0
+
+    def evaluate(material):
+        return im.eiv(
+            a,
+            b,
+            im.HalfShifts(x=[0.0]),
+            condition=f"energy:{physics}",
+            material=material,
+        )
+
+    bare = evaluate(props)
+    assert "units" not in bare.attrs
+    for ds in (a, b):
+        for key in ("velocity", "stress", "pressure"):
+            ds[key] = ds[key] / 1000.0
+            ds[key].attrs["units"] = "km/s" if key == "velocity" else "kPa"
+    labelled = evaluate(
+        {
+            k: xr.DataArray(
+                v / 1000, attrs={"units": "g/cm^3" if k == "rho" else "km/s"}
+            )
+            for k, v in props.items()
+        }
+    )
+    assert labelled.attrs["units"] == unit
+    np.testing.assert_allclose(labelled, bare)

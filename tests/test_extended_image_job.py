@@ -196,10 +196,22 @@ def definition(job):
 
 
 @pytest.mark.parametrize("transient", [True, False])
+@pytest.mark.parametrize("labelled", [False, True])
 def test_only_fetches_completed_image_and_restores_tuple_order(
-    transient, simulation, monkeypatch, tmp_path
+    transient, simulation, monkeypatch, tmp_path, labelled
 ):
-    job = migration(template(simulation, transient), midpoints={"x": 0.025})
+    options = {}
+    if labelled:
+        labels = ["left", "origin", "right", "early", "late"]
+        x = xr.DataArray([-25, 0, 25, 0, 0], dims="offset", coords={"offset": labels})
+        t = xr.DataArray(
+            [0, 0, 0, -2, 2],
+            dims="offset",
+            coords={"offset": labels},
+            attrs={"units": "ms"},
+        )
+        options["shifts"] = im.HalfShifts(x=x, time=t[::-1])
+    job = migration(template(simulation, transient), midpoints={"x": 0.025}, **options)
     path = tmp_path / "image.h5"
     operation = "transient" if transient else "pack"
     with h5py.File(path, "w") as h:
@@ -246,6 +258,9 @@ def test_only_fetches_completed_image_and_restores_tuple_order(
     assert site.reads == 0
     g = job.images.open().image.sel(x=0.025, z=0)
     np.testing.assert_array_equal(g, [0, 2, 8, 4, 6])
+    if labelled:
+        np.testing.assert_array_equal(g.offset, labels)
+        assert g.sel(offset="early").offset_time == pytest.approx(-0.002)
     assert g.x.attrs["units"] == "km"
     assert result.images() is job.images.open()
     assert site.reads == 1

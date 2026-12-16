@@ -16,6 +16,7 @@ from frequensolve.imaging.extended_image import (
     _select_field,
     _Window,
 )
+from frequensolve.units import is_quantity
 
 
 def _labels(a: xr.DataArray, dim: str) -> list[str]:
@@ -57,14 +58,24 @@ def _pair(
     return s, r
 
 
+def _physical_values(a: Any, unit: str) -> tuple[np.ndarray, bool]:
+    """Read the selected tile once and record whether the quantity was labelled."""
+    declared = None
+    if isinstance(a, xr.DataArray):
+        declared = a.attrs.get("units")
+        a = a.data
+    return _magnitudes(a, unit, declared), bool(declared) or is_quantity(a)
+
+
 def _materials(
     material: Mapping[str, Any] | xr.Dataset,
     template: xr.DataArray,
     dims: tuple[str, ...],
     names: tuple[str, ...],
     window: _Window,
-) -> dict[str, np.ndarray]:
+) -> tuple[dict[str, np.ndarray], bool]:
     result = {}
+    physical = True
     shape = (
         (len(window.rows),)
         if isinstance(window, _PointWindow)
@@ -91,15 +102,16 @@ def _materials(
                 ):
                     raise ValueError(f"{name} coordinate {d} must match the wavefield")
             if isinstance(window, _PointWindow):
-                values = _magnitudes(window.select(a), unit)
+                values, labelled = _physical_values(window.select(a), unit)
             else:
                 a = a.isel({d: window[str(d)] for d in a.dims}).transpose(
                     *(d for d in dims if d in a.dims)
                 )
                 sizes = tuple(a.sizes.get(d, 1) for d in dims)
-                values = _magnitudes(a, unit).reshape(sizes)
+                values, labelled = _physical_values(a, unit)
+                values = values.reshape(sizes)
         else:
-            values = _magnitudes(a, unit)
+            values, labelled = _physical_values(a, unit)
             if values.ndim:
                 raise ValueError(f"Use a scalar or labeled DataArray for {name}")
         if (
@@ -109,8 +121,9 @@ def _materials(
             or (name != "vs" and np.any(values == 0))
         ):
             raise ValueError(f"Invalid real material {name}")
+        physical = physical and labelled
         result[name] = np.broadcast_to(values.astype(float, copy=False), shape)
-    return result
+    return result, physical
 
 
 class Energy:
@@ -132,7 +145,7 @@ class Energy:
         self.elastic = elastic
         v, w = _pair(source, receiver, "velocity", "component", axes, spectral)
         names = ("rho", "vp", "vs") if elastic else ("rho", "vp")
-        self.props = _materials(material, v, dims, names, window)
+        self.props, physical = _materials(material, v, dims, names, window)
         comp = _labels(v, "component")
         fields = _pair(
             source,
@@ -172,14 +185,23 @@ class Energy:
                     fields[0].sel(stress_component=ordered),
                     fields[1].sel(stress_component=ordered),
                 )
-        self.velocity = tuple(
-            _magnitudes(_select_field(a, selection, sample), "m/s")
-            for a, selection in zip((v, w), windows)
-        )
-        self.fields = tuple(
-            _magnitudes(_select_field(a, selection, sample), "Pa")
-            for a, selection in zip(fields, windows)
-        )
+
+        def read_pair(
+            pair: tuple[xr.DataArray, xr.DataArray], unit: str
+        ) -> tuple[np.ndarray, ...]:
+            nonlocal physical
+            tiles = []
+            for a, selection in zip(pair, windows):
+                data, labelled = _physical_values(
+                    _select_field(a, selection, sample), unit
+                )
+                physical = physical and labelled
+                tiles.append(data)
+            return tuple(tiles)
+
+        self.velocity = read_pair((v, w), "m/s")
+        self.fields = read_pair(fields, "Pa")
+        self.units = ("Pa" if elastic else "Pa^2") if physical else None
 
         # A static material lets us apply each coefficient after reducing
         # samples. Only the traces and the static factors need caching.

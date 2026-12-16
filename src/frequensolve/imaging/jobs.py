@@ -79,6 +79,7 @@ from frequensolve.util.mixins import ExportContext
 if TYPE_CHECKING:
     from frequensolve.mesh._stage_mesh import PatchStageMesh
     from frequensolve.mesh._stage_snapshot import PatchStageSnapshot
+    from frequensolve.simulation.artifact_catalog import CombinedArtifactCatalog
 
 __all__ = [
     "FWIOperatorJob",
@@ -3907,6 +3908,28 @@ class ImageSpec:
         return f"ImageSpec({self.condition!r}, property={self.property!r}, sources={self.sources!r}{extra})"
 
 
+def _image_file_from_catalog(
+    catalog: CombinedArtifactCatalog, operation: str, task: Optional[int] = None
+) -> Path:
+    from frequensolve.simulation.artifact_contract import ArtifactRequest
+
+    request = ArtifactRequest(
+        role="image",
+        retention="cache" if operation == "pack" and task is not None else "durable",
+    )
+    records = catalog.select(
+        request, task=task, operation=operation if task is None else None
+    )
+    if len(records) != 1:
+        raise FileNotFoundError(
+            f"Expected one committed image for task {task}; found {len(records)}"
+        )
+    record = records[0]
+    if record.path.stat().st_size != record.bytes:
+        raise ValueError(f"Image size changed: {record.path}")
+    return record.path
+
+
 @register_class
 class ImageKernelJob(_ImagingJobBase):
     """Cartesian image kernels on ``Imaging.grid``.
@@ -4094,7 +4117,6 @@ class ImageKernelJob(_ImagingJobBase):
         """Return the committed aggregate or per-task image file path."""
 
         from frequensolve.simulation.artifact_catalog import load_artifact_catalog
-        from frequensolve.simulation.artifact_contract import ArtifactRequest
 
         extended = "extended_image" in self.extra
         operation = "pack" if extended else "smooth"
@@ -4103,29 +4125,24 @@ class ImageKernelJob(_ImagingJobBase):
             tasks=() if task is None else (task,),
             operations=(operation,) if task is None else (),
         )
-        request = ArtifactRequest(
-            role="image",
-            retention="cache" if extended and task is not None else "durable",
-        )
-        records = catalog.select(
-            request, **({"operation": operation} if task is None else {"task": task})
-        )
-        if len(records) != 1:
-            raise FileNotFoundError(
-                f"Expected one committed image for task {task}; found {len(records)}"
-            )
-        record = records[0]
-        if record.path.stat().st_size != record.bytes:
-            raise ValueError(f"Image size changed: {record.path}")
-        return record.path
+        return _image_file_from_catalog(catalog, operation, task)
 
     def load_images(self) -> ImageSet:
         """Open locally present imaging results as an :class:`ImageSet`."""
 
-        files: Dict[Optional[int], Path] = {None: self.image_file()}
-        for task in range(1, self.n_tasks + 1):
+        from frequensolve.simulation.artifact_catalog import load_artifact_catalog
+
+        operation = "pack" if "extended_image" in self.extra else "smooth"
+        tasks = range(1, self.n_tasks + 1)
+        catalog = load_artifact_catalog(
+            self._result_path, tasks=tasks, operations=(operation,)
+        )
+        files: Dict[Optional[int], Path] = {
+            None: _image_file_from_catalog(catalog, operation)
+        }
+        for task in tasks:
             try:
-                files[task] = self.image_file(task)
+                files[task] = _image_file_from_catalog(catalog, operation, task)
             except FileNotFoundError:
                 pass
         images = ImageSet(

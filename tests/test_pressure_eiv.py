@@ -478,3 +478,43 @@ def test_wide_transient_lags_are_linear_and_bounded(monkeypatch, missing):
         ref[inside] = full[lags[inside] + n - 1]
         np.testing.assert_allclose(out.values[row], ref, atol=1.0e-11, equal_nan=True)
     assert shapes and max(shape[0] for shape in shapes) <= 2
+
+
+def test_paired_shifts_use_shared_offset_labels():
+    ids = ["a", "b"]
+    x = xr.DataArray(
+        [0.0, 100.0], dims="offset", coords={"offset": ids}, attrs={"units": "m"}
+    )
+    t = xr.DataArray(
+        [0.0, 1.0], dims="offset", coords={"offset": ids}, attrs={"units": "ms"}
+    )
+    aligned = im.HalfShifts(x=x, time=t)
+    reversed_time = im.HalfShifts(x=x, time=t[::-1])
+    assert aligned == reversed_time == im.HalfShifts(aligned.coords)
+    s = xr.DataArray(
+        np.arange(45.0).reshape(5, 9),
+        dims=("x", "time"),
+        coords={"x": 100.0 * np.arange(5), "time": np.arange(9) * 0.001},
+    )
+    img = im.eiv(s, s**2, reversed_time, midpoints={"x": [200.0]})
+    np.testing.assert_array_equal(img.offset, ids)
+    np.testing.assert_allclose(img.values, [[99792, 88144]])
+    for labels in (["b", "c"], ["a", "a"]):
+        with pytest.raises(ValueError, match="offset labels"):
+            im.HalfShifts(x=x, time=t.assign_coords(offset=labels))
+
+
+def test_homogeneous_offset_tables_and_repeated_rows():
+    from frequensolve import Q_
+
+    v = xr.DataArray(
+        [[0.1, 0.0], [0.1, 0.0]],
+        dims=("offset", "axis"),
+        coords={"offset": ["l", "r"]},
+        attrs={"units": "km"},
+    )
+    shifts = im.HalfShifts.offsets(v, dims=("x", "z"))
+    np.testing.assert_allclose(shifts.coords["x"], [100.0, 100.0])
+    np.testing.assert_array_equal(shifts.coords["offset"], ["l", "r"])
+    t = im.HalfShifts.offsets(Q_([[1.0], [2.0]], "ms"), dims=("time",))
+    np.testing.assert_allclose(t.coords["time"], [0.001, 0.002])

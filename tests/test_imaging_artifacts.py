@@ -1035,3 +1035,66 @@ def test_image_set_converts_scalar_task_to_output_units(
     image = ImageSet(path=path, parts=1).read_images("raw", part=1)
     np.testing.assert_allclose(image.vp, np.arange(6.0).reshape(2, 3) * factor)
     assert image.vp.attrs["value_storage"] == "output"
+
+
+def test_image_set_keeps_gather_taps_and_reads_selected_channels(tmp_path, monkeypatch):
+    values = np.arange(54.0).reshape(9, 6)
+    names = ["numerator", "forward_illumination", "adjoint_illumination"]
+    strings = h5py.string_dtype()
+    with h5py.File(tmp_path / "image.h5", "w") as h:
+        g = h.create_group("image/extended")
+        for key, nt in (("time", 3), ("space", 2)):
+            d = g.create_dataset(key, data=values[: nt * 3])
+            d.attrs.update(
+                x0=[0.0, 0.0],
+                x1=[2000.0, 1000.0],
+                n_grid=[3, 2],
+                dims=np.array(["x", "z"], dtype=strings),
+                axis_units=np.array(["m", "m"], dtype=strings),
+                component=np.array(
+                    [f"{label}[tap={t}]" for t in range(nt) for label in names],
+                    dtype=strings,
+                ),
+                value_convention_roles=np.array(
+                    ["dual", "diagonal", "diagonal"] * nt, dtype=strings
+                ),
+                units=np.array(["m/s"] * (3 * nt), dtype=strings),
+                value_scale=[10.0] * (nt * 3),
+                value_storage="solver",
+                weights=np.arange(nt) + 0.5,
+            )
+        g["time"].attrs.update(
+            extension_kind="half_lag", half_lags_seconds=[-0.01, 0, 0.01]
+        )
+        g["space"].attrs.update(
+            extension_kind="half_offset",
+            extension_dims=np.array(["x", "z"], dtype=strings),
+            half_offset_units=np.array(["m", "km"], dtype=strings),
+            half_offsets_physical=[100.0, 0.2, -100.0, 0.2],
+        )
+    images = ImageSet(path=tmp_path, parts=1, length_units={"x": "km", "z": "m"})
+    reads = []
+    original = h5py.Dataset.__getitem__
+
+    def read(dataset, key):
+        reads.append((dataset.name, key))
+        return original(dataset, key)
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", read)
+    illum = images.gather("time", component="forward_illumination")
+    assert reads == [("/image/extended/time", (slice(1, None, 3), slice(None)))]
+    np.testing.assert_allclose(illum, values[1::3].T.reshape(2, 3, 3) / 100.0)
+    assert illum.offset_time.attrs["units"] == "s"
+    np.testing.assert_allclose(illum.offset_time, [-0.01, 0, 0.01])
+    np.testing.assert_allclose(illum.tap_weight, [0.5, 1.5, 2.5])
+    both = images.raw
+    assert both.time.dims == ("z", "x", "time_tap")
+    assert both.space.dims == ("z", "x", "space_tap")
+    np.testing.assert_allclose(both.time, values[::3].T.reshape(2, 3, 3) / 10.0)
+    assert both.time.attrs["value_storage"] == "output"
+    np.testing.assert_allclose(both.space_offset_x, [0.1, -0.1])
+    np.testing.assert_allclose(both.space_offset_z, [200, 200])
+    assert both.space_offset_x.attrs["units"] == "km"
+    assert both.space_offset_z.attrs["units"] == "m"
+    with pytest.raises(KeyError, match="channel"):
+        images.gather("space", component="unavailable")

@@ -508,6 +508,12 @@ covectors (active blocks only). Two vector types mirror that:
   ``v.per_source()`` for source blocks, ``v.plot()``, ``v.norm()``,
   ``v.dot(w)``, ``v.clip()`` to the bounds, and ``save``/``load``.
 
+In a combined control Dataset, compatible blocks share coordinates. If two
+profiles use different depth nodes, later blocks have a qualified axis name
+such as ``rho__depth``. The coordinate stores its original name in
+``control_axis`` so ``space.pack`` can reconstruct both profiles.
+A single-block export keeps the usual axis names.
+
 Plain ndarrays are accepted everywhere a typed vector is.
 
 Material and interface blocks start at the coefficients FrequenSolve authors
@@ -2780,6 +2786,13 @@ from PDE field retention: the native VJP may replay the forward solve.
 The focus is invariant to a common complex amplitude factor per source;
 relative receiver amplitudes and phases still affect it.
 
+Use ``focus.restrict(weights=...)`` to apply a frequency taper. Each
+coefficient multiplies the corresponding cross spectrum and the matching
+contributions to both squared norms. The gradient uses the same measure.
+This applies to point focus and both aperture strategies. Uniformly scaling
+all weights leaves the ratio unchanged. At a zero lag window the coherent
+sum needs only one reduction across frequencies.
+
 The lag window accepts bare seconds or a scalar with time units. Aperture
 lengths and bounds accept Pint quantities and labelled xarray scalars.
 Aperture node counts round to the nearest integer number of steps per
@@ -2850,6 +2863,29 @@ milliseconds and horizontal half-offsets in grid samples.
 Pass ``images=images`` to ``ImageKernelJob``. You can also pass the same
 ``extension`` mapping to ``ImageSpec``. Keep per-image extensions separate
 from the shared shift table of ``ExtendedImageJob``.
+
+After the job completes, read one channel or all the gathers.
+
+.. code-block:: python
+
+   products = job.load_images()
+   pressure = products.gather("pressure_lags")
+   lags_seconds = pressure.offset_time
+   illumination = products.gather("velocity_offsets", component="forward_illumination")
+   first_part = products.gather("pressure_lags", part=1)
+   all_gathers = products.extended
+
+A single gather ends in a ``tap`` dimension with ``offset_time`` in
+seconds or ``offset_x``, ``offset_z`` and any other spatial offsets
+in the corresponding grid units. ``tap_weight`` gives the applied tap
+coefficients. The default channel is ``numerator``. You can also select
+``forward_illumination`` or ``adjoint_illumination``. Each gather in
+a multi-product Dataset has its own prefixed tap axis and coordinates.
+
+``products.raw`` and ``products.read_images("raw", part=1)`` return
+ordinary scalar products for mixed jobs. For jobs containing only gathers
+they return the gathers. The reader converts solver-stored channels into
+the output frame, including the squared scale for illumination.
 
 Extended migration from a forward template
 -------------------------------------------
@@ -3074,6 +3110,13 @@ and carries the coordinates ``offset_x`` and ``offset_time`` on ``offset``.
    )
    assert selected == paired
 
+When columns have explicit ``offset`` labels, the first labelled column
+sets row order. Other labelled columns must describe the same unique labels
+and may use a different order. Unlabelled columns are positional. Repeated
+physical samples remain valid. A homogeneous spatial table accepts a length
+unit and a time-only table accepts a time unit. For mixed columns, label the
+individual axes as above or supply positional metres and seconds.
+
 For orthogonal cuts use ``cuts``. This example evaluates 239 distinct shifts,
 counting the origin once. The product of the two axes would have 12,800 pairs.
 
@@ -3143,8 +3186,10 @@ first. Use velocities r, z and stresses rr, tt, zz, rz, including hoop
 stress tt. For torsional motion include t velocity and rt and tz shears.
 
 Supply material as a mapping or Dataset of scalars or spatially aligned
-DataArrays. Use consistent numerical units for fields and material values,
-for example Pa, m/s and kg/m³. Only coordinates are converted automatically.
+DataArrays. Labelled fields and material values are converted to SI. With
+units on all required inputs, the acoustic result carries ``Pa^2`` and
+the elastic result carries ``Pa``. Bare values should use consistent
+units. For mixed inputs supply bare values in SI.
 These operations run on sampled fields in Python and return the signed image
 channel. They do not launch a solver or form a material-control gradient.
 

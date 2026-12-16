@@ -36,6 +36,7 @@ from typing import (
 
 import h5py
 import numpy as np
+import xarray as xr
 
 from frequensolve.units import (
     Q_,
@@ -1863,6 +1864,8 @@ def _task_channel_to_output(
         return values / scale, True
     if roles[channel] == "primal":
         return values * scale, True
+    if roles[channel] == "diagonal":
+        return values / (scale * scale), True
     return values, False
 
 
@@ -1942,19 +1945,35 @@ class ImageSet:
         )
 
     @property
-    def raw(self):
-        """Return the ``image/raw`` group as an ``xarray.Dataset``."""
+    def raw(self) -> xr.Dataset:
+        """Return raw scalars, or the gathers for an extension-only job."""
 
         return self.read_images("raw")
 
     @property
-    def smoothed(self):
+    def extended(self) -> xr.Dataset:
+        """Return per-image numerators with independent tap coordinates."""
+        return self.read_images("extended")
+
+    def gather(
+        self, name: str, *, part: Optional[int] = None, component: str = "numerator"
+    ) -> xr.DataArray:
+        """Read one gather with a trailing tap dimension in request order.
+
+        Select forward_illumination or adjoint_illumination to read the
+        corresponding diagonal channel.
+        """
+        images = self.read_images("extended", part=part, name=name, component=component)
+        return images[name]
+
+    @property
+    def smoothed(self) -> xr.Dataset:
         """Return the ``image/smoothed`` group as an ``xarray.Dataset``."""
 
         return self.read_images("smoothed")
 
     @property
-    def incremental(self):
+    def incremental(self) -> xr.Dataset:
         """Return the ``/incremental`` root group written by Born workflows."""
 
         return self.read_images("", root="/incremental")
@@ -1965,99 +1984,166 @@ class ImageSet:
         *,
         root: str = "/image",
         part: Optional[int] = None,
-    ):
-        """Read one HDF5 image group into an ``xarray.Dataset``.
+        name: Optional[str] = None,
+        component: str = "numerator",
+    ) -> xr.Dataset:
+        """Read a Cartesian group, optionally selecting one product and channel.
 
-        Args:
-            group: Group name below ``root`` (``"raw"``, ``"smoothed"``); an
-                empty string reads ``root`` itself.
-            root: HDF5 root group holding the image groups.
-            part: Optional per-task part instead of the aggregate file.
+        Raw reads prefer scalar products and fall back to gathers for an
+        extension-only job. Extended reads select only per-image gathers.
+        Each product in a multi-gather dataset has its own tap dimension.
         """
 
-        import xarray as xr
-
-        images = xr.Dataset()
         file = self.require_aggregate() if part is None else self.image_file(part)
         location = f"{root.rstrip('/')}/{group}" if group else root
+        images = xr.Dataset()
         with h5py.File(file, "r") as h5:
-            if (
-                part is not None
-                and group == "raw"
-                and root == "/image"
-                and location not in h5
-            ):
-                location = root
-            if location.strip("/") not in h5 and location not in h5:
+            if root == "/image" and group in ("raw", "extended") and location not in h5:
+                if part is not None:
+                    location = root
+                elif group == "raw" and "/image/extended" in h5:
+                    location = "/image/extended"
+            if location not in h5:
                 raise KeyError(f"{file} has no image group {location!r}")
             h5group = h5[location]
-            if "properties" in h5group:
+            if name is not None:
+                properties = [name]
+            elif "properties" in h5group:
                 properties = [str(_decode(p)) for p in h5group["properties"][()]]
             else:
                 properties = [
-                    name
-                    for name in h5group
-                    if isinstance(h5group[name], h5py.Dataset)
-                    and "n_grid" in h5group[name].attrs
+                    key
+                    for key in h5group
+                    if isinstance(h5group[key], h5py.Dataset)
+                    and "n_grid" in h5group[key].attrs
                 ]
+            if group in ("raw", "extended"):
+                gathers = [
+                    key for key in properties if "extension_kind" in h5group[key].attrs
+                ]
+                if group == "extended":
+                    properties = gathers
+                elif len(gathers) < len(properties):
+                    extended = set(gathers)
+                    properties = [key for key in properties if key not in extended]
+            if not properties and (name is not None or group == "extended"):
+                raise KeyError(f"No {group} image {name or ''} in {file}")
             for prop in properties:
-                h5data = h5group[prop]
-                attrs = h5data.attrs
-                x0 = np.asarray(attrs["x0"])[::-1]
-                x1 = np.asarray(attrs["x1"])[::-1]
-                n = np.asarray(attrs["n_grid"], dtype=int)[::-1]
-                dims = [str(_decode(dim)) for dim in attrs["dims"][::-1]]
-                axis_units = self._axis_units(attrs, dims)
-                coords = {
-                    dim: np.linspace(x0[i], x1[i], n[i]) for i, dim in enumerate(dims)
-                }
-                if self.length_units:
-                    for i, dim in enumerate(dims):
-                        target = (
-                            self.length_units.get(dim)
-                            if isinstance(self.length_units, Mapping)
-                            else self.length_units
-                        )
-                        if not target:
-                            continue
-                        factor = _length_factor(axis_units[i], target)
-                        if factor is not None:
-                            coords[dim] = coords[dim] * factor
-                            axis_units[i] = target
-                values = h5data[:]
-                channel = None
-                if values.size != int(np.prod(n)):
-                    raw_labels = np.asarray(attrs.get("component", [])).reshape(-1)
-                    labels = [str(_decode(label)) for label in raw_labels]
-                    if group == "raw" and "numerator" in labels:
-                        channel = labels.index("numerator")
-                        values = values.reshape(len(labels), -1)[channel]
-                    else:
-                        raise ValueError(f"{file}:{h5data.name} is not a scalar image")
-                output = False
-                if part is not None:
-                    values, output = _task_channel_to_output(
-                        attrs, 0 if channel is None else channel, values
-                    )
-                array = xr.DataArray(data=values.reshape(n), dims=dims, coords=coords)
-                for dim, units in zip(dims, axis_units):
-                    if units:
-                        array.coords[dim].attrs["units"] = units
-                units = _decode_attr(attrs.get("units"))
-                if channel is not None and isinstance(units, list):
-                    units = units[channel]
-                if units:
-                    array.attrs["units"] = units
-                for attr_name in ("coordinate_system", "value_scale", "value_storage"):
-                    value = _decode_attr(attrs.get(attr_name))
-                    if channel is not None and isinstance(value, list):
-                        value = value[channel]
-                    if value is not None:
-                        array.attrs[attr_name] = value
-                if output:
-                    array.attrs["value_storage"] = "output"
-                images[prop] = array
+                data = h5group[prop]
+                prefix = prop + "_" if len(properties) > 1 else ""
+                images[prop] = self._read_image(data, group, component, prefix)
         return images
+
+    def _read_image(
+        self, data: h5py.Dataset, group: str, component: str, prefix: str
+    ) -> xr.DataArray:
+        attrs = data.attrs
+        x0 = np.asarray(attrs["x0"])[::-1]
+        x1 = np.asarray(attrs["x1"])[::-1]
+        n = np.asarray(attrs["n_grid"], dtype=int)[::-1]
+        dims = [str(_decode(dim)) for dim in attrs["dims"][::-1]]
+        axis_units = self._axis_units(attrs, dims)
+        coords: Dict[str, Any] = {
+            dim: np.linspace(x0[i], x1[i], n[i]) for i, dim in enumerate(dims)
+        }
+        if self.length_units:
+            for i, dim in enumerate(dims):
+                target = (
+                    self.length_units.get(dim)
+                    if isinstance(self.length_units, Mapping)
+                    else self.length_units
+                )
+                if not target:
+                    continue
+                factor = _length_factor(axis_units[i], target)
+                if factor is not None:
+                    coords[dim] = coords[dim] * factor
+                    axis_units[i] = target
+        kind = _decode_attr(attrs.get("extension_kind"))
+        channel = 0
+        shape = tuple(int(k) for k in n)
+        if kind:
+            count = self._tap_coordinates(attrs, kind, prefix, coords)
+            labels = _decode(attrs["component"])
+            width, extra = divmod(len(labels), count)
+            if extra or not width or data.shape != (len(labels), int(np.prod(shape))):
+                raise ValueError(f"Invalid tap layout for {data.name}")
+            # Sauce groups channels within each tap. Read just one strided hyperslab.
+            channels = [label.partition("[")[0] for label in labels[:width]]
+            if component not in channels:
+                raise KeyError(f"No {component} channel in {data.name}")
+            channel = channels.index(component)
+            values = data[channel::width, :].T
+            dims.append(prefix + "tap")
+            shape = (*shape, count)
+        elif data.size == int(np.prod(shape)) and component == "numerator":
+            values = data[()]
+        else:
+            labels = _decode(attrs.get("component", np.array([])))
+            if (
+                group != "raw"
+                or component not in labels
+                or data.size != len(labels) * int(np.prod(shape))
+            ):
+                raise ValueError(f"{data.name} has no scalar {component} channel")
+            channel = labels.index(component)
+            if data.shape[0] == len(labels):
+                values = data[channel]
+            else:
+                values = data[()].reshape(len(labels), -1)[channel]
+        values, output = _task_channel_to_output(attrs, channel, values)
+        array = xr.DataArray(values.reshape(shape), dims=dims, coords=coords)
+        for dim, unit in zip(dims, axis_units):
+            if unit:
+                array.coords[dim].attrs["units"] = unit
+        for key in ("units", "coordinate_system", "value_scale", "value_storage"):
+            value = _decode_attr(attrs.get(key))
+            if isinstance(value, list):
+                value = value[channel]
+            if value is not None:
+                array.attrs[key] = value
+        if output:
+            array.attrs["value_storage"] = "output"
+        if kind:
+            array.attrs.update(extension_kind=kind, component=component)
+        return array
+
+    def _tap_coordinates(
+        self, attrs: Mapping[str, Any], kind: str, prefix: str, coords: Dict[str, Any]
+    ) -> int:
+        """Keep lag and offset samples paired, including repeated positions."""
+        tap = prefix + "tap"
+        if kind == "half_lag":
+            lags = np.asarray(attrs["half_lags_seconds"]).reshape(-1)
+            count = len(lags)
+            coords[prefix + "offset_time"] = (tap, lags, {"units": "s"})
+        elif kind == "half_offset":
+            axes = _decode(attrs["extension_dims"])
+            units = _decode(attrs["half_offset_units"])
+            offsets = np.asarray(attrs["half_offsets_physical"]).reshape(-1, len(axes))
+            count = len(offsets)
+            for dim, unit, col in zip(axes, units, offsets.T):
+                target = (
+                    self.length_units.get(dim)
+                    if isinstance(self.length_units, Mapping)
+                    else self.length_units
+                )
+                if target:
+                    factor = _length_factor(unit, target)
+                    if factor is not None:
+                        col = col * factor
+                        unit = target
+                coords[prefix + "offset_" + dim] = (tap, col, {"units": unit})
+        else:
+            raise ValueError(f"Unknown Cartesian image extension {kind!r}")
+        if not count:
+            raise ValueError("Empty Cartesian image extension")
+        if "weights" in attrs:
+            coords[prefix + "tap_weight"] = (
+                tap,
+                np.asarray(attrs["weights"]).reshape(-1),
+            )
+        return count
 
     @staticmethod
     def _axis_units(

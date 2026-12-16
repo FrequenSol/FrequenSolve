@@ -62,6 +62,59 @@ def test_coherent_focus_ratio_is_bounded_and_its_dual_matches_finite_differences
     assert np.real(np.vdot(G, dd)) == pytest.approx(fd, rel=1e-7)
 
 
+@pytest.mark.parametrize("window", [0.0, 0.075])
+def test_tapered_focus_uses_one_measure_for_both_energies_and_dual(window):
+    rng = np.random.default_rng(12)
+    d, o, rows = _data(rng)
+    kernel = lag_kernel([1.0, 1.5, 2.5], window)
+    if window == 0:
+        assert kernel.strides == (0, 0)
+    weights = [0.25, 1.5, 0.5]
+    root = np.zeros_like(d.real)
+    for (idx, _), w in zip(rows, weights):
+        root[idx] = np.sqrt(w)
+    value, g, ratios = coherent_focus(d, o, rows, kernel, frequency_weights=weights)
+    reference, grad, r = coherent_focus(d * root, o * root, rows, kernel.copy())
+    np.testing.assert_allclose([value], [reference])
+    np.testing.assert_allclose(ratios, r)
+    np.testing.assert_allclose(g, grad * root)
+    dd = rng.normal(size=d.size) + 1j * rng.normal(size=d.size)
+
+    def loss(step):
+        return coherent_focus(
+            d + step * dd, o, rows, kernel, frequency_weights=weights
+        )[0]
+
+    assert np.real(np.vdot(g, dd)) == pytest.approx(
+        (loss(1e-6) - loss(-1e-6)) / 2e-6, abs=1e-9
+    )
+
+
+@pytest.mark.parametrize("strategy", ["point", "linear", "pointwise"])
+def test_focusing_views_use_frequency_taper(tmp_path, strategy):
+    _, problem = _problem(tmp_path, FakeImagingSite(seed=7))
+    config = (
+        im.Focusing(0.05)
+        if strategy == "point"
+        else im.Focusing(0.05, aperture=im.SourceAperture(0.3, 0.1), strategy=strategy)
+    )
+    focus = problem.focus(config)
+    x = _moved(focus, np.random.default_rng(23))
+    a = focus.restrict(weights=[1.0, 0.0]).linearize(x)
+    if strategy == "point":
+        # Auxiliary simulations have band-specific names, which also seed the fake solver.
+        b = focus.restrict(frequencies=[4.0]).linearize(x)
+        assert a.value == pytest.approx(b.value)
+        np.testing.assert_allclose(a.gradient.values, b.gradient.values, atol=1e-10)
+    tapered = focus.restrict(weights=[0.25, 1.0])
+    lin = tapered.linearize(x)
+    assert lin.value != pytest.approx(a.value)
+    dx = np.random.default_rng(124).normal(size=x.size)
+    h = 1e-6
+    fd = (tapered.value(x + h * dx) - tapered.value(x - h * dx)) / (2 * h)
+    assert lin.gradient.values @ dx == pytest.approx(fd, rel=1e-6, abs=1e-9)
+
+
 def test_gradient_export_separates_objective_and_coefficient_units(tmp_path):
     fake = FakeImagingSite(seed=7)
     _, problem = _problem(tmp_path, fake, misfit=unit_misfit(["surface"]))
