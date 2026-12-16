@@ -32,6 +32,7 @@ def canonical_property_name(name: Any) -> str:
 PROPERTY_UNITS = {
     "beta": "1/GPa",
     "biot_frequency": "Hz",
+    "biot_modulus": "GPa",
     "bulk_viscosity": "cP",
     "compressibility": "1/GPa",
     "conductivity": "S/m",
