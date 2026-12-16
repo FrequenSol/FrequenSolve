@@ -393,3 +393,95 @@ def test_frequency_tomography_aligns_spectra_and_resolves_rounded_damping(tmp_pa
     )
     with pytest.raises(ValueError, match="Laplace"):
         FrequencyMigration(other, None, None)
+
+
+def test_rounded_lag_origin_is_unique_in_cuts_and_illumination(base, monkeypatch):
+    tau = np.arange(-0.06, 0.061, 0.002)
+    cuts = im.HalfShifts.cuts(time=tau, x=[-25, 0, 25])
+    assert cuts.shape == (63,)
+    assert np.count_nonzero((cuts.coords["time"] == 0) & (cuts.coords["x"] == 0)) == 1
+    p = definition(base, im.HalfShifts(time=tau))
+    assert p._options["extended_image"]["half_times"][30] == 0
+    data = xr.DataArray(np.ones(p.shape))
+    monkeypatch.setattr(p, "image", lambda v: data)
+    monkeypatch.setattr(p, "point_spread", lambda v, reflectivity: data)
+    np.testing.assert_allclose(p.illumination_gain(), 1.0)
+    assert tau[30] != 0
+    rows = [[tau[30], 0], [0, 0], [0, 0]]
+    sparse = im.HalfShifts.offsets(rows, dims=("time", "x"))
+    np.testing.assert_array_equal(sparse.coords["time"], np.asarray(rows)[:, 0])
+    np.testing.assert_array_equal(
+        im.HalfShifts(time=[-1, 1e-8, 2]).coords["time"], [-1, 1e-8, 2]
+    )
+
+
+def test_frequency_pairs_use_global_metres_and_compact_loads(tmp_path):
+    from types import SimpleNamespace as NS
+
+    from frequensolve.imaging._frequency_tomography import FrequencyMigration
+    from frequensolve.seismic.receivers import CoordsArray
+
+    sim = layered_simulation(tmp_path / "case", save=False)
+    sim.add_coordinate_system(
+        fs.CoordinateSystem.cartesian("line", origin=[0.1, 0.0] * u.km)
+    )
+    sim.add_coordinate_system(
+        fs.CoordinateSystem.cartesian(
+            "turned",
+            origin=[100.0, 0.0] * u.m,
+            axis_alignment={"x": "down", "z": "east"},
+        )
+    )
+    a = sim.acquisition = fs.Acquisition(max_batch=3)
+    a.add_sources(
+        kind="pressure_monopole",
+        coords=np.array([[118.0, 228.0], [559.0, 102.0]]) * u.m,
+        system="line",
+        amplitude=1.0,
+    )
+    node = fs.ReceiverNode(
+        components=[fs.ReceiverComponent(name="p", field="pressure", units="Pa")]
+    )
+    rec = CoordsArray(
+        coordinates=np.array([[120.0, 35.0], [240.0, 350.0], [120.0, 670.0]]),
+        units="m",
+        system="turned",
+    )
+    a.add_receiver_group("p", node, coords=rec)
+    data = np.arange(12).reshape(2, 2, 3) + 2j
+    base = NS(
+        simulation=sim,
+        observed_groups=[NS(observed=True)],
+        frequencies=[4.0, 6.0],
+        weights=None,
+        patches=None,
+        kernel_derivative=None,
+        observed_vector=lambda: NS(values=data.ravel()),
+    )
+    mig = FrequencyMigration(base, [1 + 2j, 0.5], None)
+    grid = fs.CartesianGrid(x=np.arange(4) * 25 * u.m, z=np.arange(4) * 25 * u.m)
+    request = NS(
+        coords=grid.coords,
+        grid=grid,
+        midpoints={},
+        shifts=im.HalfShifts(time=[0]),
+        contributions="all",
+    )
+    mig.configure(request)
+    pairs = mig.acquisition
+    np.testing.assert_allclose(
+        pairs.sources.coordinates(),
+        [[218, 228], [659, 102], [135, 120], [450, 240], [770, 120]],
+    )
+    assert pairs.max_batch == 2
+    assert pairs.source_encoding.field_count == 4
+    loads = pairs.source_encoding.weights
+    assert loads.shape == (2, 2, 4)
+    np.testing.assert_array_equal(loads[:, :, 0], [[1 + 2j, 1 + 2j], [0.5, 0.5]])
+    np.testing.assert_array_equal(loads[:, :, 1:], data.conj())
+    a.sources.defaults["amplitude"] = 2.0
+    with pytest.raises(ValueError, match="unit point sources"):
+        mig.configure(request)
+    for pt in a.sources.sources:
+        pt.amplitude = 1.0
+    mig.configure(request)

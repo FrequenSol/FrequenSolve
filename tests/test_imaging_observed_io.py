@@ -339,3 +339,35 @@ def test_damped_tomography_requires_time_samples(tmp_path):
         read_store_segment(
             TraceStoreRef(path), space, space.segments[0], reciprocal=True
         )
+
+
+@pytest.mark.parametrize("kind", ["fft", "off_bin", "mixed"])
+def test_compensated_blocks_preserve_clock_and_row_order(tmp_path, monkeypatch, kind):
+    from frequensolve.imaging import _observed_store as store
+    from frequensolve.seismic.trace_conversion import _FrequencyTransform
+
+    nt, dt, t0 = 128, 0.003, 0.213
+    signal = np.random.default_rng(91).normal(size=(5, nt))
+    f = np.arange(1, 14) / (nt * dt) - 0.1j
+    if kind == "off_bin":
+        f += 0.03
+    if kind == "mixed":
+        f[::2] -= 0.021j
+    rows = np.array([3, 1, 4])
+    monkeypatch.setattr(store, "_TRANSFORM_BYTES", 2 * nt * 32 * 2)
+    old_kernels = _FrequencyTransform._kernels
+
+    def bounded(self, frequencies):
+        assert kind != "fft"
+        assert len(frequencies) <= 2
+        return old_kernels(self, frequencies)
+
+    monkeypatch.setattr(_FrequencyTransform, "_kernels", bounded)
+    with h5py.File(tmp_path / "data.h5", "w") as h:
+        h["data/time/value"] = signal
+        h["data/time/dt"] = dt
+        h["data/time/t0"] = t0
+        result = store._reciprocal_values(h, rows, f)
+    times = t0 + dt * np.arange(nt)
+    ref = np.exp(-2j * np.pi * f.conj()[:, None] * times) @ signal[rows].T
+    np.testing.assert_allclose(result, ref, atol=1e-11, rtol=1e-11)

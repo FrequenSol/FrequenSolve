@@ -7,23 +7,9 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
-from frequensolve.imaging.extended_image import _numbers
+from frequensolve.imaging.extended_image import _numbers, _zero_rows
 
 from ._image_axes import align_image, physical_lags
-
-
-def _zero_rows(coord: xr.DataArray) -> np.ndarray:
-    """Accept one rounded zero bin and its repetitions in sparse tuples."""
-    x = np.asarray(coord).ravel()
-    distinct = np.unique(x)
-    if len(distinct) > 1 and not np.any(distinct == 0):
-        i = np.argmin(np.abs(distinct))
-        gap = np.min(np.abs(np.delete(distinct, i) - distinct[i]))
-        if abs(distinct[i]) <= min(
-            0.001 * gap, 4 * np.finfo(np.float32).eps * np.max(np.abs(distinct))
-        ):
-            return np.flatnonzero(x == distinct[i])
-    return np.flatnonzero(x == 0)
 
 
 def _cut(image: xr.DataArray, axis: str) -> tuple[xr.DataArray, str]:

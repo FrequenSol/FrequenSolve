@@ -1097,10 +1097,17 @@ def _validate_hdf5_source_encoding(
                 )
 
             point_count = getattr(geometry, "point_count", None)
-            if (
-                point_count is not None
-                and int(point_count) != matrix.shape[source_axis]
-            ):
+            sources, fields = matrix.shape[source_axis], matrix.shape[field_axis]
+            if getattr(encoding, "reciprocal_pairs", False):
+                if not frequency_dependent or sources < 2:
+                    ctx.report.error(
+                        "acquisition.source_encoding.dataset_shape",
+                        "Reciprocal pairs require shot and receiver weights at each frequency.",
+                        path=f"{path}.dataset",
+                    )
+                    return
+                sources, fields = fields + sources - 1, 2 * fields
+            if point_count is not None and int(point_count) != sources:
                 ctx.report.error(
                     "acquisition.source_encoding.source_count_mismatch",
                     "Source-encoding coefficient source count does not match "
@@ -1108,18 +1115,18 @@ def _validate_hdf5_source_encoding(
                     path=f"{path}.dataset",
                 )
             field_count = getattr(encoding, "count", None)
-            if field_count is not None and int(field_count) != matrix.shape[field_axis]:
+            if field_count is not None and int(field_count) != fields:
                 ctx.report.error(
                     "acquisition.source_encoding.field_count_mismatch",
                     "Source-encoding count does not match its HDF5 dataset.",
                     path=f"{path}.count",
-                    hint=f"Use count={matrix.shape[field_axis]} or omit count.",
+                    hint=f"Use count={fields} or omit count.",
                 )
 
             _validate_optional_hdf5_names(
                 h5,
                 getattr(encoding, "field_names_dataset", None),
-                expected_length=matrix.shape[field_axis],
+                expected_length=fields,
                 path=f"{path}.field_names_dataset",
                 code_prefix="acquisition.source_encoding.field_names",
                 label="Source-encoding field names",

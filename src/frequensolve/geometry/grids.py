@@ -18,7 +18,8 @@ __all__ = ["Grid", "CartesianGrid"]
 def _grid_tolerance(x: np.ndarray, spacing: float) -> float:
     """Allow float32 coordinate rounding up to half a percent of a cell."""
     extent = max(abs(float(x[0])), abs(float(x[-1])))
-    rounding = extent * float(np.finfo(np.float32).eps)
+    # Coordinate storage and a subsequent unit conversion can each round.
+    rounding = 2 * extent * float(np.finfo(np.float32).eps)
     if not spacing:
         return max(1.0e-12, rounding)
     return max(spacing * 1.0e-5, min(spacing * 0.005, rounding))

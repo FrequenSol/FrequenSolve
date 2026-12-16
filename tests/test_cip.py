@@ -147,3 +147,33 @@ def test_negative_dip_and_reversed_coordinates():
         for d in ("x", "z"):
             xr.testing.assert_identical(forward.midpoints[d], reverse.midpoints[d])
     assert not len(im.pick_cips(xr.ones_like(a), **options))
+
+
+def test_picker_aligns_mask_by_physical_position():
+    a = migration()
+    mask = xr.ones_like(a, dtype=bool)
+    mask.loc[dict(x=slice(0, 1.1))] = False
+    opts = dict(along=100, across=75, window=100, max_points=8)
+    expected = im.pick_cips(a, mask=mask, **opts)
+    metres = mask.assign_coords(x=("x", a.x.values * 1000, {"units": "m"}))
+    actual = im.pick_cips(a, mask=metres.isel(x=slice(None, None, -1)).T, **opts)
+    assert len(actual) == 8
+    for dim in ("x", "z"):
+        xr.testing.assert_identical(actual.midpoints[dim], expected.midpoints[dim])
+    with pytest.raises(ValueError, match="Coordinate"):
+        im.pick_cips(
+            a, mask=mask.assign_coords(x=("x", a.x.values, {"units": "m"})), **opts
+        )
+
+
+def test_picker_accepts_float32_regular_grid_after_unit_conversion():
+    a = migration()
+    x = np.linspace(0, 1, a.sizes["x"], dtype=np.float32) * 1.234
+    a = a.assign_coords(x=("x", x, {"units": "km"}))
+    opts = dict(along=100, across=75, window=100, max_points=8)
+    result = im.pick_cips(a, **opts)
+    assert len(result) == 8
+    assert result.midpoints["x"].attrs["units"] == "km"
+    x[5] += 0.0005
+    with pytest.raises(ValueError, match="uniform"):
+        im.pick_cips(a.assign_coords(x=("x", x, {"units": "km"})), **opts)

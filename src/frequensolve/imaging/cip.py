@@ -9,6 +9,9 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from frequensolve.geometry.grids import _uniform_step
+
+from ._image_axes import align_image
 from .extended_image import _numbers
 
 
@@ -37,14 +40,10 @@ def _length(value: Any, name: str) -> float:
 
 
 def _spacing(coord: xr.DataArray) -> float:
-    step = np.diff(_numbers(coord, "m"))
-    if (
-        not step.size
-        or step[0] == 0
-        or not np.allclose(step, step[0], rtol=1e-6, atol=1e-12)
-    ):
+    values = _numbers(coord, "m")
+    if len(values) < 2:
         raise ValueError(f"{coord.name} needs a regular grid of at least two samples")
-    return float(step[0])
+    return _uniform_step(values, str(coord.name))
 
 
 def _attributes(
@@ -183,12 +182,12 @@ def pick_cips(
             not isinstance(mask, xr.DataArray)
             or set(mask.dims) != set(image.dims)
             or mask.dtype != bool
-            or not all(
-                d in mask.coords and mask[d].equals(image[d]) for d in ("x", "z")
-            )
+            or not {"x", "z"} <= set(mask.coords)
         ):
             raise ValueError("mask must be boolean and have matching coordinates")
-        allowed &= mask.transpose("x", "z").values
+        allowed &= align_image(
+            mask, ("x", "z"), {d: image[d] for d in ("x", "z")}
+        ).values
     pl, sem, env, nx, nz = _attributes(a, dx, dz, width)
     priority = np.where(allowed, pl * sem * env, 0.0)
     best = priority.max()

@@ -932,7 +932,7 @@ class LayeredSamplingMixin:
                     "bound to this model. Add the model to its simulation first."
                 )
         if isinstance(frame, CoordinateSystem) and (
-            len(axes) == 2 or frame.has_angles()
+            len(axes) == 2 or frame.has_angles() or frame.type == "cartesian"
         ):
             return self._frame_points(
                 frame, values, given, shared, native, target_units

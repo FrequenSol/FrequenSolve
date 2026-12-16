@@ -55,6 +55,20 @@ def _unit(axis: str) -> str:
     return "s" if axis == "time" else "m"
 
 
+def _zero_rows(coord: Any) -> np.ndarray:
+    """Accept one rounded zero bin and its repetitions in sparse tuples."""
+    x = np.asarray(coord).ravel()
+    distinct = np.unique(x)
+    if len(distinct) > 1 and not np.any(distinct == 0):
+        i = np.argmin(np.abs(distinct))
+        gap = np.min(np.abs(np.delete(distinct, i) - distinct[i]))
+        if abs(distinct[i]) <= min(
+            0.001 * gap, 4 * np.finfo(np.float32).eps * np.max(np.abs(distinct))
+        ):
+            return np.flatnonzero(x == distinct[i])
+    return np.flatnonzero(x == 0)
+
+
 @dataclass(frozen=True, init=False)
 class HalfShifts:
     """Specify half-shifts by field dimension, in metres and seconds.
@@ -131,6 +145,23 @@ class HalfShifts:
                 raise ValueError(f"{name} must be a one-dimensional axis")
             if not vector and len(np.unique(axis)) != len(axis):
                 raise ValueError(f"Grid coordinates on {name} must be unique")
+            if (
+                not vector
+                and len(axis) >= 3
+                and axis.min() < 0 < axis.max()
+                and not np.any(axis == 0)
+            ):
+                # A floating arange can miss its central zero by several ulps.
+                # Only canonicalize a regular grid. Sparse tuples are literal.
+                zero = _zero_rows(axis)
+                if zero.size:
+                    try:
+                        _uniform_step(axis, name)
+                    except ValueError:
+                        pass
+                    else:
+                        axis = axis.copy()
+                        axis[zero] = 0
             columns.append(tuple(axis.tolist()))
             paired.append(vector)
         if any(paired) and (not all(paired) or len(set(map(len, columns))) != 1):

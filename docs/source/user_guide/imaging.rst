@@ -3236,7 +3236,7 @@ Frequency-domain pressure tomography
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use increasing positive real frequencies and a solver advertising
-``imaging.frequency.tomography``. For a sampled wavelet and a time-domain
+``imaging.frequency.tomography.pairs``. For a sampled wavelet and a time-domain
 trace store on the same clock, both spectra here use the unscaled DFT.
 
 .. code-block:: python
@@ -3264,9 +3264,16 @@ trace store on the same clock, both spectra here use the unscaled DFT.
 The stack weights implement positive-frequency quadrature for this
 example. Supply weights consistent with the transform and the frequency
 spacing of your own data. One uniform pressure monopole per shot, a single
-dense pressure group in Pa and fixed data are required. Each task solves the
-incident and reciprocal conjugated-data sources as one batch. Pack sums
-their signed images. The SDK evaluates the scalar on the completed stack
+dense pressure group in Pa and fixed data are required. An explicit unit
+source multiplier is equivalent to the default. Positions in registered
+survey frames are converted to global metres before pairing.
+
+Each shot stores its spectrum and one load per receiver. The two fields
+for a shot are solved together. By default each batch contains up to
+32 shots (64 right-hand sides). Set ``simulation.acquisition.max_batch``
+to change this limit in right-hand sides. Odd limits round down to whole
+pairs, with a minimum of one pair. Each task sums signed images over batches
+before the frequency stack. The SDK evaluates the scalar on the completed stack
 and submits the real image dual for a second set of material gradient
 tasks. Point-spread demigration is currently transient only.
 

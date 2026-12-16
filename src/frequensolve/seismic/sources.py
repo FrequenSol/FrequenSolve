@@ -2336,6 +2336,7 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
 
     name: Optional[str]
     conjugate_coefficients: bool
+    reciprocal_pairs: bool
     extra: Dict[str, Any]
     _storage: SourceEncodingStorage
     filters: Optional[ConvolutionFilters]
@@ -2360,6 +2361,7 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
         frequencies_dataset: Optional[str] = None,
         count: Optional[int] = None,
         conjugate_coefficients: bool = False,
+        reciprocal_pairs: bool = False,
         extra: Optional[Mapping[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
@@ -2416,6 +2418,13 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
         if not isinstance(conjugate_coefficients, (bool, np.bool_)):
             raise TypeError("conjugate_coefficients must be boolean")
         self.conjugate_coefficients = bool(conjugate_coefficients)
+        self.reciprocal_pairs = reciprocal_pairs
+        if reciprocal_pairs and (
+            normalized_type not in ("frequencydense", "hdf5dense")
+            or self.filters is not None
+        ):
+            raise ValueError("Reciprocal pairs require frequency-dependent weights")
+
         self._init_extra(extra, **kwargs)
         if normalized_type == "timequadrature":
             if (
@@ -2539,7 +2548,11 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
                 raise ValueError("FrequencyDense source encoding infers its count")
             if matrix.shape[0] != frequency_axis.size:
                 raise ValueError("FrequencyDense weight slices must match frequencies")
-            if matrix.shape[1] != len(field_objects):
+            if reciprocal_pairs and matrix.shape[2] < 2:
+                raise ValueError(
+                    "Reciprocal pairs need a shot and at least one receiver"
+                )
+            if matrix.shape[1] * (2 if reciprocal_pairs else 1) != len(field_objects):
                 raise ValueError("FrequencyDense weight rows must match encoded names")
             self._storage = _FrequencyDenseSourceEncoding(
                 field_objects,
@@ -2687,7 +2700,7 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
                 raise ValueError(
                     "Every JsonDense source field requires a nonzero coefficient"
                 )
-        elif self.encoding_type == "FrequencyDense":
+        elif isinstance(self._storage, _FrequencyDenseSourceEncoding):
             if any(
                 field.terms
                 or field.coefficients is not None
@@ -2699,7 +2712,15 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
                     "coordinates live in bulk storage"
                 )
             self.validate_dense_shape()
-            if not np.all(np.any(self.weights != 0.0, axis=2)):
+            if self.reciprocal_pairs:
+                coeff = self._storage.coefficients
+                if not np.all(coeff[..., 0] != 0) or not np.all(
+                    np.any(coeff[..., 1:] != 0, axis=2)
+                ):
+                    raise ValueError(
+                        "Each reciprocal pair needs a nonzero shot and receiver load"
+                    )
+            elif not np.all(np.any(self.weights != 0.0, axis=2)):
                 raise ValueError(
                     "Every FrequencyDense field requires a nonzero coefficient "
                     "at every frequency"
@@ -2718,9 +2739,9 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
                 )
             return
         if isinstance(self._storage, _FrequencyDenseSourceEncoding):
-            if source_count is not None and self._storage.coefficients.shape[2] != int(
-                source_count
-            ):
+            _, rows, columns = self._storage.coefficients.shape
+            count = rows + columns - 1 if self.reciprocal_pairs else columns
+            if source_count is not None and count != int(source_count):
                 raise ValueError(
                     "FrequencyDense source dimension must match physical "
                     "source-point count"
@@ -2894,6 +2915,7 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
         names: Optional[Iterable[str]] = None,
         name: Optional[str] = None,
         conjugate: bool = False,
+        reciprocal_pairs: bool = False,
         **kwargs: Any,
     ) -> "SourceEncoding":
         """Create frequency-dependent dense source encoding.
@@ -2901,6 +2923,9 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
         Args:
             weights: Complex tensor with shape
                 ``(n_frequency, n_encoded, n_source)``.
+            reciprocal_pairs: Store alternating shot and reciprocal fields as
+                (frequency, shot, 1 + receivers). Column zero drives that shot.
+                Remaining columns drive the receivers for its paired field.
             frequencies: Physical frequency for every tensor slice, in Hz or
                 as a frequency quantity (``[5.0, 7.0] * u.Hz``).
             names: Optional encoded-field names.
@@ -2930,7 +2955,7 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
             ndim=3,
             label="frequency-dependent dense weights",
         )
-        n_fields = int(tensor.shape[1])
+        n_fields = int(tensor.shape[1]) * (2 if reciprocal_pairs else 1)
         field_names = (
             _source_names(names, n_fields)
             if names is not None
@@ -2942,6 +2967,7 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
             name=name,
             fields=fields,
             weights=tensor,
+            reciprocal_pairs=reciprocal_pairs,
             frequencies=frequencies,
             conjugate_coefficients=conjugate,
             **kwargs,
@@ -3021,6 +3047,7 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
             frequencies_dataset=payload.pop("frequencies_dataset", None),
             count=payload.pop("count", payload.pop("field_count", None)),
             conjugate_coefficients=payload.pop("conjugate_coefficients", False),
+            reciprocal_pairs=payload.pop("reciprocal_pairs", False),
             extra=payload,
             **(
                 {"reference_coordinates_dataset": legacy_reference_dataset}
@@ -3031,6 +3058,8 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
 
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict[str, Any]:
         payload = self._to_fs_weights(ctx)
+        if self.reciprocal_pairs:
+            payload["reciprocal_pairs"] = True
         if self.filters is not None:
             if self.filters.shape[:2] != (
                 self.field_count,
@@ -3097,7 +3126,11 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
                         memoryview(self.frequencies.data).cast("B")
                     ).hexdigest(),
                 },
-                dims=("frequency", "field", "source", "complex"),
+                dims=(
+                    ("frequency", "shot", "load", "complex")
+                    if self.reciprocal_pairs
+                    else ("frequency", "field", "source", "complex")
+                ),
                 dtype=np.float32,
             )
             frequency_ref = store.put_array_chunks(
@@ -3123,7 +3156,9 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
                 ),
             }
             field_names = self.field_names()
-            default_names = [f"field_{index:06d}" for index in range(1, n_field + 1)]
+            default_names = [
+                f"field_{index:06d}" for index in range(1, len(field_names) + 1)
+            ]
             if field_names != default_names:
                 names_ref = store.put_string_array(
                     "inputs/acquisition/source_encoding/field_names",
@@ -3236,7 +3271,7 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
                         "Source encoding requires a split-complex rank-3 or rank-4 tensor"
                     )
                 assert isinstance(self._storage, _HDF5SourceEncoding)
-                self._storage.count = shape[-3]
+                self._storage.count = shape[-3] * (2 if self.reciprocal_pairs else 1)
             return self.count
         return len(self.fields)
 
@@ -3328,19 +3363,24 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
                 )
                 weights = weights[active_indices]
             elif isinstance(self._storage, _FrequencyDenseSourceEncoding):
-                weights = np.sqrt(
-                    np.mean(
-                        np.abs(self._storage.coefficients[:, field_index, :]) ** 2,
-                        axis=0,
+                tensor = self._storage.coefficients
+                if self.reciprocal_pairs:
+                    shot, leg = divmod(field_index, 2)
+                    selected = tensor[:, shot, 1:] if leg else tensor[:, shot, :1]
+                    points = (
+                        slice(tensor.shape[1], None) if leg else slice(shot, shot + 1)
                     )
-                )
+                else:
+                    selected = tensor[:, field_index, :]
+                    points = slice(None)
+                weights = np.sqrt(np.mean(np.abs(selected) ** 2, axis=0))
                 if bulk_storage is not None:
-                    source_coords = bulk_storage.coordinates
+                    source_coords = bulk_storage.coordinates[points]
                     source_units = bulk_storage.units
                     source_system = bulk_storage.system
                 else:
                     source_coords, source_units, source_system = (
-                        _source_coordinate_matrix(source_values)
+                        _source_coordinate_matrix(source_values[points])
                     )
                 active = weights != 0.0
                 source_coords = source_coords[active]
@@ -3438,9 +3478,14 @@ class SourceEncoding(UnitInputs, ExtraFieldsMixin):
         storage = encoding._storage
         if isinstance(storage, (_DenseSourceEncoding, _FrequencyDenseSourceEncoding)):
             weights = np.array(storage.coefficients, dtype=np.complex128, copy=True)
-            if index < 0 or index >= weights.shape[-1]:
+            shots = weights.shape[1] if self.reciprocal_pairs else 0
+            count = weights.shape[-1] + (shots - 1 if shots else 0)
+            if index < 0 or index >= count:
                 raise IndexError("source index is outside the encoding weights")
-            weights[..., index] *= stored
+            if index < shots:
+                weights[:, index, 0] *= stored
+            else:
+                weights[..., index - shots + 1 if shots else index] *= stored
             storage.coefficients = weights
             return encoding
         if isinstance(storage, _NamedSourceEncoding):

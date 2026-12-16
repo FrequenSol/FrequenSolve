@@ -16,6 +16,7 @@ from uuid import uuid4
 import h5py
 import numpy as np
 
+from frequensolve.seismic.receivers import coordinate_array_metadata
 from frequensolve.seismic.trace_conversion import _align_spectrum, _constant_laplace
 from frequensolve.simulation.jobs.forward import FrequencyDomainJob
 from frequensolve.units import Q_, simulation_default_units
@@ -25,6 +26,34 @@ from ._extended_result import plan
 from .controls import unqualified_block_name
 from .extended_image import _numbers
 from .jobs import ControlGradientJob
+
+
+def _survey_points(
+    sim: Any, sources: Any, receivers: Any
+) -> tuple[np.ndarray, np.ndarray]:
+    """Place both legs of a reciprocal experiment in the global metre frame."""
+    default = simulation_default_units(sim, "length") or "m"
+    axes = dict(x="m", z="m") if sim.dimension == 2 else dict(x="m", y="m", z="m")
+
+    def place(values: Any, units: Any, system: str | None) -> np.ndarray:
+        if system in (None, "global") and not isinstance(units, (list, tuple)):
+            return Q_(values, units or default).to("m").magnitude
+        return sim.model._physical_points(
+            values, units=units or default, system=system, axes_units=axes
+        )
+
+    # Transform a whole frame at a time, including mixed inline catalogs.
+    src = np.empty((sources.point_count, sim.dimension))
+    groups: dict[Any, list[int]] = {}
+    for i, coordinate in enumerate(sources.coordinate_values()):
+        values, units, system = coordinate_array_metadata(coordinate)
+        src[i] = values
+        groups.setdefault(
+            (system, tuple(units) if isinstance(units, list) else units), []
+        ).append(i)
+    for (system, units), rows in groups.items():
+        src[rows] = place(src[rows], units, system)
+    return src, place(receivers.get(), receivers.units, receivers.system)
 
 
 def _reciprocal_sources(
@@ -179,12 +208,21 @@ class FrequencyMigration:
             or comps[0].units != "Pa"
         ):
             raise ValueError("Use pressure monopoles and one pressure component in Pa")
-        units = simulation_default_units(base.simulation, "length") or "m"
-        if set(a.sources.defaults or {}) - set(source_args) or any(
-            any(
-                getattr(a.sources.point(i), k, None) is not None
+        defaults = a.sources.defaults or {}
+        if set(defaults) - set(source_args) - {"amplitude"}:
+            raise ValueError(
+                "Use stationary unit point sources and specify spectrum separately"
+            )
+        for i in range(a.sources.point_count):
+            point = a.sources.point(i)
+            amplitude = (
+                point.amplitude
+                if point.amplitude is not None
+                else defaults.get("amplitude")
+            )
+            if (amplitude is not None and not np.array_equal(amplitude, 1.0)) or any(
+                getattr(point, k, None) is not None
                 for k in (
-                    "amplitude",
                     "direction",
                     "motion",
                     "support",
@@ -192,29 +230,17 @@ class FrequencyMigration:
                     "mechanism",
                     "domain",
                 )
-            )
-            for i in range(a.sources.point_count)
-        ):
-            raise ValueError(
-                "Use stationary unit point sources and specify spectrum separately"
-            )
+            ):
+                raise ValueError(
+                    "Use stationary unit point sources and specify spectrum separately"
+                )
         if (
             comps[0].weight is not None
             or comps[0].transfer is not None
             or g.device.transfer is not None
         ):
             raise ValueError("Tomography requires unit receiver response")
-        src = np.array(
-            [
-                Q_(c.value, c.units or units).to("m").magnitude
-                for c in a.sources.coordinate_values()
-            ]
-        )
-        rec = (
-            Q_(np.asarray(g.coordinates.coordinates), g.coordinates.units or units)
-            .to("m")
-            .magnitude
-        )
+        src, rec = _survey_points(base.simulation, a.sources, g.coordinates)
         ns, nr = len(src), len(rec)
         if self.f[0].imag:
             from ._observed_store import read_store_segment
@@ -234,15 +260,20 @@ class FrequencyMigration:
         # The second field is the conjugate of the receiver-side adjoint.
         if not np.all(np.isfinite(data)):
             raise ValueError("Use finite observations")
-        enc = np.zeros((len(self.f), 2 * ns, ns + nr), complex)
-        enc[:, :ns, :ns] = self.spectrum[:, None, None] * np.eye(ns)
-        enc[:, ns:, ns:] = _reciprocal_sources(data, self.f, physics)
-        self.acquisition = fs.Acquisition(max_batch=2 * ns)
+        # Compact frequency slices have one shot coefficient and its receiver
+        # loads. Keep complete pairs together within the usual 64 RHS budget.
+        enc = np.empty((len(self.f), ns, 1 + nr), np.complex64)
+        enc[..., 0] = self.spectrum[:, None]
+        enc[..., 1:] = _reciprocal_sources(data, self.f, physics)
+        batch = min(2 * ns, a.max_batch or 64)
+        self.acquisition = fs.Acquisition(max_batch=max(2, batch - batch % 2))
         self.acquisition.add_sources(
             kind=a.sources.kind, coords=Q_(np.vstack([src, rec]), "m"), **source_args
         )
         self.acquisition.set_source_encoding(
-            fs.SourceEncoding.frequency_dense(weights=enc, frequencies=self.f.real)
+            fs.SourceEncoding.frequency_dense(
+                weights=enc, frequencies=self.f.real, reciprocal_pairs=True
+            )
         )
         if physics == "acoustic":
             components = [fs.ReceiverComponent(name="p", field="pressure", units="Pa")]
@@ -271,9 +302,9 @@ class FrequencyMigration:
         from .problem import _vector_from_file
 
         base = self.base
-        if not base._solver_supports("imaging.frequency.tomography"):
+        if not base._solver_supports("imaging.frequency.tomography.pairs"):
             raise ValueError(
-                "Use a Sauce build advertising imaging.frequency.tomography"
+                "Use a Sauce build advertising imaging.frequency.tomography.pairs"
             )
         if p._needs_directional_build and not base._solver_supports(
             "imaging.frequency.tomography.vector"

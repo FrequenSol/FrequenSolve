@@ -237,22 +237,38 @@ def _reciprocal_values(
         raise ValueError(
             "Tomography frequency exceeds the time store's Nyquist frequency"
         )
-    times = t0 + dt * np.arange(values.shape[1])
-    with np.errstate(over="raise", invalid="raise"):
-        try:
-            kernel = np.exp(-2j * np.pi * times[:, None] * frequencies.conj())
-        except FloatingPointError as exc:
-            raise ValueError(
-                "Laplace compensation overflows for this record length"
-            ) from exc
+    from frequensolve.seismic.trace_conversion import _FrequencyTransform
+
+    nt = values.shape[1]
+    # A shared Laplace line is separable, including the origin of the clock.
+    # Keep exact off-bin frequencies and mixed lines on the tiled direct path.
+    common = np.all(frequencies.imag == frequencies.imag[0])
+    target = frequencies.real if common else frequencies.conj()
     order = np.argsort(rows)
     result = np.empty((len(frequencies), len(rows)), complex)
-    # Read each trace once in bounded groups, irrespective of the stack size.
-    width = max(1, (32 * 1024**2) // (16 * len(times)))
-    for first in range(0, len(rows), width):
-        take = order[first : first + width]
-        samples = np.asarray(values[rows[take], :], dtype=np.float64)
-        result[:, take] = (samples @ kernel).T
+    try:
+        with np.errstate(over="raise", invalid="raise"):
+            if common:
+                envelope = np.exp(
+                    -2 * np.pi * frequencies.imag[0] * (t0 + dt * np.arange(nt))
+                )
+            plan = _FrequencyTransform(
+                nt, target, dt, t0, _TRANSFORM_BYTES // 2, exact_bins=True
+            )
+            batch = max(1, _TRANSFORM_BYTES // (32 * nt + 64 * plan.width))
+            for first in range(0, len(rows), batch):
+                take = order[first : first + batch]
+                samples = np.asarray(
+                    _read_rows(values, _row_selection(rows[take])), dtype=np.float64
+                )
+                if common:
+                    samples *= envelope
+                for start, stop, block in plan.blocks(samples):
+                    result[start:stop, take] = block.T
+    except FloatingPointError as exc:
+        raise ValueError(
+            "Laplace compensation overflows for this record length"
+        ) from exc
     return result
 
 

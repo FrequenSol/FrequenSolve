@@ -1813,3 +1813,37 @@ def test_sparse_trace_round_trip_consumes_derived_point_count(points):
     assert restored.to_fs() == payload
     assert "n_points" not in restored.extra
     assert payload["n_points"] == points[1] - points[0] + 1
+
+
+def test_reciprocal_pair_storage_and_physical_source_indices(tmp_path):
+    geometry = SourceGeometry.points(
+        kind="pressure_monopole",
+        coords=np.array([[10, 0], [20, 0], [30, 0], [40, 0], [50, 0]]) * ureg.m,
+    )
+    weights = np.array(
+        [[[1, 2, 0, 0], [3, 0, 0, 4]], [[2j, 0.1, 0, 0], [3, 0, 0, 4j]]], np.complex64
+    )
+    encoding = SourceEncoding.frequency_dense(weights, [4, 8], reciprocal_pairs=True)
+    encoding.validate_dense_shape(5)
+    with pytest.raises(ValueError, match="source dimension"):
+        encoding.validate_dense_shape(4)
+    np.testing.assert_allclose(
+        [c.value for c in encoding.reference_coordinate_values(geometry)],
+        [[10, 0], [30, 0], [20, 0], [50, 0]],
+    )
+    scaled = encoding.scaled_source(1, 3).scaled_source(4, -1)
+    expect = weights.copy()
+    expect[:, 1, 0] *= 3
+    expect[:, :, 3] *= -1
+    np.testing.assert_allclose(scaled.weights, expect)
+    store = SimulationStore(tmp_path / "simulation.h5", project_path=tmp_path)
+    payload = encoding.to_fs(ExportContext(tmp_path, store=store))
+    assert payload["reciprocal_pairs"]
+    assert "field_names_dataset" not in payload
+    restored = SourceEncoding.from_fs(payload)
+    restored._resolve_project_reference(tmp_path)
+    assert restored.reciprocal_pairs and restored.field_count == 4
+    with h5py.File(tmp_path / "simulation.h5") as h5:
+        stored = h5[payload["dataset"]]
+        assert stored.shape == (2, 2, 4, 2)
+        np.testing.assert_allclose(stored[..., 0] + 1j * stored[..., 1], weights)
