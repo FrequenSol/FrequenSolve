@@ -790,6 +790,22 @@ def test_image_set_converts_axes_to_the_requested_length_units(tmp_path):
     assert images.raw["vp"].attrs["units"] == "m/s"
 
 
+def test_image_set_round_trips_mixed_grid_units_by_dimension(tmp_path):
+    with h5py.File(tmp_path / "image.h5", "w") as h5:
+        _write_image_group(
+            h5, "image/raw", np.arange(6.0), axis_units=["m", "m"], units="m/s"
+        )
+    images = ImageSet(
+        path=tmp_path, parts=1, shape=(2, 3), length_units={"z": "m", "x": "km"}
+    )
+    image = images.raw["vp"]
+    np.testing.assert_allclose(image.x, [0.0, 0.001, 0.002])
+    np.testing.assert_allclose(image.z, [0.0, 1.0])
+    assert image.x.attrs["units"] == "km"
+    assert image.z.attrs["units"] == "m"
+    assert image.attrs["units"] == "m/s"
+
+
 def test_image_set_requires_aggregate_image(tmp_path):
     image_path = tmp_path / "image"
     image_path.mkdir()

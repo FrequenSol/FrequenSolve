@@ -1078,11 +1078,13 @@ class DataSpace:
             index = int(frequency)
             if 0 <= index < len(self.frequencies):
                 return index
+        from frequensolve.seismic.trace_conversion import _frequency_indices
+
         values = np.asarray(self.frequencies, dtype=complex)
-        matches = np.nonzero(np.isclose(values, complex(frequency)))[0]
-        if matches.size != 1:
+        matched = int(_frequency_indices(values, np.asarray([complex(frequency)]))[0])
+        if matched < 0 or np.count_nonzero(values == values[matched]) != 1:
             raise ValueError(f"frequency {frequency!r} is not in the data space")
-        return int(matches[0])
+        return matched
 
     @property
     def size(self) -> int:
@@ -1196,18 +1198,15 @@ class DataSpace:
                 )
             from ._trace_units import convert_components
 
-            # A Dataset aligns shared dimensions across groups. Select this
-            # group's actual labels in vector order, leaving bare axes positional.
+            # Xarray aligns groups onto common axes. Select only this group's labels.
+            if "frequency" in da.indexes:
+                da = self._at_frequencies(da, interpolate=False)
             for dim, labels in zip(
-                _DATA_DIMS,
-                (
-                    self.frequencies,
-                    segment.sources,
-                    segment.components,
-                    segment.receivers,
-                ),
+                _DATA_DIMS[1:], (segment.sources, segment.components, segment.receivers)
             ):
-                if dim not in da.indexes or np.array_equal(da[dim].values, labels):
+                if dim not in da.indexes or np.array_equal(
+                    da[dim].values, np.asarray(labels)
+                ):
                     continue
                 if not da.indexes[dim].is_unique:
                     raise ValueError(f"Ambiguous labels on {dim} for {segment.group!r}")
@@ -1232,7 +1231,41 @@ class DataSpace:
         """Read ``segment``'s block from the trace group ``group``."""
 
         values = np.zeros((len(self.frequencies), *segment.shape), dtype=self.dtype)
+        # A packed frequency is stored across shots. Share one lazy graph so
+        # each physical chunk is materialized once, even for many sources.
+        # TraceDataset subclasses may implement a gather-only data source.
+        from frequensolve.seismic.traces import TraceDataset
+
         from ._trace_units import scale
+
+        raw = (
+            traces.store.read_h5(group) if type(traces).fd is TraceDataset.fd else None
+        )
+        if raw is not None and set(raw.dims) == {*_DATA_DIMS, "complex"}:
+            from dask.local import get_sync
+
+            selected = self._at_frequencies(raw).sel(
+                source=list(segment.sources), component=list(segment.components)
+            )
+            fd = (
+                selected.sel(complex="real") + 1j * selected.sel(complex="imag")
+            ).fillna(0)
+            if segment.units:
+                factors = [
+                    scale(
+                        traces.store._physical_value_attrs(
+                            group, c, segment.sources[0]
+                        ).get("units", ""),
+                        unit,
+                    )
+                    for c, unit in zip(segment.components, segment.units)
+                ]
+                if any(factor != 1 for factor in factors):
+                    fd = fd * xr.DataArray(factors, dims="component")
+            # Write blocks directly to their final positions without assembling
+            # a second full result in the Dask client.
+            fd.transpose(*_DATA_DIMS).data.store(values, lock=False, scheduler=get_sync)
+            return values
 
         for isource, source in enumerate(segment.sources):
             for icomp, component in enumerate(segment.components):
@@ -1254,66 +1287,64 @@ class DataSpace:
                     values[:, isource, icomp, :] *= factor
         return values
 
-    def _at_frequencies(self, fd: xr.DataArray) -> xr.DataArray:
-        """Return ``fd`` at this space's frequencies, in this space's order.
-
-        A store's complex frequency is its ``frequency`` coordinate plus ``1j``
-        times its ``laplace`` coordinate.  Damped (complex) frequencies are
-        selected exactly; real frequencies of an undamped store keep the
-        linear interpolation (zero outside the recorded band).
-        """
+    def _at_frequencies(
+        self, fd: xr.DataArray, *, interpolate: bool = True
+    ) -> xr.DataArray:
+        """Gather exact or rounded samples before interpolating undamped traces."""
+        from frequensolve.seismic.trace_conversion import (
+            _frequency_indices,
+            _spectral_coordinates,
+        )
 
         targets = np.asarray(self.frequencies, dtype=complex)
-        real = np.asarray(fd["frequency"].values, dtype=float)
-        laplace = (
-            np.asarray(fd["laplace"].values, dtype=float)
-            if "laplace" in fd.coords and fd["laplace"].dims == ("frequency",)
-            else np.zeros_like(real)
-        )
-        if not np.any(targets.imag) and not np.any(laplace):
-            if np.array_equal(real, targets.real):
-                return fd
-            if real.size == 1:
-                # A singleton has no interpolation slope. Select the recorded
-                # sample and keep the documented zero outside its support.
-                selected = fd.isel(frequency=np.zeros(targets.size, dtype=int))
-                return selected.assign_coords(frequency=targets.real).where(
-                    xr.DataArray(targets.real == real[0], dims="frequency"), 0.0
-                )
-            indices = fd.get_index("frequency").get_indexer(targets.real)
-            if np.all(indices >= 0):
-                return fd.isel(frequency=indices)
-            return fd.interp(frequency=targets.real.tolist(), kwargs={"fill_value": 0})
-        available = real + 1j * laplace
-        scale = max(float(np.max(np.abs(available), initial=0.0)), 1.0)
-        indices = []
-        missing = []
-        for target in targets:
-            matches = np.flatnonzero(
-                np.isclose(available, target, rtol=0.0, atol=1.0e-9 * scale)
-            )
-            if matches.size:
-                indices.append(int(matches[0]))
-            else:
-                missing.append(complex(target))
-        if missing:
+        available = _spectral_coordinates(fd)
+        if np.array_equal(available, targets):
+            return fd
+        if not interpolate and len(np.unique(available)) != len(available):
+            raise ValueError("Ambiguous labels on frequency")
+        indices = _frequency_indices(available, targets)
+        missing = indices < 0
+        if not missing.any():
+            return fd.isel(frequency=indices)
+        if not interpolate or np.any(targets.imag) or np.any(available.imag):
             raise ValueError(
-                f"trace data have no samples at frequencies {missing}; "
-                f"available: {[complex(value) for value in available]}"
+                f"trace data have no samples at frequencies {targets[missing].tolist()}; "
+                f"available: {available.tolist()}"
             )
-        return fd.isel(frequency=indices)
+        if len(available) == 1:
+            selected = fd.isel(frequency=np.zeros(targets.size, dtype=int))
+            return selected.assign_coords(frequency=targets.real).where(
+                xr.DataArray(~missing, dims="frequency"), 0.0
+            )
+        # Do not lose a rounded endpoint just because another sample needs interpolation.
+        x = targets.real.copy()
+        x[~missing] = available.real[indices[~missing]]
+        return (
+            fd.assign_coords(frequency=available.real)
+            .interp(frequency=x, kwargs={"fill_value": 0})
+            .assign_coords(frequency=targets.real)
+        )
 
     def _group_array(self, values: np.ndarray, segment: _DataSegment) -> xr.DataArray:
+        # Per-variable metadata avoids collisions between groups using the
+        # same component names with different physical units.
+        attrs: dict[str, Any] = {}
+        if any(segment.units):
+            if len(set(segment.units)) == 1:
+                attrs["units"] = segment.units[0]
+            else:
+                attrs["component_units"] = dict(zip(segment.components, segment.units))
         return xr.DataArray(
             values,
             dims=_DATA_DIMS,
             coords={
-                "frequency": list(self.frequencies),
+                "frequency": ("frequency", list(self.frequencies), {"units": "Hz"}),
                 "source": list(segment.sources),
                 "component": list(segment.components),
                 "receiver": list(segment.receivers),
             },
             name=segment.group,
+            attrs=attrs,
         )
 
     def unpack(self, vector: Any) -> xr.Dataset:

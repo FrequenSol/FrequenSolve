@@ -580,6 +580,16 @@ class CartesianGrid(UnitInputs, Grid):
             **({"system": self.system} if self.system is not None else {}),
         }
 
+    def _units_by_axis(self, simulation: Any = None) -> Dict[str, str]:
+        """Return each axis unit as it would be exported for this simulation."""
+        from frequensolve.units import simulation_unit_defaults, using_unit_defaults
+
+        with using_unit_defaults(simulation_unit_defaults(simulation)):
+            units = self._export_units()
+        if isinstance(units, str):
+            return dict.fromkeys(self.dims, units)
+        return dict(zip(self.dims, units))
+
     def _export_units(self) -> Any:
         """Return the units written for the grid axes.
 

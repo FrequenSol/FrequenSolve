@@ -47,6 +47,16 @@ _TD_EAGER_MAX_BYTES = 64 * 1024**2
 _TD_LAZY_CHUNK_BYTES = 16 * 1024**2
 
 
+def _packed_chunks(dataset: h5py.Dataset) -> tuple[int, ...]:
+    """Keep small shot blocks together and bound large contiguous reads."""
+    remaining = (16 * 1024**2) // dataset.dtype.itemsize
+    shape = list(dataset.shape)
+    for i in reversed(range(len(shape))):
+        shape[i] = min(shape[i], max(1, remaining))
+        remaining //= max(1, shape[i])
+    return tuple(shape)
+
+
 class _LazyH5Dataset:
     """Keep a read-only file alive for exactly the lifetime of its lazy graph."""
 
@@ -2179,7 +2189,7 @@ class TraceStore:
                         f"{group!r} do not have a common shape"
                     )
                 arrays.append(
-                    da.from_array(_LazyH5Dataset(h5, item), chunks=item.shape)
+                    da.from_array(_LazyH5Dataset(h5, item), chunks=_packed_chunks(item))
                 )
             data = da.stack(arrays, axis=0)
         else:
@@ -2452,6 +2462,7 @@ class TraceStore:
         """Build one lazy array from explicitly indexed immutable segments."""
 
         handles: Dict[Path, h5py.File] = {}
+        by_number: dict[Path, dict[int, list[dict]]] = {}
         arrays = []
         frequencies = []
         laplace = []
@@ -2465,11 +2476,11 @@ class TraceStore:
                 h5 = h5py.File(path, "r")
                 handles[path] = h5
                 self._open_files[id(h5)] = h5
-            rows = [
-                row
-                for row in self._indexed_trace_rows(h5, group)
-                if row["dataset_number"] == entry["dataset_number"]
-            ]
+                index: dict[int, list[dict]] = {}
+                for row in self._indexed_trace_rows(h5, group):
+                    index.setdefault(row["dataset_number"], []).append(row)
+                by_number[path] = index
+            rows = by_number[path].get(entry["dataset_number"], [])
             if len(rows) != 1:
                 raise ValueError(
                     f"Packed trace segment {path} contains {len(rows)} datasets "
@@ -2484,7 +2495,9 @@ class TraceStore:
                 raise ValueError(
                     "Packed trace segment datasets do not have a common shape"
                 )
-            arrays.append(da.from_array(_LazyH5Dataset(h5, item), chunks=item.shape))
+            arrays.append(
+                da.from_array(_LazyH5Dataset(h5, item), chunks=_packed_chunks(item))
+            )
             frequencies.append(float(entry["frequency"]))
             laplace.append(float(entry["laplace"]))
 

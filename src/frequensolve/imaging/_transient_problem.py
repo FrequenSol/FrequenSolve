@@ -1804,6 +1804,10 @@ def _job_traces(
         traces = data.reset_coords(drop=True).stack(
             trace=("source", "component", "receiver"), create_index=False
         )
+        # This private store is already in each target group's convention.
+        # A shared variable attribute would apply the first group's units twice.
+        traces.attrs.pop("units", None)
+        traces.attrs.pop("component_units", None)
         arrays.append(traces.transpose("trace", "time"))
     combined = (
         arrays[0] if len(arrays) == 1 else xr.concat(arrays, dim="trace", join="exact")

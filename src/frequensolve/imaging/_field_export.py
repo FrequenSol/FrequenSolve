@@ -88,7 +88,7 @@ class NativeControlField:
             tuple(grid.x1),
             tuple(grid.n),
             tuple(grid.dims),
-            grid.units,
+            tuple(self._grid_units(grid).items()),
             grid.system,
         )
         key = ("map", hashlib.sha256(repr(signature).encode()).hexdigest())
@@ -137,7 +137,10 @@ class NativeControlField:
             control_spaces={name: block.basis_identity},
         ).write(input_path)
         output = work / "map.h5"
-        km = float((1 * ureg(self._grid_units(grid))).to("km").magnitude)
+        units = self._grid_units(grid)
+        km = np.asarray(
+            [ureg.Quantity(1, units[d]).to("km").magnitude for d in grid.dims]
+        )
         payload["control_sensitivities"] = dict(
             active=[name],
             input=str(input_path),
@@ -150,8 +153,8 @@ class NativeControlField:
                 grid=dict(
                     origin_km=(np.asarray(grid.x0) * km).tolist(),
                     spacing_km=[
-                        (b - a) * km / (n - 1) if n > 1 else 0.0
-                        for a, b, n in zip(grid.x0, grid.x1, grid.n)
+                        (b - a) * scale / (n - 1) if n > 1 else 0.0
+                        for a, b, n, scale in zip(grid.x0, grid.x1, grid.n, km)
                     ],
                     counts=list(map(int, grid.n)),
                 ),
@@ -241,17 +244,15 @@ class NativeControlField:
             if self.input_role == "dual"
             else "primal_control_field"
         )
-        for dim in grid.dims:
-            field.coords[dim].attrs["units"] = self._grid_units(grid)
+        for dim, unit in self._grid_units(grid).items():
+            field.coords[dim].attrs["units"] = unit
         return field
 
-    def _grid_units(self, grid: Any) -> str:
-        """Return a grid's length units; bare grids use the default length."""
-
-        if grid.units:
-            return str(grid.units)
-        simulation = getattr(self.linearization.problem, "simulation", None)
-        return simulation_default_units(simulation, "length")
+    def _grid_units(self, grid: CartesianGrid) -> dict[str, str]:
+        """Resolve explicit and default coordinate units per axis."""
+        return grid._units_by_axis(
+            getattr(self.linearization.problem, "simulation", None)
+        )
 
     def to_mesh(
         self,

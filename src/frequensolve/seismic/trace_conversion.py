@@ -134,6 +134,92 @@ def _sampling(time: Any, dt: float | None, t0: float | None) -> tuple[float, flo
     return float(dt), t0
 
 
+def _spectral_coordinates(data: xr.DataArray) -> np.ndarray:
+    """Read complex or split frequency and Laplace labels in Hz."""
+    freq = _axis(data.frequency, "frequency")
+    if "laplace" not in data.coords:
+        return freq
+    damping = data.coords["laplace"]
+    if damping.dims not in ((), ("frequency",)):
+        raise ValueError("laplace must be scalar or indexed by frequency")
+    laplace = _axis(damping, "laplace", size=len(freq))
+    if np.any(freq.imag) and not np.allclose(
+        freq.imag, laplace, rtol=float(np.finfo(np.float32).eps), atol=0
+    ):
+        raise ValueError("Conflicting complex frequency and laplace coordinates")
+    return freq.real + 1j * laplace
+
+
+def _frequency_indices(available: np.ndarray, targets: np.ndarray) -> np.ndarray:
+    """Match physical bins as in Sauce. Use -1 for absent or ambiguous bins."""
+    available = np.asarray(available, dtype=complex)
+    targets = np.asarray(targets, dtype=complex)
+    if np.array_equal(available, targets):
+        return np.arange(len(targets))
+    order = np.argsort(available.real, kind="stable")
+    axis = available.real[order]
+    result = np.full(len(targets), -1, dtype=int)
+    # Compare each axis at its own precision. A large real frequency does
+    # not make a small, physically meaningful damping term negligible.
+    eps = np.finfo(np.float32).eps
+    freq_tol = np.maximum(1.0e-10, eps * np.abs(targets.real))
+    laplace_tol = np.maximum(1.0e-10, eps * np.abs(targets.imag))
+    tolerance = np.hypot(freq_tol, laplace_tol)
+    # A neighbor within four error radii of the selected sample would
+    # make the match ambiguous. Search only that local band.
+    start = np.searchsorted(axis, targets.real - 5 * tolerance)
+    stop = np.searchsorted(axis, targets.real + 5 * tolerance, side="right")
+    for i, target in enumerate(targets):
+        candidates = order[start[i] : stop[i]]
+        if not candidates.size:
+            continue
+        bins = available[candidates]
+        delta = bins - target
+        errors = np.abs(delta)
+        errors[
+            (np.abs(delta.real) > freq_tol[i]) | (np.abs(delta.imag) > laplace_tol[i])
+        ] = np.inf
+        best = int(errors.argmin())
+        if not np.isfinite(errors[best]):
+            continue
+        if errors[best]:
+            gaps = np.abs(bins - bins[best])
+            if np.any((gaps > 0) & (gaps < 4 * errors[best])):
+                continue
+        result[i] = candidates[best]
+    return result
+
+
+def _amplitude_units(data: xr.DataArray, names: Sequence[str]) -> dict[str, str]:
+    """Resolve scalar or named component amplitude labels, preserving channel identity."""
+    from frequensolve.units import unit_expression
+
+    def text(value: Any) -> str:
+        if isinstance(value, bytes):
+            return value.decode().strip()
+        return unit_expression(value) if value is not None else ""
+
+    labels = data.coords.get("component")
+    coord = data.coords.get("units")
+    if coord is not None:
+        raw = coord.values
+    elif "component_units" in data.attrs:
+        return {str(k): text(v) for k, v in data.attrs["component_units"].items()}
+    else:
+        raw = data.attrs.get("units", "")
+    units = np.asarray(raw).reshape(-1)
+    if units.size == 1:
+        return {name: text(units[0]) for name in names}
+    if labels is None or labels.size != units.size:
+        raise ValueError("Amplitude units require one value per labelled component")
+    result: dict[str, str] = {}
+    for name, unit in zip(labels.values.reshape(-1), units):
+        key = str(name)
+        if result.setdefault(key, text(unit)) != text(unit):
+            raise ValueError(f"Conflicting amplitude units for component {key!r}")
+    return result
+
+
 class _ArrayTraces:
     def __init__(
         self,
@@ -208,20 +294,9 @@ class _ArrayTraces:
                 raise ValueError("dt and t0 only apply to time traces")
             if "frequency" not in data.coords:
                 raise ValueError("Frequency traces require frequency coordinates in Hz")
-            frequency = _axis(data.frequency, "frequency")
+            frequency = _spectral_coordinates(data)
             self.frequency = frequency.real
-            self.laplace = self._spectral_axis("laplace", 0.0)
-            if np.any(frequency.imag):
-                if "laplace" in data.coords and not np.allclose(
-                    frequency.imag,
-                    self.laplace,
-                    rtol=float(np.finfo(np.float32).eps),
-                    atol=0,
-                ):
-                    raise ValueError(
-                        "Conflicting complex frequency and laplace coordinates"
-                    )
-                self.laplace = frequency.imag
+            self.laplace = frequency.imag
             self.time_power = self._spectral_axis("time_power", 0)
             if np.any(self.frequency < 0) or np.any(self.laplace > 0):
                 raise ValueError(
@@ -281,6 +356,9 @@ class _ArrayTraces:
         ):
             if key in data.attrs:
                 value = data.attrs[key]
+                if key == "units" and not isinstance(value, str):
+                    # Channel-specific labels live in the component catalog.
+                    continue
                 acquisition[key] = (
                     value.item() if isinstance(value, np.generic) else value
                 )
@@ -797,6 +875,12 @@ def _write_store(
                         .reshape(stop - start, last - first, 2)
                     )
                     cached[start:stop, first:last] = packed
+        if isinstance(reader, _ArrayTraces):
+            units = _amplitude_units(reader.data, list(mapping))
+            if any(units.values()):
+                h5["survey/components/units"] = np.asarray(
+                    [units.get(name, "") for name in mapping], dtype=strings
+                )
         h5["survey/components/component_id"] = np.asarray(
             list(mapping.values()), dtype=np.int32
         )
@@ -830,6 +914,9 @@ def convert_traces(
 
     Arrays default to (trace, time); specify ``dims`` for dense NumPy cubes.
     Xarray dimensions are source/receiver/component or trace plus time/frequency.
+    Amplitude units on a variable or component coordinate are saved once per
+    channel. Samples retain their original magnitudes. Imaging readers convert
+    them to the receiver's output units. Unlabelled samples use target units.
     IDs come from coordinates, then attributes (source_id), then one-based indices.
     Explicit ID arrays follow flattened trace order. Supply a component name when
     absent from xarray metadata, and component_map to match solver output numbers.

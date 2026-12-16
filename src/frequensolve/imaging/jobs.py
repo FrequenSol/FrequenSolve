@@ -4136,7 +4136,7 @@ class ImageKernelJob(_ImagingJobBase):
         images.require_aggregate()
         return images
 
-    def _image_length_units(self) -> Optional[str]:
+    def _image_length_units(self) -> Optional[Union[str, Mapping[str, str]]]:
         """Return the coordinate units images are returned in.
 
         Those of the requested grid, else the simulation's default length
@@ -4145,6 +4145,8 @@ class ImageKernelJob(_ImagingJobBase):
         same grid overlay without conversion.
         """
 
+        if isinstance(self.grid.units, (list, tuple)):
+            return self.grid._units_by_axis(self.simulation)
         if self.grid.units:
             return str(self.grid.units)
         from frequensolve.units import simulation_default_units

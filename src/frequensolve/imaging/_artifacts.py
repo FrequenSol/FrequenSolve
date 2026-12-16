@@ -1887,7 +1887,7 @@ class ImageSet:
     shape: Tuple[int, ...] = ()
     artifact_files: Optional[Dict[Optional[int], Path]] = None
     frequencies: Optional[Tuple[Any, ...]] = None
-    length_units: Optional[str] = None
+    length_units: Optional[Union[str, Mapping[str, str]]] = None
 
     def __post_init__(self) -> None:
         self.path = Path(self.path)
@@ -2013,10 +2013,17 @@ class ImageSet:
                 }
                 if self.length_units:
                     for i, dim in enumerate(dims):
-                        factor = _length_factor(axis_units[i], self.length_units)
+                        target = (
+                            self.length_units.get(dim)
+                            if isinstance(self.length_units, Mapping)
+                            else self.length_units
+                        )
+                        if not target:
+                            continue
+                        factor = _length_factor(axis_units[i], target)
                         if factor is not None:
                             coords[dim] = coords[dim] * factor
-                            axis_units[i] = self.length_units
+                            axis_units[i] = target
                 values = h5data[:]
                 channel = None
                 if values.size != int(np.prod(n)):

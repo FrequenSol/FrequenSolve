@@ -4949,20 +4949,22 @@ class ControlVector:
         binding = None if simulation is None else _BindContext(simulation)
         # Bare grid and control coordinates are in the default length.
         default = simulation_unit_defaults(simulation).unit_for("length")
-        units = block.units or default
-        grid_units = unit_expression(grid.units) if grid.units else default
-        factor = 1.0
-        if grid_units != units:
-            factor = float((1.0 * ureg(grid_units)).to(units).magnitude)
-        samples = result.assign_coords(
-            {dim: values * factor for dim, values in coords.items()}
-        )
-        for dim in dims:
-            result.coords[dim].attrs["units"] = grid_units
-            samples.coords[dim].attrs["units"] = units
         axes = (
             control.axes if isinstance(control, _TENSOR_CONTROLS) else (control.axis,)
         )
+        grid_units = grid._units_by_axis(simulation)
+        targets = dict(zip(axes, getattr(control, "axis_units", ()) or ()))
+        samples = result.copy(deep=False)
+        for dim, values in coords.items():
+            source = grid_units[dim]
+            target = targets.get(dim) or block.units or default
+            result.coords[dim].attrs["units"] = source
+            if context is None:
+                samples = samples.assign_coords(
+                    {dim: ureg.Quantity(values, source).to(target).magnitude}
+                )
+                samples.coords[dim].attrs["units"] = target
+
         system_name = control.coordinate_system
         if context is None:
             if (grid.system or "global") != "global":

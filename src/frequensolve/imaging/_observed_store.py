@@ -56,24 +56,11 @@ def _frequency_rows(h5: h5py.File, frequencies: np.ndarray) -> list[Optional[int
         if "time_power" in group
         else np.zeros(count, dtype=int)
     )
+    from frequensolve.seismic.trace_conversion import _frequency_indices
+
     valid = np.flatnonzero(power == 0)
-    order = valid[np.argsort(axis[valid], kind="stable")]
-    sorted_axis = axis[order]
-    result: list[Optional[int]] = []
-    for frequency in frequencies:
-        tol = 1.0e-8 * max(1.0, abs(frequency.real), abs(frequency.imag))
-        lo = np.searchsorted(sorted_axis, frequency.real - tol)
-        hi = np.searchsorted(sorted_axis, frequency.real + tol, side="right")
-        candidates = order[lo:hi]
-        error = np.maximum(
-            np.abs(axis[candidates] - frequency.real),
-            np.abs(laplace[candidates] - frequency.imag),
-        )
-        best = int(np.argmin(error)) if error.size else -1
-        result.append(
-            int(candidates[best]) if best >= 0 and error[best] <= tol else None
-        )
-    return result
+    indices = _frequency_indices(axis[valid] + 1j * laplace[valid], frequencies)
+    return [int(valid[i]) if i >= 0 else None for i in indices]
 
 
 def _row_selection(rows: np.ndarray) -> slice | np.ndarray:
@@ -92,7 +79,7 @@ def _row_selection(rows: np.ndarray) -> slice | np.ndarray:
 def _read_rows(
     dataset: h5py.Dataset,
     selection: slice | np.ndarray,
-    frequency: Optional[int] = None,
+    frequency: int | slice | None = None,
 ) -> np.ndarray:
     """Bound irregular HDF5 point lists and avoid scanning large gaps."""
     trailing = (slice(None),) if frequency is None else (frequency, slice(None))
@@ -100,8 +87,11 @@ def _read_rows(
         return dataset[(selection, *trailing)]
     # Long fancy selections have quadratic setup cost in h5py. Dense
     # neighborhoods are cheaper as a small slab with an in-memory gather.
-    width = dataset.shape[-1]
-    out = np.empty((len(selection), width), dtype=dataset.dtype)
+    shape: tuple[int, ...] = (dataset.shape[-1],)
+    if isinstance(frequency, slice):
+        shape = (frequency.stop - frequency.start, *shape)
+    width = int(np.prod(shape))
+    out = np.empty((len(selection), *shape), dtype=dataset.dtype)
     for first in range(0, len(selection), 256):
         rows = selection[first : first + 256]
         start, stop = int(rows[0]), int(rows[-1]) + 1
@@ -115,6 +105,48 @@ def _read_rows(
             batch = dataset[(_row_selection(rows), *trailing)]
         out[first : first + len(rows)] = batch
     return out
+
+
+def _read_spectra(
+    dataset: h5py.Dataset,
+    rows: np.ndarray,
+    cached: list[tuple[int, int]],
+    target: np.ndarray,
+    indices: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> None:
+    """Read contiguous frequency runs in bounded trace slabs, preserving request order."""
+    source, component, receiver = indices
+    slots = np.ravel_multi_index((source, component, receiver), target.shape[1:])
+    matrix = target.reshape(len(target), -1)
+    dense = len(slots) == matrix.shape[1] and np.array_equal(
+        slots, np.arange(len(slots))
+    )
+    # Group adjacent file columns. Do not span gaps in a sparse band request.
+    cached.sort()
+    first = 0
+    while first < len(cached):
+        last = first + 1
+        while (
+            last < len(cached)
+            and cached[last][0] == cached[last - 1][0] + 1
+            and last - first < 65536
+        ):
+            last += 1
+        bins = slice(cached[first][0], cached[last - 1][0] + 1)
+        targets = np.asarray([item[1] for item in cached[first:last]])
+        ordered = targets[-1] - targets[0] == len(targets) - 1 and np.all(
+            np.diff(targets) == 1
+        )
+        batch = max(1, _TRANSFORM_BYTES // (32 * len(targets)))
+        for start in range(0, len(rows), batch):
+            slab = slice(start, start + batch)
+            raw = _read_rows(dataset, _row_selection(rows[slab]), bins)
+            values = raw[..., 0].T + 1j * raw[..., 1].T
+            if dense and ordered:
+                matrix[targets[0] : targets[-1] + 1, slab] = values
+            else:
+                matrix[targets[:, None], slots[slab]] = values
+        first = last
 
 
 def _transform_rows(
@@ -215,6 +247,8 @@ def read_store_segment(
             trace_rows = np.flatnonzero(active)
         else:
             trace_rows = np.arange(source.size)
+        has_units = bool(segment.units) and "survey/components/units" in h5
+        recorded_component = component
         component = _resolve_components(h5, component, segment.components)
         wanted = (
             (source >= 1)
@@ -229,6 +263,30 @@ def read_store_segment(
         icomp = component[wanted] - 1
         found = np.zeros((n_src, n_comp, n_rcv), dtype=bool)
         found[isrc, icomp, ircv] = True
+        if rows.size > np.count_nonzero(found):
+            from frequensolve.solver_warnings import SolverWarning, warn
+
+            warn(
+                [
+                    SolverWarning(
+                        "Duplicate active observations for the same source, receiver and component. Using the last active row.",
+                        code="FS_DUPLICATE_OBSERVATIONS",
+                        severity="severe",
+                    )
+                ]
+            )
+            # Only allocate the occurrence index for ambiguous inputs.
+            last = np.full(found.shape, -1, dtype=np.int64)
+            positions = np.arange(rows.size)
+            np.maximum.at(last, (isrc, icomp, ircv), positions)
+            keep = positions == last[isrc, icomp, ircv]
+            rows, isrc, icomp, ircv = (
+                array[keep] for array in (rows, isrc, icomp, ircv)
+            )
+            if has_units:
+                recorded_component = recorded_component[wanted][keep]
+        elif has_units:
+            recorded_component = recorded_component[wanted]
         if not found.all():
             message = (
                 f"trace store {ref.file} lacks {int((~found).sum())} of "
@@ -240,17 +298,13 @@ def read_store_segment(
                 warnings.warn(message, stacklevel=3)
         if rows.size == 0:
             return block.reshape(-1)
-        # Filtering preserves increasing record order, as required by h5py.
-        uncached = []
-        selection = _row_selection(rows)
-        for index, row in enumerate(_frequency_rows(h5, frequencies)):
-            if row is None:
-                uncached.append(index)
-                continue
-            packed = np.asarray(
-                _read_rows(h5["data/frequency/value"], selection, row), dtype=float
+        matched = _frequency_rows(h5, frequencies)
+        cached = [(row, i) for i, row in enumerate(matched) if row is not None]
+        uncached = [i for i, row in enumerate(matched) if row is None]
+        if cached:
+            _read_spectra(
+                h5["data/frequency/value"], rows, cached, block, (isrc, icomp, ircv)
             )
-            block[index, isrc, icomp, ircv] = packed[:, 0] + 1j * packed[:, 1]
         if uncached:
             if not isinstance(h5.get("data/time/value"), h5py.Dataset):
                 raise ValueError(
@@ -260,6 +314,33 @@ def read_store_segment(
             _transform_rows(
                 h5, rows, frequencies[bins], bins, block, (isrc, icomp, ircv)
             )
+        if has_units:
+            from ._trace_units import scale
+
+            catalog = h5["survey/components"]
+            ids = catalog["component"][()].reshape(-1)
+            labels = _strings(catalog["units"][()])
+            if len(labels) != len(ids):
+                raise ValueError("Invalid trace component unit table")
+            for number, unit in zip(ids, labels):
+                active = recorded_component == number
+                if not active.any():
+                    continue
+                index = int(icomp[active.argmax()])
+                factor = scale(unit.strip(), segment.units[index])
+                if factor == 1:
+                    continue
+                # Scale once after combining cached and transformed samples.
+                # A slice keeps the normal one-ID-per-channel case in place.
+                if np.count_nonzero(active) == np.count_nonzero(found[:, index, :]):
+                    block[:, :, index, :] *= factor
+                else:
+                    # Multiple legacy numeric channels may map to one name.
+                    selected = np.flatnonzero(active)
+                    width = max(1, _TRANSFORM_BYTES // (block.itemsize * len(block)))
+                    for start in range(0, len(selected), width):
+                        take = selected[start : start + width]
+                        block[:, isrc[take], index, ircv[take]] *= factor
     return block.reshape(-1)
 
 

@@ -224,7 +224,7 @@ def mesh_grid_sampling(
     A grid without units is in ``simulation``'s default length.
     """
     from frequensolve.geometry.grids import CartesianGrid
-    from frequensolve.units import simulation_default_units, ureg
+    from frequensolve.units import ureg
 
     if not isinstance(grid, CartesianGrid) or set(grid.dims) != (
         {"x", "z"} if len(grid.dims) == 2 else {"x", "y", "z"}
@@ -237,17 +237,19 @@ def mesh_grid_sampling(
         for i, dim in enumerate(grid.dims)
     }
     field = xr.DataArray(np.zeros(grid.shape), dims=grid.dims[::-1], coords=coords)
-    units = grid.units or simulation_default_units(simulation, "length")
-    factor = float((1 * ureg(units)).to("m").magnitude)
+    units = grid._units_by_axis(simulation)
+    factors = {
+        dim: ureg.Quantity(1, unit).to("m").magnitude for dim, unit in units.items()
+    }
     order = ["x", "z"] if len(grid.dims) == 2 else ["x", "y", "z"]
     points = np.column_stack(
         [
-            field.coords[dim].broadcast_like(field).values.ravel() * factor
+            field.coords[dim].broadcast_like(field).values.ravel() * factors[dim]
             for dim in order
         ]
     )
     for dim in grid.dims:
-        field.coords[dim].attrs["units"] = units
+        field.coords[dim].attrs["units"] = units[dim]
     sampling, valid = native.mesh_sampling(descriptor, points)
     return field, sampling, valid.reshape(field.shape)
 

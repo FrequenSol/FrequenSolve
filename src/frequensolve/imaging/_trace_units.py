@@ -64,12 +64,13 @@ def convert_components(
     """Scale labelled device channels before flattening or reordering them."""
     if not target:
         return data
-    units = data.coords.get("units")
-    raw = units.values if units is not None else data.attrs.get("units", "")
-    recorded = np.broadcast_to(np.asarray(raw).reshape(-1), (len(target),))
+    from frequensolve.seismic.trace_conversion import _amplitude_units
+
+    names = [str(v) for v in data.component.values]
+    recorded = _amplitude_units(data, names)
     factors = [
-        scale(str(unit or (fallback[i] if fallback else "")), desired)
-        for i, (unit, desired) in enumerate(zip(recorded, target))
+        scale(recorded.get(name) or (fallback[i] if fallback else ""), desired)
+        for i, (name, desired) in enumerate(zip(names, target))
     ]
     if all(value == 1 for value in factors):
         return data
