@@ -14,12 +14,35 @@ import numpy as np
 import xarray as xr
 
 from frequensolve.geometry.grids import _grid_tolerance
-from frequensolve.imaging.extended_image import HalfShifts, _index, _numbers, _step
+from frequensolve.imaging.extended_image import (
+    HalfShifts,
+    _index,
+    _magnitudes,
+    _numbers,
+    _step,
+)
 from frequensolve.seismic.trace_conversion import (
     _align_spectrum,
     _ordered_weights,
     _spectral_coordinates,
 )
+from frequensolve.units import is_quantity, ureg
+
+
+def _spectrum(value: Any) -> tuple[np.ndarray, str | None]:
+    """Load the spectrum once, converting labelled amplitudes to SI."""
+    data = value.data if isinstance(value, xr.DataArray) else value
+    unit = data.units if is_quantity(data) else getattr(value, "attrs", {}).get("units")
+    if not unit:
+        return np.asarray(data), None
+    quantity = ureg.Quantity(1, unit)
+    if quantity.check("[pressure]"):
+        target = "Pa"
+    elif quantity.dimensionless:
+        target = ""
+    else:
+        target = f"{quantity.to_base_units().units:~}"
+    return _magnitudes(data, target, unit), target
 
 
 def _survey_axes(value: Any, obs: xr.DataArray, *dims: str) -> Any:
@@ -59,6 +82,46 @@ def _samples(coordinates: Any, x: np.ndarray, dx: float, name: str) -> np.ndarra
     return indices.astype(np.int32) + 1
 
 
+def _shift_geometry(
+    shifts: HalfShifts, coords: xr.Coordinates, x: np.ndarray, z: np.ndarray, dx: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Group endpoint pairs, preserving the requested order of the output grid."""
+
+    def column(name: str) -> np.ndarray:
+        if name in coords:
+            return coords[name].values
+        return np.zeros(shifts.shape[0] if shifts._paired else 1)
+
+    horizontal, vertical = column("x"), column("z")
+    dz = _step(z, "z") if vertical.any() else 0.0
+    steps = [_index(h, dx, "x") for h in horizontal]
+    levels = [_index(h, dz, "z") for h in vertical]
+    if any(2 * abs(i) >= len(x) for i in steps) or any(
+        2 * abs(i) >= len(z) for i in levels
+    ):
+        raise ValueError("Half-shift larger than the available support")
+    times = shifts._native_times(column("time"))
+    if shifts._paired:
+        groups, inverse = np.unique(
+            np.column_stack((steps, levels)), axis=0, return_inverse=True
+        )
+        return groups, inverse.ravel().astype(np.int32) + 1, times
+
+    def expand(name: str, vector: np.ndarray) -> np.ndarray:
+        shape = tuple(-1 if d == name else 1 for d in shifts.dims)
+        return vector.reshape(shape)
+
+    # Form codes on the spatial grid alone. Only the two output vectors
+    # need a value for every spatial pair and time lag.
+    xs, ix = np.unique(steps, return_inverse=True)
+    zs, iz = np.unique(levels, return_inverse=True)
+    groups = np.column_stack((np.repeat(xs, len(zs)), np.tile(zs, len(xs))))
+    codes = expand("x", ix) * len(zs) + expand("z", iz) + 1
+    geometry = np.broadcast_to(codes.astype(np.int32), shifts.shape).ravel()
+    lags = np.broadcast_to(expand("time", times), shifts.shape).ravel()
+    return groups, geometry, lags
+
+
 def _complex(values: np.ndarray) -> np.ndarray:
     """Real and imaginary components vary fastest in the native request."""
     a = np.ascontiguousarray(values, dtype=np.complex64)
@@ -81,7 +144,11 @@ class ShotProfileJob:
 
     A unit impulse is the default source. The source spectrum may also be
     given per frequency or per frequency and shot. The real frequency
-    weights are applied once. There is no implicit shot or frequency mean.
+    weights are dimensionless and applied once. There is no implicit shot or
+    frequency mean. Declared pressure spectra are converted to Pa. A bare
+    signature is a numerical multiplier. With labelled records the output
+    carries the product of the record and signature units in SI. Bare FFT
+    amplitudes retain their supplied numerical convention.
     The result contains the zero-shift section at every x and gathers at
     the selected midpoints. Lengths, times and frequencies default to SI.
     """
@@ -97,7 +164,7 @@ class ShotProfileJob:
     padding: int = 0
     references: int = 4
 
-    def _prepare(self, file: Path) -> dict[str, Any]:
+    def _prepare(self, file: Path) -> tuple[dict[str, Any], dict[str, str]]:
         v = self.velocity.transpose("z", "x")
         obs = self.observed.transpose("frequency", "source", "receiver")
         nf, ns, nr = obs.shape
@@ -151,10 +218,10 @@ class ShotProfileJob:
             raise ValueError("Provide one real weight per frequency")
         signature = _align_spectrum(self.signature, hz, "Source signature")
         sdims = ("frequency", "source") if np.ndim(signature) == 2 else ("frequency",)
-        sig = (
-            np.ones(nf)
+        sig, signature_unit = (
+            (np.ones(nf), None)
             if signature is None
-            else np.asarray(_survey_axes(signature, obs, *sdims))
+            else _spectrum(_survey_axes(signature, obs, *sdims))
         )
         if sig.shape == (nf,):
             sig = np.broadcast_to(sig[:, None], (nf, ns))
@@ -163,21 +230,8 @@ class ShotProfileJob:
                 "Expected a source signature per frequency or per frequency and source"
             )
         shifts = self.shifts
-        axes = {k: shifts.coords[k].values for k in shifts.dims}
-        if not shifts._paired:
-            axes = dict(zip(shifts.dims, np.meshgrid(*axes.values(), indexing="ij")))
-        zeros = np.zeros(shifts.shape)
-        steps = [_index(h, dx, "x") for h in axes.get("x", zeros).ravel()]
-        vertical = axes.get("z", zeros).ravel()
-        dz = _step(z, "z") if vertical.any() else 0.0
-        levels = [_index(h, dz, "z") for h in vertical]
-        if any(2 * abs(i) >= len(x) for i in steps) or any(
-            2 * abs(i) >= len(z) for i in levels
-        ):
-            raise ValueError("Half-shift larger than the available support")
-        groups, inverse = np.unique(
-            np.column_stack((steps, levels)), axis=0, return_inverse=True
-        )
+        shift_coords = shifts.coords
+        groups, geometry, times = _shift_geometry(shifts, shift_coords, x, z, dx)
         # Unique endpoint pairs let the solver contract the shots once for all time shifts.
         with h5py.File(file, "x") as h:
             h["version"] = np.int32(1)
@@ -191,22 +245,30 @@ class ShotProfileJob:
             h["frequency"] = hz
             h["signature"] = _complex(sig)
             h["weight"] = weights
-            h["records"] = _complex(obs.values)
+            records, unit = _spectrum(obs)
+            h["records"] = _complex(records)
             h["midpoints"] = centers
             h["half_steps"] = groups[:, 0].astype(np.int32)
             h["depth_steps"] = groups[:, 1].astype(np.int32)
-            h["geometry"] = inverse.ravel().astype(np.int32) + 1
-            h["half_times"] = shifts._native_times(axes.get("time", zeros).ravel())
+            h["geometry"] = geometry
+            h["half_times"] = times
         coords: dict[str, Any] = {
             "x": ("x", x, {"units": "m"}),
             "z": ("z", z, {"units": "m"}),
             "midpoint": ("midpoint", x[centers - 1], {"units": "m"}),
         }
+        if "offset" in shift_coords:
+            coords["offset"] = shift_coords["offset"]
         for d in shifts.dims:
-            a = shifts.coords[d]
+            a = shift_coords[d]
             key = "offset_" + d
             coords[key] = ("offset" if shifts._paired else key, a.values, a.attrs)
-        return coords
+        attrs = {}
+        if unit is not None:
+            if signature_unit:
+                unit = f"{ureg.Unit(unit) * ureg.Unit(signature_unit):~}"
+            attrs["units"] = unit
+        return coords, attrs
 
     def run(
         self,
@@ -220,7 +282,7 @@ class ShotProfileJob:
             raise ValueError("threads must be a positive integer")
         with TemporaryDirectory(prefix="fs-shot-profile-", dir=scratch) as directory:
             request = Path(directory).resolve() / "migration.h5"
-            coords = self._prepare(request)
+            coords, attrs = self._prepare(request)
             command = [
                 os.fspath(solver),
                 "-nthreads",
@@ -239,10 +301,11 @@ class ShotProfileJob:
         )
         return xr.Dataset(
             {
-                "section": (("z", "x"), image),
+                "section": (("z", "x"), image, attrs),
                 "gather": (
                     ("z", "midpoint", *dims),
                     g.reshape(*g.shape[:2], *self.shifts.shape),
+                    attrs,
                 ),
             },
             coords=coords,

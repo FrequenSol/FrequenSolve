@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from frequensolve.geometry.grids import _grid_tolerance
 from frequensolve.imaging.extended_image import _numbers, _zero_rows
 
 from ._image_axes import align_image, physical_lags
@@ -110,12 +111,17 @@ def angle_gather(
         direction = np.tan(theta)
     traces = image.transpose(*order, dim).values.reshape(-1, len(z), len(offset))
     stacks = np.zeros((len(traces), len(z), theta.size))
+    # Interpolation clamps to the endpoint inside a small rounding allowance.
+    # Bound each end independently on nonuniform depth grids.
+    lower = z[0] - _grid_tolerance(z, z[1] - z[0])
+    upper = z[-1] + _grid_tolerance(z, z[-1] - z[-2])
     for panel, speeds, stack in zip(traces, scale.reshape(-1, len(z)), stacks):
         supported = np.zeros(stack.shape, dtype=bool)
         dz = speeds[:, None] * direction
         for h, trace in zip(offset, panel.T):
-            values = np.interp(z[:, None] + h * dz, z, trace, left=np.nan, right=np.nan)
-            valid = np.isfinite(values)
+            query = z[:, None] + h * dz
+            values = np.interp(query, z, trace)
+            valid = (query >= lower) & (query <= upper) & np.isfinite(values)
             stack[valid] += values[valid]
             supported |= valid
         stack[~supported] = np.nan

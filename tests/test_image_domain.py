@@ -485,3 +485,23 @@ def test_frequency_pairs_use_global_metres_and_compact_loads(tmp_path):
     for pt in a.sources.sources:
         pt.amplitude = 1.0
     mig.configure(request)
+
+
+def test_indexed_picks_align_columns_and_objective_inputs(base):
+    x = xr.DataArray([25, 75], dims="cip", coords={"cip": ["A", "B"]})
+    z = xr.DataArray(
+        [0.05, 0.025], dims="cip", coords={"cip": ["B", "A"]}, attrs={"units": "km"}
+    )
+    shifts = im.HalfShifts(time=[-0.004, 0, 0.004])
+    p = definition(base, shifts, z=z, x=x)
+    np.testing.assert_array_equal(p._options["extended_image"]["midpoints"], [7, 14])
+    np.testing.assert_array_equal(p.midpoints["z"].cip, ["A", "B"])
+    speed = xr.DataArray(
+        [3.0, 1.5], dims="cip", coords={"cip": ["B", "A"]}, attrs={"units": "km/s"}
+    )
+    np.testing.assert_allclose(p.dso(speed)[:, 0], [6, 12])
+    with h5py.File(p.objective(1, weights=speed / 1.5).weights) as h:
+        np.testing.assert_array_equal(h["weights"][0], [1, 2])
+    for ids in (["C", "A"], ["A", "A"]):
+        with pytest.raises(ValueError, match="cip labels"):
+            definition(base, shifts, x=x, z=z.assign_coords(cip=ids))

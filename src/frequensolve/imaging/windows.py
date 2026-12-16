@@ -36,7 +36,8 @@ def write_receiver_window(
     """Write coefficients of ``p(t - delays)`` and return a solver dataset path.
 
     ``delays`` is a finite, nonnegative array of shape
-    ``(global_receiver, source_field)``. Bare values are seconds. Pint units and
+    ``(global_receiver, source_field)``. Named xarray axes may be in either
+    order. Bare values are seconds. Pint units and
     xarray or HDF5 ``units`` attributes are converted to seconds in bounded
     blocks, so an entire survey need not fit in memory. A column
     must match a solver source field; physical arrival picks normally require
@@ -63,6 +64,11 @@ def write_receiver_window(
         raise ValueError(
             "coefficients must be 1–5 finite real terms with nonzero highest term"
         )
+    if isinstance(delays, xr.DataArray) and set(delays.dims) == {
+        "global_receiver",
+        "source_field",
+    }:
+        delays = delays.transpose("global_receiver", "source_field")
     if not hasattr(delays, "shape"):
         delays = np.asarray(delays)
     if len(delays.shape) != 2 or min(delays.shape) <= 0:

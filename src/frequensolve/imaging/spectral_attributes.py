@@ -32,6 +32,16 @@ def _rms_floor(values: np.ndarray, groups: np.ndarray, relative: float) -> np.nd
     return floor[index]
 
 
+def _waveform_scale(
+    signal: np.ndarray, groups: np.ndarray, relative: float
+) -> np.ndarray:
+    """Bound the gain of quiet groups using the same observed signal as the loss."""
+    survey = np.sqrt(np.mean(abs(signal) ** 2))
+    if survey == 0:
+        raise ValueError("observed waveform has no energy after windowing")
+    return np.maximum(_rms_floor(signal[:, None], groups, 1.0), relative * survey)
+
+
 def _ratio(
     u: np.ndarray, du: np.ndarray, epsilon: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -114,7 +124,10 @@ class SpectralAttribute:
     time moments using fixed positive ``order_scales`` (one per input order).
     These scales do not depend on the predicted model or individual traces.
     Every loss is a mean over rows and feature components with fixed observed
-    confidence weights. Floors are observed-group RMS fractions.
+    confidence weights. Waveform normalization uses the observed group RMS,
+    bounded below by ``relative_floor`` times survey RMS after any window.
+    Use zero row weights to exclude deliberately muted receivers. Ratio floors
+    are observed-group RMS fractions.
     ``confidence_floor`` can keep confidence fixed while changing the ratio
     floor; ``None`` retains the historical shared floor. For curvature,
     ``curvature_regularization="joint"`` regularizes the complete numerator
@@ -201,7 +214,7 @@ class SpectralAttribute:
         row_weights: Any = None,
         reliability: Any = None,
         pool: ReceiverPool | None = None,
-    ) -> "AttributeLinearization | PooledTraveltimeLinearization | WindowedTraveltimeLinearization":
+    ) -> "AttributeLinearization | _WaveformJetLinearization | PooledTraveltimeLinearization | WindowedTraveltimeLinearization":
         """Return the attribute residual, exact real JVP and real-Hermitian VJP.
 
         ``row_weights`` is a fixed, finite, nonnegative vector, one objective
@@ -264,41 +277,54 @@ class SpectralAttribute:
         for coefficients in (self.early_window, self.late_window):
             if coefficients.ndim == 2 and coefficients.shape[0] != len(u):
                 raise ValueError("receiver-dependent window row count differs")
-        scale = _rms_floor(d[:, :1], group, 1.0)
-        eps = self.relative_floor * scale
-        confidence_floor = (
-            self.relative_floor
-            if self.confidence_floor is None
-            else self.confidence_floor
-        )
-        confidence_eps = confidence_floor * scale
-        weights = abs(d[:, 0]) ** 2 / (abs(d[:, 0]) ** 2 + confidence_eps**2)
-        if not np.any(weights) and self.kind != "waveform_jet":
-            raise ValueError("observed jet has no base-signal energy")
-        if self.kind == "normalized_jet":
-            jet_scale = self.time_scale ** np.arange(u.shape[1])
-            eps_jet = _rms_floor(d / jet_scale, group, self.relative_floor)
-        window_eps = []
-        if self.kind in {"relative_time", "windowed_waveform"}:
-            windows = (
-                (self.early_window, self.late_window)
-                if self.kind == "relative_time"
-                else (self.early_window,)
-            )
-            for c in windows:
-                signal = self._window(d, c, 0)
-                rms = _rms_floor(signal[:, None], group, 1.0)
-                window_eps.append(self.relative_floor * rms)
-                if self.kind == "relative_time":
-                    energy = abs(signal) ** 2
-                    weights *= energy / (energy + (confidence_floor * rms) ** 2)
-        if self.kind in {"waveform", "windowed_waveform", "waveform_jet"}:
-            weights = np.ones(len(u))
         if self.kind == "waveform_jet":
             if self.order_scales is None or len(self.order_scales) != u.shape[1]:
                 raise ValueError(
                     "waveform_jet requires one fixed scale per input moment"
                 )
+            weights = np.ones(len(u))
+            if self.loss == "l2":
+                # _jet_inputs owns these arrays. Normalize in place and keep
+                # the two real factors of the diagonal derivative separately.
+                u /= self.order_scales
+                d /= self.order_scales
+                row = np.sqrt(objective_weights / u.size)[:, None]
+                residual = u - d
+                residual *= row
+                return _WaveformJetLinearization(
+                    residual, u, d, weights, reliability, row, self.order_scales
+                )
+        elif self.kind in {"waveform", "windowed_waveform"}:
+            signal = (
+                d[:, 0]
+                if self.kind == "waveform"
+                else self._window(d, self.early_window, 0)
+            )
+            scale = _waveform_scale(signal, group, self.relative_floor)
+            weights = np.ones(len(u))
+        else:
+            scale = _rms_floor(d[:, :1], group, 1.0)
+            eps = self.relative_floor * scale
+            confidence_floor = (
+                self.relative_floor
+                if self.confidence_floor is None
+                else self.confidence_floor
+            )
+            confidence_eps = confidence_floor * scale
+            weights = abs(d[:, 0]) ** 2 / (abs(d[:, 0]) ** 2 + confidence_eps**2)
+            if not np.any(weights):
+                raise ValueError("observed jet has no base-signal energy")
+            if self.kind == "normalized_jet":
+                jet_scale = self.time_scale ** np.arange(u.shape[1])
+                eps_jet = _rms_floor(d / jet_scale, group, self.relative_floor)
+            window_eps = []
+            if self.kind == "relative_time":
+                for c in (self.early_window, self.late_window):
+                    signal = self._window(d, c, 0)
+                    rms = _rms_floor(signal[:, None], group, 1.0)
+                    window_eps.append(self.relative_floor * rms)
+                    energy = abs(signal) ** 2
+                    weights *= energy / (energy + (confidence_floor * rms) ** 2)
 
         def forward(x: np.ndarray, dx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             kind, tau = self.kind, self.time_scale
@@ -307,9 +333,8 @@ class SpectralAttribute:
             if kind == "waveform":
                 return x[:, :1] / scale[:, None], dx[:, :1] / scale[:, None]
             if kind == "windowed_waveform":
-                norm = window_eps[0] / self.relative_floor
-                return (self._window(x, self.early_window, 0) / norm)[:, None], (
-                    self._window(dx, self.early_window, 0) / norm
+                return (self._window(x, self.early_window, 0) / scale)[:, None], (
+                    self._window(dx, self.early_window, 0) / scale
                 )[:, None]
             if kind == "normalized_jet":
                 v, dv = x / jet_scale, dx / jet_scale
@@ -547,6 +572,45 @@ class WindowedTraveltimeLinearization:
                 pair[:, shift : shift + 1] * self.coefficients
             )
         return result
+
+
+@dataclass
+class _WaveformJetLinearization:
+    """L2 derivative with one factor per receiver and one per moment."""
+
+    residual: np.ndarray
+    predicted: np.ndarray
+    observed: np.ndarray
+    confidence: np.ndarray
+    reliability: np.ndarray | None
+    row: np.ndarray
+    scales: np.ndarray
+
+    @property
+    def value(self) -> float:
+        return float(np.vdot(self.residual, self.residual).real / 2)
+
+    def jvp(self, tangent: Any) -> np.ndarray:
+        tangent = np.asarray(tangent)
+        if tangent.shape != self.residual.shape:
+            raise ValueError("jet tangent shape differs")
+        return tangent * self.row / self.scales
+
+    def vjp(self, dual: Any) -> np.ndarray:
+        dual = np.asarray(dual)
+        if dual.shape != self.residual.shape:
+            raise ValueError("attribute dual shape differs")
+        return dual * self.row / self.scales
+
+    @property
+    def jacobian(self) -> np.ndarray:
+        """Materialize real-coordinate columns only on explicit inspection."""
+        n, k = self.residual.shape
+        matrix = np.zeros((n, k, k, 2), complex)
+        i = np.arange(k)
+        matrix[:, i, i, 0] = self.row / self.scales
+        matrix[:, i, i, 1] = 1j * matrix[:, i, i, 0]
+        return matrix
 
 
 @dataclass

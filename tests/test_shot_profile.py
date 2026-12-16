@@ -41,7 +41,8 @@ def job():
 def test_native_request(tmp_path):
     p = tmp_path / "shot.h5"
     j = replace(job(), signature=[1 + 2j, 3 - 4j])
-    coords = j._prepare(p)
+    coords, attrs = j._prepare(p)
+    assert attrs == {}
     with h5py.File(p) as f:
         assert f["records"].shape == (2, 2, 3, 2)
         np.testing.assert_array_equal(f["signature"][:, 0, :], [[1, 2], [3, -4]])
@@ -150,7 +151,7 @@ def test_shot_sign_convention(tmp_path):
         x=[-10, 10], time=[-5, 0, 2] * u.ms, sign_convention="source_later"
     )
     p = tmp_path / "sign.h5"
-    coords = replace(job(), shifts=shifts)._prepare(p)
+    coords, _ = replace(job(), shifts=shifts)._prepare(p)
     with h5py.File(p) as f:
         np.testing.assert_allclose(f["half_times"][:], [0.005, 0, -0.002] * 2)
         np.testing.assert_array_equal(f["half_steps"][:], [-1, 1])
@@ -257,3 +258,85 @@ def test_angle_gather_uses_physical_time_and_profile_coordinates():
         im.angle_gather(
             img.expand_dims(offset_x=[-0.1, 0.01, 0.1]), velocity=profile, **kw
         )
+
+
+@pytest.mark.parametrize("pint", [False, True])
+def test_pressure_and_sparse_ids_reach_output(tmp_path, monkeypatch, pint):
+    j = job()
+    obs = j.observed / 1000
+    if pint:
+        obs = obs * u.kPa
+    else:
+        obs.attrs["units"] = "kPa"
+    labels = ["left", "center", "right"]
+    axis = xr.DataArray([-10, 0, 10], dims="offset", coords={"offset": labels})
+    j = replace(j, observed=obs, shifts=im.HalfShifts(x=axis))
+
+    def solve(command, check):
+        with h5py.File(command[-1]) as h:
+            np.testing.assert_allclose(h["records"][..., 0], 3)
+            np.testing.assert_allclose(h["records"][..., 1], 2)
+        with h5py.File(command[-1] + ".image.h5", "x") as h:
+            h["section"] = np.zeros((7, 9))
+            h["gather"] = np.zeros((7, 3, 2))
+
+    monkeypatch.setattr("frequensolve.imaging.shot_profile.subprocess.run", solve)
+    result = j.run("solver", scratch=tmp_path)
+    np.testing.assert_array_equal(result.gather.offset, labels)
+    assert result.section.attrs["units"] == result.gather.attrs["units"] == "Pa"
+
+
+def test_dense_geometry_validates_each_spatial_axis_once(tmp_path, monkeypatch):
+    import frequensolve.imaging.shot_profile as module
+
+    index = module._index
+    calls = []
+
+    def counted(h, step, name):
+        calls.append(name)
+        return index(h, step, name)
+
+    monkeypatch.setattr(module, "_index", counted)
+    shifts = im.HalfShifts(
+        z=[5, -5],
+        time=np.arange(101) * 0.001,
+        x=[20, 0, -10],
+        sign_convention="source_later",
+    )
+    path = tmp_path / "dense.h5"
+    replace(job(), shifts=shifts)._prepare(path)
+    assert len(calls) == 5
+    with h5py.File(path) as h:
+        ids = h["geometry"][:] - 1
+        z, t, x = np.meshgrid(*(shifts.coords[d] for d in shifts.dims), indexing="ij")
+        np.testing.assert_array_equal(h["half_steps"][:][ids] * 10, x.ravel())
+        np.testing.assert_array_equal(h["depth_steps"][:][ids] * 5, z.ravel())
+        np.testing.assert_allclose(h["half_times"][:], -t.ravel())
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_rounded_lag_only_clamps_near_depth_boundary(sign):
+    def center(lag):
+        image = xr.DataArray(
+            [[10.0, 0.0], [20.0, 1.0], [30.0, 2.0]],
+            dims=("z", "offset_time"),
+            coords={"z": [0.0, 6.0, 12.0], "offset_time": [sign * lag, 0.0]},
+        )
+        return im.angle_gather(image, axis="time", velocity=1500, angles=[0.0]).values[
+            1, 0
+        ]
+
+    assert center(float(np.float32(0.004))) == (11 if sign == 1 else 31)
+    assert center(0.0041) == 1
+
+
+def test_pressure_signature_sets_product_units(tmp_path):
+    j = job()
+    path = tmp_path / "signature.h5"
+    signature = xr.DataArray([1, 2], dims="frequency", attrs={"units": "kPa"})
+    _, attrs = replace(
+        j, observed=j.observed.assign_attrs(units="Pa"), signature=signature
+    )._prepare(path)
+    assert u.Unit(attrs["units"]) == u.Pa**2
+    with h5py.File(path) as h:
+        np.testing.assert_array_equal(h["signature"][:, 0, 0], [1000, 2000])

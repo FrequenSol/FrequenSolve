@@ -210,3 +210,17 @@ def test_stream_labelled_picks_in_seconds(tmp_path):
         with pytest.raises(ValueError, match="time units"):
             im.write_receiver_window(tmp_path / "invalid.h5", picks)
         assert not (tmp_path / "invalid.h5").exists()
+
+
+def test_transposed_labelled_delay_table(tmp_path):
+    import xarray as xr
+
+    delays = xr.DataArray(
+        [[10, 20], [30, 40]],
+        dims=("global_receiver", "source_field"),
+        attrs={"units": "ms"},
+    )
+    path = tmp_path / "picks.h5"
+    im.write_receiver_window(path, delays.T, coefficients=[0, 1])
+    with h5py.File(path) as h:
+        np.testing.assert_allclose(h["coefficients"][0], -delays.values * 0.001)

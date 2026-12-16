@@ -1930,3 +1930,12 @@ def test_reference_transport_uses_time_units(density):
         np.testing.assert_allclose(g, dual, atol=1.0e-14)
     with pytest.raises(ValueError, match="units"):
         fn(u, d, times=fs.Q_(ms, "m"))
+
+
+def test_short_window_at_late_float32_times():
+    for origin in [1.0, 20.0]:
+        window = im.TimeWindow(*map(np.float32, (origin, origin + 0.032, 0.016)))
+        assert window.taper <= (window.end - window.start) / 2
+        assert window.taper == pytest.approx(0.016, abs=1.0e-6)
+    with pytest.raises(ValueError, match="taper"):
+        im.TimeWindow(1.0, 1.032, 0.0161)

@@ -88,7 +88,12 @@ def midpoint_layout(
 ) -> tuple[tuple[str, ...], dict[str, Any], tuple[int, ...]]:
     """Return the labeled spatial dimensions of a window or a list of picks."""
     if any(isinstance(v, xr.DataArray) for v in midpoints.values()):
-        coords = {d: ("cip", v.values, axes[d].attrs) for d, v in midpoints.items()}
+        coords: dict[str, Any] = {
+            d: ("cip", v.values, axes[d].attrs) for d, v in midpoints.items()
+        }
+        first = next(iter(midpoints.values()))
+        if "cip" in first.coords:
+            coords["cip"] = first.coords["cip"]
         return ("cip",), coords, (len(next(iter(midpoints.values()))),)
     spatial = tuple(axes)[::-1]
     coords = {d: (d, midpoints.get(d, axes[d].values), axes[d].attrs) for d in spatial}

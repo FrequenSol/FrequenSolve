@@ -132,7 +132,28 @@ def _selection(
         raise ValueError(
             "Paired midpoints require one equally sized cip array per spatial axis"
         )
+    # Join paired picks by ID before stripping units and snapping to the grid.
+    # An unlabelled column is positional in the first indexed axis's order.
+    index = next(
+        (
+            midpoints[d].indexes["cip"]
+            for d in axes
+            if paired and "cip" in midpoints[d].indexes
+        ),
+        None,
+    )
+    if index is not None and not index.is_unique:
+        raise ValueError("Paired cip labels must be unique")
     for d, labels in midpoints.items():
+        if index is not None and "cip" in labels.indexes:
+            ids = labels.indexes["cip"]
+            if not ids.is_unique:
+                raise ValueError("Paired cip labels must be unique")
+            if not ids.equals(index):
+                order = ids.get_indexer(index)
+                if np.any(order < 0):
+                    raise ValueError("Paired cip labels must match across columns")
+                labels = labels.isel(cip=order)
         a = axes[d].values
         labels = _midpoint_labels(axes[d], labels)
         try:
@@ -141,7 +162,15 @@ def _selection(
             raise ValueError(f"Midpoints must be grid coordinates on {d}") from exc
         if subset.ndim != 1 or subset.size == 0:
             raise ValueError(f"Invalid midpoint selection on {d}")
-        chosen[d] = xr.DataArray(subset.values, dims="cip") if paired else subset.values
+        chosen[d] = (
+            xr.DataArray(
+                subset.values,
+                dims="cip",
+                coords={"cip": index} if index is not None else None,
+            )
+            if paired
+            else subset.values
+        )
     shift_coords = shifts.coords
     for d in shifts.dims:
         v = shift_coords[d]
@@ -383,6 +412,8 @@ class ExtendedImageJob:
                 acoustic and elastic ICs select the respective contributions.
             midpoints: Spatial labels or inclusive slices in grid units.
                 Use DataArrays sharing dimension cip for paired coordinates.
+                Labelled columns align by cip ID in grid-axis order. Unlabelled
+                columns are positional and physical locations may repeat.
             observed: Recorded traces, a compatible completed forward job or
                 a trace store. Omit to image modeled traces. For completed jobs,
                 unambiguous dense station permutations are aligned by location.

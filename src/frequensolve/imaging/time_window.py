@@ -42,8 +42,12 @@ class TimeWindow:
                 f"TimeWindow end ({end} s) must come after its start ({start} s)"
             )
         # A half-window taper and the endpoints may each be rounded to float32.
-        half = (end - start) / 2
-        if not 0.0 <= taper <= half * (1.0 + 1.0e-6):
+        duration = end - start
+        half = duration / 2
+        # Cancellation amplifies endpoint error for short windows at late times.
+        rounding = float(np.finfo(np.float32).eps) * max(abs(start), abs(end))
+        slack = min(1.0e-3 * duration, max(1.0e-6 * duration, rounding))
+        if not 0.0 <= 2 * taper <= duration + slack:
             raise ValueError(
                 f"TimeWindow taper ({taper} s) must lie between zero and half the "
                 f"window length ({(end - start) / 2} s)"

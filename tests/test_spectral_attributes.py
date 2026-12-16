@@ -748,3 +748,48 @@ def test_group_rms_scattered_ids_and_silent_channel():
         ),
         atol=0,
     )
+
+
+@pytest.mark.parametrize("kind", ["waveform", "windowed_waveform"])
+def test_waveform_floor_tracks_effective_survey_rms(kind):
+    op = SpectralAttribute(kind, early_window=(-0.5, 1.0))
+    for muted in [0.0, 1.0e-6]:
+        d = np.array([[1.0, 0.3], [1.0, 0.35], [1.0, 0.5 + muted], [1.0, 0.5 + muted]])
+        if kind == "waveform":
+            d = d[:, 1:] - 0.5
+        u = d.copy()
+        u[2:, -1] += 0.001
+        groups = ["loud", "loud", "quiet", "quiet"]
+        lin = op.linearize(u, d, groups=groups)
+        assert lin.value == pytest.approx(0.0064)
+        grad = lin.vjp(lin.residual)
+        assert np.linalg.norm(grad) < 12
+        step = 1.0e-6
+
+        def loss(x):
+            return op.linearize(x, d, groups=groups).value
+
+        assert (loss(u + step) - loss(u - step)) / (2 * step) == pytest.approx(
+            grad.sum().real
+        )
+        assert op.linearize(u, d, groups=groups, row_weights=[1, 1, 0, 0]).value == 0
+    with pytest.raises(ValueError, match="no energy"):
+        op.linearize(u, np.zeros_like(d))
+
+
+def test_l2_jet_applies_factored_diagonal_to_weighted_complex_rows():
+    rng = np.random.default_rng(913)
+    x, y, t, dual = rng.normal(size=(4, 11, 5)) + 1j * rng.normal(size=(4, 11, 5))
+    scales = np.arange(1.0, 6.0)
+    row = np.arange(11.0)
+    reliability = np.linspace(1.0, 0.0, 11)
+    op = SpectralAttribute("waveform_jet", order_scales=scales)
+    lin = op.linearize(x, y, row_weights=row, reliability=reliability)
+    factor = np.sqrt(row * reliability / x.size)[:, None] / scales
+    np.testing.assert_allclose(lin.residual, (x - y) * factor)
+    np.testing.assert_allclose(lin.jvp(t), t * factor)
+    np.testing.assert_allclose(lin.vjp(dual), dual * factor)
+    assert all(np.ndim(v) <= 2 for v in vars(lin).values())
+    np.testing.assert_allclose(
+        lin.jacobian[..., 1], 1j * factor[:, :, None] * np.eye(5)
+    )
