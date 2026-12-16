@@ -3633,9 +3633,15 @@ them against the reported ``lambda``.
 fit to all frequencies: weighted data normals and right-hand sides are summed
 before the common solve, with the regularizer added once. This is not an average
 of separately fitted taps. The reduced background gradient uses those same
-shared taps and frequency weights. ``solve_all`` returns per-task copies with
-their individual saved-state identities; ``solve`` returns the common taps and
-aggregate report.
+shared taps and frequency weights. ``solve`` returns the common taps and
+aggregate report. For a shared multi-frequency fit, Sauce caches one tap file
+on task 1. ``solve_all`` pairs the same read-only vector with each frequency's
+own report. Use ``taps.copy()`` to edit a fit.
+
+``taps.to_xarray()`` labels spatial axes and shifts in physical units where
+known. Fields with different grids use qualified names such as ``rho__depth``.
+``taps.space.pack(dataset)`` aligns labelled fields by coordinate, including
+the complete offset vectors. Plain arrays use positional order.
 
 For meshed time-lag and space-offset controls, each Sauce frequency task
 forms its own covector. A final Sauce pack operation combines the columns
@@ -4497,7 +4503,10 @@ Laplace line, positive quadrature weights, explicit ``filter_lags`` in seconds,
 ``relative_floor`` and ``minimum_filter_energy``. Identity-centered regularization
 makes matching data an exact zero. ``loss=im.Loss.student_t(nu=2, c2=0.25)`` applies
 a robust loss to the filter RMS lag (seconds), including its exact pullback.
-The squared scale ``c2`` therefore has units of seconds squared. The legacy
+The squared scale ``c2`` therefore has units of seconds squared. Huber and
+Tukey ``delta`` use seconds. AWI accepts compatible Pint quantities and
+xarray scalars for these scales. For example, ``25 * u.ms**2`` gives the
+same Student-t scale as ``0.005**2``. The legacy
 ``formulation="spectral_moment"`` is retained for reproduction only; it has
 identity bias and spectral-notch sensitivity and does not support robust losses.
 

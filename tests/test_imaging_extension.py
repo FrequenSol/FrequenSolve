@@ -79,6 +79,10 @@ def test_shared_frequency_fit_dispatches_one_grouped_solve(tmp_path, fake, monke
     assert job.frequency_groups == 2
     assert job.extension["solver"]["frequency_weights"] == [1.0, 1.0]
     _assert_valid(job.to_fs())
+    assert job.extension_solution_file(2) == job.extension_solution_file(1)
+    assert job.extension_report_file(2) != job.extension_report_file(1)
+    job.extension["cache_solution"] = False
+    assert job.extension_solution_file(2) != job.extension_solution_file(1)
 
 
 def test_gradient_checkpoint_prefix_reaches_native_solver(tmp_path, fake, monkeypatch):
@@ -438,6 +442,7 @@ def test_half_offset_vector_to_xarray_labels_offset_components(setup):
     assert image.coords["half_offset_x"].attrs["units"] == "m"
     np.testing.assert_array_equal(image.values, taps["vp"])
     gather = image.swap_dims(offset="half_offset_x")
+    assert space.pack({"vp": gather.isel(half_offset_x=[2, 0, 1])}) == taps
     np.testing.assert_array_equal(
         gather.sel(half_offset_x=25.0).values, taps["vp"][:, 2]
     )
@@ -1083,3 +1088,74 @@ def test_reduced_products_evict_the_least_recent_direction(setup, fake):
     assert len(fake.jobs) == count
     normal @ b
     assert len(fake.jobs) > count
+
+
+def test_pack_aligns_labelled_extension_and_spatial_axes(setup):
+    _, problem, _ = setup
+    space = ExtensionSpace(
+        problem.full_space, [HalfLags("vp", 3, -10, 10), HalfLags("rho", 5, -20, 10)]
+    )
+    taps = space.random(seed=5)
+    ds = taps.to_xarray()
+    assert ds.vp.dims == ("depth", "tau")
+    assert ds.rho.dims == ("rho__depth", "rho__tau")
+    assert ds.depth.attrs["units"] == ds.rho__depth.attrs["units"] == "m"
+    assert ds.rho__tau.attrs["units"] == "s"
+    assert ds.rho__depth.attrs["control_axis"] == "depth"
+    assert space.pack(ds) == taps
+    vp = ds.vp.isel(tau=[2, 0, 1], depth=slice(None, None, -1)).T
+    vp = vp.assign_coords(
+        depth=("depth", (vp.depth.values / 1000).astype("f4"), {"units": "km"}),
+        tau=("tau", vp.tau.values * 1000, {"units": "ms"}),
+    )
+    assert space.pack({"vp": vp, "rho": ds.rho.T}) == taps
+    assert space.pack({"vp": xr.DataArray(ds.vp.values), "rho": ds.rho}) == taps
+    scaled = vp.copy(data=vp.values / 1000).assign_attrs(units="km/s")
+    np.testing.assert_allclose(space.pack({"vp": scaled})["vp"], taps["vp"])
+    with pytest.raises(ValueError, match="tau"):
+        space.pack({"vp": vp.assign_coords(tau=[10, -10, 2])})
+
+
+def test_pack_uses_physical_offset_rows_and_separates_tables(setup):
+    _, problem, _ = setup
+    space = ExtensionSpace(
+        problem.full_space,
+        [
+            HalfOffsets("vp", [[0, 0], [25, 0], [25, 10]], units="m"),
+            HalfOffsets("rho", [[0, 0], [75, 0], [75, 10]], units="m"),
+        ],
+    )
+    taps = space.random(seed=7)
+    ds = taps.to_xarray()
+    assert ds.rho.dims == ("rho__depth", "rho__offset")
+    assert ds.rho__half_offset_x.attrs["units"] == "m"
+    assert space.pack(ds) == taps
+    vp = ds.vp.isel(offset=[2, 0, 1]).assign_coords(
+        offset=[0, 1, 2], half_offset_x=("offset", [0.025, 0, 0.025], {"units": "km"})
+    )
+    assert space.pack({"vp": vp.T, "rho": ds.rho}) == taps
+    with pytest.raises(ValueError, match="half offsets"):
+        space.pack({"vp": vp.assign_coords(half_offset_z=("offset", [20, 0, 0]))})
+
+
+def test_shared_fit_reads_one_immutable_vector(setup, fake, monkeypatch):
+    _, problem, _ = setup
+    lin = problem.extend(_extension(frequency_coupling="shared")).linearize()
+    monkeypatch.setattr(lin.view, "_run_job", lambda job: None)
+    lin._solution_job = lin._solve()
+    lin._solve_reports = [object(), object()]
+    fingerprint, baseline = lin.extension_fingerprints[0]
+    expected = lin.extension_space.random(seed=4)
+    reads = []
+
+    def read(path):
+        reads.append(path)
+        return expected.to_file(fingerprint=fingerprint, baseline=baseline)
+
+    monkeypatch.setattr(ExtensionVectorFile, "read", read)
+    first, second = lin.taps
+    assert first == expected and first is second
+    assert not first.values.flags.writeable
+    assert first.copy().values.flags.writeable
+    assert len(lin.solutions) == 2
+    assert reads == [lin._solution_job.extension_solution_file(1)]

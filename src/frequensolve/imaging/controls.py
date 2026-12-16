@@ -4792,6 +4792,31 @@ def _draw_source_bars(
 # ---------------------------------------------------------------------------
 
 
+def _control_dataset(arrays: Dict[str, xr.DataArray]) -> xr.Dataset:
+    """Share identical grids and keep incompatible dimensions and their labels together."""
+    axes: Dict[str, xr.Variable] = {}
+    for name, array in arrays.items():
+        separate = set()
+        for key, coord in array.coords.items():
+            previous = axes.get(str(key))
+            if previous is not None and not previous.identical(coord.variable):
+                # Equal integer indexes may label different physical offset tables.
+                separate.update(coord.dims)
+                separate.add(key)
+        if separate:
+            rename = {
+                str(key): f"{name}__{key}"
+                for key, coord in array.coords.items()
+                if key in separate or separate.intersection(coord.dims)
+            }
+            array = array.rename(rename)
+            for original, unique in rename.items():
+                array.coords[unique].attrs["control_axis"] = original
+            arrays[name] = array
+        axes.update({str(k): v.variable for k, v in array.coords.items()})
+    return xr.Dataset(arrays)
+
+
 class ControlVector:
     """Real optimizer-layout vector bound to a :class:`ControlSpace`.
 
@@ -5019,24 +5044,7 @@ class ControlVector:
             raise ValueError("the space has no xarray-representable blocks")
         if key is not None and len(arrays) == 1:
             return next(iter(arrays.values()))
-        # Dataset construction otherwise takes the union of incompatible
-        # indexes, padding coefficients with NaNs and dropping auxiliary axes.
-        axes: Dict[str, xr.Variable] = {}
-        for name, array in arrays.items():
-            rename = {}
-            for coord_key, coord in array.coords.items():
-                axis = str(coord_key)
-                if axis in axes and not axes[axis].identical(coord.variable):
-                    rename[axis] = f"{name}__{axis}"
-                else:
-                    axes[axis] = coord.variable
-            if rename:
-                qualified = array.rename(rename)
-                for original, unique in rename.items():
-                    if original in array.dims:
-                        qualified.coords[unique].attrs["control_axis"] = original
-                arrays[name] = qualified
-        return xr.Dataset(arrays)
+        return _control_dataset(arrays)
 
     def _xarray_names(self) -> List[str]:
         """Return the addresses :meth:`to_xarray` accepts, one per array."""

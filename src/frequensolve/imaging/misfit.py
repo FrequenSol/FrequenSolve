@@ -45,6 +45,7 @@ from frequensolve.units import (
     _with_units,
     is_quantity,
     unit_expression,
+    ureg,
     value_and_units_to_fs,
 )
 from frequensolve.util.mixins import ExportContext
@@ -200,6 +201,26 @@ _LOSS_ALIASES = {
 }
 
 
+def _loss_scale(value: Any, name: str) -> Any:
+    """Retain a labelled scale until the objective supplies its metric."""
+    if value is None:
+        return None
+    if isinstance(value, xr.DataArray) and is_quantity(value.data):
+        value = value.data
+    if is_quantity(value) or isinstance(value, (xr.DataArray, Mapping)):
+        number, units = _physical_magnitude(_positive_physical_scalar(value, name))
+        return ureg.Quantity(number, units) if units else number
+    return _positive_float(value, name)
+
+
+def _metric_scale(value: Any, units: str, name: str) -> float:
+    """Convert a positive, explicitly labelled scale into the chosen metric."""
+    try:
+        return float(value.to(units).magnitude)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Loss {name} is incompatible with {units}") from exc
+
+
 @dataclass(frozen=True)
 class Loss:
     """Radial loss applied to each metric-weighted residual sample.
@@ -222,8 +243,8 @@ class Loss:
         if kind is None:
             raise ValueError(f"unsupported loss kind {self.kind!r}")
         object.__setattr__(self, "kind", kind)
-        delta = None if self.delta is None else _positive_float(self.delta, "delta")
-        c2 = None if self.c2 is None else _positive_float(self.c2, "c2")
+        delta = _loss_scale(self.delta, "delta")
+        c2 = _loss_scale(self.c2, "c2")
         nu = None if self.nu is None else _positive_float(self.nu, "nu")
         if kind == "l2" and any(v is not None for v in (delta, c2, nu)):
             raise ValueError("l2 loss takes no parameters")
@@ -269,27 +290,37 @@ class Loss:
         return cls(kind="tukey", delta=delta)
 
     @classmethod
-    def from_value(cls, value: Any) -> "Loss":
-        """Normalize a loss name, mapping, or :class:`Loss`."""
-
+    def from_value(cls, value: Any, *, scale_units: str = "dimensionless") -> "Loss":
+        """Normalize a loss and resolve explicit scales in the objective's units."""
         if value is None:
             return cls.l2()
-        if isinstance(value, cls):
-            return value
         if isinstance(value, str):
             return cls(kind=value)
         if isinstance(value, Mapping):
-            return cls.from_fs(value)
-        raise TypeError("loss must be a Loss, a kind name, or a mapping")
+            value = cls.from_fs(value)
+        if not isinstance(value, cls):
+            raise TypeError("loss must be a Loss, a kind name, or a mapping")
+        if is_quantity(value.delta):
+            return cls(
+                kind=value.kind, delta=_metric_scale(value.delta, scale_units, "delta")
+            )
+        if is_quantity(value.c2):
+            return cls(
+                kind=value.kind,
+                nu=value.nu,
+                c2=_metric_scale(value.c2, f"({scale_units})**2", "c2"),
+            )
+        return value
 
     def to_fs(self) -> Dict[str, Any]:
         """Serialize as ``objective`` in the imaging contract."""
 
+        resolved = Loss.from_value(self)
         payload: Dict[str, Any] = {"kind": self.kind}
         if self.kind in {"huber", "tukey"}:
-            payload["delta"] = self.delta
+            payload["delta"] = resolved.delta
         elif self.kind == "student_t":
-            payload["c2"] = self.c2
+            payload["c2"] = resolved.c2
             payload["nu"] = self.nu
         return payload
 

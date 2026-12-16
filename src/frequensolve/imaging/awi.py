@@ -20,11 +20,13 @@ from typing import TYPE_CHECKING, Any, Mapping, NoReturn
 from uuid import uuid4
 
 import numpy as np
+import xarray as xr
 
 from frequensolve.seismic.trace_conversion import (
     _axis,
     _frequency_indices,
     _ordered_weights,
+    _spectral_coordinates,
 )
 from frequensolve.units import _frequencies_in_hz, is_quantity
 
@@ -65,6 +67,11 @@ def _filter_normal(power: np.ndarray, basis: np.ndarray) -> np.ndarray:
 
 def _band(values: Any) -> np.ndarray:
     """Read positive-frequency samples without discarding their Laplace line."""
+    if isinstance(values, xr.DataArray) and "laplace" in values.coords:
+        if values.dims != ("frequency",):
+            raise ValueError("AWI Laplace labels require a frequency axis")
+        # Use the supplied axis values, even when they have no explicit index.
+        return _spectral_coordinates(values.assign_coords(frequency=values.variable))
     if isinstance(values, (tuple, list)) and any(is_quantity(v) for v in values):
         values = _frequencies_in_hz(values)
     return _axis(values, "frequency").astype(complex, copy=False)
@@ -124,7 +131,7 @@ class AWI:
     regularization: str = "identity"
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "loss", Loss.from_value(self.loss))
+        object.__setattr__(self, "loss", Loss.from_value(self.loss, scale_units="s"))
         if self.filter_kind not in {"real", "complex"}:
             raise ValueError("AWI filter_kind must be real or complex")
         if self.regularization not in {"identity", "gain_invariant"}:
@@ -146,10 +153,13 @@ class AWI:
             raise ValueError(
                 "AWI frequencies must have strictly increasing positive real parts"
             )
-        if np.any(f.imag > 0) or not np.all(f.imag == f.imag[0]):
+        if np.any(f.imag > 0) or not np.allclose(
+            f.imag, f.imag[0], rtol=float(np.finfo(np.float32).eps), atol=0
+        ):
             raise ValueError(
                 "AWI requires one constant nonpositive imaginary frequency"
             )
+        f = f.real + 1j * f.imag[0]
         if q.shape != f.shape or not np.isfinite(q).all() or np.any(q <= 0):
             raise ValueError(
                 "AWI quadrature_weights must be positive and match the band"

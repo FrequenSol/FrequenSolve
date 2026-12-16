@@ -753,3 +753,68 @@ def test_filter_workspace_preserves_global_trace_weights(monkeypatch, pooled, ki
     assert awi._filter_batch_size(np.zeros((18, 11), complex)) == 1
     for got, ref in zip(spec.evaluate(u, z, d, z, **opts), expected):
         np.testing.assert_allclose(got, ref, rtol=1.0e-10, atol=1.0e-13)
+
+
+def test_awi_preserves_split_laplace_band_and_accepts_float32_rounding():
+    import xarray as xr
+
+    f = np.array([1, 1.4, 2])
+    q = xr.DataArray(
+        [0.2, 0.5, 0.3],
+        dims="frequency",
+        coords={
+            "frequency": ("frequency", f / 1000, {"units": "kHz"}),
+            "laplace": (
+                "frequency",
+                [-0.2, float(np.float32(-0.2)), -0.2],
+                {"units": "Hz"},
+            ),
+        },
+    )
+    expected = config(frequencies=f - 0.2j)
+    assert config(frequencies=q.frequency, quadrature_weights=q[::-1]) == expected
+    assert config(frequencies=q.frequency.assign_coords(laplace=-0.2)) == expected
+    with pytest.raises(ValueError, match="constant"):
+        config(
+            frequencies=q.frequency.assign_coords(
+                laplace=("frequency", [-0.2, -0.21, -0.2])
+            )
+        )
+    with pytest.raises(ValueError, match="Conflicting"):
+        config(
+            frequencies=q.frequency.assign_coords(laplace=-0.2).astype(complex) - 0.25j
+        )
+
+
+@pytest.mark.parametrize("kind", ["student_t", "huber", "tukey"])
+def test_awi_resolves_physical_thresholds_only_in_time_metric(kind):
+    import xarray as xr
+
+    from frequensolve.units import ureg
+
+    def make(value):
+        args = {"c2": value} if kind == "student_t" else {"delta": value}
+        return im.Loss(kind=kind, **args)
+
+    squared = kind == "student_t"
+    unit = "ms^2" if squared else "ms"
+    value = 25 if squared else 5
+    for explicit in (
+        xr.DataArray(value, attrs={"units": unit}),
+        ureg.Quantity(value, unit),
+    ):
+        loss = make(explicit)
+        spec = config(
+            loss=loss, formulation="finite_filter", filter_lags=[-0.01, 0, 0.01]
+        )
+        assert spec.loss.to_fs() == pytest.approx(
+            make(0.005 ** (2 if squared else 1)).to_fs()
+        )
+        with pytest.raises(ValueError, match="dimensionless"):
+            im.Misfit(loss=loss)
+    with pytest.raises(ValueError, match="incompatible"):
+        config(
+            loss=make(1 * ureg.m),
+            formulation="finite_filter",
+            filter_lags=[-0.01, 0, 0.01],
+        )

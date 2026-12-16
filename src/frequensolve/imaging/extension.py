@@ -99,6 +99,9 @@ from frequensolve.imaging.controls import (
     ControlState,
     ControlVector,
     ResolvedBlock,
+    _block_magnitudes,
+    _control_dataset,
+    _coordinate_order,
 )
 from frequensolve.imaging.data import DataSpace, DataVector
 from frequensolve.imaging.jobs import FWIOperatorJob
@@ -928,6 +931,33 @@ class Extension(UnitInputs):
 # ---------------------------------------------------------------------------
 
 
+def _align_offsets(data: xr.DataArray, offsets: np.ndarray) -> xr.DataArray:
+    """Match whole physical rows, including repeated horizontal components."""
+    names = ("x", "y", "z") if offsets.shape[1] == 3 else ("x", "z")
+    columns = []
+    for name in names:
+        key = f"half_offset_{name}"
+        if key not in data.coords or data.coords[key].dims != ("offset",):
+            raise ValueError(f"Expected {key} along offset")
+        coord = data.coords[key]
+        columns.append(_block_magnitudes(coord.data, coord.attrs.get("units"), "m"))
+    actual = np.column_stack(columns)
+    # The exported integer index breaks ties if a physical row is repeated.
+    indices = np.arange(len(actual))
+    labels = data.coords["offset"].values if "offset" in data.coords else indices
+    if np.array_equal(labels, indices) and np.array_equal(actual, offsets):
+        return data
+    src = np.lexsort((labels, *actual.T))
+    dst = np.lexsort(offsets.T)
+    if actual.shape != offsets.shape or not np.allclose(
+        actual[src], offsets[dst], rtol=2 * float(np.finfo(np.float32).eps), atol=1e-10
+    ):
+        raise ValueError("Physical half offsets do not match the extension")
+    order = np.empty_like(src)
+    order[dst] = src
+    return data.isel(offset=order)
+
+
 class ExtensionSpace:
     """Tap space of an :class:`Extension` over the material blocks of a space.
 
@@ -1066,17 +1096,91 @@ class ExtensionSpace:
     def vector(self, values: Any) -> "ExtensionVector":
         return ExtensionVector(values, self)
 
-    def pack(self, fields: Mapping[str, Any]) -> "ExtensionVector":
-        """Pack ``control -> (spatial_count, n_axis)`` arrays into a vector."""
+    def _spatial_axes(self, control: str) -> Dict[str, np.ndarray]:
+        block = self.blocks[control]
+        count = self.spatial_counts[control]
+        if block.dims and block.coords and all(d in block.coords for d in block.dims):
+            axes = {d: np.asarray(block.coords[d]) for d in block.dims}
+            if np.prod([len(axis) for axis in axes.values()]) == count:
+                return axes
+        return {"coefficient": np.arange(count)}
 
+    def _labelled_field(self, control: str, data: xr.DataArray) -> np.ndarray:
+        block = self.blocks[control]
+        axes = self._spatial_axes(control)
+        units = self.space._axis_units(block)
+        field = self.field(control)
+        lag = isinstance(field, HalfLags)
+        shift = "tau" if lag else "offset"
+        rename = {
+            str(k): v.attrs["control_axis"]
+            for k, v in data.coords.items()
+            if "control_axis" in v.attrs
+        }
+        if rename:
+            data = data.rename(rename)
+        if not data.coords and all(str(d).startswith("dim_") for d in data.dims):
+            return _block_magnitudes(
+                data.data, data.attrs.get("units"), block.value_units
+            )
+        if (
+            not lag
+            and shift not in data.dims
+            and shift in data.coords
+            and data.coords[shift].ndim == 1
+        ):
+            data = data.swap_dims({data.coords[shift].dims[0]: shift})
+        if field.n_axis == 1 and shift not in data.dims:
+            data = data.expand_dims(shift)
+        if set(data.dims) != {*axes, shift}:
+            raise ValueError(f"Field {control!r} expects dimensions {(*axes, shift)}")
+        data = data.transpose(*axes, shift)
+        if data.shape != (*map(len, axes.values()), field.n_axis):
+            raise ValueError(
+                f"Field {control!r} has incompatible grid shape {data.shape}"
+            )
+        if lag:
+            axes[shift] = field.coordinates()
+            units[shift] = "s"
+        elif any(str(k).startswith("half_offset_") for k in data.coords):
+            data = _align_offsets(data, field.coordinates())
+        else:
+            axes[shift] = np.arange(field.n_axis)
+        for dim, expected in axes.items():
+            if dim in data.coords:
+                coord = data.coords[dim]
+                axis = _block_magnitudes(
+                    coord.data, coord.attrs.get("units"), units.get(dim)
+                )
+                order = _coordinate_order(axis, expected, dim)
+                if order is not None:
+                    data = data.isel({dim: order})
+        values = _block_magnitudes(
+            data.data, data.attrs.get("units"), block.value_units
+        )
+        return values.reshape(-1, field.n_axis, order="F")
+
+    def pack(self, fields: Mapping[str, Any]) -> "ExtensionVector":
+        """Pack positional arrays or align labelled fields by spatial and tap coordinates."""
         values = np.zeros(self.size, dtype=np.float64)
-        unknown = sorted(set(fields).difference(self.blocks))
-        if unknown:
-            raise KeyError(f"unknown extension field(s): {', '.join(unknown)}")
+        aliases = {name: key for key, name in self.control_ids.items()}
+        supplied = {}
+        for name, value in fields.items():
+            control = name if name in self.blocks else aliases.get(name, name)
+            if control not in self.blocks:
+                raise KeyError(f"unknown extension field(s): {name}")
+            if control in supplied:
+                raise ValueError(f"duplicate extension field {control!r}")
+            supplied[control] = value
         for control, shape in self.shapes().items():
-            if control not in fields:
+            if control not in supplied:
                 continue
-            array = np.asarray(fields[control], dtype=np.float64)
+            value = supplied[control]
+            if isinstance(value, xr.DataArray):
+                value = self._labelled_field(control, value)
+            elif is_quantity(value):
+                value = _block_magnitudes(value, None, self.blocks[control].value_units)
+            array = np.asarray(value, dtype=np.float64)
             if array.ndim == 1:
                 array = array.reshape(-1, 1)
             if array.shape != shape:
@@ -1144,7 +1248,7 @@ class ExtensionVector:
         return iter(self._values.tolist())
 
     def copy(self) -> "ExtensionVector":
-        return ExtensionVector(np.array(self._values, copy=True), self.space)
+        return ExtensionVector(self._values, self.space)
 
     def _other(self, other: Any) -> Any:
         if isinstance(other, ExtensionVector):
@@ -1223,26 +1327,14 @@ class ExtensionVector:
         ``image.swap_dims(offset="half_offset_x")`` indexes a horizontal gather.
         """
 
-        import xarray as xr
-
-        arrays: Dict[str, Any] = {}
+        arrays: Dict[str, xr.DataArray] = {}
         for control, values in self.fields().items():
             block = self.space.blocks[control]
             field_ = self.space.field(control)
-            count = values.shape[0]
-            dims: List[str] = []
-            coords: Dict[str, Any] = {}
-            shape: List[int] = []
-            block_coords = block.coords or {}
-            if block.dims and all(d in block_coords for d in block.dims):
-                sizes = [int(np.asarray(block_coords[d]).size) for d in block.dims]
-                if int(np.prod(sizes)) == count:
-                    dims = list(block.dims)
-                    shape = sizes
-                    coords = {d: np.asarray(block_coords[d]) for d in block.dims}
-            if not dims:
-                dims, shape = ["coefficient"], [count]
-                coords = {"coefficient": np.arange(count)}
+            spatial = self.space._spatial_axes(control)
+            dims = list(spatial)
+            shape = [len(v) for v in spatial.values()]
+            coords: Dict[str, Any] = dict(spatial)
             axis = field_.axis
             if isinstance(field_, HalfLags):
                 axis = "tau"
@@ -1262,13 +1354,19 @@ class ExtensionVector:
                         {"units": "m", "long_name": f"half offset {name}"},
                     )
             data = values.reshape(shape + [field_.n_axis], order="F")
-            arrays[self.space.control_ids[control]] = xr.DataArray(
+            array = xr.DataArray(
                 data,
                 dims=dims + [axis],
                 coords=coords,
                 name=self.space.control_ids[control],
             )
-        return xr.Dataset(arrays)
+            for dim, unit in self.space.space._axis_units(block).items():
+                if dim in spatial:
+                    array.coords[dim].attrs["units"] = unit
+            if block.value_units:
+                array.attrs["coefficient_units"] = block.value_units
+            arrays[self.space.control_ids[control]] = array
+        return _control_dataset(arrays)
 
     def to_file(
         self,
@@ -1652,6 +1750,9 @@ class ExtensionLinearization:
 
         job = self._solution_job
         assert job is not None
+        common = self.shared_frequency_fit and len(self.frequencies) > 1
+        if common:
+            task = 1
         if task in self._solution_vectors:
             return self._solution_vectors[task]
         site = self.view.site
@@ -1673,12 +1774,15 @@ class ExtensionLinearization:
                 f"Fitted extension for task {task} has a different role, shifts or saved state"
             )
         vector = ExtensionVector.from_file(stored, self.extension_space)
+        if common:
+            # All task reports reference this one fit. Use copy() for writable taps.
+            vector.values.setflags(write=False)
         self._solution_vectors[task] = vector
         return vector
 
     @property
     def solutions(self) -> List[Tuple[ExtensionVector, ExtensionSolveReport]]:
-        """Return the fitted taps and report for each task, in frequency order."""
+        """Return each task's report with its fit. Shared fits use one read-only vector."""
         return [
             (self._fitted_taps(task), report)
             for task, report in enumerate(self.solve_reports, 1)
@@ -2574,8 +2678,8 @@ class ExtendedProblem:
         """Return ``(taps, report)`` of the inner solve per frequency task.
 
         One ``solve`` job carries every frequency of the view; Sauce solves
-        one common tap vector by default and writes task-suffixed copies with
-        their individual state identities, returned here in frequency order.
+        one common tap vector by default. Each frequency has its own report
+        and references the same read-only taps. Use ``taps.copy()`` to edit.
         Explicit ``frequency_coupling="independent"`` fits each task separately.
         """
 
@@ -2584,6 +2688,7 @@ class ExtendedProblem:
     def solve(self, v: Any = None) -> Tuple[ExtensionVector, ExtensionSolveReport]:
         """Return the common taps and band report, or a single-frequency fit.
 
+        Shared multi-frequency taps are read-only. Use ``taps.copy()`` to edit.
         Independent multi-frequency fits have no single answer: use
         :meth:`solve_all` or restrict the view to one frequency.
         """

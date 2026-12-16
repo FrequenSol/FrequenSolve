@@ -2658,9 +2658,18 @@ class FWIOperatorJob(_ImagingJobBase):
         return _task_path(Path(self.reflectivity["solver"]["report"]), task)
 
     def extension_solution_file(self, task: Optional[int] = None) -> Path:
-        """Return the solved-taps stem or one task's ``fs-extension-vector-1``."""
+        """Return the solved-taps stem or file. Task one owns a cached shared fit."""
 
-        return _task_path(self._extension_path("solver", "solution"), task)
+        path = self._extension_path("solver", "solution")
+        if (
+            task is not None
+            and task > 1
+            and self.extension
+            and self.extension.get("cache_solution")
+            and "frequency_weights" in self.extension["solver"]
+        ):
+            task = 1
+        return _task_path(path, task)
 
     def extension_report_file(self, task: Optional[int] = None) -> Path:
         """Return the inner-solve report stem or one task's ``fs-extension-solve-1``."""
