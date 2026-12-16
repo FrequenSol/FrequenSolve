@@ -865,7 +865,12 @@ class TransientImagingProblem(ImagingProblem):
         return self._evaluate(self._linearization_point(v), gradient=gradient)
 
     def _evaluate(
-        self, state: Optional[ControlState], *, gradient: bool
+        self,
+        state: Optional[ControlState],
+        *,
+        gradient: bool,
+        imaging: Optional[Mapping[str, Any]] = None,
+        image_ranks: int = 1,
     ) -> TransientLinearization:
         shared = self._shared
         context = self._transient
@@ -874,7 +879,7 @@ class TransientImagingProblem(ImagingProblem):
             # Older builds always run the adjoint: keep the trial's gradient.
             gradient = True
         key = self._fingerprint(state)
-        cached = context.cache.get(key)
+        cached = context.cache.get(key) if imaging is None else None
         if cached is not None and (cached.gradient is not None or not gradient):
             context.cache.move_to_end(key)
             return cached
@@ -882,7 +887,18 @@ class TransientImagingProblem(ImagingProblem):
         self._sync_simulation(state)
         request = self._request(state, key, gradient=gradient, discover=discover)
         job = self._job(request)
-        self.backend.run(job)
+        if imaging is not None:
+            job.simulation_overrides.setdefault("Solver", {})["transient_rtm"] = imaging
+        backend = self.backend
+        if imaging is not None and image_ranks > 1:
+            # Keep the shared job counter and progress tracker. The baseline,
+            # ordinary FWI and sibling objectives retain their own rank policy.
+            backend = copy.copy(backend)
+            backend.submit_options = {
+                **backend.submit_options,
+                "procs_per_job": image_ranks,
+            }
+        backend.run(job)
         context.dofs = _job_dofs(job) or context.dofs
         if discover:
             shared.adopt_baseline(
@@ -911,7 +927,7 @@ class TransientImagingProblem(ImagingProblem):
                     f"regularization (value {part!r})"
                 )
             regularization.adopt(job)
-        if not np.isfinite(value) or value < 0:
+        if not np.isfinite(value) or (imaging is None and value < 0):
             raise ValueError(
                 f"transient FWI job {job.name!r} returned an invalid objective {value!r}"
             )
@@ -928,6 +944,8 @@ class TransientImagingProblem(ImagingProblem):
             regularization_value=float(part),
             state=state,
         )
+        if imaging is not None:
+            return linearization
         context.cache[key] = linearization
         context.cache.move_to_end(key)
         while len(context.cache) > max(shared.cache.capacity, 1):

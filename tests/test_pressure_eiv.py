@@ -518,3 +518,43 @@ def test_homogeneous_offset_tables_and_repeated_rows():
     np.testing.assert_array_equal(shifts.coords["offset"], ["l", "r"])
     t = im.HalfShifts.offsets(Q_([[1.0], [2.0]], "ms"), dims=("time",))
     np.testing.assert_allclose(t.coords["time"], [0.001, 0.002])
+
+
+@pytest.mark.parametrize("domain", ["frequency", "time"])
+def test_sign_convention_preserves_labels_and_reverses_only_time(domain):
+    axis = np.arange(25) * 0.001 if domain == "time" else np.array([1.0, 9.0, 26.0])
+    s, r = fields(x=np.arange(7), **{domain: axis})
+    times = np.array([-3.0, 0.0, 1.0]) * ureg.ms
+    reverse = im.HalfShifts(x=[-1, 1], time=times, sign_convention="source_later")
+    default = im.HalfShifts(x=[-1, 1], time=-times)
+    a = im.pressure_eiv(s, r, reverse)
+    b = im.pressure_eiv(s, r, default)
+    np.testing.assert_allclose(a, b)
+    np.testing.assert_allclose(a.offset_time, [-0.003, 0, 0.001])
+    assert a.offset_time.attrs["sign_convention"] == "source_later"
+    assert b.offset_time.attrs["sign_convention"] == "receiver_later"
+    assert not np.allclose(
+        a.sel(x=3), im.pressure_eiv(s, r, im.HalfShifts(x=[-1, 1], time=times)).sel(x=3)
+    )
+
+
+def test_native_times_for_sparse_rows_and_cuts():
+    from frequensolve.imaging._extended_result import plan
+
+    axes = {"x": xr.DataArray(np.arange(7.0), dims="x")}
+    shifts = im.HalfShifts.offsets(
+        [(1, 0.002), (-1, 0.003), (1, -0.001), (1, 0.002)],
+        dims=("x", "time"),
+        sign_convention="source_later",
+    )
+    native = plan(axes, {}, shifts, None)
+    assert native["half_steps"] == [1, -1]
+    assert native["counts"] == [3, 1]
+    assert native["half_times"] == [-0.002, 0.001, -0.002, -0.003]
+    cuts = im.HalfShifts.cuts(
+        {"x": [1, 0], "time": [0.002, 0, -0.003]}, sign_convention="source_later"
+    )
+    assert plan(axes, {}, cuts, None)["half_times"] == [0, 0, -0.002, 0.003]
+    np.testing.assert_array_equal(cuts.coords["time"], [0, 0, 0.002, -0.003])
+    with pytest.raises(ValueError, match="sign_convention"):
+        im.HalfShifts(time=[0.01], sign_convention="other")

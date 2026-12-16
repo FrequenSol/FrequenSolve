@@ -132,9 +132,18 @@ def test_from_forward(simulation, transient, observed, override, expected):
     assert f.to_fs() == before
 
 
-@pytest.mark.parametrize("scheme", ["central_difference", "central_difference4", "rk4"])
+@pytest.mark.parametrize(
+    "scheme",
+    [
+        "central_difference",
+        "central_difference4",
+        "rk4",
+        "imex4",
+        "explicit_generalized_alpha",
+    ],
+)
 @pytest.mark.parametrize("observed", [None, "observed.h5"])
-def test_explicit_template_rejected_before_migration(simulation, scheme, observed):
+def test_explicit_template_preserves_method_and_clock(simulation, scheme, observed):
     forward = fs.TransientJob(
         "pulse",
         simulation,
@@ -143,8 +152,34 @@ def test_explicit_template_rejected_before_migration(simulation, scheme, observe
         ),
         source=fs.TimeFunction.ricker(10.0, delay=0.2),
     )
-    with pytest.raises(ValueError, match="fixed-step implicit"):
-        migration(forward, observed=observed)
+    before = forward.to_fs()
+    job = migration(forward, observed=observed)
+    assert job.native_job.time == forward.time
+    assert job.native_job.time.method_name == scheme
+    options = job.native_job.to_fs()["simulation"]["overrides"]["Solver"][
+        "transient_rtm"
+    ]
+    assert options["extended_image"]["half_times"] == [0, 0, -0.002, 0.002, 0]
+    assert options["backpropagate"] == ("residual" if observed else "data")
+    assert ("observed" in options) == bool(observed)
+    assert forward.to_fs() == before
+
+
+def test_regional_template_rejected_before_migration(simulation):
+    forward = fs.TransientJob(
+        "regional",
+        simulation,
+        time=fs.TimeIntegration.explicit(
+            0.0,
+            0.04,
+            dt=0.004,
+            f_max=20.0,
+            regional=fs.RegionalTimeStepping("local_explicit"),
+        ),
+        source=fs.TimeFunction.ricker(10.0, delay=0.2),
+    )
+    with pytest.raises(ValueError, match="fixed global-step"):
+        migration(forward)
 
 
 def test_native_weights_follow_physical_labels(simulation):

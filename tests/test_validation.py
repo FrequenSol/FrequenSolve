@@ -202,6 +202,12 @@ def test_validation_uses_default_length_units_for_coordinate_domain_checks(tmp_p
     assert "coordinates.domain.outside" in _codes(report)
 
 
+@pytest.mark.parametrize("physics", ["elastic", "coupled", "acoustic"])
+def test_displacement_is_a_solid_receiver_field(tmp_path, physics):
+    job = _simple_job(tmp_path, physics=physics, receiver_field="displacement")
+    assert ("field.unsupported" in _codes(job.validate())) == (physics == "acoustic")
+
+
 def test_validation_catches_receiver_field_typos(tmp_path):
     job = _simple_job(tmp_path, receiver_field="presure")
 

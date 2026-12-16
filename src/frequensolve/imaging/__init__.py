@@ -20,6 +20,8 @@ from frequensolve.imaging._native_mass import NativeMass as NativeMass
 from frequensolve.imaging._native_regularization import (
     NativeRegularization as NativeRegularization,
 )
+from frequensolve.imaging.cip import CIPSelection as CIPSelection
+from frequensolve.imaging.cip import pick_cips as pick_cips
 from frequensolve.imaging.controls import *  # noqa: F403
 from frequensolve.imaging.controls import __all__ as _controls_all
 from frequensolve.imaging.curvature import *  # noqa: F403
@@ -61,6 +63,8 @@ from frequensolve.imaging.spectral_objective import (
 )
 from frequensolve.imaging.synthetic_array import SyntheticArray as SyntheticArray
 from frequensolve.imaging.time_window import TimeWindow as TimeWindow
+from frequensolve.imaging.tomography import ImageDomainProblem as ImageDomainProblem
+from frequensolve.imaging.tomography import ImageObjective as ImageObjective
 from frequensolve.imaging.transfer import Transfer as Transfer
 from frequensolve.imaging.wasserstein import TraceWasserstein as TraceWasserstein
 from frequensolve.imaging.windows import write_receiver_window as write_receiver_window
@@ -74,6 +78,8 @@ from frequensolve.imaging._transient_problem import (  # isort: skip
 
 __all__ = unique_exports(
     [
+        "CIPSelection",
+        "pick_cips",
         "PropertyMesh",
         "ReceiverBlocks",
         "Transfer",
@@ -81,6 +87,8 @@ __all__ = unique_exports(
         "NativeRegularization",
         "SourceEnergy",
         "ExtendedImageJob",
+        "ImageDomainProblem",
+        "ImageObjective",
         "HalfShifts",
         "eiv",
         "pressure_eiv",

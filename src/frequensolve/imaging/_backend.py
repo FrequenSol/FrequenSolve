@@ -56,7 +56,7 @@ from frequensolve.imaging._artifacts import (
 )
 from frequensolve.imaging._block_digest import block_digest
 from frequensolve.imaging.data import DataSpace, DataVector
-from frequensolve.imaging.jobs import FWIOperatorJob, _task_path
+from frequensolve.imaging.jobs import ControlGradientJob, FWIOperatorJob, _task_path
 from frequensolve.orchestrator.sites.base import (
     BaseSite,
     RunHandle,
@@ -901,8 +901,8 @@ class Backend:
         self._record_timing(result, handle)
         return result
 
-    def release_background(self, job: FWIOperatorJob) -> int:
-        """Delete a linearize job's native background checkpoint everywhere.
+    def release_background(self, job: Union[FWIOperatorJob, ControlGradientJob]) -> int:
+        """Delete a linearization or paired migration's native checkpoints everywhere.
 
         Removes the files :func:`background_checkpoint_files` lists, with the
         directories they leave empty (``<stem>/generations/<run>/`` and its
@@ -1067,8 +1067,10 @@ class LinearizationEntry:
 _BACKGROUND_ROLES = ("checkpoint", "background_shard", "background_state")
 
 
-def background_checkpoint_files(job: FWIOperatorJob) -> Tuple[List[str], int]:
-    """Return a linearize job's background checkpoint files and their size.
+def background_checkpoint_files(
+    job: Union[FWIOperatorJob, ControlGradientJob],
+) -> Tuple[List[str], int]:
+    """Return a producing job's background checkpoint files and their size.
 
     Paths are relative to the job result directory: each task's manifest, the
     HDF5 files it names (``fs-background-state-2``: the ``shared`` layout's

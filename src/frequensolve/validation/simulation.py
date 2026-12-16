@@ -1509,6 +1509,7 @@ def _validate_receiver_group(
             getattr(component, "field", None),
             component_path,
             ctx,
+            receiver=True,
         )
         units = getattr(component, "units", None)
         if units is not None:

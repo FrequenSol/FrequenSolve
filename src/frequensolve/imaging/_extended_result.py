@@ -56,11 +56,39 @@ def plan(
         ids = np.array([0], dtype=np.int64)
         for d, a in reversed(tuple(axes.items())):
             positions = np.searchsorted(a.values, midpoints.get(d, a.values))
-            ids = (ids[:, None] * a.size + positions).ravel()
+            if isinstance(midpoints.get(d), xr.DataArray):
+                ids = ids * a.size + positions
+            else:
+                ids = (ids[:, None] * a.size + positions).ravel()
         spec["midpoints"] = (ids + 1).tolist()
     if weights is not None:
         spec["weights"] = weights.tolist()
     return spec
+
+
+def image_layout(axes, spec, product_count):
+    """Common descriptor for the native image and its dual."""
+    groups = len(spec["half_steps"]) // len(axes)
+    counts = spec.get("counts", [len(spec["half_times"])] * groups)
+    layout = [
+        *(len(a) for a in axes.values()),
+        product_count,
+        groups,
+        *spec["half_steps"],
+        *counts,
+        *spec.get("midpoints", ()),
+    ]
+    return layout, counts
+
+
+def midpoint_layout(axes, midpoints):
+    """Return the labeled spatial dimensions of a window or a list of picks."""
+    if any(isinstance(v, xr.DataArray) for v in midpoints.values()):
+        coords = {d: ("cip", v.values, axes[d].attrs) for d, v in midpoints.items()}
+        return ("cip",), coords, (len(next(iter(midpoints.values()))),)
+    spatial = tuple(reversed(axes))
+    coords = {d: (d, midpoints.get(d, axes[d].values), axes[d].attrs) for d in spatial}
+    return spatial, coords, tuple(len(coords[d][1]) for d in spatial)
 
 
 def open_image(job: ExtendedImageJob, site: Any) -> xr.Dataset:
@@ -91,21 +119,8 @@ def open_image(job: ExtendedImageJob, site: Any) -> xr.Dataset:
     axes = job.coords
     spec = plan(axes, job.midpoints, shifts, job.weights)
     products = ordered_products(job.conditions)
-    groups = len(spec["half_steps"]) // len(axes)
-    counts = spec.get("counts", [len(spec["half_times"])] * groups)
-    layout = [
-        *(len(a) for a in axes.values()),
-        len(products),
-        groups,
-        *spec["half_steps"],
-        *counts,
-        *spec.get("midpoints", ()),
-    ]
-    spatial = tuple(reversed(axes))
-    coords = {
-        d: (d, job.midpoints.get(d, axes[d].values), axes[d].attrs) for d in spatial
-    }
-    shape = tuple(len(coords[d][1]) for d in spatial)
+    layout, counts = image_layout(axes, spec, len(products))
+    spatial, coords, shape = midpoint_layout(axes, job.midpoints)
     for axis, a in shifts.coords.items():
         d = str(axis)
         if d == "offset":
@@ -128,9 +143,10 @@ def open_image(job: ExtendedImageJob, site: Any) -> xr.Dataset:
         if (
             definition.get("grid") != job.grid.to_fs()
             or definition.get("backpropagate") != job.backpropagate
+            or definition.get("contributions", "all") != job.contributions
         ):
             raise ValueError(
-                "Committed extended image has different coordinates or receiver forcing"
+                "Committed extended image has different coordinates, contributions or receiver forcing"
             )
         values = h["extended/values"]
         if (
@@ -142,7 +158,11 @@ def open_image(job: ExtendedImageJob, site: Any) -> xr.Dataset:
                 "Committed extended image does not match the requested grid or shifts"
             )
         if not isinstance(native, TransientJob):
-            expected = [spec.to_fs(name) for name, spec in native.images.items()]
+            expected = (
+                native.tomography["images"]
+                if getattr(native, "tomography", None) is not None
+                else [spec.to_fs(name) for name, spec in native.images.items()]
+            )
             if definition.get("images") != expected:
                 raise ValueError(
                     "Committed extended image has different imaging conditions"
@@ -189,6 +209,8 @@ def open_image(job: ExtendedImageJob, site: Any) -> xr.Dataset:
             "backpropagate": job.backpropagate,
             "input": "observed" if job.has_observations else "synthetic",
             "domain": "time" if transient else "frequency",
-            "shot_reduction": "sum" if transient else "mean",
+            "shot_reduction": (
+                "sum" if transient or getattr(native, "tomography", None) else "mean"
+            ),
         },
     )

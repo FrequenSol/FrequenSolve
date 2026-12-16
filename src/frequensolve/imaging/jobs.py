@@ -3161,6 +3161,9 @@ class ControlGradientJob(_ImagingJobBase):
         observed: Observed data path (all receiver groups) or
             ``group -> path`` mapping. Required for ``rtm`` and
             ``lsrtm_gradient``.
+        tomography: Internal paired wavefield image request from ImageDomainProblem.
+            The optional background manifest is an output during migration and
+            an input when weights supplies the stacked image dual.
         gradient: Aggregate control-gradient output (``rtm``,
             ``lsrtm_gradient``).
         direction: Native control direction input (``born``,
@@ -3209,6 +3212,7 @@ class ControlGradientJob(_ImagingJobBase):
         f_list: Union[Sequence[Union[float, complex]], np.ndarray],
         *,
         kind: str,
+        tomography: Optional[Mapping[str, Any]] = None,
         observed: Optional[Union[str, Path, Mapping[str, Union[str, Path]]]] = None,
         gradient: Optional[Union[str, Path]] = None,
         direction: Optional[Union[str, Path]] = None,
@@ -3246,7 +3250,32 @@ class ControlGradientJob(_ImagingJobBase):
             preserve_task_outputs=preserve_task_outputs,
         )
         self.kind = kind
+        self.tomography = (
+            None if tomography is None else copy.deepcopy(dict(tomography))
+        )
+        if tomography is not None and (
+            kind != "rtm" or observed or kernel_derivative or objective_file is not None
+        ):
+            raise ValueError("Tomography requires a paired pressure RTM request")
         result_dir = self._result_path
+        self.background = None
+        self.background_layout = None
+        if self.tomography is not None:
+            background = self.tomography.pop("background", None)
+            self.background_layout = self.tomography.pop("background_layout", None)
+            self.background = (
+                _output_path(background, result_dir)
+                if self.requires_pack
+                else _input_path(background, simulation)
+            )
+            if self.background_layout is not None and (
+                not self.requires_pack
+                or self.background is None
+                or self.background_layout not in ("rank", "shared")
+            ):
+                raise ValueError(
+                    "background_layout requires a tomography capture and 'rank' or 'shared'"
+                )
         self.observed = _observed_groups(observed, simulation)
         self.gradient = _output_path(gradient, result_dir)
         self.direction = _input_path(direction, simulation)
@@ -3374,7 +3403,7 @@ class ControlGradientJob(_ImagingJobBase):
                 raise ValueError(
                     f"{kind} control sensitivities do not take a direction"
                 )
-            if not self.observed:
+            if not self.observed and self.tomography is None:
                 raise ValueError(f"{kind} control sensitivities require observed data")
             if self.gradient is None:
                 raise ValueError(
@@ -3570,7 +3599,18 @@ class ControlGradientJob(_ImagingJobBase):
     def requires_postprocess(self) -> bool:
         """Return whether gradients are aggregated after the frequency tasks."""
 
-        return self.kind != "born"
+        return self.kind != "born" and not self.requires_pack
+
+    def background_file(self, task: Optional[int] = None) -> Path:
+        """Return the paired field manifest stem or one task's manifest."""
+        if self.background is None:
+            raise ValueError("this job has no background checkpoint path")
+        return _task_path(self.background, task)
+
+    @property
+    def requires_pack(self) -> bool:
+        """Stack signed pressure partials before evaluating the objective."""
+        return self.tomography is not None and "weights" not in self.tomography
 
     def postprocess_file(self, part: Optional[int] = None) -> Path:
         """Return the aggregate or task-local control-gradient path."""
@@ -3705,6 +3745,15 @@ class ControlGradientJob(_ImagingJobBase):
                 "name": self.name,
                 "misfit": self._misfit_payload(ctx, project_relative=project_relative),
             }
+            if self.tomography is not None:
+                spec = copy.deepcopy(self.tomography)
+                if "weights" in spec:
+                    spec["weights"] = _job_path(Path(spec["weights"]), ctx, False)
+                if self.background is not None:
+                    spec["background"] = _job_path(self.background, ctx, False)
+                    if self.background_layout is not None:
+                        spec["background_layout"] = self.background_layout
+                imaging["tomography"] = spec
             payload["Imaging"] = imaging
             if self.kernel_derivative is not None:
                 payload["kernel_derivative"] = _map_kernel_window(
@@ -3736,6 +3785,10 @@ class ControlGradientJob(_ImagingJobBase):
             inputs["direction"] = self._path_content_fingerprint(self.direction)
         if self.current is not None:
             inputs["current"] = self._path_content_fingerprint(self.current)
+        if self.tomography is not None and "weights" in self.tomography:
+            inputs["image_dual"] = self._path_content_fingerprint(
+                Path(self.tomography["weights"])
+            )
         return inputs
 
     @classmethod
@@ -3751,6 +3804,11 @@ class ControlGradientJob(_ImagingJobBase):
         kind = str(data["workflow"]).lower()
         sensitivities = data.get("control_sensitivities") or {}
         imaging = data.get("Imaging") or data.get("Image") or {}
+        tomography = copy.deepcopy(imaging.get("tomography"))
+        if tomography is not None and "weights" in tomography:
+            tomography["weights"] = str(resolve(tomography["weights"]))
+            if "background" in tomography:
+                tomography["background"] = resolve(tomography["background"])
         misfit = copy.deepcopy(imaging.get("misfit"))
         observed = None
         if misfit and misfit.get("receiver_groups"):
@@ -3766,6 +3824,7 @@ class ControlGradientJob(_ImagingJobBase):
             simulation,
             cls._decode_frequencies(data["f_list"]),
             kind=kind,
+            tomography=tomography,
             observed=observed or None,
             gradient=resolve(sensitivities.get("gradient")),
             direction=resolve(sensitivities.get("direction")),

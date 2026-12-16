@@ -219,8 +219,47 @@ def _resolve_components(
     return resolved
 
 
+def _reciprocal_values(h5, rows, frequencies):
+    """Return D(conj(f)) for the reciprocal experiment using the original time record.
+
+    A causal pair at f = nu - i a contributes exp(-2 pi a t) at travel
+    time t. The conjugate of this transform supplies exp(+2 pi a t)
+    on the data. A cached ordinary Fourier-Laplace vector has the wrong sign.
+    """
+    values = h5.get("data/time/value")
+    if not isinstance(values, h5py.Dataset):
+        raise ValueError("Damped tomography requires the original time samples")
+    dt = float(np.asarray(h5["data/time/dt"][()]).reshape(-1)[0])
+    t0 = float(np.asarray(h5["data/time/t0"][()]).reshape(-1)[0])
+    if np.max(frequencies.real) > 0.5 / dt * (1.0 + 1.0e-8):
+        raise ValueError(
+            "Tomography frequency exceeds the time store's Nyquist frequency"
+        )
+    times = t0 + dt * np.arange(values.shape[1])
+    with np.errstate(over="raise", invalid="raise"):
+        try:
+            kernel = np.exp(-2j * np.pi * times[:, None] * frequencies.conj())
+        except FloatingPointError as exc:
+            raise ValueError(
+                "Laplace compensation overflows for this record length"
+            ) from exc
+    order = np.argsort(rows)
+    result = np.empty((len(frequencies), len(rows)), complex)
+    # Read each trace once in bounded groups, irrespective of the stack size.
+    width = max(1, (32 * 1024**2) // (16 * len(times)))
+    for first in range(0, len(rows), width):
+        take = order[first : first + width]
+        samples = np.asarray(values[rows[take], :], dtype=np.float64)
+        result[:, take] = (samples @ kernel).T
+    return result
+
+
 def read_store_segment(
-    ref: "TraceStoreRef", space: "DataSpace", segment: "_DataSegment"
+    ref: "TraceStoreRef",
+    space: "DataSpace",
+    segment: "_DataSegment",
+    *,
+    reciprocal: bool = False,
 ) -> np.ndarray:
     """Return ``segment``'s ``(frequency, source, component, receiver)`` block."""
 
@@ -298,22 +337,25 @@ def read_store_segment(
                 warnings.warn(message, stacklevel=3)
         if rows.size == 0:
             return block.reshape(-1)
-        matched = _frequency_rows(h5, frequencies)
-        cached = [(row, i) for i, row in enumerate(matched) if row is not None]
-        uncached = [i for i, row in enumerate(matched) if row is None]
-        if cached:
-            _read_spectra(
-                h5["data/frequency/value"], rows, cached, block, (isrc, icomp, ircv)
-            )
-        if uncached:
-            if not isinstance(h5.get("data/time/value"), h5py.Dataset):
-                raise ValueError(
-                    f"trace store {ref.file} has no data at frequency {frequencies[uncached[0]]}"
+        if reciprocal:
+            block[:, isrc, icomp, ircv] = _reciprocal_values(h5, rows, frequencies)
+        else:
+            matched = _frequency_rows(h5, frequencies)
+            cached = [(row, i) for i, row in enumerate(matched) if row is not None]
+            uncached = [i for i, row in enumerate(matched) if row is None]
+            if cached:
+                _read_spectra(
+                    h5["data/frequency/value"], rows, cached, block, (isrc, icomp, ircv)
                 )
-            bins = np.asarray(uncached)
-            _transform_rows(
-                h5, rows, frequencies[bins], bins, block, (isrc, icomp, ircv)
-            )
+            if uncached:
+                if not isinstance(h5.get("data/time/value"), h5py.Dataset):
+                    raise ValueError(
+                        f"trace store {ref.file} has no data at frequency {frequencies[uncached[0]]}"
+                    )
+                bins = np.asarray(uncached)
+                _transform_rows(
+                    h5, rows, frequencies[bins], bins, block, (isrc, icomp, ircv)
+                )
         if has_units:
             from ._trace_units import scale
 
