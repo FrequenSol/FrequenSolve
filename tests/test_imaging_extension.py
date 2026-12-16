@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from frequensolve.imaging import (
     ControlSpace,
@@ -263,6 +264,40 @@ def test_lags_and_half_offsets_normalize_units():
         HalfOffsets("vp", [[1.0, 2.0, 3.0, 4.0]])
     with pytest.raises(ValueError, match="packet_mb"):
         HalfOffsets("vp", [[1.0, 0.0]], packet_mb=0.0)
+
+
+def test_labelled_extension_axes_and_penalty_scales(setup):
+    _, problem, _ = setup
+
+    def labelled(value, unit):
+        return xr.DataArray(value, attrs={"units": unit})
+
+    lag = HalfLags("vp", 3, labelled(-0.01, "s"), labelled(10, "ms"))
+    assert lag.to_fs("vp") == HalfLags("vp", 3, -10, 10).to_fs("vp")
+    offsets = labelled([[0.025, 0], [-0.025, 0]], "km")
+    h = HalfOffsets("rho", offsets, units="m")
+    for axis in (h, HalfOffsets("rho", offsets)):
+        np.testing.assert_allclose(axis.coordinates(), [[25, 0], [-25, 0]])
+    ext = Extension(
+        [lag, h],
+        damping=0.09,
+        lag_penalty=1.0,
+        lag_scale=labelled(20.0, "ms"),
+        offset_penalty=1.0,
+        offset_scale=labelled(0.05, "km"),
+    )
+    assert ext.lag_scale_seconds() == pytest.approx(0.02)
+    assert ext.offset_scale_meters() == pytest.approx(50.0)
+    space = ExtensionSpace(problem.full_space, ext)
+    penalty = space.unpack(ext.axis_penalties(space))
+    np.testing.assert_allclose(penalty["vp"], np.tile([0.25, 0, 0.25], (5, 1)))
+    np.testing.assert_allclose(penalty["rho"], 0.25)
+    with pytest.raises(ValueError):
+        HalfLags("vp", 3, 0, labelled(1.0, "m"))
+    with pytest.raises(ValueError):
+        HalfOffsets("rho", labelled([[1.0, 0]], "ms"), units="m")
+    with pytest.raises(ValueError):
+        Extension(lag, damping=0.09, lag_scale=labelled(1.0, "m"))
 
 
 def test_extension_validates_and_serializes():

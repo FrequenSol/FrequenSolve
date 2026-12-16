@@ -59,6 +59,7 @@ from typing import (
 
 import h5py
 import numpy as np
+import xarray as xr
 
 from frequensolve.imaging._artifacts import (
     WORKSPACE_DEPRECATION,
@@ -147,12 +148,24 @@ _REDUCED_NORMAL_KEYS = ("relative_tolerance", "absolute_tolerance", "max_iterati
 # ---------------------------------------------------------------------------
 
 
+def _physical_input(value: Any) -> Any:
+    """Keep the declared units when unwrapping a labelled scalar or table."""
+    if not isinstance(value, xr.DataArray):
+        return value
+    data = value.data
+    units = value.attrs.get("units")
+    if units and not is_quantity(data):
+        return ureg.Quantity(data, units)
+    return data
+
+
 def _magnitude(value: Any, units: str, label: str) -> float:
     """Return ``value`` as a float in ``units`` (quantities are converted)."""
 
+    value = _physical_input(value)
     if is_quantity(value):
         try:
-            number = float(value.to(units).magnitude)
+            number = float(np.asarray(value.to(units).magnitude).item())
         except Exception as exc:
             raise ValueError(f"{label} {value!r} is not a {units} quantity") from exc
     else:
@@ -189,6 +202,7 @@ def _scale_payload(
 
     if value is None:
         return None
+    value = _physical_input(value)
     if is_quantity(value):
         text = unit_expression(value.units)
         return {"value": _magnitude(value, text, label), "units": text}
@@ -415,7 +429,7 @@ class HalfOffsets(UnitInputs):
         control = str(self.control).strip()
         if not control:
             raise ValueError("HalfOffsets requires a control")
-        raw = self.half_offsets
+        raw = _physical_input(self.half_offsets)
         units = None if self.units is None else unit_expression(self.units).strip()
         if units is None and is_quantity(raw):
             units = unit_expression(raw.units)
