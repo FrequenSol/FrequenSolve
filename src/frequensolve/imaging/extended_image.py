@@ -41,13 +41,33 @@ class HalfShifts:
     Independent coordinates give a product. Coordinates on a shared
     'offset' dimension give paired samples. Omitted shifts are zero.
     Arrays with unit metadata are converted to SI.
+
+    For positive time shifts, sign_convention="receiver_later" pairs the
+    source at t-tau with the receiver at t+tau. "source_later" reverses
+    the two time shifts. In both cases source and receiver are at x-h and
+    x+h, respectively. Output labels retain the requested coordinates.
     """
 
     dims: tuple[str, ...]
     _columns: tuple[tuple[float, ...], ...]
     _paired: bool
+    sign_convention: str
 
-    def __init__(self, coords: Mapping[str, Any] | None = None, **kwargs: Any):
+    def __init__(
+        self,
+        coords: Mapping[str, Any] | None = None,
+        *,
+        sign_convention: str = "receiver_later",
+        **kwargs: Any,
+    ):
+        if not isinstance(sign_convention, str) or sign_convention not in (
+            "receiver_later",
+            "source_later",
+        ):
+            raise ValueError(
+                "sign_convention must be 'receiver_later' or 'source_later'"
+            )
+        object.__setattr__(self, "sign_convention", sign_convention)
         if coords is not None and kwargs:
             raise ValueError("Supply a coordinate mapping or named coordinates")
         axes = kwargs if coords is None else coords
@@ -59,7 +79,7 @@ class HalfShifts:
             if (
                 not isinstance(name, str)
                 or not name
-                or name in {"frequency", "offset"}
+                or name in {"frequency", "offset", "sign_convention"}
                 or name.startswith("offset_")
             ):
                 raise ValueError(f"Invalid half-shift dimension {name!r}")
@@ -84,7 +104,13 @@ class HalfShifts:
         object.__setattr__(self, "_paired", all(paired))
 
     @classmethod
-    def offsets(cls, values: Any, *, dims: Sequence[str]) -> HalfShifts:
+    def offsets(
+        cls,
+        values: Any,
+        *,
+        dims: Sequence[str],
+        sign_convention: str = "receiver_later",
+    ) -> HalfShifts:
         """Evaluate only the given tuples in order, including repeated rows."""
         a = _numbers(values, "")
         if (
@@ -96,12 +122,21 @@ class HalfShifts:
             raise ValueError(
                 "Supply an (n, len(dims)) table with distinct dimension names"
             )
-        return cls({d: ("offset", col) for d, col in zip(dims, a.T)})
+        return cls(
+            {d: ("offset", col) for d, col in zip(dims, a.T)},
+            sign_convention=sign_convention,
+        )
 
     @classmethod
-    def cuts(cls, coords: Mapping[str, Any] | None = None, **kwargs: Any) -> HalfShifts:
+    def cuts(
+        cls,
+        coords: Mapping[str, Any] | None = None,
+        *,
+        sign_convention: str = "receiver_later",
+        **kwargs: Any,
+    ) -> HalfShifts:
         """Vary one component at a time and include a shared origin only once."""
-        grid = cls(coords, **kwargs)
+        grid = cls(coords, sign_convention=sign_convention, **kwargs)
         if grid._paired:
             raise ValueError("Specify independent coordinate vectors for cuts")
         rows: dict[tuple[float, ...], None] = {}
@@ -109,7 +144,19 @@ class HalfShifts:
             for v in col:
                 row = tuple(v if j == i else 0.0 for j in range(len(grid.dims)))
                 rows[row] = None
-        return cls.offsets(list(rows), dims=grid.dims)
+        return cls.offsets(
+            list(rows), dims=grid.dims, sign_convention=grid.sign_convention
+        )
+
+    def _native_times(self, tau: np.ndarray) -> np.ndarray:
+        """Encode signed SI delays once before evaluating or sending them to Sauce."""
+        return tau if self.sign_convention == "receiver_later" else -tau
+
+    def _attrs(self, name: str) -> dict[str, str]:
+        attrs = {"units": _unit(name)}
+        if name == "time":
+            attrs["sign_convention"] = self.sign_convention
+        return attrs
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -121,7 +168,7 @@ class HalfShifts:
         """A copy of the half-shift coordinates in SI units."""
         return xr.Coordinates(
             {
-                d: ("offset" if self._paired else d, np.array(c), {"units": _unit(d)})
+                d: ("offset" if self._paired else d, np.array(c), self._attrs(d))
                 for d, c in zip(self.dims, self._columns)
             }
         )
@@ -141,10 +188,10 @@ class HalfShifts:
                 else np.zeros(self.shape[0])
             )
             for key, indices in groups.items():
-                yield dict(zip(spatial, key)), tau[indices], indices
+                yield dict(zip(spatial, key)), self._native_times(tau[indices]), indices
             return
         axes = dict(zip(self.dims, self._columns))
-        tau = np.asarray(axes.pop("time", (0.0,)))
+        tau = self._native_times(np.asarray(axes.pop("time", (0.0,))))
         for multi in product(*(range(len(col)) for col in axes.values())):
             cells = dict(zip(axes, multi))
             space = {n: axes[n][j] for n, j in cells.items()}
@@ -264,7 +311,7 @@ def eiv(
     Fields share spatial coordinates and one time or frequency axis.
     Supply the receiver field in forward physical time. Conjugate spectra
     from a reciprocal time-reversed solve once before passing them here.
-    Correlate source(m-h,t-tau) with receiver(m+h,t+tau). The pressure
+    By default correlate source(m-h,t-tau) with receiver(m+h,t+tau). The pressure
     product has no derivative factor. Optional real weights multiply
     frequency bins without implicit Fourier normalization.
 
@@ -371,7 +418,7 @@ def eiv(
         coords["offset_" + name] = (
             "offset" if shifts._paired else "offset_" + name,
             np.array(col),
-            {"units": _unit(name)},
+            shifts._attrs(name),
         )
         if name != "time":
             halo[name] = max(abs(_index(h, steps[name], name)) for h in col)

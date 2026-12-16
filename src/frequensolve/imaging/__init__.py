@@ -20,6 +20,7 @@ from frequensolve.imaging._native_mass import NativeMass as NativeMass
 from frequensolve.imaging._native_regularization import (
     NativeRegularization as NativeRegularization,
 )
+from frequensolve.imaging.angle_gather import angle_gather as angle_gather
 from frequensolve.imaging.controls import *  # noqa: F403
 from frequensolve.imaging.controls import __all__ as _controls_all
 from frequensolve.imaging.curvature import *  # noqa: F403
@@ -49,6 +50,7 @@ from frequensolve.imaging.regularization import *  # noqa: F403
 from frequensolve.imaging.regularization import __all__ as _regularization_all
 from frequensolve.imaging.results import *  # noqa: F403
 from frequensolve.imaging.results import __all__ as _results_all
+from frequensolve.imaging.shot_profile import ShotProfileJob as ShotProfileJob
 from frequensolve.imaging.spectral_attributes import ReceiverPool as ReceiverPool
 from frequensolve.imaging.spectral_attributes import (
     SpectralAttribute as SpectralAttribute,
@@ -81,6 +83,8 @@ __all__ = unique_exports(
         "NativeRegularization",
         "SourceEnergy",
         "ExtendedImageJob",
+        "ShotProfileJob",
+        "angle_gather",
         "HalfShifts",
         "eiv",
         "pressure_eiv",
