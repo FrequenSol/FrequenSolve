@@ -24,6 +24,7 @@ import xarray as xr
 
 from frequensolve.seismic.trace_conversion import (
     _axis,
+    _constant_laplace,
     _frequency_indices,
     _ordered_weights,
     _spectral_coordinates,
@@ -153,9 +154,7 @@ class AWI:
             raise ValueError(
                 "AWI frequencies must have strictly increasing positive real parts"
             )
-        if np.any(f.imag > 0) or not np.allclose(
-            f.imag, f.imag[0], rtol=float(np.finfo(np.float32).eps), atol=0
-        ):
+        if not _constant_laplace(f):
             raise ValueError(
                 "AWI requires one constant nonpositive imaginary frequency"
             )

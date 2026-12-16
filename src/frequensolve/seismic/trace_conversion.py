@@ -190,6 +190,52 @@ def _frequency_indices(available: np.ndarray, targets: np.ndarray) -> np.ndarray
     return result
 
 
+def _constant_laplace(f: np.ndarray) -> bool:
+    """Allow rounding of the damping itself, independent of the real frequencies."""
+    return bool(
+        np.all(f.imag <= 0)
+        and np.allclose(f.imag, f.imag[0], rtol=float(np.finfo(np.float32).eps), atol=0)
+    )
+
+
+def _align_spectrum(
+    values: Any,
+    frequencies: Sequence[complex] | np.ndarray,
+    label: str,
+    *,
+    real_labels: bool = False,
+) -> Any:
+    """Reindex one spectrum or a batch by physical bin before removing labels."""
+    if not isinstance(values, xr.DataArray):
+        return values
+    if "frequency" not in values.coords:
+        if "laplace" in values.coords:
+            raise ValueError("Labelled damping requires frequency coordinates")
+        return values
+    if values.frequency.dims != ("frequency",):
+        raise ValueError(f"{label} requires a frequency axis")
+    bins = _spectral_coordinates(values)
+    targets = np.asarray(frequencies, dtype=complex)
+    if (
+        real_labels
+        and "laplace" not in values.coords
+        and not np.iscomplexobj(values.frequency.data)
+    ):
+        # A real axis alone can identify bins on a single prescribed Laplace line.
+        targets = targets.real
+    indices = _frequency_indices(bins, targets)
+    if (
+        len(bins) != len(targets)
+        or np.unique(bins).size != len(bins)
+        or np.any(indices < 0)
+        or np.unique(indices).size != len(bins)
+    ):
+        raise ValueError(
+            f"{label} frequency labels must match the requested frequencies and damping uniquely"
+        )
+    return values.isel(frequency=indices)
+
+
 def _ordered_weights(
     weights: Any,
     frequencies: Sequence[complex] | np.ndarray,
@@ -203,21 +249,7 @@ def _ordered_weights(
     if labelled and "frequency" in weights.coords:
         if weights.dims != ("frequency",):
             raise ValueError("Labelled weights must be indexed by frequency")
-        bins = _spectral_coordinates(weights)
-        targets = np.asarray(frequencies, dtype=complex)
-        indices = _frequency_indices(bins, targets)
-        if (
-            len(bins) != len(targets)
-            or np.unique(bins).size != len(bins)
-            or np.any(indices < 0)
-            or np.unique(indices).size != len(bins)
-        ):
-            raise ValueError(
-                "Weight frequency labels must match the requested frequencies and damping uniquely"
-            )
-        weights = weights.isel(frequency=indices)
-    elif labelled and "laplace" in weights.coords:
-        raise ValueError("Labelled damping requires frequency coordinates")
+    weights = _align_spectrum(weights, frequencies, "Weight")
     from frequensolve.units import is_quantity, ureg
 
     data = weights.data if labelled else weights

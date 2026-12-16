@@ -156,3 +156,104 @@ def test_shot_sign_convention(tmp_path):
         np.testing.assert_array_equal(f["half_steps"][:], [-1, 1])
     np.testing.assert_allclose(coords["offset_time"][1], [-0.005, 0, 0.002])
     assert coords["offset_time"][2]["sign_convention"] == "source_later"
+
+
+def test_align_spectra_and_survey_axes(tmp_path):
+    j = job()
+    j.observed = j.observed.assign_coords(source=["A", "B"], receiver=[1, 2, 3])
+    sig = xr.DataArray(
+        [[1, 2], [3, 4]],
+        dims=("frequency", "source"),
+        coords={
+            "source": ["A", "B"],
+            "frequency": ("frequency", [10, 12], {"units": "Hz"}),
+        },
+    )
+    j.signature = sig[::-1, ::-1].T
+    j.weights = xr.DataArray(
+        [1.5, 0.25], dims="frequency", coords={"frequency": j.observed.frequency[::-1]}
+    )
+    j.receiver_x = xr.DataArray(
+        [[0, 20, 40], [0, 10, 50]],
+        dims=("source", "receiver"),
+        coords={"source": j.observed.source, "receiver": j.observed.receiver},
+    )[::-1, ::-1].T
+    file = tmp_path / "ordered.h5"
+    j._prepare(file)
+    with h5py.File(file) as f:
+        np.testing.assert_array_equal(f["weight"][:], [0.25, 1.5])
+        np.testing.assert_array_equal(f["signature"][:, :, 0], sig)
+        np.testing.assert_array_equal(f["receiver"][:], [[1, 3, 5], [1, 2, 6]])
+    j.signature = sig.assign_coords(frequency=[10, 14])
+    with pytest.raises(ValueError, match="frequency labels"):
+        j._prepare(tmp_path / "bad.h5")
+
+
+@pytest.mark.parametrize("split", [True, False])
+def test_shot_profile_damping_representations(tmp_path, split):
+    j = job()
+    coord = (
+        {"laplace": ("frequency", [-0.25, -0.25])}
+        if split
+        else {"frequency": [10 - 0.25j, 12 - 0.25j]}
+    )
+    j.observed = j.observed.assign_coords(**coord)
+    with pytest.raises(ValueError, match="undamped"):
+        j._prepare(tmp_path / "damped.h5")
+
+
+def test_float32_shot_coordinates_at_large_origin(tmp_path):
+    x = (100000 + np.arange(1001) * 12.3).astype("f4")
+    v = xr.DataArray(
+        np.full((2, len(x)), 1500.0), dims=("z", "x"), coords={"z": [0.0, 5.0], "x": x}
+    )
+    j = replace(
+        job(),
+        velocity=v,
+        source_x=v.x[[1, 300]],
+        receiver_x=v.x[[0, 200, 400]],
+        midpoints=v.x[[2, 400]],
+        shifts=im.HalfShifts(time=[0]),
+    )
+    j._prepare(tmp_path / "float32.h5")
+    with pytest.raises(ValueError, match="coincide"):
+        replace(j, source_x=j.source_x + 1)._prepare(tmp_path / "offgrid.h5")
+
+
+def test_angle_gather_uses_physical_time_and_profile_coordinates():
+    z = np.arange(101.0)
+    tau = np.arange(-8, 9) * 0.001
+    event = np.exp(-(((z[:, None] - (50 - 2000 * tau)) / 2) ** 2))
+    img = xr.DataArray(
+        event,
+        dims=("z", "offset_time"),
+        coords={"z": ("z", z, {"units": "m"}), "offset_time": tau},
+        attrs={"units": "Pa^2"},
+    )
+    profile = xr.DataArray(
+        np.ones_like(z),
+        dims="z",
+        coords={"z": ("z", z / 1000, {"units": "km"})},
+        attrs={"units": "km/s"},
+    )
+    reversed_time = img.assign_coords(
+        offset_time=(
+            "offset_time",
+            -tau * 1000,
+            {"units": "ms", "sign_convention": "source_later"},
+        )
+    )
+    kw = dict(axis="time", angles=[0, 30, 60])
+    ref = im.angle_gather(img, velocity=1000, **kw)
+    assert ref.attrs["units"] == "Pa^2"
+    assert ref.sel(z=50).idxmax().item() == 60
+    out = im.angle_gather(
+        reversed_time.expand_dims(offset_x=np.arange(-0.3, 0.31, 0.1)),
+        velocity=profile[::-1],
+        **kw,
+    )
+    xr.testing.assert_allclose(ref, out)
+    with pytest.raises(ValueError, match="include zero"):
+        im.angle_gather(
+            img.expand_dims(offset_x=[-0.1, 0.01, 0.1]), velocity=profile, **kw
+        )

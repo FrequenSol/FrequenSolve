@@ -3135,6 +3135,14 @@ in the image and contribute zero to the functional. Use
 To maximize energy under a point-spread envelope, form a new objective at
 the start of a stage and hold it fixed during that stage.
 
+Labelled operators, weights and duals follow the image's named dimensions
+and physical coordinates. A time axis can use milliseconds and either lag
+convention. For repeated paired picks, keep identical rows in occurrence
+order or supply unique offset labels. Unlabelled arrays follow image order.
+Use a Sauce build with compact image factors. Scalars, per-midpoint masks
+and per-shift penalties are stored once and broadcast during evaluation.
+Fully varying inputs use the original dense layout.
+
 .. code-block:: python
 
    envelope = gathers.illumination(v, sigma=(0.8, 1.2))
@@ -3356,8 +3364,13 @@ shifts require uniform depth sampling. Pairs outside the model return NaN.
 The local FFTW-enabled solver uses one MPI rank and OpenMP over frequencies.
 ``padding`` adds tapered samples on each side. ``references`` sets the maximum
 number of reference slownesses for split-step interpolation at each depth.
-Memory includes the input spectra, one reduced image per active thread and
-a history of the requested earlier endpoints for vertical shifts. Choose
+Use undamped spectra. A nonzero Laplace line requires a different propagator.
+Frequency-labelled weights and signatures are matched to the observation
+band. A signature with named ``source`` and ``frequency`` dimensions can use
+either dimension order. Plain matrices use ``(frequency, source)``.
+
+Threads share one section and gather. Each worker retains private wavefields
+and the requested earlier endpoints for vertical shifts. Choose
 a subset of midpoints or separate cuts to limit the size of the gathers.
 
 Angle decomposition
@@ -3377,6 +3390,9 @@ slope ``slope=dz_dx`` for dipping layers. Its default is zero.
    )
 
 The stack interpolates linearly along depth and sums supported shifts.
+It uses the sign convention recorded on ``offset_time``, with receiver-later
+as the default. Profiles may express their coordinates in compatible units.
+The output retains the input amplitude unit when supplied.
 There is no illumination correction or true-amplitude normalization.
 For the equations and examples see
 `Sava and Fomel (2006) <https://ahay.org/RSF/book/cwp/tsic/paper.pdf>`_.

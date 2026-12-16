@@ -304,3 +304,92 @@ def test_radau_vector_contract(tmp_path, physics, order):
     with pytest.raises(ValueError, match=r"tomography\.radau\.vector"):
         p.image()
     assert not base.site.jobs
+
+
+def test_image_objective_aligns_and_stores_compact_factors(base):
+    p = definition(base, im.HalfShifts(time=[-0.004, 0, 0.004]))
+    op = xr.DataArray(
+        [1.0, 2.0, 4.0],
+        dims="offset_time",
+        coords={"offset_time": ("offset_time", [-4.0, 0.0, 4.0], {"units": "ms"})},
+    )
+    mask = xr.DataArray(
+        np.arange(20.0).reshape(4, 5),
+        dims=("z", "x"),
+        coords={
+            "z": ("z", np.arange(4) * 0.025, {"units": "km"}),
+            "x": np.arange(5) * 25,
+        },
+    )
+    with h5py.File(p.objective(op[::-1], weights=mask[::-1].T).weights) as f:
+        np.testing.assert_array_equal(f["coefficient"][:], [[1], [4], [16]])
+        np.testing.assert_array_equal(f["weights"][:], mask.values.reshape(1, -1))
+    flipped = op.assign_coords(
+        offset_time=(
+            "offset_time",
+            [4.0, 0.0, -4.0],
+            {"units": "ms", "sign_convention": "source_later"},
+        )
+    )
+    with h5py.File(p.objective(flipped).weights) as f:
+        np.testing.assert_array_equal(f["coefficient"][:], [[1], [4], [16]])
+    with h5py.File(p.objective(1.0).weights) as f:
+        for key in ("weights", "coefficient"):
+            assert f[key].shape == (1, 1) and f[key].id.get_storage_size() == 8
+    with pytest.raises(ValueError, match="offset_time"):
+        p.objective(op.assign_coords(offset_time=[-0.01, 0, 0.01]))
+
+
+def test_paired_labels_preserve_rows_and_duplicate_order(base):
+    x = xr.DataArray([25, 50, 25], dims="cip")
+    z = xr.DataArray([25, 25, 25], dims="cip")
+    p = definition(
+        base,
+        im.HalfShifts.offsets([[0, 0], [25, 0], [0, 0.002]], dims=["x", "time"]),
+        x=x,
+        z=z,
+    )
+    a = xr.DataArray(
+        np.arange(9.0).reshape(3, 3),
+        dims=("cip", "offset"),
+        coords={
+            "x": x,
+            "z": z,
+            "offset_x": ("offset", [0, 25, 0]),
+            "offset_time": ("offset", [0, 0, 0.002]),
+        },
+    )
+    permuted = a.isel(cip=[1, 0, 2], offset=[2, 1, 0]).T
+    with (
+        h5py.File(p.objective(a).weights) as ref,
+        h5py.File(p.objective(permuted).weights) as out,
+    ):
+        np.testing.assert_array_equal(ref["coefficient"][:], out["coefficient"][:])
+
+
+def test_frequency_tomography_aligns_spectra_and_resolves_rounded_damping(tmp_path):
+    from frequensolve.imaging._frequency_tomography import FrequencyMigration
+    from tests.imaging_fakes import FakeImagingSite
+    from tests.test_imaging_problem import _problem
+
+    _, problem = _problem(
+        tmp_path,
+        FakeImagingSite(seed=7),
+        frequencies=[4 - 0.2j, 6 - 1j * float(np.float32(0.2))],
+    )
+    weights = xr.DataArray(
+        [1.5, 0.25],
+        dims="frequency",
+        coords={"frequency": ("frequency", [0.006, 0.004], {"units": "kHz"})},
+    )
+    mig = FrequencyMigration(problem, weights * (1 + 1j), weights)
+    np.testing.assert_array_equal(mig.f, [4 - 0.2j, 6 - 0.2j])
+    np.testing.assert_array_equal(mig.weights, [0.25, 1.5])
+    np.testing.assert_array_equal(mig.spectrum, [0.25 + 0.25j, 1.5 + 1.5j])
+    with pytest.raises(ValueError, match="frequency labels"):
+        FrequencyMigration(problem, None, weights.assign_coords(laplace=-0.3))
+    _, other = _problem(
+        tmp_path / "other", FakeImagingSite(seed=9), frequencies=[4 - 0.2j, 6 - 0.21j]
+    )
+    with pytest.raises(ValueError, match="Laplace"):
+        FrequencyMigration(other, None, None)

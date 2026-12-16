@@ -13,14 +13,46 @@ import h5py
 import numpy as np
 import xarray as xr
 
+from frequensolve.geometry.grids import _grid_tolerance
 from frequensolve.imaging.extended_image import HalfShifts, _index, _numbers, _step
+from frequensolve.seismic.trace_conversion import (
+    _align_spectrum,
+    _ordered_weights,
+    _spectral_coordinates,
+)
+
+
+def _survey_axes(value: Any, obs: xr.DataArray, *dims: str) -> Any:
+    """Match named survey axes while preserving positional unlabelled input."""
+    if not isinstance(value, xr.DataArray):
+        return value
+    if set(value.dims) != set(dims):
+        if set(value.dims).intersection(dims):
+            raise ValueError(f"Expected dimensions {dims}")
+        return value
+    value = value.transpose(*dims)
+    for dim in dims:
+        if dim == "frequency" or dim not in obs.indexes or dim not in value.indexes:
+            continue
+        if not value.indexes[dim].equals(obs.indexes[dim]):
+            if (
+                value.sizes[dim] != obs.sizes[dim]
+                or not obs.indexes[dim].is_unique
+                or not value.indexes[dim].is_unique
+            ):
+                raise ValueError(f"Ambiguous {dim} coordinates")
+            try:
+                value = value.sel({dim: obs.coords[dim]})
+            except KeyError as exc:
+                raise ValueError(f"Unmatched {dim} coordinates") from exc
+    return value
 
 
 def _samples(coordinates: Any, x: np.ndarray, dx: float, name: str) -> np.ndarray:
     """Convert physical positions to one-based sample numbers without silent snapping."""
     positions = (_numbers(coordinates, "m") - x[0]) / dx
     indices = np.rint(positions)
-    if np.any(np.abs(indices - positions) > 1.0e-5) or np.any(
+    if np.any(np.abs(indices - positions) * dx > _grid_tolerance(x, dx)) or np.any(
         (indices < 0) | (indices >= len(x))
     ):
         raise ValueError(f"{name} positions must coincide with the velocity grid")
@@ -78,11 +110,19 @@ class ShotProfileJob:
         speed = _numbers(v, "m/s")
         if np.any(speed <= 0):
             raise ValueError("Velocity must be positive")
-        hz = _numbers(obs.coords["frequency"], "Hz")
+        band = _spectral_coordinates(obs)
+        if np.any(band.imag):
+            raise ValueError(
+                "Shot-profile migration requires undamped spectra (zero Laplace frequency)"
+            )
+        hz = band.real
         if np.any(hz <= 0) or len(np.unique(hz)) != nf or not ns or not nr:
             raise ValueError("Use distinct positive frequencies and a nonempty survey")
-        sx = _samples(self.source_x, x, dx, "Source")
-        rx = _samples(self.receiver_x, x, dx, "Receiver")
+        sx = _samples(_survey_axes(self.source_x, obs, "source"), x, dx, "Source")
+        rdims = (
+            ("source", "receiver") if np.ndim(self.receiver_x) == 2 else ("receiver",)
+        )
+        rx = _samples(_survey_axes(self.receiver_x, obs, *rdims), x, dx, "Receiver")
         if rx.shape == (nr,):
             rx = np.broadcast_to(rx, (ns, nr))
         if sx.shape != (ns,) or rx.shape != (ns, nr):
@@ -102,10 +142,20 @@ class ShotProfileJob:
             )
         if not isinstance(self.references, int) or not 1 <= self.references <= 32:
             raise ValueError("Choose between 1 and 32 reference slownesses")
-        weights = np.ones(nf) if self.weights is None else _numbers(self.weights, "")
+        weights = (
+            np.ones(nf)
+            if self.weights is None
+            else _numbers(_ordered_weights(self.weights, hz), "")
+        )
         if weights.shape != (nf,):
             raise ValueError("Provide one real weight per frequency")
-        sig = np.ones(nf) if self.signature is None else np.asarray(self.signature)
+        signature = _align_spectrum(self.signature, hz, "Source signature")
+        sdims = ("frequency", "source") if np.ndim(signature) == 2 else ("frequency",)
+        sig = (
+            np.ones(nf)
+            if signature is None
+            else np.asarray(_survey_axes(signature, obs, *sdims))
+        )
         if sig.shape == (nf,):
             sig = np.broadcast_to(sig[:, None], (nf, ns))
         if sig.shape != (nf, ns):

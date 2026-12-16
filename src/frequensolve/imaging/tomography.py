@@ -15,6 +15,7 @@ import xarray as xr
 from frequensolve.geometry.grids import CartesianGrid
 
 from ._extended_result import image_layout, midpoint_layout, open_image
+from ._image_axes import align_image
 from .extended_image import HalfShifts, _numbers
 from .extended_job import ExtendedImageJob
 
@@ -27,6 +28,21 @@ def _columns(values: np.ndarray, shifts: HalfShifts) -> np.ndarray:
     elif "time" in shifts.dims:
         a = np.moveaxis(a, 1 + shifts.dims.index("time"), -1)
     return a.reshape(len(a), -1).T
+
+
+def _factor_columns(
+    values: np.ndarray, shape: tuple[int, ...], shifts: HalfShifts
+) -> np.ndarray:
+    """Store singleton point or shift axes for broadcast factors, in native order."""
+    a = np.broadcast_to(values, shape)
+    spatial = a.ndim - len(shifts.shape)
+    if not any(a.strides):
+        return np.asarray(a.flat[0]).reshape(1, 1)
+    if not any(a.strides[spatial:]):
+        return a[(slice(None),) * spatial + (0,) * len(shifts.shape)].reshape(1, -1)
+    if not any(a.strides[:spatial]):
+        a = a[(0,) * spatial]
+    return _columns(a, shifts)
 
 
 class ImageDomainProblem:
@@ -261,6 +277,31 @@ class ImageDomainProblem:
         """Return the signed stack before applying a focusing penalty."""
         return self.read_image(self._run(v, {"action": "image"}))
 
+    def _samples(self, value: Any, unit: str, *, spatial: bool = False) -> np.ndarray:
+        """Order labelled samples on this image before NumPy broadcasting."""
+        if not isinstance(value, xr.DataArray) or (
+            not value.coords and all(str(d).startswith("dim_") for d in value.dims)
+        ):
+            return _numbers(value, unit)
+        dims, coords, _ = midpoint_layout(
+            self._migration.coords, self._migration.midpoints
+        )
+        if not spatial:
+            for axis, coord in self.shifts.coords.items():
+                key = "offset" if axis == "offset" else f"offset_{axis}"
+                coords[key] = (
+                    "offset" if self.shifts._paired else key,
+                    coord.values,
+                    coord.attrs,
+                )
+            dims += (
+                ("offset",)
+                if self.shifts._paired
+                else tuple(f"offset_{d}" for d in self.shifts.dims)
+            )
+        value = align_image(value, dims, xr.Coordinates(coords))
+        return _numbers(value, unit).reshape(tuple(value.sizes.get(d, 1) for d in dims))
+
     def point_spread(self, v: Any = None, *, reflectivity: Any = None) -> xr.DataArray:
         """Demigrate unit spikes or given midpoint amplitudes and remigrate."""
         if self._frequency is not None:
@@ -274,7 +315,7 @@ class ImageDomainProblem:
             raise ValueError("Include zero spatial shift for point-spread imaging")
         options: dict[str, Any] = {"action": "point_spread"}
         if reflectivity is not None:
-            r = _numbers(reflectivity, "")
+            r = self._samples(reflectivity, "", spatial=True)
             if r.shape != self._shape or not np.all(np.isfinite(r)):
                 raise ValueError("Supply one finite reflectivity per midpoint")
             options["reflectivity"] = r.ravel().tolist()
@@ -352,7 +393,9 @@ class ImageDomainProblem:
 
     def dso(self, reference_speed: Any) -> np.ndarray:
         """Differential semblance distance in metres at a fixed reference speed."""
-        v = np.broadcast_to(_numbers(reference_speed, "m/s"), self._shape)
+        v = np.broadcast_to(
+            self._samples(reference_speed, "m/s", spatial=True), self._shape
+        )
         if not np.all(np.isfinite(v)) or np.any(v <= 0):
             raise ValueError("Reference speed must be positive")
         v = v.reshape(*self._shape, *[1] * len(self.shifts.shape))
@@ -378,13 +421,12 @@ class ImageDomainProblem:
         The solver sums the shots before squaring. Normalization divides by
         weighted image energy and differentiates that denominator too.
         """
-        op = np.broadcast_to(_numbers(operator, ""), self.shape)
+        op = self._samples(operator, "")
         if not np.all(np.isfinite(op)):
             raise ValueError("Use finite operator values")
-        w = _numbers(weights, "")
+        w = self._samples(weights, "")
         if w.shape == self._shape:
             w = w.reshape(*self._shape, *[1] * len(self.shifts.shape))
-        w = np.broadcast_to(w, self.shape)
         if not np.all(np.isfinite(w)) or np.any(w < 0):
             raise ValueError("Use nonnegative image weights")
         path = self._write_weights((-1 if maximize else 1) * op**2, w)
@@ -392,10 +434,10 @@ class ImageDomainProblem:
 
     def adjoint(self, v: Any, dual: Any) -> Any:
         """Apply the image Jacobian transpose to an arbitrary signed gather."""
-        q = _numbers(dual, "")
+        q = self._samples(dual, "")
         if q.shape != self.shape:
             raise ValueError("Image dual must have the requested gather shape")
-        path = self._write_weights(q, np.ones_like(q))
+        path = self._write_weights(q, np.asarray(1.0))
         lin = self._run(v, dict(action="adjoint", weights=str(path)), gradient=True)
         return lin.gradient
 
@@ -403,13 +445,15 @@ class ImageDomainProblem:
         layout, _ = image_layout(
             self._migration.coords, self._options["extended_image"], 1
         )
+        weights = _factor_columns(w, self.shape, self.shifts)
+        factors = _factor_columns(coefficient, self.shape, self.shifts)
         path = self.problem.workdir / "image_objectives" / (uuid4().hex + ".h5")
         path.parent.mkdir(parents=True, exist_ok=True)
         with h5py.File(path, "x") as f:
             f["layout"] = np.asarray(layout, dtype=np.int32)
             f["half_times"] = self._options["extended_image"]["half_times"]
-            f["weights"] = _columns(w, self.shifts)
-            f["coefficient"] = _columns(coefficient, self.shifts)
+            f["weights"] = weights
+            f["coefficient"] = factors
         return path.resolve()
 
 

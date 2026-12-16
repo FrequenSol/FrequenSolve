@@ -9,6 +9,22 @@ import xarray as xr
 
 from frequensolve.imaging.extended_image import _numbers
 
+from ._image_axes import align_image, physical_lags
+
+
+def _zero_rows(coord: xr.DataArray) -> np.ndarray:
+    """Accept one rounded zero bin and its repetitions in sparse tuples."""
+    x = np.asarray(coord).ravel()
+    distinct = np.unique(x)
+    if len(distinct) > 1 and not np.any(distinct == 0):
+        i = np.argmin(np.abs(distinct))
+        gap = np.min(np.abs(np.delete(distinct, i) - distinct[i]))
+        if abs(distinct[i]) <= min(
+            0.001 * gap, 4 * np.finfo(np.float32).eps * np.max(np.abs(distinct))
+        ):
+            return np.flatnonzero(x == distinct[i])
+    return np.flatnonzero(x == 0)
+
 
 def _cut(image: xr.DataArray, axis: str) -> tuple[xr.DataArray, str]:
     """Extract an axis through the origin for dense products or sparse shift tuples."""
@@ -22,10 +38,11 @@ def _cut(image: xr.DataArray, axis: str) -> tuple[xr.DataArray, str]:
         coord = image.coords[key]
         if coord.ndim == 0 and coord.item() == 0:
             continue
+        zero = _zero_rows(coord)
         if coord.dims == (dim,):
-            image = image.isel({dim: np.flatnonzero(coord.values == 0)})
-        elif coord.dims == (key,) and 0 in coord.values:
-            image = image.sel({key: 0}, drop=True)
+            image = image.isel({dim: zero})
+        elif coord.dims == (key,) and zero.size == 1:
+            image = image.isel({key: int(zero[0])}, drop=True)
         else:
             raise ValueError("Other half-shifts must include zero")
     if image.sizes[dim] < 2:
@@ -38,8 +55,10 @@ def _profile(value: Any, base: xr.DataArray, unit: str) -> np.ndarray:
     if isinstance(value, xr.DataArray):
         if not set(value.dims) <= set(base.dims):
             raise ValueError("Select the velocity or slope at the image midpoints")
-        value, _ = xr.align(value, base, join="exact")
-        value = value.broadcast_like(base).transpose(*base.dims)
+        dims = tuple(map(str, base.dims))
+        value = align_image(value, dims, base.coords)
+        shape = tuple(value.sizes.get(d, 1) for d in dims)
+        return np.broadcast_to(_numbers(value, unit).reshape(shape), base.shape)
     return np.broadcast_to(_numbers(value, unit), base.shape)
 
 
@@ -72,7 +91,11 @@ def angle_gather(
     z = _numbers(image.z, "m")
     if len(z) < 2 or np.any(np.diff(z) <= 0):
         raise ValueError("Depth must increase")
-    offset = _numbers(image.coords["offset_" + axis], "m" if axis == "x" else "s")
+    offset = (
+        _numbers(image.offset_x, "m")
+        if axis == "x"
+        else physical_lags(image.offset_time)
+    )
     degrees = np.atleast_1d(_numbers(angles, "degree"))
     if (
         degrees.ndim != 1
@@ -117,4 +140,6 @@ def angle_gather(
         name="angle_gather",
         attrs={"shift_axis": axis, "reduction": "sum"},
     )
+    if "units" in image.attrs:
+        result.attrs["units"] = image.attrs["units"]
     return result.transpose(*(d for d in image.dims if d != dim), "angle")

@@ -10,11 +10,13 @@ from typing import TYPE_CHECKING, Any, Mapping
 if TYPE_CHECKING:
     from .tomography import ImageDomainProblem
     from .extended_job import ExtendedImageJob
+
 from uuid import uuid4
 
 import h5py
 import numpy as np
 
+from frequensolve.seismic.trace_conversion import _align_spectrum, _constant_laplace
 from frequensolve.simulation.jobs.forward import FrequencyDomainJob
 from frequensolve.units import Q_, simulation_default_units
 
@@ -93,17 +95,20 @@ class FrequencyMigration:
         if (
             not len(f)
             or not np.isfinite(f).all()
-            or np.any(f.imag > 0)
-            or np.any(f.imag != f.imag[0])
+            or not _constant_laplace(f)
             or np.any(f.real <= 0)
             or np.any(np.diff(f.real) <= 0)
         ):
             raise ValueError(
                 "Use increasing positive frequencies and one nonpositive Laplace shift for tomography"
             )
-        self.f = f
+        self.f = f.real + 1j * f.imag[0]
         if weights is None:
             weights = base.weights
+        weights = _align_spectrum(weights, self.f, "Weight", real_labels=True)
+        spectrum = _align_spectrum(
+            spectrum, self.f, "Source spectrum", real_labels=True
+        )
         self.weights = np.asarray(
             np.ones(len(f)) if weights is None else _numbers(weights, ""), float
         )
@@ -317,7 +322,7 @@ class FrequencyMigration:
             return ControlGradientJob(
                 base.backend.job_name("image_pair"),
                 sim,
-                base.frequencies,
+                self.f.tolist(),
                 kind="rtm",
                 tomography=spec,
                 gradient="gradient.h5",
@@ -384,19 +389,26 @@ class FrequencyMigration:
             c = f["coefficient"][()]
             w = f["weights"][()]
             if (
-                c.shape != x.shape
-                or w.shape != x.shape
+                c.ndim != 2
+                or w.ndim != 2
+                or any(
+                    size not in (1, n)
+                    for factor in (c, w)
+                    for size, n in zip(factor.shape, x.shape)
+                )
                 or not np.all(np.isfinite(c))
                 or not np.all(np.isfinite(w))
                 or np.any(w < 0)
             ):
                 raise ValueError("Invalid image objective weights")
         x = np.where(np.isnan(x), 0, x)
-        energy = w * x * x
+        energy = np.square(x, dtype=np.float64)
+        energy *= w
         denom = energy.sum() if options["normalize"] else 1.0
         if denom <= 0:
             raise ValueError("Cannot normalize an empty image")
-        result.value = float((c * energy).sum() / (2 * denom))
+        energy *= c
+        result.value = float(energy.sum() / (2 * denom))
         if not np.isfinite(result.value):
             raise ValueError("Nonfinite image objective")
         if not gradient:
@@ -407,5 +419,8 @@ class FrequencyMigration:
         with h5py.File(options["weights"], "r") as src, h5py.File(dual, "x") as out:
             for k in ("weights", "layout", "half_times"):
                 src.copy(k, out)
-            out["coefficient"] = w * c * x / denom
+            np.multiply(x, w, out=energy)
+            energy *= c
+            energy /= denom
+            out["coefficient"] = energy
         return dual
