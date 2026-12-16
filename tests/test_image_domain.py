@@ -235,8 +235,10 @@ def test_imaging_stride_and_checkpoint_interval(base):
     for bad in (True, 0, -1, 1.5):
         with pytest.raises(ValueError, match="positive integer"):
             request(procs_per_job=bad)
+    original = base.backend.submit_options.copy()
     assert request(procs_per_job=3).procs_per_job == 3
-    assert base.backend.submit_options["procs_per_job"] == 1
+    assert request().procs_per_job == 1
+    assert base.backend.submit_options == original
     p = request(imaging_stride=4, checkpoint_interval=13)
     assert p._options["imaging_stride"] == 4
     assert p.checkpoint_interval == 13

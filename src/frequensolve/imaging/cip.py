@@ -60,7 +60,7 @@ def _attributes(
     a /= peak
     sigma = (0.5 * window / abs(dx), 0.5 * window / abs(dz))
 
-    def blur(arr):
+    def blur(arr: np.ndarray) -> np.ndarray:
         return gaussian_filter(arr, sigma=sigma, mode="reflect")
 
     # Use derivatives of the same smoothing kernel. Two-point differences

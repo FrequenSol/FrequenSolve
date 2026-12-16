@@ -314,7 +314,9 @@ class RadialModel(ModelBase):
                         f"Host {host!r} has no background property {key!r} for "
                         f"inclusion {name!r}"
                     )
-            units = {} if self._units is None else {"units": self._units}
+            units: dict[str, Any] = (
+                {} if self._units is None else {"units": self._units}
+            )
             surface = ImplicitSurface(name, "sphere", c=c.tolist(), r=r, **units)
             # Its bare lengths are reported as the inclusion's.
             surface._assumed_units = ()

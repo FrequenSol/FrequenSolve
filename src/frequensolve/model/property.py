@@ -2236,7 +2236,7 @@ def _expression_branch(prop: Any) -> Tuple[Optional["Property"], str]:
         and branch.expression is None
         and isinstance(getattr(branch, "reference", None), Property)
     ):
-        branch, path = branch.reference, f"{path}.reference"
+        branch, path = getattr(branch, "reference"), f"{path}.reference"
     if isinstance(branch, Property) and branch.expression is not None:
         return branch, path
     return None, ""
@@ -2344,7 +2344,7 @@ def _coefficient_inputs(
         (".inside", getattr(prop, "inside", None)),
         (".outside", getattr(prop, "outside", None)),
     ):
-        while getattr(branch, "transform", None) is not None:
+        while branch is not None and getattr(branch, "transform", None) is not None:
             transform = branch.transform
             coefficients = getattr(branch.control, "coefficients", None)
             if transform in ("identity", "inverse") and _is_unitless(
@@ -2587,6 +2587,7 @@ class Property:
     """
 
     _project_root: Path
+    _derived_symbols: frozenset[str]
 
     def __init__(
         self,

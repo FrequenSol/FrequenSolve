@@ -207,16 +207,16 @@ class ShotProfileJob:
 
     def _run_split_step(
         self,
-        solver,
+        solver: str | os.PathLike[str],
         *,
-        reference_slowness,
-        samples,
-        levels=None,
-        dual=None,
-        reflectivity=None,
-        threads=1,
-        scratch=None,
-    ):
+        reference_slowness: Any,
+        samples: Any,
+        levels: Any = None,
+        dual: Any = None,
+        reflectivity: Any = None,
+        threads: int = 1,
+        scratch: str | os.PathLike[str] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
         """Experimental sparse split-step action with fixed per-interval reference slowness.
 
         Return the section, gathers, and optional derivative with respect to s in s/m.

@@ -102,7 +102,9 @@ def _angles_in_radians(delta_theta: Any) -> np.ndarray:
         is_quantity(item) for item in delta_theta
     ):
         # A list mixing quantities and bare numbers: one angle per item.
-        if any(np.ndim(getattr(item, "magnitude", item)) for item in delta_theta):
+        if any(
+            np.asarray(getattr(item, "magnitude", item)).ndim for item in delta_theta
+        ):
             raise ValueError(message)
         shape, items = (len(delta_theta),), list(delta_theta)
     else:

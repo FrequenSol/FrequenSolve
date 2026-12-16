@@ -5,17 +5,21 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Mapping
 from uuid import uuid4
 
 import h5py
 import numpy as np
+import xarray as xr
+
+from frequensolve.geometry.grids import CartesianGrid
 
 from ._extended_result import image_layout, midpoint_layout, open_image
-from .extended_image import _numbers
+from .extended_image import HalfShifts, _numbers
 from .extended_job import ExtendedImageJob
 
 
-def _columns(values, shifts):
+def _columns(values: np.ndarray, shifts: HalfShifts) -> np.ndarray:
     """Convert labeled order to the time-fast order used by the native stack."""
     a = values.reshape(-1, *shifts.shape)
     if shifts._paired:
@@ -64,19 +68,19 @@ class ImageDomainProblem:
 
     def __init__(
         self,
-        problem,
+        problem: Any,
         *,
-        grid,
-        shifts,
-        midpoints=None,
-        spectrum=None,
-        weights=None,
-        contributions="all",
-        imaging_stride=1,
-        checkpoint_interval=None,
-        reuse_background=True,
-        procs_per_job=1,
-    ):
+        grid: CartesianGrid,
+        shifts: HalfShifts,
+        midpoints: Mapping[str, Any] | None = None,
+        spectrum: Any = None,
+        weights: Any = None,
+        contributions: str = "all",
+        imaging_stride: int = 1,
+        checkpoint_interval: int | None = None,
+        reuse_background: bool = True,
+        procs_per_job: int = 1,
+    ) -> None:
         from ._transient_problem import TransientImagingProblem, _misfit_payload
         from .controls import MeshParameters
         from .problem import ImagingProblem
@@ -183,6 +187,7 @@ class ImageDomainProblem:
                 "transient_rtm"
             ]
         else:
+            assert self._frequency is not None
             self._options = self._frequency.configure(self._migration)
         if contributions != "all":
             self._options["contributions"] = contributions
@@ -192,11 +197,11 @@ class ImageDomainProblem:
         self.shape = self._shape + shifts.shape
 
     @property
-    def midpoints(self):
+    def midpoints(self) -> Mapping[str, Any]:
         """Return the selected midpoint coordinates in the image grid units."""
         return copy.deepcopy(self._migration.midpoints)
 
-    def _run(self, v, options, gradient=False):
+    def _run(self, v: Any, options: dict[str, Any], gradient: bool = False) -> Any:
         if self._frequency is not None:
             return self._frequency.evaluate(self, v, options, gradient)
         base = self.problem
@@ -244,7 +249,7 @@ class ImageDomainProblem:
             image_ranks=self.procs_per_job,
         )
 
-    def read_image(self, lin):
+    def read_image(self, lin: Any) -> xr.DataArray:
         """Open the committed signed stack from a previous image or focus evaluation."""
         migration = copy.copy(self._migration)
         migration.native_job = lin.job
@@ -252,11 +257,11 @@ class ImageDomainProblem:
         image.attrs.update(contributions=self.contributions, shot_reduction="sum")
         return image
 
-    def image(self, v=None):
+    def image(self, v: Any = None) -> xr.DataArray:
         """Return the signed stack before applying a focusing penalty."""
         return self.read_image(self._run(v, {"action": "image"}))
 
-    def point_spread(self, v=None, *, reflectivity=None):
+    def point_spread(self, v: Any = None, *, reflectivity: Any = None) -> xr.DataArray:
         """Demigrate unit spikes or given midpoint amplitudes and remigrate."""
         if self._frequency is not None:
             raise NotImplementedError(
@@ -275,7 +280,9 @@ class ImageDomainProblem:
             options["reflectivity"] = r.ravel().tolist()
         return self.read_image(self._run(v, options))
 
-    def illumination_gain(self, v=None, *, stabilization=1e-3):
+    def illumination_gain(
+        self, v: Any = None, *, stabilization: float = 1e-3
+    ) -> np.ndarray:
         """Estimate Yang and Sava (2015) equation 15 on the selected support.
 
         Apply the zero-lag normal operator to the migrated reflectivity r.
@@ -291,8 +298,8 @@ class ImageDomainProblem:
         if not np.isfinite(stabilization) or stabilization <= 0:
             raise ValueError("Use positive finite stabilization")
         origin = []
-        for axis in self.shifts.coords.values():
-            origin.append(axis.values == 0)
+        for dim in self.shifts.dims:
+            origin.append(self.shifts.coords[dim].values == 0)
         if self.shifts._paired:
             zero = np.logical_and.reduce(origin)
         else:
@@ -302,7 +309,7 @@ class ImageDomainProblem:
         if np.count_nonzero(zero) != 1:
             raise ValueError("Include exactly one all-zero shift")
 
-        def sample(data):
+        def sample(data: xr.DataArray) -> np.ndarray:
             return data.values[..., zero][..., 0]
 
         r = sample(self.image(v))
@@ -317,7 +324,7 @@ class ImageDomainProblem:
             raise ValueError("Empty or invalid illumination gain")
         return gain / peak
 
-    def illumination(self, v=None, *, sigma=1.0):
+    def illumination(self, v: Any = None, *, sigma: Any = 1.0) -> np.ndarray:
         """Smooth the temporal envelope of the point-spread response in lag samples."""
         from scipy.ndimage import gaussian_filter
         from scipy.signal import hilbert
@@ -343,21 +350,29 @@ class ImageDomainProblem:
         )
         return np.where(valid, smooth, 0.0)
 
-    def dso(self, reference_speed):
+    def dso(self, reference_speed: Any) -> np.ndarray:
         """Differential semblance distance in metres at a fixed reference speed."""
         v = np.broadcast_to(_numbers(reference_speed, "m/s"), self._shape)
         if not np.all(np.isfinite(v)) or np.any(v <= 0):
             raise ValueError("Reference speed must be positive")
         v = v.reshape(*self._shape, *[1] * len(self.shifts.shape))
         distance = np.zeros(self.shape)
-        for i, (name, axis) in enumerate(self.shifts.coords.items()):
+        for i, name in enumerate(self.shifts.dims):
+            axis = self.shifts.coords[name]
             shape = [1] * len(self.shifts.shape)
             shape[0 if self.shifts._paired else i] = -1
             a = axis.values.reshape(shape)
             distance += (a * v if name == "time" else a) ** 2
         return np.sqrt(distance)
 
-    def objective(self, operator, *, maximize=False, weights=1.0, normalize=False):
+    def objective(
+        self,
+        operator: Any,
+        *,
+        maximize: bool = False,
+        weights: Any = 1.0,
+        normalize: bool = False,
+    ) -> ImageObjective:
         """Freeze a diagonal focusing operator and its nonnegative sample weights.
 
         The solver sums the shots before squaring. Normalization divides by
@@ -375,7 +390,7 @@ class ImageDomainProblem:
         path = self._write_weights((-1 if maximize else 1) * op**2, w)
         return ImageObjective(self, path, bool(normalize))
 
-    def adjoint(self, v, dual):
+    def adjoint(self, v: Any, dual: Any) -> Any:
         """Apply the image Jacobian transpose to an arbitrary signed gather."""
         q = _numbers(dual, "")
         if q.shape != self.shape:
@@ -384,7 +399,7 @@ class ImageDomainProblem:
         lin = self._run(v, dict(action="adjoint", weights=str(path)), gradient=True)
         return lin.gradient
 
-    def _write_weights(self, coefficient, w):
+    def _write_weights(self, coefficient: np.ndarray, w: np.ndarray) -> Path:
         layout, _ = image_layout(
             self._migration.coords, self._options["extended_image"], 1
         )
@@ -406,7 +421,7 @@ class ImageObjective:
     weights: Path
     normalize: bool
 
-    def linearize(self, v=None, *, gradient=True):
+    def linearize(self, v: Any = None, *, gradient: bool = True) -> Any:
         """Evaluate at v and optionally return the material covector on the original space."""
         return self.problem._run(
             v,
@@ -414,11 +429,11 @@ class ImageObjective:
             gradient,
         )
 
-    def value(self, v=None):
+    def value(self, v: Any = None) -> float:
         """Evaluate a line-search trial without storing derivative histories."""
         return self.linearize(v, gradient=False).value
 
-    def value_and_gradient(self, v=None):
+    def value_and_gradient(self, v: Any = None) -> tuple[float, np.ndarray]:
         """Evaluate the objective and flat gradient in the active coordinates."""
         lin = self.linearize(v)
         return lin.value, lin.gradient.values

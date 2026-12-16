@@ -1216,7 +1216,9 @@ def _tessellated(mesh: pv.DataSet) -> pv.DataSet:
     error 16 times smaller, below a pixel at ordinary sizes.
     """
 
-    import vtkmodules.vtkCommonDataModel as vtk  # type: ignore[import-not-found]
+    from importlib import import_module
+
+    vtk = import_module("vtkmodules.vtkCommonDataModel")
 
     types = getattr(mesh, "celltypes", None)
     if types is None or not len(types):

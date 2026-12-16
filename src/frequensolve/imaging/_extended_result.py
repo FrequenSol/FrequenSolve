@@ -66,7 +66,9 @@ def plan(
     return spec
 
 
-def image_layout(axes, spec, product_count):
+def image_layout(
+    axes: Mapping[str, xr.DataArray], spec: Mapping[str, Any], product_count: int
+) -> tuple[list[int], list[int]]:
     """Common descriptor for the native image and its dual."""
     groups = len(spec["half_steps"]) // len(axes)
     counts = spec.get("counts", [len(spec["half_times"])] * groups)
@@ -81,12 +83,14 @@ def image_layout(axes, spec, product_count):
     return layout, counts
 
 
-def midpoint_layout(axes, midpoints):
+def midpoint_layout(
+    axes: Mapping[str, xr.DataArray], midpoints: Mapping[str, Any]
+) -> tuple[tuple[str, ...], dict[str, Any], tuple[int, ...]]:
     """Return the labeled spatial dimensions of a window or a list of picks."""
     if any(isinstance(v, xr.DataArray) for v in midpoints.values()):
         coords = {d: ("cip", v.values, axes[d].attrs) for d, v in midpoints.items()}
         return ("cip",), coords, (len(next(iter(midpoints.values()))),)
-    spatial = tuple(reversed(axes))
+    spatial = tuple(axes)[::-1]
     coords = {d: (d, midpoints.get(d, axes[d].values), axes[d].attrs) for d in spatial}
     return spatial, coords, tuple(len(coords[d][1]) for d in spatial)
 
@@ -158,9 +162,10 @@ def open_image(job: ExtendedImageJob, site: Any) -> xr.Dataset:
                 "Committed extended image does not match the requested grid or shifts"
             )
         if not isinstance(native, TransientJob):
+            tomography = getattr(native, "tomography", None)
             expected = (
-                native.tomography["images"]
-                if getattr(native, "tomography", None) is not None
+                tomography["images"]
+                if tomography is not None
                 else [spec.to_fs(name) for name, spec in native.images.items()]
             )
             if definition.get("images") != expected:

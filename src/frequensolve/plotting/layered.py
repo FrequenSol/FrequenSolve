@@ -402,11 +402,11 @@ def _surface_depths(
 ) -> np.ndarray:
     """Evaluate a surface's depth at ``x`` (in ``x_units``) in ``units``."""
 
-    x = np.atleast_1d(np.asarray(x, dtype=float))
+    samples = np.atleast_1d(np.asarray(x, dtype=float))
     coord_attrs = {"units": x_units} if x_units is not None else {}
-    coords = xr.DataArray(dims=["x"], coords={"x": ("x", x, coord_attrs)})
+    coords = xr.DataArray(dims=["x"], coords={"x": ("x", samples, coord_attrs)})
     depth = model._property_on_samples(surface.depth, coords)
-    values = np.broadcast_to(np.asarray(depth.values, dtype=float), x.shape)
+    values = np.broadcast_to(np.asarray(depth.values, dtype=float), samples.shape)
     source_units = surface.depth.units or depth.attrs.get("units")
     if units is not None and source_units is not None:
         values = (values * ureg(source_units)).to(units).magnitude

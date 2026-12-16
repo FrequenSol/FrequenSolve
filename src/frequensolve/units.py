@@ -1271,8 +1271,7 @@ class UnitReport:
         look like km/s or s/km.
 
         Returns:
-            ``{dimension: units}``, such as ``{"length": "km", "velocity":
-            "km/s"}``; empty when nothing looks out of place.
+            ``{dimension: units}``, such as ``{"length": "km", "velocity": "km/s"}``; empty when nothing looks out of place.
         """
 
         magnitudes: Dict[str, List[np.ndarray]] = {}

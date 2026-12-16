@@ -219,7 +219,9 @@ def _resolve_components(
     return resolved
 
 
-def _reciprocal_values(h5, rows, frequencies):
+def _reciprocal_values(
+    h5: h5py.File, rows: np.ndarray, frequencies: np.ndarray
+) -> np.ndarray:
     """Return D(conj(f)) for the reciprocal experiment using the original time record.
 
     A causal pair at f = nu - i a contributes exp(-2 pi a t) at travel

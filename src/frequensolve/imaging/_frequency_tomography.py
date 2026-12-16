@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Mapping
+
+if TYPE_CHECKING:
+    from .tomography import ImageDomainProblem
+    from .extended_job import ExtendedImageJob
 from uuid import uuid4
 
 import h5py
@@ -20,7 +25,9 @@ from .extended_image import _numbers
 from .jobs import ControlGradientJob
 
 
-def _reciprocal_sources(data, frequencies, physics):
+def _reciprocal_sources(
+    data: np.ndarray, frequencies: np.ndarray, physics: str
+) -> np.ndarray:
     """Map shot data to reciprocal loads for a pressure or displacement image.
 
     At a fluid/solid interface pressure drives traction while the reciprocal
@@ -35,7 +42,9 @@ def _reciprocal_sources(data, frequencies, physics):
     return rhs
 
 
-def endpoints(axes, spec, *, columns=False):
+def endpoints(
+    axes: Mapping[str, Any], spec: Mapping[str, Any], *, columns: bool = False
+) -> np.ndarray:
     """Return the x-fast union of the two valid endpoints of every requested pair."""
     n = tuple(len(a) for a in axes.values())
     center = (
@@ -57,8 +66,8 @@ def endpoints(axes, spec, *, columns=False):
         ids = np.flatnonzero(used)
     if columns:
         # Vertical Fourier separation needs only the depth columns touched by a donor.
-        stride = int(np.prod(n[:-1]))
-        ids = (np.arange(n[-1])[:, None] * stride + np.unique(ids % stride)).ravel()
+        width = int(np.prod(n[:-1]))
+        ids = (np.arange(n[-1])[:, None] * width + np.unique(ids % width)).ravel()
     if not len(ids):
         raise ValueError("No requested endpoint pair is inside the grid")
     return np.column_stack(
@@ -78,7 +87,7 @@ class FrequencyEvaluation:
 
 
 class FrequencyMigration:
-    def __init__(self, base, spectrum, weights):
+    def __init__(self, base: Any, spectrum: Any, weights: Any) -> None:
         f = np.asarray(base.frequencies, complex)
         if (
             not len(f)
@@ -117,10 +126,10 @@ class FrequencyMigration:
             raise ValueError("Use fixed data without spectral derivatives")
         # This template supplies the grid layout only. The paired solver jobs
         # below carry the full complex frequencies and compensated source loads.
-        self.template = FrequencyDomainJob("image_template", sim, f.real)
+        self.template = FrequencyDomainJob("image_template", sim, f.real.tolist())
         self.base = base
 
-    def configure(self, migration):
+    def configure(self, migration: ExtendedImageJob) -> dict[str, Any]:
         import frequensolve as fs
 
         base = self.base
@@ -250,7 +259,9 @@ class FrequencyMigration:
             images=[dict(name="image", IC=ic)],
         )
 
-    def evaluate(self, p, v, options, gradient):
+    def evaluate(
+        self, p: ImageDomainProblem, v: Any, options: Mapping[str, Any], gradient: bool
+    ) -> FrequencyEvaluation:
         from .problem import _vector_from_file
 
         base = self.base
@@ -284,7 +295,9 @@ class FrequencyMigration:
             and base._solver_supports("imaging.frequency.tomography.background")
         )
 
-        def make_job(dual=None, source=None):
+        def make_job(
+            dual: Path | None = None, source: ControlGradientJob | None = None
+        ) -> ControlGradientJob:
             spec = dict(p._options)
             if dual is not None:
                 spec["weights"] = str(dual)
@@ -310,7 +323,7 @@ class FrequencyMigration:
                 current=current,
                 active=[unqualified_block_name(k) for k in base.full_space.blocks],
                 misfit=dict(receiver_groups=[dict(name="endpoints")]),
-                weights=self.weights if dual is not None else None,
+                weights=self.weights.tolist() if dual is not None else None,
                 sensitivity_quadrature="wavefield",
                 gram_derivative="total",
             )
@@ -346,7 +359,13 @@ class FrequencyMigration:
                     )
 
     @staticmethod
-    def _objective_dual(p, result, options, directory, gradient):
+    def _objective_dual(
+        p: ImageDomainProblem,
+        result: FrequencyEvaluation,
+        options: Mapping[str, Any],
+        directory: Path,
+        gradient: bool,
+    ) -> Path | None:
         """Evaluate the objective on the stack before forming any adjoint loads."""
         data = p.read_image(result)
         from .tomography import _columns

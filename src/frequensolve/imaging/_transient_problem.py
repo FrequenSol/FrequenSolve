@@ -890,13 +890,13 @@ class TransientImagingProblem(ImagingProblem):
         if imaging is not None:
             job.simulation_overrides.setdefault("Solver", {})["transient_rtm"] = imaging
         backend = self.backend
-        if imaging is not None and image_ranks > 1:
+        if imaging is not None:
             # Keep the shared job counter and progress tracker. The baseline,
             # ordinary FWI and sibling objectives retain their own rank policy.
             backend = copy.copy(backend)
             backend.submit_options = {
-                **backend.submit_options,
-                "procs_per_job": image_ranks,
+                **normalize_rank_options(backend.submit_options),
+                "ranks_per_task": image_ranks,
             }
         backend.run(job)
         context.dofs = _job_dofs(job) or context.dofs

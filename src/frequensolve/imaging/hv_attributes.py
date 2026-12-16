@@ -63,8 +63,9 @@ class HVAttribute(UnitInputs):
     _unit_inputs = {"sigma": "length"}
 
     def __post_init__(self) -> Any:
-        if is_quantity(self.sigma_m):
-            object.__setattr__(self, "sigma_m", float(self.sigma_m.to("m").magnitude))
+        width_m: Any = self.sigma_m
+        if is_quantity(width_m):
+            object.__setattr__(self, "sigma_m", float(width_m.to("m").magnitude))
         if self.sigma is not None:
             width = (
                 self.sigma.to("m").magnitude if is_quantity(self.sigma) else self.sigma
