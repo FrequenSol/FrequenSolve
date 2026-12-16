@@ -1621,7 +1621,7 @@ class ExtensionLinearization:
             if self._gradient is None:
                 job = self._solve(model_gradient=True, covector="gradient.h5")
                 self._remember_fit(job)
-                self._gradient = self._model_result(job)
+                self._gradient = self._model_result(job)._as_gradient()
         elif self._solve_reports is None:
             self._remember_fit(self._solve())
 

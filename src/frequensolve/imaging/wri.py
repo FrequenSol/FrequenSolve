@@ -1426,7 +1426,7 @@ class WRIProblem:
         report = self._reports(job, self.penalty, divisor)
         result = WRILinearization(
             value=report.value,
-            gradient=_vector_from_file(file, space),
+            gradient=_vector_from_file(file, space)._as_gradient(),
             point=state.vector(space),
             state=state,
             job=job,

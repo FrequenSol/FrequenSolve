@@ -205,7 +205,9 @@ class BoundRegularization:
         return _values_on(self.space, v)
 
     def _wrap(self, values: np.ndarray) -> ControlVector:
-        return ControlVector(np.asarray(values, dtype=np.float64), self.space)
+        return ControlVector(
+            np.asarray(values, dtype=np.float64), self.space
+        )._as_gradient()
 
     # -- protocol -----------------------------------------------------------------
 

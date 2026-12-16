@@ -322,6 +322,15 @@ material allocation, MPI rank count or thread count.
    space.pack(blocks)                          # back to one ControlVector
    space.bounds                 # optimizer-coordinate bounds derived from limits
 
+For a labelled material block, ``space.pack({"vp": profile})`` converts
+declared units and aligns the named axes to the block's coordinates.
+Transposing the array or reversing a labelled depth axis preserves the
+physical values. Plain arrays keep the flat Sauce ordering used by
+``vector.blocks()``. Grid coefficients vary fastest along the first axis.
+A gradient array reports the control unit in ``coefficient_units``. For
+dimensionless losses such as focusing, ``units`` is its reciprocal. When the
+objective unit is unknown, the gradient leaves ``units`` unset.
+
 Everything that depends on the layout (``blocks``, ``size``, ``slices``,
 ``zeros`` ...) needs the blocks resolved against a simulation: the number of
 profile nodes follows from the subdomain's span, and source blocks expand to
@@ -3771,6 +3780,11 @@ Priors across mesh refinement
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Meshed controls commonly refine at frequency-stage transitions. The default
+A ``GaussianPrior`` accepts a labelled standard deviation per block.
+The SDK converts compatible units and matches coordinates on the reference
+basis before broadcasting. For example, scales of 100 m/s and 0.1 km/s give
+the same velocity penalty. A scalar still applies across the block.
+
 ``GaussianPrior(mesh_measure="volume")`` uses positive lumped material-volume
 weights, normalized by the complete material volume. For coefficient values
 ``m_i``, transferred reference values ``mu_i``, physical scales ``sigma_i`` and

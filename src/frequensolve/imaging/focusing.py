@@ -559,7 +559,9 @@ class FocusingLinearization:
         self.state = state
         self.point = state.vector(self.space)
         self.value = float(value)
-        self.gradient = gradient
+        self.gradient = (
+            None if gradient is None else gradient._as_gradient(dimensionless=True)
+        )
         self.ratio = ratio
         self.details = dict(details or {})
 

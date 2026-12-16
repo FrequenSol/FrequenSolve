@@ -918,7 +918,7 @@ class TransientImagingProblem(ImagingProblem):
         covector = None
         if gradient:
             artifact = ControlVectorFile.read(job.control_gradient_file, native=True)
-            covector = _vector_from_file(artifact, self.space)
+            covector = _vector_from_file(artifact, self.space)._as_gradient()
         linearization = TransientLinearization(
             job,
             state.vector(self.space),

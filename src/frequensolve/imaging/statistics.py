@@ -337,9 +337,14 @@ class BoundGaussianPrior(BoundRegularization):
                     "A Gaussian prior with frozen controls needs the full stage state"
                 )
             full_baseline = baseline.vector(space.without_support()).values
+        source_space = specification.reference.space.without_support()
+        target_space = space.without_support()
+        reference_slices = source_space.full_slices
+        active_slices = space.slices
+        full_slices = space.full_slices
         for name in space.blocks:
             block = space.block(name)
-            unit = material_units(space, block)
+            unit = block.value_units or material_units(space, block)
             self.units[name] = unit
             value = specification.std
             if isinstance(value, Mapping):
@@ -350,19 +355,11 @@ class BoundGaussianPrior(BoundRegularization):
                     )
                 key = keys[0]
                 value = value[key]
-            if hasattr(value, "to"):
-                if unit is None:
-                    raise ValueError(
-                        f"Property units are required for {block.address!r}"
-                    )
-                value = value.to(unit).magnitude
+            source = source_space.block(name)
+            value = source_space._block_array(source, value, units=unit, broadcast=True)
             if np.iscomplexobj(value):
                 raise ValueError("Gaussian prior scale must be real")
-            source_space = specification.reference.space.without_support()
-            source = source_space.block(name)
-            source_values = specification.reference.values[
-                source_space.full_slices[name]
-            ]
+            source_values = specification.reference.values[reference_slices[name]]
             array = (
                 np.broadcast_to(np.asarray(value, dtype=float), source.shape)
                 .ravel(order="F")
@@ -383,14 +380,12 @@ class BoundGaussianPrior(BoundRegularization):
                 if specification.mesh_measure == "coefficients":
                     scale = scale * np.sqrt(measure)
                 self.measure_weights[name] = measure
-            elif source_space.restrict(name).equivalent(
-                space.without_support().restrict(name)
-            ):
+            elif source_space.restrict(name).equivalent(target_space.restrict(name)):
                 mean, scale = source_values, array
             else:
                 # Basis fields are transferred, never covariance marginals.
                 old = source_space.restrict(name)
-                new = space.without_support().restrict(name)
+                new = target_space.restrict(name)
                 mean = old.transfer_to(new, ControlVector(source_values, old)).values
                 scale = old.transfer_to(new, ControlVector(array, old)).values
                 if np.any(scale <= 0):
@@ -398,11 +393,11 @@ class BoundGaussianPrior(BoundRegularization):
                         "Transferred Gaussian scale is not positive; declare a prior on the target basis"
                     )
             active = space._mask_of(block)
-            self.reference[space.slices[name]] = mean[active]
-            self.std[space.slices[name]] = scale[active]
+            self.reference[active_slices[name]] = mean[active]
+            self.std[active_slices[name]] = scale[active]
             if not active.all():
                 assert full_baseline is not None
-                frozen_points.append(full_baseline[space.full_slices[name]][~active])
+                frozen_points.append(full_baseline[full_slices[name]][~active])
                 frozen_means.append(mean[~active])
                 frozen_scales.append(scale[~active])
         if isinstance(specification.std, Mapping):
@@ -462,7 +457,7 @@ class BoundGaussianPrior(BoundRegularization):
         return self.frozen_value + self._terms(v)[0]
 
     def gradient(self, v: Any) -> ControlVector:
-        return self._wrap(self._terms(v)[1])
+        return self._wrap(self._terms(v)[1])._as_gradient(dimensionless=True)
 
     def curvature_diagonal(self, v: Any = None) -> np.ndarray:
         if v is not None and not np.isfinite(self._values(v)).all():

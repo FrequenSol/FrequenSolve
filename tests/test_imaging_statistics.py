@@ -203,6 +203,35 @@ def test_gaussian_prior_and_automatic_fwi_uncertainty_round_trip(tmp_path):
 
 
 @pytest.mark.unit
+def test_labelled_gaussian_prior_preserves_physical_depth_and_scale(tmp_path):
+    problem = _problem(tmp_path, FakeImagingSite(seed=11))
+    problem.linearize()
+    profile = problem.state.to_xarray("vp")
+    assert profile.attrs["units"] == "m/s"
+    std = profile.copy(data=np.linspace(80.0, 160.0, profile.size))
+    point = problem.space.random(seed=12)
+
+    def bind(scale):
+        return im.GaussianPrior(
+            reference=problem.state, std={"vp": scale, "rho": 1.0}
+        ).bind(problem.space, problem=problem)
+
+    reference = bind(std.values)
+    labelled = bind((std[::-1] / 1000).assign_attrs(units="km/s"))
+    np.testing.assert_allclose(labelled.std, reference.std)
+    assert labelled.value(point) == pytest.approx(reference.value(point))
+    np.testing.assert_allclose(
+        labelled.gradient(point).values, reference.gradient(point).values
+    )
+    np.testing.assert_allclose(
+        labelled.curvature_diagonal(), reference.curvature_diagonal()
+    )
+    assert labelled.gradient(point).to_xarray("vp").attrs["units"] == "s/m"
+    with pytest.raises(ValueError, match="depth"):
+        bind(std.assign_coords(depth=std.depth + 5))
+
+
+@pytest.mark.unit
 def test_lattice_gaussian_prior_is_evaluated_without_a_curvature_site(tmp_path):
     # FakeImagingSite has no curvature support; lattice priors never need it.
     problem = _problem(tmp_path, FakeImagingSite(seed=11))

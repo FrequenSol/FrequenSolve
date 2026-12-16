@@ -3546,7 +3546,9 @@ class Linearization:
                 merged[term] = merged.get(term, 0.0) + float(weight) * weighted
         self.report: Dict[str, float] = merged
         self.gradient: Optional[ControlVector] = (
-            None if gradient_file is None else _vector_from_file(gradient_file, space)
+            None
+            if gradient_file is None
+            else _vector_from_file(gradient_file, space)._as_gradient()
         )
         if self.gradient is not None:
             self.gradient._field_factory = self.field

@@ -590,7 +590,9 @@ class RWIProblem:
             sum(w * r["data_objective"] for w, r in zip(weights, reports))
             + reports[0]["regularization"]
         )
-        covector = _vector_from_file(reduce_covectors(job, weights), self.space)
+        covector = _vector_from_file(
+            reduce_covectors(job, weights), self.space
+        )._as_gradient()
         result = RWILinearization(
             value,
             covector,
@@ -762,7 +764,9 @@ class RWIProblem:
         background = final.space.restrict(list(self.space.blocks))
         result = RWILinearization(
             value,
-            ControlVector(final.gradient.values[system.outer], background),
+            ControlVector(
+                final.gradient.values[system.outer], background
+            )._as_gradient(),
             fitted,
             fitted.vector(background),
             final.job,

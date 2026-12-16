@@ -61,6 +61,24 @@ def test_coherent_focus_ratio_is_bounded_and_its_dual_matches_finite_differences
     assert np.real(np.vdot(G, dd)) == pytest.approx(fd, rel=1e-7)
 
 
+def test_gradient_export_separates_objective_and_coefficient_units(tmp_path):
+    fake = FakeImagingSite(seed=7)
+    _, problem = _problem(tmp_path, fake, misfit=unit_misfit(["surface"]))
+    lin = problem.linearize()
+    units = lin.point.to_xarray("vp").attrs["units"]
+    unknown = lin.gradient.to_xarray("vp")
+    assert unknown.attrs["coefficient_units"] == units
+    assert "units" not in unknown.attrs
+    grad = problem.focus(im.Focusing(window=0.1)).gradient(
+        np.linspace(0.1, 0.8, problem.space.size)
+    )
+    for vector in (grad, grad.copy(), -grad, grad + grad):
+        attrs = vector.to_xarray("vp").attrs
+        assert attrs["coefficient_units"] == units
+        assert attrs["units"] == {"m/s": "s/m", "km/s": "s/km"}[units]
+    assert lin.point.to_xarray("vp").attrs["units"] == units
+
+
 def test_linearization_exposes_modeled_and_observed_rows(tmp_path):
     fake = FakeImagingSite(seed=7)
     _, problem = _problem(tmp_path, fake)

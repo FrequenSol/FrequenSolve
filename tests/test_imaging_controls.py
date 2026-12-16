@@ -599,6 +599,57 @@ def test_qualified_ordering_follows_authoring_and_restrict(simulation):
     assert single.blocks == ("model.vp",)
 
 
+def test_pack_aligns_labelled_grid_and_converts_nodes_and_values(simulation):
+    space = im.ControlSpace(speed=im.GridParameters("vp", "water", shape=(4, 3))).bind(
+        simulation
+    )
+    v = im.ControlVector(np.arange(space.size, dtype=float), space)
+    grid = v.to_xarray("speed")
+    np.testing.assert_array_equal(space.pack({"speed": grid}).values, v.values)
+    np.testing.assert_array_equal(space.pack(v.blocks()).values, v.values)
+    changed = grid.transpose("z", "x").isel(x=[2, 0, 3, 1], z=slice(None, None, -1))
+    x = changed.x
+    xkm = u.Quantity(x.values, x.attrs["units"]).to("km").magnitude
+    other = changed.assign_coords(
+        x=xr.DataArray(xkm.astype("f4"), dims="x", attrs={"units": "km"})
+    )
+    other = (other * 1000).assign_attrs(units="m/s")
+    np.testing.assert_allclose(space.pack({"speed": other}).values, v.values)
+    with pytest.raises(ValueError, match="Coordinate 'x'"):
+        space.pack({"speed": grid.assign_coords(x=grid.x + 1)})
+    np.testing.assert_allclose(
+        space.pack({"speed": v.values * 1000 * u.m / u.s}).values, v.values
+    )
+
+
+def test_source_export_shares_slices_and_expands_only_requested_rows(
+    simulation, monkeypatch
+):
+    space = im.ControlSpace(src=im.SourceParameters(position=True)).bind(simulation)
+    space = space.with_support({"source.1.position": [True, False]})
+    vector = space.random(seed=19)
+    expected = vector.blocks()
+    original = im.ControlSpace.slices.fget
+    calls = []
+
+    def slices(self):
+        calls.append(1)
+        return original(self)
+
+    def unexpected(*args):
+        pytest.fail("Export expanded the full control vector")
+
+    monkeypatch.setattr(im.ControlSpace, "slices", property(slices))
+    monkeypatch.setattr(im.ControlSpace, "to_sauce_vector", unexpected)
+    arrays = vector.to_xarray(frozen=-42.0)
+    assert len(calls) == 1
+    assert arrays["src.position"].values[0, 1] == -42
+    np.testing.assert_array_equal(
+        arrays["src.signature"].values[:, 0],
+        [expected[f"source.{i}.signature"][0] for i in (1, 2)],
+    )
+
+
 def test_pack_and_unpack_round_trip_with_complex_source_blocks(simulation):
     bound = _full_space().bind(simulation).restrict(["src", "vp"])
     assert bound.block("source.1.signature").complex

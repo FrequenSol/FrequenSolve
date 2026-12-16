@@ -106,7 +106,7 @@ class _WeightedLinearization:
         self.gradient = (
             None
             if any(p.gradient is None for p in parts)
-            else self._sum([p.gradient for p in parts])
+            else self._sum([p.gradient for p in parts])._as_gradient()
         )
         if self.gradient is not None:
             self.gradient._field_factory = self.field

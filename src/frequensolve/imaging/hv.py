@@ -169,7 +169,7 @@ class HVLinearization:
         self.space = problem.space
         self.point = state.vector(self.space)
         self.value = float(value)
-        self.gradient = gradient
+        self.gradient = gradient._as_gradient()
         self.curvature_job: ControlGradientJob | None = None
         self._normal: Any = None
         self._receiver_normal: Any = None

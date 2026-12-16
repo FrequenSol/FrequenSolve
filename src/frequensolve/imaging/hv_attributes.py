@@ -360,7 +360,7 @@ class AttributeLinearization:
 
     def ensure_gradient(self) -> Any:
         if self.gradient is None:
-            self.gradient = self.jets.vjp(self.dual)
+            self.gradient = self.jets.vjp(self.dual)._as_gradient()
             self.gradient._field_factory = self.field
 
     @property

@@ -704,6 +704,57 @@ def _unit_factor(source: Optional[str], target: Optional[str]) -> float:
     return float(Q_(1.0, source).to(target).magnitude)
 
 
+def _block_magnitudes(
+    values: Any, declared: Optional[str], target: Optional[str]
+) -> np.ndarray:
+    """Preserve unlabelled magnitudes, converting explicit labels before NumPy can strip them."""
+    if is_quantity(values):
+        if not target:
+            raise ValueError("A target unit is required for quantity-valued controls")
+        return np.asarray(values.to(target).magnitude)
+    array = np.asarray(values)
+    if not declared or declared == target:
+        return array
+    if not target:
+        raise ValueError(
+            f"Cannot resolve units {declared!r} for a block with unknown units"
+        )
+    return array * _unit_factor(declared, target)
+
+
+def _coordinate_order(
+    axis: np.ndarray, expected: np.ndarray, dim: str
+) -> Optional[np.ndarray]:
+    """Match labelled nodes one-to-one, allowing float32 roundoff below a fraction of the local spacing."""
+    expected = np.asarray(expected)
+    if np.array_equal(axis, expected):
+        return None
+    if axis.shape != expected.shape:
+        raise ValueError(f"Coordinate {dim!r} has the wrong length for this control")
+    src = np.argsort(axis, kind="stable")
+    dst = np.argsort(expected, kind="stable")
+    actual = axis[src]
+    target = expected[dst]
+    if not np.array_equal(actual, target):
+        if not (
+            np.issubdtype(actual.dtype, np.number)
+            and np.issubdtype(target.dtype, np.number)
+        ):
+            raise ValueError(f"Coordinate {dim!r} does not match the control nodes")
+        target = target.astype(float)
+        tolerance = 2 * np.finfo(np.float32).eps * np.maximum(1.0, np.abs(target))
+        gaps = 0.25 * np.diff(target)
+        tolerance[:-1] = np.minimum(tolerance[:-1], gaps)
+        tolerance[1:] = np.minimum(tolerance[1:], gaps)
+        if not np.all(np.abs(actual - target) <= tolerance):
+            raise ValueError(f"Coordinate {dim!r} does not match the control nodes")
+    if np.array_equal(src, dst):
+        return None
+    order = np.empty_like(src)
+    order[dst] = src
+    return order
+
+
 def _limit_in(
     value: Any, units: Optional[str], prop: str, defaults: UnitDefaults
 ) -> Optional[float]:
@@ -3656,9 +3707,55 @@ class ControlSpace(UnitInputs):
             raise ValueError(f"vector has {array.size} entries; expected {self.size}")
         return array
 
+    def _block_array(
+        self,
+        block: ResolvedBlock,
+        values: Any,
+        *,
+        units: Optional[str],
+        broadcast: bool = False,
+    ) -> np.ndarray:
+        """Resolve physical labels before a block is flattened or broadcast."""
+        if not isinstance(values, xr.DataArray):
+            return _block_magnitudes(values, None, units)
+        data = values
+        if block.coords and data.ndim:
+            dims = [d for d in block.dims if d in data.dims]
+            if len(dims) != data.ndim:
+                # Unlabelled positional arrays keep the existing layout convention.
+                if not data.coords and not dims:
+                    return _block_magnitudes(data.data, data.attrs.get("units"), units)
+                raise ValueError(
+                    f"block {block.name!r} expects axes {block.dims}, got {data.dims}"
+                )
+            data = data.transpose(*dims)
+            axis_units = self._axis_units(block)
+            for dim in dims:
+                if dim not in data.coords:
+                    if data.sizes[dim] != len(block.coords[dim]) and not (
+                        broadcast and data.sizes[dim] == 1
+                    ):
+                        raise ValueError(
+                            f"Axis {dim!r} has the wrong length for block {block.name!r}"
+                        )
+                    continue
+                coord = data.coords[dim]
+                axis = _block_magnitudes(
+                    coord.data, coord.attrs.get("units"), axis_units.get(dim)
+                )
+                order = _coordinate_order(axis, block.coords[dim], dim)
+                if order is not None:
+                    data = data.isel({dim: order})
+        array = _block_magnitudes(data.data, data.attrs.get("units"), units)
+        if broadcast and block.coords:
+            return array.reshape(tuple(data.sizes.get(d, 1) for d in block.dims))
+        return array if broadcast else array.ravel(order="F")
+
     def pack(self, values: Mapping[str, Any]) -> "ControlVector":
         """Pack per-block arrays (Sauce layout, complex allowed) into a vector.
 
+        Labelled xarray blocks are aligned by dimension and coordinate and
+        converted to coefficient units. Plain arrays use Sauce layout.
         Keys may be user keys, addresses or qualified names; every block must
         be given exactly once.  Missing blocks default to zero when ``values``
         covers a strict subset only if they are entirely frozen.
@@ -3703,7 +3800,7 @@ class ControlSpace(UnitInputs):
         if block.name in seen:
             raise ValueError(f"block {block.name!r} given twice")
         seen.add(block.name)
-        array = np.asarray(values)
+        array = self._block_array(block, values, units=block.value_units)
         if np.iscomplexobj(array):
             if not block.complex:
                 raise ValueError(f"block {block.name!r} is real; got complex values")
@@ -4541,7 +4638,7 @@ def _axis_label(name: str, block: ResolvedBlock) -> str:
     return f"{name} [{block.units}]" if block.units else name
 
 
-def _value_label(block: ResolvedBlock) -> str:
+def _value_label(block: ResolvedBlock, vector: Optional["ControlVector"] = None) -> str:
     """Label for a block's coefficient values: its address and their units.
 
     ``block.units`` are the units of the coordinates. The coefficient units
@@ -4552,6 +4649,8 @@ def _value_label(block: ResolvedBlock) -> str:
     units = getattr(block, "value_units", None)
     if not units and block.transform in ("log", "logit"):
         units = "dimensionless"
+    if vector is not None and vector._gradient_of is not None:
+        units = vector._value_attrs(block).get("units")
     return f"{block.address} [{units}]" if units else block.address
 
 
@@ -4577,19 +4676,19 @@ def _draw_block_group(
             # coordinate down (larger depth lower when it grows downwards).
             (line,) = ax.plot(values, coords, **kwargs)
             ax.set_ylabel(_axis_label(block.axis_label or axis, block))
-            ax.set_xlabel(_value_label(block))
+            ax.set_xlabel(_value_label(block, vector))
             if block.downward and not ax.yaxis_inverted():
                 ax.invert_yaxis()
         else:
             (line,) = ax.plot(coords, values, **kwargs)
             ax.set_xlabel(_axis_label(axis, block))
-            ax.set_ylabel(_value_label(block))
+            ax.set_ylabel(_value_label(block, vector))
         ax.set_title(block.name)
         return line
     kwargs.setdefault("marker", "o")
     (line,) = ax.plot(np.arange(values.size), values, **kwargs)
     ax.set_xlabel("center" if block.kind == "interface" else "coefficient")
-    ax.set_ylabel(_value_label(block))
+    ax.set_ylabel(_value_label(block, vector))
     ax.set_title(block.name)
     return line
 
@@ -4631,7 +4730,7 @@ def _draw_lattice(
     if vertical in _VERTICAL_AXES and not ax.yaxis_inverted():
         ax.invert_yaxis()
     ax.set_title(block.name)
-    ax.figure.colorbar(mesh, ax=ax, label=_value_label(block))
+    ax.figure.colorbar(mesh, ax=ax, label=_value_label(block, vector))
     return mesh
 
 
@@ -4697,6 +4796,25 @@ class ControlVector:
         self._values = array
         self.space = space
         self._field_factory: Optional[Callable[..., Any]] = None
+        self._gradient_of: Optional[str] = None
+
+    def _as_gradient(self, *, dimensionless: bool = False) -> "ControlVector":
+        """Mark an objective derivative without copying its potentially large coefficient buffer."""
+        result = copy.copy(self)
+        result._gradient_of = "dimensionless" if dimensionless else "unknown"
+        return result
+
+    def _value_attrs(self, block: ResolvedBlock) -> Dict[str, str]:
+        """Separate the optimizer coordinate unit from the unit of an objective derivative."""
+        unit = block.value_units
+        if self._gradient_of is None:
+            return {"units": unit} if unit else {}
+        attrs = {"quantity": "gradient"}
+        if unit:
+            attrs["coefficient_units"] = unit
+            if self._gradient_of == "dimensionless":
+                attrs["units"] = unit_expression(Q_(1, unit).units ** -1)
+        return attrs
 
     # -- ndarray protocol -----------------------------------------------------
 
@@ -4726,8 +4844,8 @@ class ControlVector:
     def copy(self) -> "ControlVector":
         """Return a deep copy of the values on the same space."""
 
-        result = ControlVector(np.array(self._values, copy=True), self.space)
-        result._field_factory = self._field_factory
+        result = copy.copy(self)
+        result._values = self._values.copy()
         return result
 
     def _other(self, other: Any) -> Any:
@@ -4744,6 +4862,8 @@ class ControlVector:
 
     def __add__(self, other: Any) -> "ControlVector":
         result = ControlVector(self._values + self._other(other), self.space)
+        if isinstance(other, ControlVector) and self._gradient_of == other._gradient_of:
+            result._gradient_of = self._gradient_of
         if (
             isinstance(other, ControlVector)
             and self._field_factory == other._field_factory
@@ -4755,6 +4875,8 @@ class ControlVector:
 
     def __sub__(self, other: Any) -> "ControlVector":
         result = ControlVector(self._values - self._other(other), self.space)
+        if isinstance(other, ControlVector) and self._gradient_of == other._gradient_of:
+            result._gradient_of = self._gradient_of
         if (
             isinstance(other, ControlVector)
             and self._field_factory == other._field_factory
@@ -4768,6 +4890,7 @@ class ControlVector:
     def __mul__(self, other: Any) -> "ControlVector":
         result = ControlVector(self._values * self._other(other), self.space)
         if np.ndim(other) == 0:
+            result._gradient_of = self._gradient_of
             result._field_factory = self._field_factory
         return result
 
@@ -4776,6 +4899,7 @@ class ControlVector:
     def __truediv__(self, other: Any) -> "ControlVector":
         result = ControlVector(self._values / self._other(other), self.space)
         if np.ndim(other) == 0:
+            result._gradient_of = self._gradient_of
             result._field_factory = self._field_factory
         return result
 
@@ -4856,7 +4980,9 @@ class ControlVector:
         naming one raises and ``None`` leaves them out. The ``units`` attribute
         is that of the coefficients (``km/s`` for an identity ``vp`` in km/s,
         ``s/km`` for its inverse, ``dimensionless`` for log and logit; absent
-        when unknown) and the coordinates carry the length units.
+        when unknown) and the coordinates carry the length units. For gradients
+        the coefficient unit is in ``coefficient_units``. A dimensionless loss
+        has reciprocal gradient units. Unknown loss units leave ``units`` unset.
         """
 
         if key is None:
@@ -4908,23 +5034,24 @@ class ControlVector:
             sources
         )
         arrays: Dict[str, xr.DataArray] = {}
+        slices = self.space.slices
         for kind, item in order:
             if kind == "source":
-                arrays[item] = self._sources_to_xarray(sources[item], frozen)
+                arrays[item] = self._sources_to_xarray(sources[item], frozen, slices)
             else:
                 name = item.address if unique else item.name
-                arrays[name] = self._block_to_xarray(item, frozen)
+                arrays[name] = self._block_to_xarray(item, frozen, slices)
         return arrays
 
     def _sources_to_xarray(
-        self, blocks: Sequence[ResolvedBlock], frozen: Any
+        self, blocks: Sequence[ResolvedBlock], frozen: Any, slices: Mapping[str, slice]
     ) -> xr.DataArray:
         """Render one source quantity, one row per source."""
 
         quantity = blocks[0].quantity or "value"
         rows = []
         for block in blocks:
-            values = self._block_values(block, frozen)
+            values = self._block_values(block, frozen, slices=slices)
             rows.append(_deinterleave(values) if block.complex else values)
         width = len(rows[0])
         if any(len(row) != width for row in rows):
@@ -4944,19 +5071,16 @@ class ControlVector:
             attrs={"quantity": quantity, "transform": blocks[0].transform},
         )
 
-    def _block_to_xarray(self, block: ResolvedBlock, frozen: Any) -> xr.DataArray:
+    def _block_to_xarray(
+        self, block: ResolvedBlock, frozen: Any, slices: Mapping[str, slice]
+    ) -> xr.DataArray:
         if block.kind == "mesh":
             raise NotImplementedError(
                 f"mesh block {block.name!r} has no lattice; use ControlVector.to_mesh"
             )
-        if block.kind == "source":
-            return self._sources_to_xarray([block], frozen)
         if not block.coords:
             raise ValueError(f"block {block.name!r} carries no coordinates")
-        full = self.space.to_sauce_vector(self)
-        values = np.array(full[self.space.full_slices[block.name]], copy=True)
-        mask = self.space._mask_of(block)
-        values[~mask] = frozen
+        values = self._block_values(block, frozen, slices=slices)
         if block.complex:
             values = _deinterleave(values)
         data = values.reshape(block.shape, order="F")
@@ -4967,8 +5091,7 @@ class ControlVector:
             if name not in block.dims and len(block.dims) == 1
         }
         attrs: Dict[str, Any] = {"block": block.name, "transform": block.transform}
-        if block.value_units:
-            attrs["units"] = block.value_units
+        attrs.update(self._value_attrs(block))
         if block.coordinate_system:
             attrs["coordinate_system"] = block.coordinate_system
         result = xr.DataArray(
@@ -4988,12 +5111,21 @@ class ControlVector:
                     result.coords[name].attrs["units"] = block.units
         return result
 
-    def _block_values(self, block: ResolvedBlock, frozen: Any = np.nan) -> np.ndarray:
-        """Return one block in the Sauce layout with frozen DOFs set to ``frozen``."""
-
-        full = self.space.to_sauce_vector(self)
-        values = np.array(full[self.space.full_slices[block.name]], copy=True)
-        values[~self.space._mask_of(block)] = frozen
+    def _block_values(
+        self,
+        block: ResolvedBlock,
+        frozen: Any = np.nan,
+        *,
+        slices: Optional[Mapping[str, slice]] = None,
+    ) -> np.ndarray:
+        """Expand just this block, sharing one slice map across a multi-block export."""
+        if slices is None:
+            slices = self.space.slices
+        active = self._values[slices[block.name]]
+        if active.size == block.size:
+            return active.copy()
+        values = np.full(block.size, frozen, dtype=self._values.dtype)
+        values[self.space._mask_of(block)] = active
         return values
 
     def _grid_sampling(
@@ -5152,7 +5284,7 @@ class ControlVector:
         result, operator, valid = self._grid_sampling(grid, key, context=context)
         block = self.space.block(key)
         mask = self.space._mask_of(block)
-        values = self.space.to_sauce_vector(self)[self.space.full_slices[block.name]]
+        values = self._block_values(block, frozen=0.0)
         if not mask.all():
             operator, supported = _supported_sampling(operator, mask, block.shape)
             valid &= supported.reshape(grid.shape)
@@ -5163,6 +5295,7 @@ class ControlVector:
             block=block.name,
             transform=block.transform,
             representation="sampled_control_coefficients",
+            **self._value_attrs(block),
         )
         return result
 

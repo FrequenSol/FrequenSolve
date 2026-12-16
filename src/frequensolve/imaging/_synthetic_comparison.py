@@ -157,6 +157,7 @@ class SyntheticComparisonLinearization:
             for weight, bound in parts:
                 if weight:
                     self.gradient = self.gradient + weight * bound.gradient()
+            self.gradient = self.gradient._as_gradient()
             self.gradient._field_factory = self.field
         self.jacobian = _Jacobian(self)
         self.normal = self.jacobian.H @ self.jacobian

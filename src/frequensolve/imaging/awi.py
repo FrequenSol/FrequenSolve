@@ -940,7 +940,7 @@ class AWIProblem:
             # Every task uses the identical authored or frozen mesh coefficient basis; runtime
             # registry fingerprints can differ with the frequency-specific mesh.
             total += _vector_from_file(part, lin.space).values
-        lin.gradient = ControlVector(total, lin.space)
+        lin.gradient = ControlVector(total, lin.space)._as_gradient()
         lin.vjp_job = job
 
     def value(self, v: Any = None) -> float:
