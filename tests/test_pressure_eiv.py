@@ -292,3 +292,49 @@ def test_float32_time_coordinates_allow_rounding_but_reject_drift_and_jitter():
     irregular = a.assign_coords(time=times)
     with pytest.raises(ValueError, match="uniformly sampled"):
         im.eiv(irregular, irregular, shifts)
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        1 * ureg.km,
+        slice(1 * ureg.km, 1 * ureg.km),
+        xr.DataArray([1], attrs={"units": "km"}),
+    ],
+)
+def test_midpoint_in_explicit_units_selects_correct_cell(label):
+    x = np.arange(1001.0)
+    field = xr.DataArray(
+        np.broadcast_to(x[:, None], (1001, 2)),
+        dims=("x", "time"),
+        coords={"x": ("x", x, {"units": "m"}), "time": [0.0, 0.004]},
+    )
+    result = im.eiv(field, field, im.HalfShifts(x=0), midpoints={"x": label})
+    np.testing.assert_array_equal(result.x, [1000.0])
+    np.testing.assert_allclose(result, 2.0e6)
+
+
+def test_rounded_coordinates_do_not_hide_a_shift_or_different_bin():
+    x = (np.arange(2001) * 0.01).astype("f4")
+    field = xr.DataArray(
+        np.ones((2001, 2)),
+        dims=("x", "frequency"),
+        coords={
+            "x": ("x", x, {"units": "km"}),
+            "frequency": [4.0, 6.0],
+            "laplace": ("frequency", [-0.2, -0.3]),
+        },
+    )
+    rounded = field.assign_coords(
+        frequency=("frequency", np.array([0.004, 0.006], "f4"), {"units": "kHz"}),
+        laplace=("frequency", np.array([-0.0002, -0.0003], "f4"), {"units": "kHz"}),
+    )
+    shifts = im.HalfShifts(x=10)
+    result = im.eiv(field, rounded, shifts, midpoints={"x": 10.0})
+    np.testing.assert_allclose(result, 2.0)
+    with pytest.raises(ValueError, match="frequency"):
+        im.eiv(field, rounded.assign_coords(frequency=[4.0, 6.001]), shifts)
+    x[300] += 0.001
+    perturbed = field.assign_coords(x=("x", x, {"units": "km"}))
+    with pytest.raises(ValueError, match="uniform"):
+        im.eiv(perturbed, perturbed, shifts)

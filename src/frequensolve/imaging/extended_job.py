@@ -18,7 +18,13 @@ from frequensolve.imaging._extended_result import (
     plan,
 )
 from frequensolve.imaging.data import ObservedData, TraceStoreRef
-from frequensolve.imaging.extended_image import HalfShifts, _index, _numbers, _step
+from frequensolve.imaging.extended_image import (
+    HalfShifts,
+    _index,
+    _midpoint_labels,
+    _numbers,
+    _step,
+)
 from frequensolve.imaging.jobs import (
     ImageKernelJob,
     ImageSpec,
@@ -116,25 +122,8 @@ def _selection(
         raise ValueError("Midpoint and shift axes must agree with the image grid")
     chosen = {}
     for d, labels in midpoints.items():
-        units = axes[d].attrs.get("units") or "m"
         a = axes[d].values
-
-        def snap(v: Any) -> float | None:
-            if v is None:
-                return None
-            value = float(_numbers(v, units))
-            i = round((value - a[0]) / (a[1] - a[0]))
-            if 0 <= i < len(a) and abs(value - a[i]) <= 1.0e-6 * (a[1] - a[0]):
-                return float(a[i])
-            return value
-
-        if isinstance(labels, slice):
-            labels = slice(snap(labels.start), snap(labels.stop), labels.step)
-        else:
-            vector = np.atleast_1d(_numbers(labels, units))
-            if vector.ndim != 1:
-                raise ValueError(f"Expected midpoint labels on {d}")
-            labels = [snap(value) for value in vector]
+        labels = _midpoint_labels(axes[d], labels)
         try:
             subset = xr.DataArray(a, dims=d, coords={d: a}).sel({d: labels})
         except KeyError as exc:
@@ -209,7 +198,7 @@ def _frequency_migration(
             if sim.physics == "coupled" and medium != "coupled":
                 ic = f"fwi:coupled:{medium}"
             kernels[f"fwi_{medium}_{prop}"] = (ic, prop)
-    return ImageKernelJob(
+    job = ImageKernelJob(
         name,
         sim,
         template.f_list,
@@ -225,6 +214,11 @@ def _frequency_migration(
         extended_image=spec,
         backpropagate=mode,
     )
+    if observed is not None and data._source.kind == "job":
+        from ._survey_alignment import align_packed_survey
+
+        align_packed_survey(job, data._source.job, sim)
+    return job
 
 
 def _transient_migration(
@@ -370,7 +364,10 @@ class ExtendedImageJob:
                 acoustic and elastic ICs select the respective contributions.
             midpoints: Spatial labels or inclusive slices in grid units.
             observed: Recorded traces, a compatible completed forward job or
-                a trace store. Omit to image modeled traces.
+                a trace store. Omit to image modeled traces. For completed jobs,
+                unambiguous dense station permutations are aligned by location.
+                Shot order mismatches produce a severe warning and retain
+                positional pairing. Supply unlabelled samples in target units.
             backpropagate: Receiver forcing, either data or residual.
             simulation: Optional replacement simulation for migration.
             weights: One real weight per frequency in template order. Defaults

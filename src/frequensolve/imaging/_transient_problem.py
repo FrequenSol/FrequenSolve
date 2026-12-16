@@ -56,6 +56,7 @@ from frequensolve.imaging._artifacts import (
 )
 from frequensolve.imaging._backend import content_fingerprint, fingerprint
 from frequensolve.imaging._block_digest import block_digest
+from frequensolve.imaging._survey_alignment import _receiver_order, check_sources
 from frequensolve.imaging.controls import ControlSpace, ControlState, ControlVector
 from frequensolve.imaging.data import MissingPolicy, ObservedData, TraceStoreRef
 from frequensolve.imaging.misfit import Loss, Misfit, Normalization
@@ -1705,112 +1706,10 @@ def _physical_job(
     job: TransientJob, target: Any, *, warned: Optional[set[str]] = None
 ) -> bool:
     """A completed job has already applied its own source encoding."""
-    from frequensolve.seismic._source_basis import source_basis
-    from frequensolve.solver_warnings import SolverWarning, warn
-
-    def severe(code: str, detail: str) -> None:
-        if warned is not None:
-            if detail in warned:
-                return
-            warned.add(detail)
-        warn(
-            [
-                SolverWarning(
-                    f"Observed job {job.name!r} {detail}. Traces will be paired by index. "
-                    "Check the shot order and weights before interpreting the image or gradient.",
-                    code=code,
-                    severity="severe",
-                )
-            ]
-        )
-
-    recorded = cast(SeismicSimulation, job.effective_simulation).acquisition
-    saved = job.run_state().get("source_basis")
-    actual = saved or source_basis(recorded)
-    expected = source_basis(target.acquisition)
-    if actual.get("shots") is None or expected["shots"] is None:
-        severe("FS_OBSERVED_SHOTS", "has unverifiable physical shot order")
-    elif actual["shots"] != expected["shots"]:
-        severe(
-            "FS_OBSERVED_SHOTS", "has a different physical shot order, IDs or geometry"
-        )
-
-    # Physical traces are intentionally encoded by the target during staging.
-    if actual.get("encoding") == "physical":
-        return _physical_basis(True, target)
-    if actual.get("encoding") is None or expected["encoding"] is None:
-        severe("FS_OBSERVED_ENCODING", "has an unverifiable source encoding")
-    elif actual["encoding"] != expected["encoding"]:
-        severe(
-            "FS_OBSERVED_ENCODING", "uses a different source encoding from the target"
-        )
-    elif (
-        not saved
-        and recorded.source_encoding is not None
-        and (
-            recorded.source_encoding.file is not None
-            or (
-                recorded.source_encoding.filters is not None
-                and recorded.source_encoding.filters.file is not None
-            )
-        )
-    ):
-        severe(
-            "FS_OBSERVED_ENCODING",
-            "has no record of the original external encoding weights",
-        )
-    return False
-
-
-def _receiver_order(recorded: Any, target: Any) -> Optional[np.ndarray]:
-    """Return the recorded row for each target point in common physical units."""
-    from frequensolve.seismic.receivers import CoordsGrid
-    from frequensolve.units import ureg
-
-    def positions(group: Any) -> Tuple[Any, np.ndarray]:
-        coords = group.coordinates
-        points = np.asarray(coords.get(None), dtype=float)
-        # Match the solver export, including per-axis and file-supplied units.
-        if isinstance(coords, CoordsGrid):
-            system, units = coords.grid.system, coords.grid._export_units()
-        else:
-            system, units = coords.system, coords._payload_units()
-        if not isinstance(units, (list, tuple)):
-            units = [units] * points.shape[-1]
-        axes = [ureg.Quantity(1, unit).to_base_units() for unit in units]
-        frame = (system or "global", tuple(axis.units for axis in axes))
-        return frame, points * [axis.magnitude for axis in axes]
-
-    frame, actual = positions(recorded)
-    expected_frame, expected = positions(target)
-    if frame == expected_frame and actual.shape == expected.shape:
-
-        def matches(a: np.ndarray, b: np.ndarray) -> bool:
-            return bool(np.allclose(a, b, rtol=1e-10, atol=1e-9))
-
-        if matches(actual, expected):
-            return None
-        # Preserve the acquisition order for coincident stations. A permutation
-        # is safe only if each output identifies a unique physical station.
-        src = np.lexsort(actual.T)
-        dst = np.lexsort(expected.T)
-        if matches(actual[src], expected[dst]):
-            for points in (actual[src], expected[dst]):
-                if np.any(
-                    np.all(
-                        np.isclose(points[1:], points[:-1], rtol=1e-10, atol=1e-9),
-                        axis=1,
-                    )
-                ):
-                    raise ValueError(
-                        f"Ambiguous receiver coordinates in {target.name!r}"
-                    )
-            order = np.empty_like(src)
-            order[dst] = src
-            return order
-    raise ValueError(
-        f"Observed receiver group {target.name!r} has different coordinates"
+    physical = check_sources(
+        job, job.effective_simulation, target, transient=True, warned=warned
     )
+    return _physical_basis(physical, target)
 
 
 def _job_traces(
@@ -1833,9 +1732,10 @@ def _job_traces(
         ) from exc
     # Sauce numbers receivers consecutively in the inversion acquisition.
     # Flatten each group independently so unequal component sets stay ragged.
-    recorded = cast(
-        SeismicSimulation, job.effective_simulation
-    ).acquisition.receiver_groups
+    from ._trace_units import convert_components, output_units
+
+    survey = cast(SeismicSimulation, job.effective_simulation)
+    recorded = survey.acquisition.receiver_groups
     by_name = {group.name: group for group in recorded}
     groups = target.acquisition.receiver_groups
     names = [group.name for group in groups]
@@ -1853,7 +1753,7 @@ def _job_traces(
     for group in groups:
         name = group.name
         original = by_name[name]
-        order = _receiver_order(original, group)
+        order = _receiver_order(original, group, survey, target)
         data = dataset.read(name)
         if "receiver" not in data.dims or "time" not in data.dims:
             raise ValueError(
@@ -1881,6 +1781,18 @@ def _job_traces(
             raise ValueError(
                 f"Incompatible components in observed receiver group {name!r}"
             )
+        from_units = dict(
+            zip(
+                (c.name for c in original.device.output_components()),
+                output_units(original, survey),
+            )
+        )
+        to_units = dict(zip(expected, output_units(group, target)))
+        data = convert_components(
+            data,
+            tuple(to_units[c] for c in labels),
+            tuple(from_units[c] for c in labels),
+        )
         if "source" not in data.dims:
             data = data.expand_dims(source=[1])
         if "source" not in data.coords:
@@ -1925,6 +1837,8 @@ def _store_from_job(
     from frequensolve.simulation.simulation import _file_status
     from frequensolve.util.input_hashing import hashing_mode, remember_published_file
 
+    from ._trace_units import output_units
+
     directory = workdir / "observed"
     key = None
     if job.result_manifest_file.is_file():
@@ -1942,7 +1856,8 @@ def _store_from_job(
             receivers = [
                 (
                     g.name,
-                    _receiver_order(recorded[g.name], g),
+                    _receiver_order(recorded[g.name], g, original, target),
+                    output_units(g, target),
                     [c.name for c in g.device.output_components()],
                 )
                 for g in target.acquisition.receiver_groups

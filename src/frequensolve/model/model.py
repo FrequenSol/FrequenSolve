@@ -205,7 +205,9 @@ class ModelSubdomain(UnitInputs, ExtraFieldsMixin):
     def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
         units = _expression_field_units(self.properties)
         for name, prop in self.fields.items():
-            field_units, assumed = units.get(name, (None, False))
+            if name not in units:
+                continue
+            field_units, assumed = units[name]
             if not assumed or prop.units is not None:
                 continue
             if prop.expression is None and _is_unitless(prop.darr):

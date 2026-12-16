@@ -250,9 +250,9 @@ def test_expanded_fingerprint_cache_tracks_source_and_override_changes(
     calls = []
     original = module.expanded_simulation_hash
 
-    def counted(*args):
+    def counted(*args, **kwargs):
         calls.append(1)
-        return original(*args)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(module, "expanded_simulation_hash", counted)
     first = job._artifact_contract_fingerprints()
@@ -260,12 +260,15 @@ def test_expanded_fingerprint_cache_tracks_source_and_override_changes(
     assert len(calls) == 1
     job.override_simulation(Mesh={"adapt": {"f_adapt": 5.6}})
     job.save()
-    assert job._artifact_contract_fingerprints()["simulation"] != first["simulation"]
+    overridden = job._artifact_contract_fingerprints()
+    assert overridden["simulation"] != first["simulation"]
     assert len(calls) == 2
     payload = json.loads(sim._file.read_text())
     payload["Mesh"]["adapt"]["order"] = 4
     sim._file.write_text(json.dumps(payload))
-    job._artifact_contract_fingerprints()
+    updated = job._artifact_contract_fingerprints()
+    assert updated["simulation"] != overridden["simulation"]
+    assert updated == job._artifact_contract_fingerprints()
     assert len(calls) == 3
 
 

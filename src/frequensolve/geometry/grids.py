@@ -15,6 +15,28 @@ from frequensolve.util.mixins import TypeTaggedMixin
 __all__ = ["Grid", "CartesianGrid"]
 
 
+def _grid_tolerance(x: np.ndarray, spacing: float) -> float:
+    """Allow float32 coordinate rounding up to half a percent of a cell."""
+    extent = max(abs(float(x[0])), abs(float(x[-1])))
+    rounding = extent * float(np.finfo(np.float32).eps)
+    if not spacing:
+        return max(1.0e-12, rounding)
+    return max(spacing * 1.0e-5, min(spacing * 0.005, rounding))
+
+
+def _uniform_step(x: np.ndarray, name: str) -> float:
+    """Check deviations from a line, so rounding of adjacent differences cancels."""
+    step = float(x[-1] - x[0]) / (len(x) - 1)
+    if (
+        not step
+        or not np.all(np.diff(x) * np.sign(step) > 0)
+        or np.max(np.abs(x - np.linspace(x[0], x[-1], len(x))))
+        > _grid_tolerance(x, abs(step))
+    ):
+        raise ValueError(f"{name} must be uniformly sampled")
+    return step
+
+
 @register_class
 @dataclass
 class Grid(TypeTaggedMixin, ABC):
@@ -207,11 +229,11 @@ class CartesianGrid(UnitInputs, Grid):
             x = np.asarray(a, dtype=float)
             if x.ndim != 1 or x.size < 2 or not np.all(np.isfinite(x)):
                 raise ValueError(f"Grid axis {d} requires at least two finite values")
-            step = (x[-1] - x[0]) / (len(x) - 1)
-            if step <= 0 or not np.allclose(np.diff(x), step, rtol=1e-5, atol=0.0):
+            if x[-1] <= x[0]:
                 raise ValueError(
                     f"Grid axis {d} must be increasing and uniformly spaced"
                 )
+            step = _uniform_step(x, f"Grid axis {d}")
             self.n.append(len(x))
             self.x0.append(
                 float(x[0]) if unit is None else ureg.Quantity(float(x[0]), unit)

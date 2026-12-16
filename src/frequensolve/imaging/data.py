@@ -500,10 +500,12 @@ def _job_trace_stem(job: Any) -> Path:
 
 
 def _sorted_f_map(metadata: Mapping[str, Any]) -> List[Any]:
-    return [
-        freq
-        for _, freq in sorted(metadata["f_map"].items(), key=lambda item: int(item[0]))
-    ]
+    damping = metadata.get("laplace_map", {})
+    frequencies = []
+    for key, value in sorted(metadata["f_map"].items(), key=lambda item: int(item[0])):
+        laplace = damping.get(int(key), damping.get(str(key), 0.0))
+        frequencies.append(complex(value, laplace) if laplace else value)
+    return frequencies
 
 
 @dataclass(frozen=True)
@@ -517,6 +519,7 @@ class _ObservedSource:
     known_groups: Optional[Tuple[str, ...]] = None
     frequencies: Optional[Tuple[Any, ...]] = None
     job: Any = None
+    manifest: Any = None
 
     def ref_for(
         self,
@@ -593,15 +596,16 @@ def _normalize_source(value: Any, *, label: str) -> _ObservedSource:
         )
         return _ObservedSource(
             kind="job",
+            job=value,
             stem=_job_trace_stem(value),
             known_groups=groups or None,
             frequencies=tuple(value.f_list),
         )
     if _is_trace_dataset(value):
         metadata = value.metadata
-        packed = [entry["path"] for entry in metadata.get("packed_entries", [])]
+        packed = value.manifest.packed_file
         if packed:
-            stem = Path(packed[0]).parent
+            stem = Path(packed)
         elif value.files:
             stem = Path(value.files[0]).parent
         else:
@@ -609,6 +613,7 @@ def _normalize_source(value: Any, *, label: str) -> _ObservedSource:
         groups = tuple(str(name) for name in getattr(value.manifest, "groups", ()))
         return _ObservedSource(
             kind="dataset",
+            manifest=value.manifest,
             stem=stem,
             known_groups=groups or None,
             frequencies=tuple(_sorted_f_map(metadata)),
@@ -618,16 +623,16 @@ def _normalize_source(value: Any, *, label: str) -> _ObservedSource:
     if isinstance(value, Mapping):
         if "_type" in value:
             return _ObservedSource(kind="ref", ref=TraceStoreRef.from_fs(value))
-        groups: Dict[str, ObservedRef] = {}
+        references: Dict[str, ObservedRef] = {}
         for name, item in value.items():
             if isinstance(item, ObservedGroup):
                 raise TypeError(
                     f"{label} mapping values must be paths or trace-store references"
                 )
-            groups[str(name)] = _observed_ref_from_value(item)
-        if not groups:
+            references[str(name)] = _observed_ref_from_value(item)
+        if not references:
             raise ValueError(f"{label} mapping must name at least one receiver group")
-        return _ObservedSource(kind="mapping", groups=groups)
+        return _ObservedSource(kind="mapping", groups=references)
     if isinstance(value, (str, Path)):
         text = str(value).strip()
         if not text:
@@ -870,6 +875,7 @@ class _DataSegment:
     components: Tuple[str, ...]
     sources: Tuple[int, ...]
     receivers: Tuple[int, ...]
+    units: Tuple[str, ...] = ()
 
     @property
     def shape(self) -> Tuple[int, int, int]:
@@ -993,6 +999,8 @@ class DataSpace:
                 group has no components.
         """
 
+        from ._trace_units import output_units
+
         source_count = simulation.acquisition.known_source_field_count()
         if source_count is None:
             raise ValueError(
@@ -1025,6 +1033,7 @@ class DataSpace:
                     components=components,
                     sources=sources,
                     receivers=receivers,
+                    units=output_units(group, simulation),
                 )
             )
         return cls(frequencies=frequencies, segments=segments, dtype=dtype)
@@ -1151,7 +1160,14 @@ class DataSpace:
                 raise ValueError("DataVector belongs to a different DataSpace")
             return np.array(data.values, dtype=self.dtype, copy=True)
         if _is_trace_dataset(data):
-            return self.pack(self._dataset_from_trace_dataset(data))
+            # Each group has its own receiver and component axes. Avoid
+            # xarray padding a ragged acquisition to their Cartesian union.
+            return np.concatenate(
+                [
+                    self._segment_from_trace_dataset(data, seg, seg.group).reshape(-1)
+                    for seg in self.segments
+                ]
+            )
         if isinstance(data, (xr.Dataset, Mapping)):
             chunks = []
             for segment in self.segments:
@@ -1178,7 +1194,28 @@ class DataSpace:
                 raise ValueError(
                     f"Trace group '{segment.group}' is missing dimensions {missing}"
                 )
-            values = da.transpose(*_DATA_DIMS).data
+            from ._trace_units import convert_components
+
+            # A Dataset aligns shared dimensions across groups. Select this
+            # group's actual labels in vector order, leaving bare axes positional.
+            for dim, labels in zip(
+                _DATA_DIMS,
+                (
+                    self.frequencies,
+                    segment.sources,
+                    segment.components,
+                    segment.receivers,
+                ),
+            ):
+                if dim not in da.indexes or np.array_equal(da[dim].values, labels):
+                    continue
+                if not da.indexes[dim].is_unique:
+                    raise ValueError(f"Ambiguous labels on {dim} for {segment.group!r}")
+                index = da.indexes[dim].get_indexer(labels)
+                if np.any(index < 0):
+                    raise ValueError(f"Missing {dim} labels for {segment.group!r}")
+                da = da.isel({dim: index})
+            values = convert_components(da, segment.units).transpose(*_DATA_DIMS).data
         else:
             values = data
         values = np.asarray(values, dtype=self.dtype)
@@ -1189,22 +1226,22 @@ class DataSpace:
             )
         return values.reshape(-1)
 
-    def _dataset_from_trace_dataset(self, traces: Any) -> xr.Dataset:
-        data_vars = {}
-        for segment in self.segments:
-            values = self._segment_from_trace_dataset(traces, segment, segment.group)
-            data_vars[segment.group] = self._group_array(values, segment)
-        return xr.Dataset(data_vars)
-
     def _segment_from_trace_dataset(
         self, traces: Any, segment: _DataSegment, group: str
     ) -> np.ndarray:
         """Read ``segment``'s block from the trace group ``group``."""
 
         values = np.zeros((len(self.frequencies), *segment.shape), dtype=self.dtype)
+        from ._trace_units import scale
+
         for isource, source in enumerate(segment.sources):
             for icomp, component in enumerate(segment.components):
                 fd = traces.fd(group, component, source=source)
+                factor = (
+                    scale(str(fd.attrs.get("units") or ""), segment.units[icomp])
+                    if segment.units
+                    else 1.0
+                )
                 if "frequency" in fd.dims:
                     fd = self._at_frequencies(fd)
                 fd_values = (
@@ -1213,6 +1250,8 @@ class DataSpace:
                 values[:, isource, icomp, :] = np.asarray(fd_values).reshape(
                     len(self.frequencies), len(segment.receivers)
                 )
+                if factor != 1:
+                    values[:, isource, icomp, :] *= factor
         return values
 
     def _at_frequencies(self, fd: xr.DataArray) -> xr.DataArray:
@@ -1232,6 +1271,18 @@ class DataSpace:
             else np.zeros_like(real)
         )
         if not np.any(targets.imag) and not np.any(laplace):
+            if np.array_equal(real, targets.real):
+                return fd
+            if real.size == 1:
+                # A singleton has no interpolation slope. Select the recorded
+                # sample and keep the documented zero outside its support.
+                selected = fd.isel(frequency=np.zeros(targets.size, dtype=int))
+                return selected.assign_coords(frequency=targets.real).where(
+                    xr.DataArray(targets.real == real[0], dims="frequency"), 0.0
+                )
+            indices = fd.get_index("frequency").get_indexer(targets.real)
+            if np.all(indices >= 0):
+                return fd.isel(frequency=indices)
             return fd.interp(frequency=targets.real.tolist(), kwargs={"fill_value": 0})
         available = real + 1j * laplace
         scale = max(float(np.max(np.abs(available), initial=0.0)), 1.0)

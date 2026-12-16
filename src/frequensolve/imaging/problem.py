@@ -2486,15 +2486,17 @@ class ImagingProblem:
         if hasattr(source, "trace_path") and hasattr(source, "f_list"):
             from frequensolve.seismic.traces import TraceDataset
 
-            return DataVector(
-                self.data_space.pack(TraceDataset.from_job(source)), self.data_space
-            )
+            with TraceDataset.from_job(source) as dataset:
+                return DataVector(self.data_space.pack(dataset), self.data_space)
         try:
             from frequensolve.seismic.traces import TraceDataset
         except ImportError:  # pragma: no cover - seismic extras present in tests
             TraceDataset = None  # type: ignore[assignment,misc]
         if TraceDataset is not None and isinstance(source, TraceDataset):
             return DataVector(self.data_space.pack(source), self.data_space)
+        if isinstance(source, ObservedData) and source._source.manifest is not None:
+            with TraceDataset.from_manifest(source._source.manifest) as dataset:
+                return DataVector(self.data_space.pack(dataset), self.data_space)
         from ._observed_store import observed_vector_values
 
         values = observed_vector_values(self.data_space, self._shared.groups)

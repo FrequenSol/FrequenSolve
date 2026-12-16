@@ -483,3 +483,36 @@ def test_units_and_float32_clocks_are_normalized_before_storage(tmp_path):
     time.time.attrs["units"] = "m"
     with pytest.raises(ValueError, match="time coordinates"):
         convert_traces(time, tmp_path / "incompatible.h5", component="p")
+
+
+def test_complex_frequency_round_trip_and_damping_consistency(tmp_path):
+    physical = xr.DataArray(
+        [[1.0 + 2j, 3.0 + 4j]],
+        dims=("trace", "frequency"),
+        coords={"frequency": [4 - 0.2j, 6 - 0.3j]},
+    )
+    path = convert_traces(physical, tmp_path / "spectra.h5", component="p")
+    with h5py.File(path) as h:
+        np.testing.assert_allclose(h["data/frequency/frequency"][:], [4, 6])
+        np.testing.assert_allclose(h["data/frequency/laplace"][:], [-0.2, -0.3])
+    with pytest.raises(ValueError, match="Conflicting"):
+        convert_traces(
+            physical.assign_coords(laplace=-0.4),
+            tmp_path / "conflict.h5",
+            component="p",
+        )
+
+
+def test_complex_time_transform_keeps_requested_laplace_axis(tmp_path):
+    data = np.arange(16, dtype=float).reshape(2, 8)
+    freq = np.array([4.0 - 0.2j, 4.0 - 0.5j])
+    path = convert_traces(
+        data, tmp_path / "time.h5", dt=0.01, component="p", frequencies=freq
+    )
+    with h5py.File(path) as h:
+        np.testing.assert_allclose(h["data/frequency/laplace"][:], freq.imag)
+        bins = h["data/frequency/value"][:]
+    kernel = np.exp(-2j * np.pi * 0.01 * np.arange(8)[:, None] * freq)
+    np.testing.assert_allclose(
+        bins[..., 0] + 1j * bins[..., 1], data @ kernel, rtol=1e-6
+    )

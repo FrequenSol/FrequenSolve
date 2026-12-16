@@ -433,7 +433,11 @@ def phase_velocity_transform(
         taper = gaussian_filter1d(taper, sigma=max(offset.size // 16, 1))
 
     transform = np.empty((frequencies.size, velocities.size), dtype=np.float32)
-    for i, frequency in enumerate(frequencies):
+    from frequensolve.units import Q_
+
+    frequency_unit = trace.frequency.attrs.get("units") or "Hz"
+    hz = Q_(frequencies, frequency_unit).to("Hz").magnitude
+    for i, frequency in enumerate(hz):
         phase = np.exp(1j * 2.0 * np.pi * frequency * offset[:, None] / velocities)
         transform[i, :] = np.abs(data[i, :] @ (phase * taper[:, None]))
 

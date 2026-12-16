@@ -47,7 +47,11 @@ def _axis(values: Any, name: str, *, size: int | None = None) -> np.ndarray:
         raise ValueError(
             f"{name} coordinates must have units compatible with {unit}"
         ) from error
-    values = np.asarray(values, dtype=np.float64)
+    if np.iscomplexobj(values) and name not in ("frequency", "frequencies"):
+        raise ValueError(f"{name} coordinates must be real")
+    values = np.asarray(
+        values, dtype=np.complex128 if np.iscomplexobj(values) else np.float64
+    )
     if size is not None:
         values = np.broadcast_to(values, (size,))
     if values.ndim != 1 or not len(values) or not np.all(np.isfinite(values)):
@@ -204,8 +208,20 @@ class _ArrayTraces:
                 raise ValueError("dt and t0 only apply to time traces")
             if "frequency" not in data.coords:
                 raise ValueError("Frequency traces require frequency coordinates in Hz")
-            self.frequency = _axis(data.frequency, "frequency")
+            frequency = _axis(data.frequency, "frequency")
+            self.frequency = frequency.real
             self.laplace = self._spectral_axis("laplace", 0.0)
+            if np.any(frequency.imag):
+                if "laplace" in data.coords and not np.allclose(
+                    frequency.imag,
+                    self.laplace,
+                    rtol=float(np.finfo(np.float32).eps),
+                    atol=0,
+                ):
+                    raise ValueError(
+                        "Conflicting complex frequency and laplace coordinates"
+                    )
+                self.laplace = frequency.imag
             self.time_power = self._spectral_axis("time_power", 0)
             if np.any(self.frequency < 0) or np.any(self.laplace > 0):
                 raise ValueError(
@@ -697,8 +713,9 @@ def _write_store(
             assert reader.dt is not None and reader.t0 is not None
             frequencies = _axis(frequencies, "frequencies")
             if (
-                np.any(frequencies < 0)
-                or np.any(frequencies > 0.5 / reader.dt)
+                np.any(frequencies.real < 0)
+                or np.any(frequencies.imag > 0)
+                or np.any(frequencies.real > 0.5 / reader.dt)
                 or len(np.unique(frequencies)) != len(frequencies)
             ):
                 raise ValueError(
@@ -717,8 +734,8 @@ def _write_store(
                 rdcc_nbytes=cache_bytes,
                 rdcc_nslots=10007,
             )
-            h5["data/frequency/frequency"] = frequencies
-            h5["data/frequency/laplace"] = np.zeros(len(frequencies))
+            h5["data/frequency/frequency"] = frequencies.real
+            h5["data/frequency/laplace"] = frequencies.imag
             h5["data/frequency/time_power"] = np.zeros(len(frequencies), dtype=np.int32)
         transform = None
         if cached is not None:
@@ -817,7 +834,9 @@ def convert_traces(
     Explicit ID arrays follow flattened trace order. Supply a component name when
     absent from xarray metadata, and component_map to match solver output numbers.
 
-    Time and frequency coordinates use seconds and Hz. NPY payloads stream in
+    Time and frequency coordinates use seconds and Hz. A complex frequency's
+    nonpositive imaginary part supplies Laplace damping. If a separate Laplace
+    coordinate is present, the two declarations must agree. NPY payloads stream in
     bounded blocks; uncommon strided layouts use temporary memory maps.
     ``frequencies`` optionally prepares an unnormalized Fourier cache from time
     samples; the original time data remains available for other coordinates.

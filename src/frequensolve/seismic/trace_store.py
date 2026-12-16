@@ -512,7 +512,7 @@ def _trace_data_dims(dset) -> list[str]:
 
 def _stored_receiver_positions(
     h5: Any, group: str, n_receiver: int
-) -> Optional[tuple[np.ndarray, list[str], str]]:
+) -> Optional[tuple[np.ndarray, list[str], str | list[str]]]:
     """Read one dense group's receiver positions from the survey catalog.
 
     Returns ``(positions, axes, units)`` with ``positions`` shaped
@@ -545,6 +545,8 @@ def _stored_receiver_positions(
     if values.shape != (n_receiver, len(axes)):
         return None
     units = _attr_strings(dset.attrs.get("units", []))
+    if len(units) == len(axes):
+        return values, axes, units
     return values, axes, units[0] if len(units) == 1 else ""
 
 
@@ -2037,7 +2039,14 @@ class TraceStore:
                         coordinates[rows[int(receiver_ids[index])], axis]
                         for index in selected
                     ],
-                    {"long_name": name.upper(), **position_attrs},
+                    {
+                        "long_name": name.upper(),
+                        **(
+                            {"units": units[axis]}
+                            if len(units) == coordinates.shape[1]
+                            else position_attrs
+                        ),
+                    },
                 )
                 for axis, name in enumerate(names[: coordinates.shape[1]])
             }

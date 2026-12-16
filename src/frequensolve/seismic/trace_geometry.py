@@ -351,7 +351,7 @@ def receiver_position_coords(
     positions: Any,
     *,
     axes: Any,
-    units: str,
+    units: str | list[str],
     receiver_group: Any = None,
     dim: str = "receiver",
 ) -> dict[str, Any]:
@@ -360,7 +360,7 @@ def receiver_position_coords(
     Args:
         positions: Positions, ``(n_receiver, n_axis)``.
         axes: Axis names, such as ``("x", "z")`` or ``("x", "y", "z")``.
-        units: Length units of ``positions``.
+        units: Shared unit or one unit per position axis.
         receiver_group: Optional receiver group definition. DAS fibers get
             their gauge centres and a ``distance`` coordinate (arc length
             along the fiber to each gauge centre), see
@@ -378,16 +378,22 @@ def receiver_position_coords(
     distance = None
     if _fiber_device(receiver_group) is not None:
         description = "DAS gauge start"
+        if isinstance(units, list):
+            positions, units = _common_position_units(positions, units)
         centres = fiber_channel_centres(positions, units, receiver_group)
         if centres is not None:
             positions, distance = centres
             description = "DAS gauge centre"
-    unit_attrs = {"units": units} if units else {}
+    axis_units = units if isinstance(units, list) else [units] * len(axes)
     coords: dict[str, Any] = {
         str(axis): (
             dim,
             positions[:, index],
-            {"long_name": str(axis).upper(), **unit_attrs, "description": description},
+            {
+                "long_name": str(axis).upper(),
+                **({"units": axis_units[index]} if axis_units[index] else {}),
+                "description": description,
+            },
         )
         for index, axis in enumerate(axes)
     }
@@ -397,11 +403,30 @@ def receiver_position_coords(
             distance,
             {
                 "long_name": "Distance along fiber",
-                **unit_attrs,
+                "units": units,
                 "description": "arc length from the cable start to the gauge centre",
             },
         )
     return coords
+
+
+def _common_position_units(
+    values: np.ndarray, units: list | tuple
+) -> tuple[np.ndarray, str]:
+    """Normalize Cartesian columns before line selection and DAS distances."""
+    from frequensolve.units import Q_
+
+    if len(units) == 1:
+        return values, str(units[0])
+    if len(units) != values.shape[1] or not all(units):
+        return values, ""
+    common = str(units[0])
+    if any(str(u) != common for u in units):
+        converted = values.copy()
+        for i, u in enumerate(units):
+            converted[:, i] *= float(Q_(1, str(u)).to(common).magnitude)
+        values = converted
+    return values, common
 
 
 def _position_axis_names(trace: xr.DataArray) -> list[str]:
@@ -473,13 +498,22 @@ def _trace_coordinate_axis(
         )
     if not positions:
         return None
-    values = np.column_stack(
-        [
-            np.asarray(to_numpy(trace.coords[name].data), dtype=float)
+    # Compare physical spans, not a kilometre magnitude with a metre
+    # magnitude. Keep the original column index for the shot reference.
+    common = units or next(
+        (
+            str(trace[name].attrs["units"])
             for name in positions
-        ]
+            if trace[name].attrs.get("units")
+        ),
+        "",
     )
-    span = np.nanmax(values, axis=0) - np.nanmin(values, axis=0)
+    span = []
+    for i, name in enumerate(positions):
+        column = _axis_from_coordinate(
+            trace, name, units=common, scale=1.0, coordinate_index=i
+        )
+        span.append(np.nanmax(column.values) - np.nanmin(column.values))
     index = int(np.nanargmax(span))
     if not span[index] > 0:
         return None
@@ -560,6 +594,8 @@ def _group_definition_axis(
     stored = getattr(coordinates, "units", None)
     # Simulation files written since default units give receiver coordinates
     # their units; older ones held bare coordinates in the legacy length.
+    if isinstance(stored, (tuple, list)):
+        values, stored = _common_position_units(values, stored)
     stored_units = (
         unit_expression(stored)
         if stored is not None

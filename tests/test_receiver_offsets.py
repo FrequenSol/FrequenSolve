@@ -111,3 +111,39 @@ def test_offsets_without_positions_raise_instead_of_counting_receivers():
     # Positions assigned by hand are enough.
     placed = gather.assign_coords(x=("receiver", X, {"units": "m"}))
     np.testing.assert_allclose(receiver_offsets(placed, units="m")[0], X - X[0])
+
+
+@pytest.mark.parametrize("x_unit, f_unit", [("km", "Hz"), ("m", "kHz")])
+def test_dispersion_compares_physical_spans_and_uses_hz(tmp_path, x_unit, f_unit):
+    with _dataset(tmp_path, stored_positions=True) as traces:
+        gather = traces.fd("line", "v_z", source=1).load()
+    frequency = (gather.frequency.values * u.Hz).to(f_unit).magnitude
+    gather = gather.assign_coords(
+        x=("receiver", (X * u.m).to(x_unit).magnitude, {"units": x_unit}),
+        z=("receiver", np.arange(len(X)) * 0.5, {"units": "m"}),
+        frequency=("frequency", frequency, {"units": f_unit}),
+    )
+    offsets, _ = receiver_offsets(gather, units="m")
+    np.testing.assert_allclose(offsets, X - SOURCE_X)
+    image = phase_velocity_transform(gather, c_min=10.0, c_max=600.0, units="m")
+    np.testing.assert_allclose(
+        image.phase_velocity.values[image.values.argmax(axis=1)], 300, rtol=0.01
+    )
+    xr.testing.assert_identical(
+        image.frequency, gather.frequency.reset_coords(drop=True)
+    )
+
+
+def test_stored_receiver_axes_keep_individual_units(tmp_path):
+    with _dataset(tmp_path, stored_positions=True) as dataset:
+        manifest = dataset.manifest
+    with h5py.File(tmp_path / "traces.h5", "r+") as h:
+        coords = h["survey/receiver_groups/line/receivers/coordinates"]
+        coords[0] = X / 1000.0
+        coords[1] = np.arange(X.size) * 0.5
+        coords.attrs["units"] = np.asarray(["km", "m"], dtype=h5py.string_dtype())
+    with TraceDataset.from_manifest(manifest) as traces:
+        gather = traces.fd("line", "v_z", source=1)
+        assert gather.x.attrs["units"] == "km"
+        assert gather.z.attrs["units"] == "m"
+        np.testing.assert_allclose(receiver_offsets(gather, units="m")[0], X - SOURCE_X)

@@ -361,3 +361,12 @@ def test_coupled_fwi_separates_medium_contributions(simulation):
     ]
     with pytest.raises(ValueError, match="property"):
         migration(f, images={"water": ("fwi:acoustic", "vs")})
+
+
+def test_float32_grid_in_kilometres_preserves_spacing():
+    x = (np.arange(2001) * 0.01).astype("f4")
+    grid = fs.CartesianGrid(x=x, z=[0.5, 1.0], units="km")
+    assert grid.dx[0] == pytest.approx(0.01)
+    x[500] += 0.001
+    with pytest.raises(ValueError, match="uniform"):
+        fs.CartesianGrid(x=x, z=[0.5, 1.0], units="km")

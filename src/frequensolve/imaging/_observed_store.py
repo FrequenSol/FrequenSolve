@@ -77,10 +77,44 @@ def _frequency_rows(h5: h5py.File, frequencies: np.ndarray) -> list[Optional[int
 
 
 def _row_selection(rows: np.ndarray) -> slice | np.ndarray:
-    """Use a hyperslab when the active trace rows are consecutive."""
-    if rows[-1] - rows[0] + 1 == rows.size:
-        return slice(int(rows[0]), int(rows[-1]) + 1)
+    """Encode increasing active rows as one hyperslab when evenly spaced."""
+    start, stop = int(rows[0]), int(rows[-1]) + 1
+    if stop - start == rows.size:
+        return slice(start, stop)
+    stride = int(rows[1] - rows[0])
+    if (stop - start - 1) == stride * (rows.size - 1) and np.all(
+        np.diff(rows) == stride
+    ):
+        return slice(start, stop, stride)
     return rows
+
+
+def _read_rows(
+    dataset: h5py.Dataset,
+    selection: slice | np.ndarray,
+    frequency: Optional[int] = None,
+) -> np.ndarray:
+    """Bound irregular HDF5 point lists and avoid scanning large gaps."""
+    trailing = (slice(None),) if frequency is None else (frequency, slice(None))
+    if isinstance(selection, slice) or selection.size <= 256:
+        return dataset[(selection, *trailing)]
+    # Long fancy selections have quadratic setup cost in h5py. Dense
+    # neighborhoods are cheaper as a small slab with an in-memory gather.
+    width = dataset.shape[-1]
+    out = np.empty((len(selection), width), dtype=dataset.dtype)
+    for first in range(0, len(selection), 256):
+        rows = selection[first : first + 256]
+        start, stop = int(rows[0]), int(rows[-1]) + 1
+        span = stop - start
+        if (
+            span <= 2 * len(rows)
+            and span * width * dataset.dtype.itemsize <= 4 * 1024**2
+        ):
+            batch = dataset[(slice(start, stop), *trailing)][rows - start]
+        else:
+            batch = dataset[(_row_selection(rows), *trailing)]
+        out[first : first + len(rows)] = batch
+    return out
 
 
 def _transform_rows(
@@ -113,7 +147,9 @@ def _transform_rows(
     sources, components, receivers = indices
     for start in range(0, len(rows), batch):
         slab = slice(start, start + batch)
-        samples = np.asarray(values[_row_selection(rows[slab]), :], dtype=np.float64)
+        samples = np.asarray(
+            _read_rows(values, _row_selection(rows[slab])), dtype=np.float64
+        )
         for first, last, transformed in plan.blocks(samples):
             target[
                 bins[first:last, None], sources[slab], components[slab], receivers[slab]
@@ -212,7 +248,7 @@ def read_store_segment(
                 uncached.append(index)
                 continue
             packed = np.asarray(
-                h5["data/frequency/value"][selection, row, :], dtype=float
+                _read_rows(h5["data/frequency/value"], selection, row), dtype=float
             )
             block[index, isrc, icomp, ircv] = packed[:, 0] + 1j * packed[:, 1]
         if uncached:

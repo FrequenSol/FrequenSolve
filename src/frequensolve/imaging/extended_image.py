@@ -10,6 +10,7 @@ from typing import Any, Iterator, Mapping, Sequence
 import numpy as np
 import xarray as xr
 
+from frequensolve.geometry.grids import _grid_tolerance, _uniform_step
 from frequensolve.seismic.trace_conversion import _same_time_clock, _uniform_time_step
 from frequensolve.units import is_quantity, ureg
 
@@ -167,7 +168,7 @@ def _same_grid(left: np.ndarray, right: np.ndarray) -> bool:
     if left.shape != right.shape:
         return False
     spacing = abs(left[1] - left[0]) if left.size > 1 else 0.0
-    return bool(np.allclose(left, right, rtol=0, atol=max(1.0e-12, spacing * 1.0e-5)))
+    return bool(np.allclose(left, right, rtol=0, atol=_grid_tolerance(left, spacing)))
 
 
 def _laplace(field: xr.DataArray) -> np.ndarray:
@@ -183,10 +184,50 @@ def _laplace(field: xr.DataArray) -> np.ndarray:
 def _step(x: np.ndarray, name: str) -> float:
     if len(x) == 1:
         return 0.0
-    step = x[1] - x[0]
-    if not step or not np.allclose(np.diff(x), step, rtol=1e-5, atol=1e-12):
-        raise ValueError(f"{name} must be uniformly sampled")
-    return float(step)
+    return _uniform_step(x, name)
+
+
+def _midpoint_labels(axis: xr.DataArray, labels: Any) -> Any:
+    """Convert physical labels to the grid unit. A slice step counts cells."""
+    unit = axis.attrs.get("units") or "m"
+    x = axis.values
+
+    def snap(values: np.ndarray) -> np.ndarray:
+        step = (x[-1] - x[0]) / (x.size - 1) if x.size > 1 else 0.0
+        nearest = np.zeros_like(values, dtype=int)
+        if step:
+            nearest = np.clip(np.rint((values - x[0]) / step), 0, x.size - 1).astype(
+                int
+            )
+        point = x[nearest]
+        return np.where(
+            np.abs(values - point) <= _grid_tolerance(x, abs(step)), point, values
+        )
+
+    if isinstance(labels, slice):
+
+        def endpoint(value: Any) -> Any:
+            return None if value is None else snap(_numbers(value, unit)).item()
+
+        return slice(endpoint(labels.start), endpoint(labels.stop), labels.step)
+    vector = np.atleast_1d(_numbers(labels, unit))
+    if vector.ndim != 1:
+        raise ValueError(f"Expected midpoint labels on {axis.name}")
+    return snap(vector)
+
+
+def _same_spectral_axis(a: np.ndarray, b: np.ndarray) -> bool:
+    """Accept a rounded coordinate only within its original spectral bin."""
+    if np.array_equal(a, b):
+        return True
+    if a.shape != b.shape:
+        return False
+    tolerance = np.maximum(np.abs(a), np.abs(b)) * np.finfo(np.float32).eps
+    for values in (a, b):
+        bins = np.unique(values)
+        if len(bins) > 1:
+            tolerance = np.minimum(tolerance, 0.25 * np.min(np.diff(bins)))
+    return bool(np.all(np.abs(a - b) <= tolerance))
 
 
 def _index(value: float, step: float, name: str, *, temporal: bool = False) -> int:
@@ -368,7 +409,9 @@ def eiv(
     product has no derivative factor. Optional real weights multiply
     frequency bins without implicit Fourier normalization.
 
-    Midpoints select labels or inclusive slices before evaluation. Spatial
+    Midpoints select labels or inclusive slices before evaluation. Bare labels
+    use the field coordinate units. Quantities and labelled arrays are converted
+    to those units. A slice stride counts cells. Spatial
     half-shifts must land on grid points. Both endpoints must be in bounds,
     otherwise the image contains NaN. For transient fields the full delay
     must be an integer sample count. Time records are zero outside support.
@@ -446,9 +489,7 @@ def eiv(
         steps[d] = _step(x, d)
         labels = select.get(d, slice(None))
         indices = xr.DataArray(np.arange(len(x)), dims=d, coords={d: a0[d]})
-        chosen = indices.sel(
-            {d: labels if isinstance(labels, slice) else np.atleast_1d(labels)}
-        )
+        chosen = indices.sel({d: _midpoint_labels(a0[d], labels)})
         if not chosen.size:
             raise ValueError(f"Empty midpoint selection on {d}")
         centers.append(chosen.values)
@@ -462,13 +503,17 @@ def eiv(
             other[0], _uniform_time_step(other), len(samples), samples[0], dt
         )
     else:
-        matches = np.array_equal(samples, other)
+        matches = (
+            _same_spectral_axis(samples, other)
+            if spectral
+            else np.array_equal(samples, other)
+        )
     if not matches:
         raise ValueError(f"Fields differ on {sample}")
     w = None
     if spectral:
         damping = _laplace(a0)
-        if not np.array_equal(damping, _laplace(b0)):
+        if not _same_spectral_axis(damping, _laplace(b0)):
             raise ValueError("Fields differ on Laplace damping")
         if (
             np.any(damping)
