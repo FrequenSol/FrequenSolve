@@ -1098,3 +1098,26 @@ def test_image_set_keeps_gather_taps_and_reads_selected_channels(tmp_path, monke
     assert both.space_offset_z.attrs["units"] == "m"
     with pytest.raises(KeyError, match="channel"):
         images.gather("space", component="unavailable")
+
+
+@pytest.mark.parametrize("chunks", [(21, 4), (3, 4)])
+def test_native_gather_reads_bounded_point_slabs(tmp_path, monkeypatch, chunks):
+    from frequensolve.imaging._artifacts import _gather_channel
+
+    monkeypatch.setattr(
+        "frequensolve.imaging._artifacts._GATHER_TILE_BYTES", 21 * 4 * 4
+    )
+    table = np.arange(21 * 11, dtype="f4").reshape(21, 11)
+    with h5py.File(tmp_path / "parts.h5", "w") as h:
+        data = h.create_dataset("taps", data=table, chunks=chunks)
+        reads = []
+        read = h5py.Dataset.__getitem__
+
+        def watch(self, key):
+            values = read(self, key)
+            reads.append(values.shape)
+            return values
+
+        monkeypatch.setattr(h5py.Dataset, "__getitem__", watch)
+        np.testing.assert_array_equal(_gather_channel(data, 2, 3), table[2::3])
+        assert reads == ([(21, 4), (21, 4), (21, 3)] if chunks[0] == 21 else [(7, 11)])

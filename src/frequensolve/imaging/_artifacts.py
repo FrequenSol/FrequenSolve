@@ -1836,6 +1836,15 @@ class ExtensionSolveReport:
 # ---------------------------------------------------------------------------
 
 
+def _channel_attr(value: Any, channel: int) -> Any:
+    """Decode just the selected entry of a scalar or per-channel attribute."""
+    if value is None:
+        return None
+    entries = np.asarray(value).reshape(-1)
+    index = 0 if entries.size == 1 else channel
+    return _decode(entries[index]) if index < entries.size else None
+
+
 def _task_channel_to_output(
     attrs: Mapping[str, Any], channel: int, values: np.ndarray
 ) -> Tuple[np.ndarray, bool]:
@@ -1851,22 +1860,43 @@ def _task_channel_to_output(
         storage = storage[0] if storage else None
     if storage != "solver":
         return values, False
-    roles = _decode_attr(
-        attrs.get("value_convention_roles", attrs.get("value_frame_roles"))
+    role = _channel_attr(
+        attrs.get("value_convention_roles", attrs.get("value_frame_roles")), channel
     )
-    if isinstance(roles, str):
-        roles = [roles]
-    scales = np.asarray(attrs.get("value_scale", []), dtype=np.float64).reshape(-1)
-    if not isinstance(roles, list) or channel >= len(roles) or scales.size == 0:
+    scale = _channel_attr(attrs.get("value_scale"), channel)
+    if scale is None:
         return values, False
-    scale = scales[channel] if scales.size > 1 else scales[0]
-    if roles[channel] == "dual":
+    if role == "dual":
         return values / scale, True
-    if roles[channel] == "primal":
+    if role == "primal":
         return values * scale, True
-    if roles[channel] == "diagonal":
+    if role == "diagonal":
         return values / (scale * scale), True
     return values, False
+
+
+_GATHER_TILE_BYTES = 8 * 1024**2
+
+
+def _gather_channel(data: h5py.Dataset, channel: int, width: int) -> np.ndarray:
+    """Read one channel from the tap-major native layout."""
+    rows, points = data.shape
+    chunks = data.chunks
+    # Native chunks span every tap and channel. HDF5 touches the whole chunk
+    # for a strided selection and pays a substantial element selection cost.
+    # Copy the requested rows while each contiguous point slab is in memory.
+    if width == 1 or chunks is None or chunks[0] != rows:
+        return data[channel::width, :]
+    chunk_bytes = rows * chunks[1] * data.dtype.itemsize
+    if chunk_bytes > _GATHER_TILE_BYTES:
+        return data[channel::width, :]
+    # Combine tiny chunks to limit the number of Python and HDF5 calls.
+    step = chunks[1] * max(1, min(_GATHER_TILE_BYTES, 1024**2) // chunk_bytes)
+    result = np.empty((rows // width, points), dtype=data.dtype)
+    for start in range(0, points, step):
+        columns = slice(start, start + step)
+        result[:, columns] = data[:, columns][channel::width]
+    return result
 
 
 @dataclass(kw_only=True)
@@ -2064,16 +2094,15 @@ class ImageSet:
         shape = tuple(int(k) for k in n)
         if kind:
             count = self._tap_coordinates(attrs, kind, prefix, coords)
-            labels = _decode(attrs["component"])
+            labels = attrs["component"]
             width, extra = divmod(len(labels), count)
             if extra or not width or data.shape != (len(labels), int(np.prod(shape))):
                 raise ValueError(f"Invalid tap layout for {data.name}")
-            # Sauce groups channels within each tap. Read just one strided hyperslab.
-            channels = [label.partition("[")[0] for label in labels[:width]]
+            channels = [_decode(label).partition("[")[0] for label in labels[:width]]
             if component not in channels:
                 raise KeyError(f"No {component} channel in {data.name}")
             channel = channels.index(component)
-            values = data[channel::width, :].T
+            values = _gather_channel(data, channel, width).T
             dims.append(prefix + "tap")
             shape = (*shape, count)
         elif data.size == int(np.prod(shape)) and component == "numerator":
@@ -2097,9 +2126,7 @@ class ImageSet:
             if unit:
                 array.coords[dim].attrs["units"] = unit
         for key in ("units", "coordinate_system", "value_scale", "value_storage"):
-            value = _decode_attr(attrs.get(key))
-            if isinstance(value, list):
-                value = value[channel]
+            value = _channel_attr(attrs.get(key), channel)
             if value is not None:
                 array.attrs[key] = value
         if output:
