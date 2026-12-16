@@ -110,7 +110,8 @@ def test_progress_does_not_conflate_terminal_plan_science_publication_or_settlem
     assert (
         "settling" in output.narrative and "history is incomplete" in output.narrative
     )
-    assert "download availability is not checked" in output.narrative
+    assert "Download access | Unknown" in output.narrative
+    assert output.provenance["result_publication"]["checked_at"] is None
     assert "Chargebee remains authoritative" in output.narrative
     broken = view()
     broken["study"]["analysis"]["reports"][0]["assurance"]["input"]["converged"] = False
