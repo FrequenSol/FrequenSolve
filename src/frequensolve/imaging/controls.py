@@ -55,6 +55,7 @@ from scipy.sparse.linalg import lsqr
 from frequensolve._optional import optional_dependency_error
 from frequensolve._property_names import PROPERTY_UNITS, property_default_units
 from frequensolve.geometry.frame import _axis_dimension
+from frequensolve.geometry.grids import _uniform_step
 from frequensolve.imaging._artifacts import (
     WORKSPACE_DEPRECATION,
     ControlRegistryManifest,
@@ -1852,12 +1853,15 @@ class DepthProfile(_BlockSpec):
             datum = self._datum(ctx)
             extent = (float(nodes[0]), float(nodes[-1]))
             if self.degree is None:
-                spacing = np.diff(nodes)
-                if not np.allclose(spacing, spacing[0], rtol=1e-9, atol=0.0):
-                    raise ValueError("hat profiles require uniformly spaced nodes")
+                try:
+                    spacing = _uniform_step(nodes, "hat profile nodes")
+                except ValueError as exc:
+                    raise ValueError(
+                        "hat profiles require uniformly spaced nodes"
+                    ) from exc
                 control: Union[HatControl, BSplineControl] = HatControl(
                     axis=datum.axis,
-                    spacing=float(spacing[0]),
+                    spacing=spacing,
                     origin=float(nodes[0]),
                     coefficients=np.zeros(nodes.size),
                     coordinate_system=datum.system,
@@ -3842,6 +3846,30 @@ class ControlSpace(UnitInputs):
 
     # -- transfer -------------------------------------------------------------
 
+    def _axis_units(self, block: ResolvedBlock) -> Dict[str, str]:
+        """Resolve the physical unit of each coefficient axis, including bare nodes."""
+        control = block.control
+        if not isinstance(control, (HatControl, BSplineControl, *_TENSOR_CONTROLS)):
+            return {dim: block.units for dim in block.dims if block.units}
+        simulation = getattr(self, "simulation", None)
+        defaults = simulation_unit_defaults(simulation)
+        axes = (
+            control.axes if isinstance(control, _TENSOR_CONTROLS) else (control.axis,)
+        )
+        system = control.coordinate_system or "global"
+        frame = None
+        if simulation is not None and system != "global" and None in control.axis_units:
+            frame = _lattice_frame(_BindContext(simulation), system)
+        units = {}
+        for dim, axis, unit in zip(block.dims, axes, control.axis_units):
+            if unit is None:
+                dimension = _axis_dimension(frame or system, axis)
+                if dimension == "angle" and frame is not None:
+                    unit = frame.angle_units
+                unit = unit or defaults.unit_for(dimension)
+            units[dim] = unit
+        return units
+
     def transfer_to(self, other: "ControlSpace", vector: Any) -> "ControlVector":
         """Transfer a vector to another resolution of the same blocks.
 
@@ -3869,13 +3897,8 @@ class ControlSpace(UnitInputs):
             if source is None:
                 raise ValueError(f"source space has no block matching {target.name!r}")
             values = full[my_slices[source.name]]
-            if (
-                source.size == target.size
-                and source.complex == target.complex
-                and _same_basis(source, target)
-            ):
-                out[their_slices[target.name]] = values
-                continue
+            src_units = self._axis_units(source)
+            dst_units = other._axis_units(target)
             if (source.transform, source.prop, source.subdomain) != (
                 target.transform,
                 target.prop,
@@ -3885,6 +3908,24 @@ class ControlSpace(UnitInputs):
                     f"cannot transfer block {source.name!r} to {target.name!r} "
                     "with a different transform, property or subdomain"
                 )
+            if source.kind in {"profile", "reflectivity", "grid"}:
+                factor = _unit_factor(source.value_units, target.value_units)
+                if factor != 1.0:
+                    values = values * factor
+            if (
+                src_units == dst_units
+                and source.size == target.size
+                and source.complex == target.complex
+                and _same_basis(source, target)
+            ):
+                out[their_slices[target.name]] = values
+                continue
+            if (
+                src_units != dst_units
+                and source.kind in {"profile", "reflectivity", "grid"}
+                and source.dims == target.dims
+            ):
+                source = _in_axis_units(source, src_units, dst_units)
             if source.kind in {"profile", "reflectivity"} and target.kind in {
                 "profile",
                 "reflectivity",
@@ -3996,6 +4037,43 @@ def _same_basis(a: ResolvedBlock, b: ResolvedBlock) -> bool:
         return _basis_control(a) == _basis_control(b)
     except Exception:
         return False
+
+
+def _in_axis_units(
+    block: ResolvedBlock, source: Mapping[str, str], target: Mapping[str, str]
+) -> ResolvedBlock:
+    """Express the sampling basis in target coordinates before intersecting extents."""
+    control = block.control
+    units = tuple(target[dim] for dim in block.dims)
+    scales = np.array([_unit_factor(source[d], target[d]) for d in block.dims])
+    converted: Union[HatControl, BSplineControl, TensorHatControl, TensorBSplineControl]
+    if isinstance(control, HatControl):
+        converted = replace(
+            control,
+            units=units[0],
+            origin=control.origin * scales[0],
+            spacing=control.spacing * scales[0],
+        )
+    elif isinstance(control, BSplineControl):
+        converted = replace(
+            control, units=units[0], knots=np.asarray(control.knots) * scales[0]
+        )
+    elif isinstance(control, TensorHatControl):
+        converted = replace(
+            control,
+            units=units,
+            origin=np.asarray(control.origin) * scales,
+            spacing=np.asarray(control.spacing) * scales,
+        )
+    elif isinstance(control, TensorBSplineControl):
+        converted = replace(
+            control,
+            units=units,
+            knots=tuple(np.asarray(k) * s for k, s in zip(control.knots, scales)),
+        )
+    else:
+        raise ValueError("coordinate conversion requires a profile or lattice")
+    return replace(block, control=converted)
 
 
 def _transfer_profile(
@@ -4895,7 +4973,10 @@ class ControlVector:
             name=block.address,
             attrs=attrs,
         )
-        if block.units:
+        for dim, unit in self.space._axis_units(block).items():
+            if dim in result.coords:
+                result.coords[dim].attrs["units"] = unit
+        if block.units and block.kind == "interface":
             # Coordinates are positions; an interface's ``center`` is an index.
             for name in result.coords:
                 if name != "center":

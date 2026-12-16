@@ -11,7 +11,11 @@ import numpy as np
 import xarray as xr
 
 from frequensolve.geometry.grids import _grid_tolerance, _uniform_step
-from frequensolve.seismic.trace_conversion import _same_time_clock, _uniform_time_step
+from frequensolve.seismic.trace_conversion import (
+    _ordered_weights,
+    _same_time_clock,
+    _uniform_time_step,
+)
 from frequensolve.units import is_quantity, ureg
 
 
@@ -235,7 +239,7 @@ def _index(value: float, step: float, name: str, *, temporal: bool = False) -> i
         return 0
     if step:
         k = int(round(value / step))
-        tolerance = 1e-5
+        tolerance = min(0.01, max(1e-5, abs(k) * float(np.finfo(np.float32).eps)))
         if temporal:
             # A rounded sample interval also affects long, integral delays.
             tolerance = min(0.01, max(tolerance, abs(k) * 1e-6))
@@ -360,28 +364,112 @@ def _sample_tiles(
                 yield hvec, selection, bins, phase, []
 
 
-def _donor_window(
-    centers: np.ndarray, n: int, distances: set[int]
-) -> slice | np.ndarray:
-    """Select shared donor and material rows before loading lazy arrays."""
-    halo = max(distances)
+_Window = dict[str, slice | np.ndarray]
+
+
+def _donor_window(centers: np.ndarray, n: int, offsets: set[int]) -> slice | np.ndarray:
+    """Union the valid m+h rows, requiring the opposite donor m-h as well."""
+    if not offsets:
+        return slice(0, 0)
+    if np.all(np.diff(centers) == 1):
+        # Both clipped endpoints are monotone in h. Merge spans before
+        # allocating any row lists, even for a very large dense image.
+        spans: list[tuple[int, int]] = []
+        for h in sorted(offsets):
+            lo = max(int(centers[0]), abs(h)) + h
+            hi = min(int(centers[-1]) + 1, n - abs(h)) + h
+            if lo >= hi:
+                continue
+            if spans and lo <= spans[-1][1]:
+                spans[-1] = spans[-1][0], hi
+            else:
+                spans.append((lo, hi))
+        if not spans:
+            return slice(0, 0)
+        if len(spans) == 1:
+            return slice(*spans[0])
+        return np.concatenate([np.arange(i, j) for i, j in spans])
+
+    halo = max(map(abs, offsets))
     lo = max(0, int(centers.min()) - halo)
     hi = min(n, int(centers.max()) + halo + 1)
-    if np.all(np.diff(centers) == 1):
-        return slice(lo, hi)
-    # Very sparse requests must not allocate an index array spanning the grid.
-    if len(centers) * (2 * len(distances) - 1) < (hi - lo) // 8:
-        rows = [centers]
-        for h in distances - {0}:
-            valid = centers[(centers >= h) & (centers < n - h)]
-            rows.extend((valid - h, valid + h))
-        return np.unique(np.concatenate(rows))
+
+    def donors(h: int) -> np.ndarray:
+        return centers[(centers >= abs(h)) & (centers < n - abs(h))] + h
+
+    # Avoid a full-grid mask for scattered requests, and avoid a large
+    # midpoint-by-offset temporary when many donors overlap.
+    if len(centers) * len(offsets) < (hi - lo) // 8:
+        return np.unique(np.concatenate([donors(h) for h in offsets]))
     needed = np.zeros(hi - lo, dtype=bool)
-    for h in distances:
-        valid = centers[(centers >= h) & (centers < n - h)] - lo
-        needed[valid - h] = True
-        needed[valid + h] = True
+    for h in offsets:
+        needed[donors(h) - lo] = True
     return slice(lo, hi) if needed.all() else np.flatnonzero(needed) + lo
+
+
+def _input_windows(
+    dims: tuple[str, ...],
+    centers: list[np.ndarray],
+    field_shape: tuple[int, ...],
+    displacements: dict[str, list[int]],
+    pairs: int | None,
+    condition: str,
+) -> tuple[_Window, _Window, _Window]:
+    """Gather only contributing source, receiver and static material rows."""
+    # A paired offset that is impossible on one axis contributes on none.
+    valid = None
+    if pairs is not None:
+        valid = np.ones(pairs, dtype=bool)
+        for d, c, n in zip(dims, centers, field_shape):
+            if d in displacements:
+                limit = np.minimum(c, n - 1 - c).max()
+                valid &= np.abs(displacements[d]) <= limit
+
+    left_window: _Window = {}
+    right_window: _Window = {}
+    material_window: _Window = {}
+    for d, c, n in zip(dims, centers, field_shape):
+        offsets_d = displacements.get(d, [0])
+        if valid is not None and d in displacements:
+            offsets_d = [h for h, keep in zip(offsets_d, valid) if keep]
+        shifts_d = set(offsets_d)
+        opposite = {-h for h in shifts_d}
+        right_window[d] = _donor_window(c, n, shifts_d)
+        left_window[d] = (
+            right_window[d] if shifts_d == opposite else _donor_window(c, n, opposite)
+        )
+        if condition != "pressure_correlation":
+            # Elastic images must check the solid mask at both endpoints.
+            required = (
+                shifts_d | opposite | {0} if condition == "energy:elastic" else {0}
+            )
+            material_window[d] = (
+                right_window[d]
+                if required == shifts_d
+                else _donor_window(c, n, required)
+            )
+
+    return left_window, right_window, material_window
+
+
+def _packed(indices: tuple, window: _Window) -> tuple:
+    """Map a valid tile into compact storage, keeping contiguous tiles as views."""
+    result: list[slice | np.ndarray] = []
+    for index, rows in zip(indices, window.values()):
+        if isinstance(index, slice):
+            start = (
+                index.start - rows.start
+                if isinstance(rows, slice)
+                else int(np.searchsorted(rows, index.start))
+            )
+            result.append(slice(start, start + index.stop - index.start))
+        else:
+            result.append(
+                index - rows.start
+                if isinstance(rows, slice)
+                else np.searchsorted(rows, index)
+            )
+    return tuple(result)
 
 
 def eiv(
@@ -399,8 +487,9 @@ def eiv(
     Select pressure_correlation, energy:acoustic or energy:elastic. Pressure
     accepts DataArrays or a Dataset variable named pressure. Energy requires
     Datasets with velocity on a labeled component axis, plus pressure or
-    stress on a stress_component axis. Use consistent units for all fields
-    and midpoint material values (rho, vp and for isotropic solids vs).
+    stress on a stress_component axis. Energy converts labelled fields and
+    material values to Pa, m/s and kg/m³. Bare inputs retain their numerical
+    values. Use SI for bare inputs when mixing with labelled data.
 
     Fields share spatial coordinates and one time or frequency axis.
     Supply the receiver field in forward physical time. Conjugate spectra
@@ -521,7 +610,11 @@ def eiv(
             and np.any(shifts.coords["time"].values)
         ):
             raise ValueError("Temporal shifts require undamped frequencies")
-        w = None if weights is None else _numbers(weights, "")
+        w = (
+            None
+            if weights is None
+            else _numbers(_ordered_weights(weights, samples + 1j * damping), "")
+        )
         if w is not None and w.shape != samples.shape:
             raise ValueError("Supply one real weight per frequency")
     else:
@@ -531,7 +624,7 @@ def eiv(
             )
         if dt is None:
             dt = _step(samples, sample)
-    distances: dict[str, set[int]] = {d: {0} for d in dims}
+    displacements: dict[str, list[int]] = {}
     for name, col in zip(shifts.dims, shifts._columns):
         coords["offset_" + name] = (
             "offset" if shifts._paired else "offset_" + name,
@@ -539,7 +632,7 @@ def eiv(
             {"units": _unit(name)},
         )
         if name != "time":
-            distances[name].update(abs(_index(h, steps[name], name)) for h in col)
+            displacements[name] = [_index(h, steps[name], name) for h in col]
         elif dt is not None:
             for lag in col:
                 _index(2 * lag, dt, "2*tau", temporal=True)
@@ -551,35 +644,19 @@ def eiv(
     # Compact only sparse axes. Donor validity and offsets always use the
     # original grid indices, even if adjacent loaded rows are far apart.
     contiguous = all(np.all(np.diff(c) == 1) for c in centers)
-    window: dict[str, slice | np.ndarray] = {}
-    bounds = []
-    for j, d in enumerate(dims):
-        take = _donor_window(centers[j], a0.sizes[d], distances[d])
-        window[d] = take
-        if isinstance(take, slice):
-            centers[j] = centers[j] - take.start
-            bounds.append(take.stop - take.start)
-        else:
-            bounds.append(a0.sizes[d])
-    field_shape = tuple(bounds)
-    sparse = [
-        (j, rows)
-        for j, rows in enumerate(window.values())
-        if isinstance(rows, np.ndarray)
-    ]
-
-    def packed(indices: tuple) -> tuple:
-        if not sparse:
-            return indices
-        rows = list(indices)
-        for j, selection in sparse:
-            rows[j] = np.searchsorted(selection, rows[j])
-        return tuple(rows)
-
+    field_shape = tuple(a0.sizes[d] for d in dims)
+    left_window, right_window, material_window = _input_windows(
+        dims,
+        centers,
+        field_shape,
+        displacements,
+        shifts.shape[0] if shifts._paired else None,
+        condition,
+    )
     energy = None
     if condition == "pressure_correlation":
-        a = a0.isel(window).transpose(*dims, sample).values
-        b = b0.isel(window).transpose(*dims, sample).values
+        a = a0.isel(left_window).transpose(*dims, sample).values
+        b = b0.isel(right_window).transpose(*dims, sample).values
     else:
         assert (
             isinstance(source, xr.Dataset)
@@ -594,7 +671,8 @@ def eiv(
             material,
             dims,
             sample,
-            window,
+            (left_window, right_window),
+            material_window,
             condition == "energy:elastic",
         )
     view = out.reshape(*shape, *shifts.shape) if contiguous else out
@@ -612,12 +690,22 @@ def eiv(
         for target, mid, left, right in _regions(
             centers, offsets, field_shape, block, contiguous
         ):
-            mid, left, right = packed(mid), packed(left), packed(right)
+            mask = None
+            if energy is not None:
+                mid = _packed(mid, material_window)
+                if energy.elastic and not energy.all_solid:
+                    mask = (
+                        energy.solid[mid]
+                        & energy.solid[_packed(left, material_window)]
+                        & energy.solid[_packed(right, material_window)]
+                    )
+            left = _packed(left, left_window)
+            right = _packed(right, right_window)
             if phase is None and not delays:
                 values = (
                     _pressure_product(a[left], b[right])
                     if energy is None
-                    else energy.correlate(left, right, mid)
+                    else energy.correlate(left, right, mid, mask=mask)
                 )[..., None]
             elif phase is not None:
                 cross = (
@@ -625,7 +713,9 @@ def eiv(
                         a[(*left, bins)].conj(), b[(*right, bins)], dtype=np.complex128
                     )
                     if energy is None
-                    else energy.correlate(left, right, mid, spectra=True, bins=bins)
+                    else energy.correlate(
+                        left, right, mid, mask=mask, spectra=True, bins=bins
+                    )
                 )
                 if phase.shape[1] == 1:
                     values = np.einsum("...j,j->...", cross, phase[:, 0]).real[
@@ -639,7 +729,9 @@ def eiv(
                         (
                             _pressure_product(a[left], b[right], delay)
                             if energy is None
-                            else energy.correlate(left, right, mid, delay=delay)
+                            else energy.correlate(
+                                left, right, mid, mask=mask, delay=delay
+                            )
                         )
                         for delay in delays
                     ],

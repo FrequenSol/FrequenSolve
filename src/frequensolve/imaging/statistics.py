@@ -571,9 +571,8 @@ class UncertaintyResult:
             field = xr.DataArray(
                 values.reshape(block.shape, order="F"), dims=dims, coords=coords
             )
-            for dim in block.dims:
-                if block.units:
-                    field.coords[dim].attrs["units"] = block.units
+            for dim, axis_unit in self.space._axis_units(block).items():
+                field.coords[dim].attrs["units"] = axis_unit
         else:
             if block.kind == "mesh":
                 field, sampling, valid = mesh_grid_sampling(

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import h5py
 import numpy as np
 import pytest
+import xarray as xr
 
 import frequensolve as fs
 from frequensolve import imaging as im
@@ -144,6 +145,29 @@ def test_explicit_template_rejected_before_migration(simulation, scheme, observe
     )
     with pytest.raises(ValueError, match="fixed-step implicit"):
         migration(forward, observed=observed)
+
+
+def test_native_weights_follow_physical_labels(simulation):
+    f = fs.FrequencyDomainJob("template", simulation, [4.0, 6.0])
+    weights = xr.DataArray(
+        [0.0, 1.0], dims="frequency", coords={"frequency": [6.0, 4.0]}
+    )
+    job = migration(f, weights=weights)
+    assert job.native_job.to_fs()["Imaging"]["extended_image"]["weights"] == [1.0, 0.0]
+
+
+def test_native_half_lag_on_a_float32_clock(simulation):
+    forward = fs.TransientJob(
+        "template",
+        simulation,
+        time=fs.TimeIntegration(
+            0.0, 0.5, dt=np.float32(0.001), f_max=20.0, scheme="gauss", order=4
+        ),
+        source=fs.TimeFunction.ricker(10.0, delay=0.2),
+    )
+    migration(forward, shifts=im.HalfShifts(time=0.2005))
+    with pytest.raises(ValueError):
+        migration(forward, shifts=im.HalfShifts(time=0.2006))
 
 
 def test_invalid_templates_and_shifts(simulation):

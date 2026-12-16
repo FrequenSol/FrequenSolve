@@ -129,6 +129,12 @@ _MAX_STEPS = 999_999_999_999
 _GRID_RTOL = 64 * np.finfo(float).eps
 
 
+def _time_grid_tolerance(offset: float, dt: float, origin: float = 0.0) -> float:
+    """Float32 clock rounding in steps, bounded as in Sauce time_grid_tolerance."""
+    scale = max(dt, abs(offset), abs(origin), abs(origin + offset))
+    return min(0.01, float(np.finfo(np.float32).eps) * (scale / dt))
+
+
 def _grid_integer(ratio: float) -> bool:
     return math.isfinite(ratio) and bool(
         abs(ratio - round(ratio)) <= _GRID_RTOL * max(1, abs(ratio))
@@ -968,7 +974,7 @@ class TimeIntegration(UnitInputs):
                 "dt must be positive and resolvable at the interval endpoints"
             )
         n = (end - start) / dt
-        if not math.isfinite(n) or not 1 <= self._full_steps(n) <= _MAX_STEPS:
+        if not math.isfinite(n) or not 1 <= self._full_steps(dt) <= _MAX_STEPS:
             raise ValueError(
                 "TimeIntegration requires at least one step and a 12-digit output index"
             )
@@ -1102,11 +1108,15 @@ class TimeIntegration(UnitInputs):
         """Number of advances, excluding the initial state."""
         if self.dt is None:
             raise ValueError("The solver resolves the CFL timestep during mesh setup")
-        return self._full_steps((self.end - self.start) / self.dt)
+        return self._full_steps(self.dt)
 
-    @staticmethod
-    def _full_steps(ratio: float) -> int:
-        return round(ratio) if _grid_integer(ratio) else math.floor(ratio)
+    def _full_steps(self, dt: float) -> int:
+        elapsed = self.end - self.start
+        ratio = elapsed / dt
+        nearest = round(ratio)
+        if abs(ratio - nearest) <= _time_grid_tolerance(elapsed, dt, self.start):
+            return nearest
+        return math.floor(ratio)
 
     @property
     def stability_bound(self) -> float | None:
@@ -2064,20 +2074,23 @@ class TimeOutput(UnitInputs, _LegacyTimeOutputAPI):
             legacy or self._legacy.write_initial is not None or self.align == "exact"
         )
 
-        def aligned(value: float) -> int:
+        def aligned(value: float, origin: float = 0.0) -> int:
             n = value / cast(float, time.dt)
             if not math.isfinite(n) or abs(n) > 999_999_999_999:
                 raise ValueError("Output step exceeds the supported range")
-            if exact and not _grid_integer(n):
+            if exact and abs(n - round(n)) > _time_grid_tolerance(
+                value, cast(float, time.dt), origin
+            ):
                 raise ValueError(
                     "Output times and interval must align with the integration grid"
                 )
             return math.floor(n + 0.5)
 
         steps: np.ndarray | range
-        tolerance = _GRID_RTOL * max(
-            abs(time.start), abs(time.end), time.end - time.start
-        )
+        elapsed = time.end - time.start
+        # For a deferred CFL clock Sauce checks the final step-sized cap.
+        step = time.dt or elapsed
+        tolerance = step * _time_grid_tolerance(elapsed, step, time.start)
         if self.times is not None and (
             self.times[0] < time.start - tolerance
             or self.times[-1] > time.end + tolerance
@@ -2087,7 +2100,8 @@ class TimeOutput(UnitInputs, _LegacyTimeOutputAPI):
             return ()  # The solver validates alignment once it knows the mesh CFL.
         if self.times is not None:
             steps = np.asarray(
-                [aligned(t - time.start) for t in self.times], dtype=np.int64
+                [aligned(t - time.start, time.start) for t in self.times],
+                dtype=np.int64,
             )
             if exact and (np.any(steps < 0) or np.any(steps > time.steps)):
                 raise ValueError(
@@ -2096,7 +2110,9 @@ class TimeOutput(UnitInputs, _LegacyTimeOutputAPI):
             steps = np.clip(steps, 0, time.steps)
         else:
             dt = cast(float, time.dt)
-            if self.interval is not None and self.interval < dt * (1 - _GRID_RTOL):
+            if self.interval is not None and self.interval < dt * (
+                1 - _time_grid_tolerance(self.interval, dt)
+            ):
                 raise ValueError(
                     f"TimeOutput interval {self.interval:.6g} s is shorter than the "
                     f"integration step dt = {dt:.6g} s; use interval >= {dt:.6g} s, "

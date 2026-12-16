@@ -208,7 +208,17 @@ def test_laplace_bins_must_match_and_time_shifts_require_real_frequencies():
     )
 
 
-def test_sparse_pressure_reads_only_donor_chunks():
+@pytest.mark.parametrize(
+    "points, offsets, expected",
+    [
+        ([1022, 1, 1], [0, 1], [0, 0, 63, 63]),
+        ([512], [0, 496], [1, 32, 32, 63]),
+        ([511, 512], [0, 496], [0, 1, 31, 31, 32, 32, 62, 63]),
+        ([512], [0, 1200], [32, 32]),
+        ([512], [-496], [1, 63]),
+    ],
+)
+def test_sparse_pressure_reads_only_donor_chunks(points, offsets, expected):
     da = pytest.importorskip("dask.array")
     import dask
 
@@ -229,10 +239,46 @@ def test_sparse_pressure_reads_only_donor_chunks():
     )
     with dask.config.set(scheduler="synchronous"):
         result = im.pressure_eiv(
-            a, a, im.HalfShifts(x=[0, 1]), midpoints={"x": [1022, 1, 1]}
+            a, a, im.HalfShifts(x=offsets), midpoints={"x": points}
         )
-    np.testing.assert_array_equal(result, np.full((3, 2), 2.0))
-    assert sorted(reads) == [0, 0, 63, 63]
+    values = [
+        [2.0 if abs(h) <= p < 1024 - abs(h) else np.nan for h in offsets]
+        for p in points
+    ]
+    np.testing.assert_array_equal(result, values)
+    assert sorted(reads) == expected
+
+
+def test_paired_spatial_donors_are_mapped_in_the_original_grid():
+    a, b = fields(x=np.arange(35), z=np.arange(25), frequency=[4, 6])
+    points = {"x": [15, 16], "z": [12]}
+    pairs = [(0, 0), (13, -10), (-14, 12), (4, 99)]
+    shifts = im.HalfShifts.offsets(pairs, dims=("x", "z"))
+    result = im.pressure_eiv(a, b, shifts, midpoints=points)
+    for i, p in enumerate(points["x"]):
+        for j, (x, z) in enumerate(pairs[:-1]):
+            expected = np.vdot(a.values[p - x, 12 - z], b.values[p + x, 12 + z]).real
+            assert result.values[i, 0, j] == pytest.approx(expected)
+    assert np.isnan(result.values[..., -1]).all()
+
+
+def test_labelled_pressure_weights_and_float32_offsets():
+    a, b = fields(x=np.arange(1025) * 0.1, frequency=[2, 8])
+    weights = xr.DataArray([0.0, 1.0], dims="frequency", coords={"frequency": [8, 2]})
+
+    def image(w, offset):
+        return im.pressure_eiv(
+            a, b, im.HalfShifts(x=offset), midpoints={"x": [51.2]}, weights=w
+        )
+
+    assert image(weights, np.float32(40.1)).item() == pytest.approx(
+        image([1, 0], 40.1).item()
+    )
+    for labels in ([8, 8], [3, 8]):
+        with pytest.raises(ValueError, match="frequency"):
+            image(weights.assign_coords(frequency=labels), 40.1)
+    with pytest.raises(ValueError):
+        image(weights, 40.12)
 
 
 @pytest.mark.parametrize("paired", [False, True])

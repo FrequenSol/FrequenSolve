@@ -298,3 +298,44 @@ def test_midpoint_material_with_equivalent_coordinate_units(unit, factor):
     np.testing.assert_allclose(image(x * factor, unit), image(x, "m"))
     with pytest.raises(ValueError, match="coordinate"):
         image((x + 1) * factor, unit)
+
+
+def test_energy_resolves_labelled_fields_and_materials_at_different_donors():
+    import frequensolve as fs
+
+    base = xr.DataArray(
+        np.ones((21, 2)),
+        dims=["x", "frequency"],
+        coords={"x": np.arange(21), "frequency": [2.0, 8.0]},
+    )
+
+    def fields(p, v, pu, vu):
+        return xr.Dataset(
+            {
+                "pressure": (base * p).assign_attrs(units=pu),
+                "velocity": (base * v)
+                .expand_dims(component=["x"])
+                .assign_attrs(units=vu),
+            }
+        )
+
+    left = fields(0.001, 0.001, "kPa", "km/s")
+    right = fields(1, 1, "Pa", "m/s")
+    material = {
+        "vp": xr.DataArray(
+            np.linspace(1.0, 3.0, 21),
+            dims="x",
+            coords={"x": np.arange(21)},
+            attrs={"units": "km/s"},
+        ),
+        "rho": fs.Q_(1.0, "g/cm^3"),
+    }
+    img = im.eiv(
+        left,
+        right,
+        im.HalfShifts(x=[0, 9]),
+        midpoints={"x": [10]},
+        condition="energy:acoustic",
+        material=material,
+    )
+    np.testing.assert_allclose(img, 2 * (1 + (1000.0 * 2000.0) ** 2))

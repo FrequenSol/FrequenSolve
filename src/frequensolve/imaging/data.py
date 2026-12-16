@@ -1367,6 +1367,10 @@ class DataSpace:
             offset += n
         return xr.Dataset(data_vars)
 
+    def _active_row_counts(self, group: str) -> Optional[Sequence[int]]:
+        """Active rows per frequency before padding, or None for a dense segment."""
+        return None
+
     # -- objective rows ----------------------------------------------------
 
     def term_layout(

@@ -31,6 +31,7 @@ from frequensolve.imaging.jobs import (
     _input_path,
     _receiver_group_names,
 )
+from frequensolve.seismic.trace_conversion import _ordered_weights
 from frequensolve.simulation.jobs.forward import FrequencyDomainJob
 from frequensolve.simulation.jobs.transient import TransientJob
 from frequensolve.simulation.time import _EXPLICIT_SCHEMES
@@ -136,7 +137,7 @@ def _selection(
         if d == "time":
             if dt is not None:
                 for t in v.values:
-                    _index(2 * t, dt, "2*time")
+                    _index(2 * t, dt, "2*time", temporal=True)
         else:
             step = _step(_numbers(axes[d], "m"), str(d))
             for h in v.values:
@@ -370,7 +371,8 @@ class ExtendedImageJob:
                 positional pairing. Supply unlabelled samples in target units.
             backpropagate: Receiver forcing, either data or residual.
             simulation: Optional replacement simulation for migration.
-            weights: One real weight per frequency in template order. Defaults
+            weights: One real weight per frequency. Labelled arrays match by
+                frequency and damping. Bare vectors follow template order. Defaults
                 to a sum. Use 1/N per frequency for the ordinary Cartesian mean.
         """
         if not isinstance(forward, (FrequencyDomainJob, TransientJob)):
@@ -462,7 +464,7 @@ class ExtendedImageJob:
             ):
                 raise ValueError("Temporal shifts require undamped frequencies")
             if weights is not None:
-                weights = _numbers(weights, "")
+                weights = _numbers(_ordered_weights(weights, forward.f_list), "")
                 if weights.shape != (len(forward.f_list),):
                     raise ValueError("Supply one real weight per frequency")
             native = _frequency_migration(

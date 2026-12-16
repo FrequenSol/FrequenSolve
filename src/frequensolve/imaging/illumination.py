@@ -13,7 +13,8 @@ from typing import Any, Mapping
 import numpy as np
 import xarray as xr
 
-from frequensolve.model.parameterization import TensorBSplineControl
+from frequensolve.geometry.grids import _grid_tolerance, _uniform_step
+from frequensolve.model.parameterization import BSplineControl, TensorBSplineControl
 from frequensolve.units import Q_, UnitInputs, simulation_default_units
 
 from .controls import ControlVector
@@ -31,16 +32,40 @@ def _lattice_spacing(block: Any, dim: str) -> float:
     """
 
     control = block.control
-    if isinstance(control, TensorBSplineControl) and dim in control.axes:
+    if isinstance(control, BSplineControl):
+        nodes = np.unique(np.asarray(control.knots, float))
+        label = "breakpoints"
+    elif isinstance(control, TensorBSplineControl) and dim in control.axes:
         nodes = np.unique(np.asarray(control.knots[control.axes.index(dim)], float))
         label = "breakpoints"
     else:
         nodes = np.asarray(block.coords[dim], dtype=float)
         label = "control coordinates"
-    increments = np.diff(nodes)
-    if not np.allclose(increments, increments[0]) or increments[0] == 0:
-        raise ValueError(f"Reference illumination requires regularly spaced {label}")
-    return abs(float(increments[0]))
+    try:
+        return abs(_uniform_step(nodes, label))
+    except ValueError as exc:
+        raise ValueError(
+            f"Reference illumination requires regularly spaced {label}"
+        ) from exc
+
+
+def _check_coordinates(
+    reference: xr.DataArray, block: Any, units: Mapping[str, str]
+) -> None:
+    """Match physical locations with rounding limited by the nearest neighbor."""
+    for dim in block.dims:
+        coord = reference.coords[dim]
+        values = np.asarray(coord, dtype=float)
+        unit = coord.attrs.get("units")
+        if unit and dim in units:
+            values = Q_(values, unit).to(units[dim]).magnitude
+        expected = np.asarray(block.coords[dim], dtype=float)
+        distances = np.abs(np.diff(expected))
+        spacing = float(distances.min()) if distances.size else 0.0
+        if values.shape != expected.shape or not np.allclose(
+            values, expected, rtol=0, atol=_grid_tolerance(expected, spacing)
+        ):
+            raise ValueError("Reference coordinates must match the control block")
 
 
 @dataclass(frozen=True)
@@ -99,11 +124,12 @@ class IlluminationCalibration:
             if set(reference.dims) != set(block.dims):
                 raise ValueError("Reference dimensions must match the control block")
             reference = reference.transpose(*block.dims)
-            for dim in block.dims:
-                if not np.array_equal(reference.coords[dim], block.coords[dim]):
-                    raise ValueError(
-                        "Reference coordinates must match the control block"
-                    )
+            _check_coordinates(reference, block, self.space._axis_units(block))
+            if reference.attrs.get("units") and block.value_units:
+                reference = (
+                    reference
+                    * Q_(1.0, reference.attrs["units"]).to(block.value_units).magnitude
+                )
             reference = reference.values.ravel(order="F")
         if isinstance(reference, ControlVector):
             if not reference.space.equivalent(self.space):
@@ -132,23 +158,16 @@ class IlluminationCalibration:
                     "Reference illumination requires complete regular lattice blocks"
                 )
             radii = []
+            units = self.space._axis_units(block)
             axes_used.update(block.dims)
             for dim, length in zip(block.dims, block.shape):
-                coordinate = np.asarray(block.coords[dim], dtype=float)
                 distance = config.smoothing.get(dim, 0.0)
-                if not hasattr(distance, "to") and block.units is not None:
-                    # A bare half-width is in the simulation's default length.
+                if not hasattr(distance, "to"):
                     distance = Q_(float(distance), default_length)
-                if hasattr(distance, "to"):
-                    if block.units is None:
-                        raise ValueError(
-                            "Smoothing quantities require model length units"
-                        )
-                    distance = distance.to(block.units).magnitude
-                distance = float(distance)
+                distance = float(distance.to(units.get(dim, default_length)).magnitude)
                 if not np.isfinite(distance) or distance < 0:
                     raise ValueError("Smoothing half-widths must be nonnegative finite")
-                if length > 1:
+                if length > 1 and (distance or block.kind == "grid"):
                     radius = int(np.ceil(distance / _lattice_spacing(block, dim)))
                 else:
                     radius = 0

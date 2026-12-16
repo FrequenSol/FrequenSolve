@@ -190,6 +190,41 @@ def _frequency_indices(available: np.ndarray, targets: np.ndarray) -> np.ndarray
     return result
 
 
+def _ordered_weights(weights: Any, frequencies: Sequence[complex]) -> Any:
+    """Align labelled weights before callers strip coordinates or validate values."""
+    if not isinstance(weights, xr.DataArray):
+        return weights
+    if "frequency" in weights.coords:
+        if weights.dims != ("frequency",):
+            raise ValueError("Labelled weights must be indexed by frequency")
+        bins = _spectral_coordinates(weights)
+        targets = np.asarray(frequencies, dtype=complex)
+        indices = _frequency_indices(bins, targets)
+        if (
+            len(bins) != len(targets)
+            or np.unique(bins).size != len(bins)
+            or np.any(indices < 0)
+            or np.unique(indices).size != len(bins)
+        ):
+            raise ValueError(
+                "Weight frequency labels must match the requested frequencies and damping uniquely"
+            )
+        weights = weights.isel(frequency=indices)
+    elif "laplace" in weights.coords:
+        raise ValueError("Labelled damping requires frequency coordinates")
+    from frequensolve.units import is_quantity, ureg
+
+    data = weights.data
+    unit = weights.attrs.get("units")
+    if unit and not is_quantity(data):
+        data = ureg.Quantity(data, unit)
+    if is_quantity(data):
+        data = data.to("dimensionless").magnitude
+    if np.iscomplexobj(data):
+        raise ValueError("Frequency weights must be real")
+    return data
+
+
 def _amplitude_units(data: xr.DataArray, names: Sequence[str]) -> dict[str, str]:
     """Resolve scalar or named component amplitude labels, preserving channel identity."""
     from frequensolve.units import unit_expression

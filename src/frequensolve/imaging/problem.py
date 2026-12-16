@@ -140,6 +140,7 @@ from frequensolve.imaging.transfer import Transfer, resolve_transfer
 from frequensolve.inversion.validation import gradient_taylor_test, real_adjoint_test
 from frequensolve.orchestrator.sites.base import BaseSite
 from frequensolve.orchestrator.sites.execution import resolve_execution
+from frequensolve.seismic.trace_conversion import _frequency_indices, _ordered_weights
 from frequensolve.solver import (
     KERNEL_DERIVATIVE_NORMAL_DIRECTIONS,
     solver_backend_selection,
@@ -479,15 +480,21 @@ class _Shared:
         # Jobs persist their simulation under ``<project>/simulations/<name>``;
         # work on a renamed copy so the authored simulation file stays untouched.
         name = working_name or f"{simulation.name}__{self.name}"
+        # Simulation.copy() re-exports the caller's model and can invalidate
+        # observations recorded against it. Binding deep-copies the model.
         if time_domain:
-            # Simulation.copy() first re-exports the source. Rewriting even a
-            # unit-equivalent JSON document invalidates a recorded survey.
-            # Binding below already makes an independent deep copy.
             working = copy.copy(simulation)
-            working.name = name
-            working._file = working._save_path()
         else:
-            working = simulation.copy(name)
+            # Keep the solver-unit representation that a frequency job uses
+            # without saving or pruning the forward simulation's artifacts.
+            draft = copy.deepcopy(simulation)
+            draft.name = name
+            draft._file = draft._save_path()
+            working = simulation.from_fs(draft.to_fs())
+            working._project = simulation._project
+            working.relocate(simulation.project_path)
+        working.name = name
+        working._file = working._save_path()
         self.space: BoundControlSpace = controls.bind(working)
         self.simulation = self.space.simulation
         self.identity_simulation = self.simulation
@@ -1365,17 +1372,20 @@ class ImagingProblem:
             selected: List[Any] = []
             positions: List[int] = []
             available = np.asarray(self._frequencies, dtype=complex)
-            for value in _normalize_frequencies(frequencies):
-                matches = np.flatnonzero(np.isclose(available, complex(value)))
-                if matches.size != 1:
+            requested = _normalize_frequencies(frequencies)
+            indices = _frequency_indices(
+                available, np.asarray(requested, dtype=complex)
+            )
+            for value, position in zip(requested, indices):
+                if position < 0:
                     raise ValueError(
                         f"frequency {value!r} is not one of {self.frequencies}"
                     )
-                canonical = self._frequencies[int(matches[0])]
+                canonical = self._frequencies[int(position)]
                 if canonical in selected:
                     raise ValueError(f"frequency {value!r} selected twice")
                 selected.append(canonical)
-                positions.append(int(matches[0]))
+                positions.append(int(position))
             view._frequencies = tuple(selected)
             if inherited is not None:
                 view._overrides["weights"] = tuple(inherited[i] for i in positions)
@@ -1383,7 +1393,9 @@ class ImagingProblem:
             if weights is None:
                 view._overrides.pop("weights", None)
             else:
-                table = np.asarray(weights, dtype=np.float64).reshape(-1)
+                table = np.asarray(
+                    _ordered_weights(weights, view._frequencies), dtype=np.float64
+                ).reshape(-1)
                 if table.size != len(view._frequencies):
                     raise ValueError(
                         f"expected {len(view._frequencies)} frequency weights, "
@@ -3907,13 +3919,22 @@ class Linearization:
         """
 
         dual = self._data_vector(r)
-        values = np.array(dual.values, copy=True)
-        for weight, frequency in zip(self.frequency_weights, self.frequencies):
-            if weight == 1.0:
-                continue
-            for layout in self.data_space.term_layouts(frequency=frequency):
-                values[layout.indices] *= float(weight)
-        return DataVector(values, self.data_space)
+        space = self.data_space
+        out = DataVector(dual.values, space)
+        weights = np.asarray(self.frequency_weights, dtype=float)
+        if np.all(weights == 1.0):
+            return out
+        nf = len(space.frequencies)
+        for segment in space.segments:
+            start = space.offset(segment.group)
+            rows = out.values[start : start + segment.size(nf)].reshape(nf, -1)
+            counts = space._active_row_counts(segment.group)
+            if counts is None:
+                rows *= weights[:, None]
+            else:
+                for row, count, weight in zip(rows, counts, weights):
+                    row[:count] *= weight
+        return out
 
     def jvp(self, dv: Any) -> DataVector:
         """Return ``J @ dv`` (memoized per direction)."""

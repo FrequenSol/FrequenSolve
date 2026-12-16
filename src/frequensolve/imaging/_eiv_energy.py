@@ -7,7 +7,22 @@ from typing import Any, Mapping
 import numpy as np
 import xarray as xr
 
-from frequensolve.imaging.extended_image import _coordinate, _same_grid
+from frequensolve.imaging.extended_image import _coordinate, _same_grid, _Window
+from frequensolve.units import is_quantity, ureg
+
+
+def _magnitudes(value: Any, unit: str) -> np.ndarray:
+    """Convert declared units after spatial selection, leaving bare arrays alone."""
+    raw = value.data if isinstance(value, xr.DataArray) else value
+    declared = value.attrs.get("units") if isinstance(value, xr.DataArray) else None
+    if is_quantity(raw):
+        return np.asarray(raw.to(unit).magnitude)
+    values = np.asarray(raw)
+    if declared:
+        scale = ureg.Quantity(1.0, declared).to(unit).magnitude
+        if scale != 1:
+            values = values * scale
+    return values
 
 
 def _labels(a: xr.DataArray, dim: str) -> list[str]:
@@ -68,6 +83,7 @@ def _materials(
     for name in names:
         if name not in material:
             raise ValueError(f"Missing midpoint material {name}")
+        unit = "kg/m^3" if name == "rho" else "m/s"
         a = material[name]
         if isinstance(a, xr.DataArray):
             if set(a.dims) - set(dims):
@@ -81,9 +97,9 @@ def _materials(
                 *(d for d in dims if d in a.dims)
             )
             sizes = tuple(a.sizes.get(d, 1) for d in dims)
-            values = a.values.reshape(sizes)
+            values = _magnitudes(a, unit).reshape(sizes)
         else:
-            values = np.asarray(a)
+            values = _magnitudes(a, unit)
             if values.ndim:
                 raise ValueError(f"Use a scalar or labeled DataArray for {name}")
         if (
@@ -107,7 +123,8 @@ class Energy:
         material: Mapping[str, Any] | xr.Dataset,
         dims: tuple[str, ...],
         sample: str,
-        window: dict[str, slice | np.ndarray],
+        windows: tuple[_Window, _Window],
+        window: _Window,
         elastic: bool,
     ):
         spectral = sample == "frequency"
@@ -156,10 +173,12 @@ class Energy:
                     fields[1].sel(stress_component=ordered),
                 )
         self.velocity = tuple(
-            a.isel(window).transpose(*dims, "component", sample).values for a in (v, w)
+            _magnitudes(a.isel(selection).transpose(*dims, "component", sample), "m/s")
+            for a, selection in zip((v, w), windows)
         )
         self.fields = tuple(
-            a.isel(window).transpose(*dims, ..., sample).values for a in fields
+            _magnitudes(a.isel(selection).transpose(*dims, ..., sample), "Pa")
+            for a, selection in zip(fields, windows)
         )
 
         # A static material lets us apply each coefficient after reducing
@@ -189,6 +208,7 @@ class Energy:
         right: tuple,
         mid: tuple,
         *,
+        mask: np.ndarray | None = None,
         spectra: bool = False,
         bins: slice = slice(None),
         delay: int = 0,
@@ -234,7 +254,6 @@ class Energy:
         result = (
             -factor(self.props["rho"]) * velocity - factor(self.shear_factor) * stress
         )
-        if self.all_solid:
+        if mask is None:
             return result
-        active = self.solid[mid] & self.solid[left] & self.solid[right]
-        return np.where(active[..., None] if spectra else active, result, 0.0)
+        return np.where(mask[..., None] if spectra else mask, result, 0.0)

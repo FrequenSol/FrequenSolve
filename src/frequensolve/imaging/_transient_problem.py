@@ -722,7 +722,11 @@ class TransientImagingProblem(ImagingProblem):
         band = self.band
         if band is not None and time.dt is not None:
             nyquist = 0.5 / float(time.dt)
-            if band[1] > nyquist:
+            # Sauce pads to the next power of two covering twice the record.
+            padded = 1 << (2 * (time.steps + 1) - 1).bit_length()
+            df = 1.0 / (padded * time.dt)
+            tolerance = min(0.01 * df, float(np.finfo(np.float32).eps) * band[1])
+            if band[1] > nyquist + tolerance:
                 errors.append(
                     f"band {band[0]:g}-{band[1]:g} Hz exceeds the Nyquist frequency "
                     f"{nyquist:g} Hz of the {float(time.dt) * 1e3:g} ms clock; lower "

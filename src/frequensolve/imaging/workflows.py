@@ -137,6 +137,7 @@ from frequensolve.inversion.trust_region import (
     GaussNewtonResult,
     minimize_gauss_newton_trust_region,
 )
+from frequensolve.seismic.trace_conversion import _ordered_weights
 from frequensolve.units import UnitInputs, _frequencies_in_hz
 from frequensolve.util.atomic import atomic_output_path
 
@@ -563,11 +564,13 @@ class Stage(UnitInputs):
         ):
             raise TypeError("stage optimizer must provide solve()")
         if self.weights is not None:
-            weights = np.asarray(self.weights, dtype=np.float64).reshape(-1)
             if not self.frequencies:
                 raise ValueError(
                     "stage weights are per frequency; a band stage has none"
                 )
+            weights = np.asarray(
+                _ordered_weights(self.weights, self.frequencies), dtype=np.float64
+            ).reshape(-1)
             if weights.size != len(self.frequencies):
                 raise ValueError("stage weights must match the stage frequencies")
             if not np.all(np.isfinite(weights)) or np.any(weights < 0.0):
