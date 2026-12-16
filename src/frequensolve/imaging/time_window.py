@@ -41,14 +41,16 @@ class TimeWindow:
             raise ValueError(
                 f"TimeWindow end ({end} s) must come after its start ({start} s)"
             )
-        if not 0.0 <= taper <= (end - start) / 2:
+        # A half-window taper and the endpoints may each be rounded to float32.
+        half = (end - start) / 2
+        if not 0.0 <= taper <= half * (1.0 + 1.0e-6):
             raise ValueError(
                 f"TimeWindow taper ({taper} s) must lie between zero and half the "
                 f"window length ({(end - start) / 2} s)"
             )
         object.__setattr__(self, "start", start)
         object.__setattr__(self, "end", end)
-        object.__setattr__(self, "taper", taper)
+        object.__setattr__(self, "taper", min(taper, half))
 
     @classmethod
     def from_value(cls, value: Any) -> "TimeWindow":

@@ -52,10 +52,17 @@ def _materials(
     template: xr.DataArray,
     dims: tuple[str, ...],
     names: tuple[str, ...],
-    window: dict[str, slice],
+    window: dict[str, slice | np.ndarray],
 ) -> dict[str, np.ndarray]:
     result = {}
-    shape = tuple(len(range(*window[d].indices(template.sizes[d]))) for d in dims)
+    shape = tuple(
+        (
+            len(range(*index.indices(template.sizes[d])))
+            if isinstance(index, slice)
+            else len(index)
+        )
+        for d, index in window.items()
+    )
     for name in names:
         if name not in material:
             raise ValueError(f"Missing midpoint material {name}")
@@ -100,7 +107,7 @@ class Energy:
         material: Mapping[str, Any] | xr.Dataset,
         dims: tuple[str, ...],
         sample: str,
-        window: dict[str, slice],
+        window: dict[str, slice | np.ndarray],
         elastic: bool,
     ):
         spectral = sample == "frequency"
@@ -183,6 +190,7 @@ class Energy:
         mid: tuple,
         *,
         spectra: bool = False,
+        bins: slice = slice(None),
         delay: int = 0,
     ) -> np.ndarray:
         """Contract matching endpoint views with coefficients at the midpoint.
@@ -192,7 +200,8 @@ class Energy:
         """
 
         def dot(pair: tuple, component: slice | None = None) -> np.ndarray:
-            x, y = pair[0][left], pair[1][right]
+            x = pair[0][(*left, ..., bins)]
+            y = pair[1][(*right, ..., bins)]
             if component is not None:
                 x, y = x[..., component, :], y[..., component, :]
             if delay:

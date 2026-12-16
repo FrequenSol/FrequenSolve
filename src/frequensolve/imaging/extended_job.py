@@ -250,7 +250,11 @@ def _transient_migration(
         grid=grid.to_fs(), backpropagate=mode, extended_image=spec, full_storage=True
     )
     if observed is not None:
+        from ._transient_problem import _physical_basis, _physical_job
+
         if isinstance(observed, TransientJob):
+            if _physical_job(observed, sim):
+                opts["observed_source_basis"] = "source_geometry"
             observed = (
                 Path(sim.project_path)
                 / "jobs"
@@ -260,6 +264,8 @@ def _transient_migration(
                 / "eiv_traces.h5"
             )
         if isinstance(observed, TraceStoreRef):
+            if _physical_basis(observed.source_basis == "source_geometry", sim):
+                opts["observed_source_basis"] = "source_geometry"
             observed = observed.file
         if not isinstance(observed, (str, Path)):
             raise TypeError(
@@ -486,24 +492,22 @@ class ExtendedImageJob:
 
         native = self.native_job
         assert isinstance(native, TransientJob)
-        (name,) = _receiver_group_names(native.effective_simulation)
-        traces = observed.traces.open().read(name)
-        assert native.time.dt is not None
-        expected = native.time.start + np.arange(native.time.steps + 1) * native.time.dt
-        if traces.sizes.get("time") != len(expected) or not np.allclose(
-            traces.time, expected, rtol=1e-6, atol=1e-10
-        ):
-            raise ValueError(
-                "Observed traces must include every step on the migration clock"
-            )
-        data = traces.transpose("source", "receiver", "component", "time")
-        data = data.assign_coords(
-            receiver=np.arange(1, data.sizes["receiver"] + 1),
-            component=np.arange(1, data.sizes["component"] + 1),
-        )
+        from frequensolve.util.atomic import atomic_output_path
+
+        from ._transient_problem import _job_traces
+
+        target = native.effective_simulation
+        (group,) = target.acquisition.receiver_groups
+        data = _job_traces(observed, native.resolved_time, target)
+        # Native RTM looks up channels by number. The converter's default
+        # alphabetical numbering need not match the device declaration.
+        components = {
+            c.name: i for i, c in enumerate(group.device.output_components(), 1)
+        }
         path = native._local_path / "inputs" / "eiv_traces.h5"
         path.parent.mkdir(parents=True, exist_ok=True)
-        convert_traces(data, path, overwrite=True)
+        with atomic_output_path(path) as stage:
+            convert_traces(data, stage, component_map=components, overwrite=True)
 
     def _run_workflow(self, site: Any, **options: Any) -> Any:
         """Submit migration and expose the completed operation for lazy reading."""

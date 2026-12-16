@@ -162,6 +162,16 @@ def _coordinate(field: xr.DataArray, name: str) -> np.ndarray:
     return _numbers(coord.values, unit) * scale
 
 
+def _laplace(field: xr.DataArray) -> np.ndarray:
+    """Match the SDK convention of zero damping when the coordinate is absent."""
+    if "laplace" not in field.coords:
+        return np.zeros(field.sizes["frequency"])
+    values = field.coords["laplace"]
+    if values.dims not in ((), ("frequency",)):
+        raise ValueError("Expected one Laplace damping value per frequency")
+    return np.broadcast_to(_numbers(values, "Hz"), (field.sizes["frequency"],))
+
+
 def _step(x: np.ndarray, name: str) -> float:
     if len(x) == 1:
         return 0.0
@@ -241,6 +251,80 @@ def _pressure_product(a: np.ndarray, b: np.ndarray, delay: int = 0) -> np.ndarra
     if np.iscomplexobj(a) and np.iscomplexobj(b):
         v += np.einsum("...f,...f->...", a.imag, b.imag, dtype=float)
     return v
+
+
+# A complex128 phase tile occupies at most 4 MiB. Bound the cross spectrum
+# and matrix product independently of the number of requested lags.
+_TILE_ELEMENTS = 262144
+
+
+def _phase_tile(
+    frequencies: np.ndarray, tau: np.ndarray, weights: np.ndarray | None
+) -> np.ndarray:
+    phase = np.multiply.outer(4j * np.pi * frequencies, tau)
+    np.exp(phase, out=phase)
+    if weights is not None:
+        phase *= weights[:, None]
+    return phase
+
+
+def _sample_tiles(
+    shifts: HalfShifts,
+    samples: np.ndarray,
+    weights: np.ndarray | None,
+    dt: float | None,
+) -> Iterator[tuple]:
+    """Reuse a phase tile across spatial blocks, splitting large lag requests."""
+    last_tau = None
+    for hvec, tau, index in shifts._groups():
+        direct = len(tau) == 1 and tau[0] == 0 and weights is None
+        if direct or dt is not None:
+            delays = [] if direct else [_index(2 * lag, dt, "2*time") for lag in tau]
+            yield hvec, index, slice(None), None, delays
+            continue
+        fits = len(tau) * len(samples) <= _TILE_ELEMENTS
+        nf = min(len(samples), _TILE_ELEMENTS)
+        nl = max(1, _TILE_ELEMENTS // nf)
+        for t in range(0, len(tau), nl):
+            lags = slice(t, t + nl)
+            if shifts._paired:
+                selection = index[lags]
+            else:
+                selection = tuple(lags if isinstance(i, slice) else i for i in index)
+            for f in range(0, len(samples), nf):
+                bins = slice(f, f + nf)
+                if last_tau is None or not np.array_equal(last_tau, tau):
+                    phase = _phase_tile(
+                        samples[bins],
+                        tau[lags],
+                        None if weights is None else weights[bins],
+                    )
+                    last_tau = tau if fits else None
+                yield hvec, selection, bins, phase, []
+
+
+def _donor_window(
+    centers: np.ndarray, n: int, distances: set[int]
+) -> slice | np.ndarray:
+    """Select shared donor and material rows before loading lazy arrays."""
+    halo = max(distances)
+    lo = max(0, int(centers.min()) - halo)
+    hi = min(n, int(centers.max()) + halo + 1)
+    if np.all(np.diff(centers) == 1):
+        return slice(lo, hi)
+    # Very sparse requests must not allocate an index array spanning the grid.
+    if len(centers) * (2 * len(distances) - 1) < (hi - lo) // 8:
+        rows = [centers]
+        for h in distances - {0}:
+            valid = centers[(centers >= h) & (centers < n - h)]
+            rows.extend((valid - h, valid + h))
+        return np.unique(np.concatenate(rows))
+    needed = np.zeros(hi - lo, dtype=bool)
+    for h in distances:
+        valid = centers[(centers >= h) & (centers < n - h)] - lo
+        needed[valid - h] = True
+        needed[valid + h] = True
+    return slice(lo, hi) if needed.all() else np.flatnonzero(needed) + lo
 
 
 def eiv(
@@ -356,9 +440,20 @@ def eiv(
     samples = _coordinate(a0, sample)
     if not np.array_equal(samples, _coordinate(b0, sample)):
         raise ValueError(f"Fields differ on {sample}")
+    dt = None
+    w = None
     if spectral:
-        w = np.ones(len(samples)) if weights is None else _numbers(weights, "")
-        if w.shape != samples.shape:
+        damping = _laplace(a0)
+        if not np.array_equal(damping, _laplace(b0)):
+            raise ValueError("Fields differ on Laplace damping")
+        if (
+            np.any(damping)
+            and "time" in shifts.dims
+            and np.any(shifts.coords["time"].values)
+        ):
+            raise ValueError("Temporal shifts require undamped frequencies")
+        w = None if weights is None else _numbers(weights, "")
+        if w is not None and w.shape != samples.shape:
             raise ValueError("Supply one real weight per frequency")
     else:
         if weights is not None or np.iscomplexobj(a0) or np.iscomplexobj(b0):
@@ -366,7 +461,7 @@ def eiv(
                 "Transient images require real fields and no spectral weights"
             )
         dt = _step(samples, sample)
-    halo = dict.fromkeys(dims, 0)
+    distances: dict[str, set[int]] = {d: {0} for d in dims}
     for name, col in zip(shifts.dims, shifts._columns):
         coords["offset_" + name] = (
             "offset" if shifts._paired else "offset_" + name,
@@ -374,7 +469,7 @@ def eiv(
             {"units": _unit(name)},
         )
         if name != "time":
-            halo[name] = max(abs(_index(h, steps[name], name)) for h in col)
+            distances[name].update(abs(_index(h, steps[name], name)) for h in col)
         elif not spectral:
             for lag in col:
                 _index(2 * lag, dt, "2*tau")
@@ -383,19 +478,38 @@ def eiv(
     )
     shape = tuple(map(len, centers))
     out = np.full((int(np.prod(shape)), *shifts.shape), np.nan)
-    # Slice before loading lazy arrays. Keep only the selected region plus
-    # the donor halo, including both signs at the radial boundary.
-    window = {}
+    # Compact only sparse axes. Donor validity and offsets always use the
+    # original grid indices, even if adjacent loaded rows are far apart.
+    contiguous = all(np.all(np.diff(c) == 1) for c in centers)
+    window: dict[str, slice | np.ndarray] = {}
+    bounds = []
     for j, d in enumerate(dims):
-        lo = max(0, int(centers[j].min()) - halo[d])
-        hi = int(centers[j].max()) + halo[d] + 1
-        window[d] = slice(lo, hi)
-        centers[j] = centers[j] - lo
+        take = _donor_window(centers[j], a0.sizes[d], distances[d])
+        window[d] = take
+        if isinstance(take, slice):
+            centers[j] = centers[j] - take.start
+            bounds.append(take.stop - take.start)
+        else:
+            bounds.append(a0.sizes[d])
+    field_shape = tuple(bounds)
+    sparse = [
+        (j, rows)
+        for j, rows in enumerate(window.values())
+        if isinstance(rows, np.ndarray)
+    ]
+
+    def packed(indices: tuple) -> tuple:
+        if not sparse:
+            return indices
+        rows = list(indices)
+        for j, selection in sparse:
+            rows[j] = np.searchsorted(selection, rows[j])
+        return tuple(rows)
+
     energy = None
     if condition == "pressure_correlation":
         a = a0.isel(window).transpose(*dims, sample).values
         b = b0.isel(window).transpose(*dims, sample).values
-        field_shape = a.shape[:-1]
     else:
         assert (
             isinstance(source, xr.Dataset)
@@ -411,40 +525,37 @@ def eiv(
             window,
             condition == "energy:elastic",
         )
-        field_shape = energy.velocity[0].shape[:-2]
-    contiguous = all(np.all(np.diff(c) == 1) for c in centers)
     view = out.reshape(*shape, *shifts.shape) if contiguous else out
-    last_tau = None
-    for hvec, tau, index in shifts._groups():
+    for hvec, selection, bins, phase, delays in _sample_tiles(shifts, samples, w, dt):
         offsets = [_index(hvec.get(d, 0), steps[d], d) for d in dims]
-        direct = len(tau) == 1 and tau[0] == 0 and weights is None
-        if spectral and not direct:
-            if last_tau is None or not np.array_equal(tau, last_tau):
-                phase = np.exp(4j * np.pi * samples[:, None] * tau) * w[:, None]
-                last_tau = tau
-        elif not spectral:
-            delays = [_index(2 * lag, dt, "2*time") for lag in tau]
-        block = (
-            262144
-            if contiguous and direct
-            else max(1, 262144 // max(len(samples), len(tau)))
-        )
+        if phase is None and not delays and contiguous:
+            block = _TILE_ELEMENTS
+        else:
+            width = (
+                max(phase.shape)
+                if phase is not None
+                else max(len(samples), len(delays))
+            )
+            block = max(1, _TILE_ELEMENTS // width)
         for target, mid, left, right in _regions(
             centers, offsets, field_shape, block, contiguous
         ):
-            if direct:
+            mid, left, right = packed(mid), packed(left), packed(right)
+            if phase is None and not delays:
                 values = (
                     _pressure_product(a[left], b[right])
                     if energy is None
                     else energy.correlate(left, right, mid)
                 )[..., None]
-            elif spectral:
+            elif phase is not None:
                 cross = (
-                    np.multiply(a[left].conj(), b[right], dtype=np.complex128)
+                    np.multiply(
+                        a[(*left, bins)].conj(), b[(*right, bins)], dtype=np.complex128
+                    )
                     if energy is None
-                    else energy.correlate(left, right, mid, spectra=True)
+                    else energy.correlate(left, right, mid, spectra=True, bins=bins)
                 )
-                if len(tau) == 1:
+                if phase.shape[1] == 1:
                     values = np.einsum("...j,j->...", cross, phase[:, 0]).real[
                         ..., None
                     ]
@@ -463,16 +574,21 @@ def eiv(
                     axis=-1,
                 )
             if shifts._paired:
-                if len(index) == 1:
-                    view[(*target, index[0])] = values[..., 0]
+                if len(selection) == 1:
+                    dest = (*target, selection[0])
+                    values = values[..., 0]
                 elif contiguous:
-                    view[(*target, index)] = values
+                    dest = (*target, selection)
                 else:
-                    view[np.ix_(target[0], index)] = values
+                    dest = np.ix_(target[0], selection)
             else:
-                view[(*target, *index)] = (
-                    values if "time" in shifts.dims else values[..., 0]
-                )
+                dest = (*target, *selection)
+                if "time" not in shifts.dims:
+                    values = values[..., 0]
+            if bins.start:
+                view[dest] += values
+            else:
+                view[dest] = values
     return xr.DataArray(
         out.reshape(*shape, *shifts.shape),
         dims=(*dims, *trailing),

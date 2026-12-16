@@ -52,6 +52,7 @@ from typing import (
     Dict,
     Iterable,
     List,
+    Literal,
     Mapping,
     Optional,
     Sequence,
@@ -2899,6 +2900,23 @@ class FWI:
 
     # -- resume ---------------------------------------------------------------
 
+    def _restart_model(self) -> None:
+        """Import only the accepted controls into the current problem."""
+        path = self.checkpoint_path
+        if path is None or not path.is_file():
+            raise FileNotFoundError(
+                'resume="model" requires an existing FWI checkpoint'
+            )
+        meta = OptimizationCheckpoint.load(path).metadata
+        if meta.get("schema") != CHECKPOINT_SCHEMA:
+            raise ValueError(f"{path} is not a current FWI checkpoint")
+        state_path = Path(str(meta.get("state_path", "")))
+        if not state_path.is_file():
+            raise FileNotFoundError(f"Missing checkpoint control state {state_path}")
+        # Resolve the new registry before matching control bases and sizes.
+        space = self.problem.full_space.without_support()
+        self.problem.state = ControlState.load(state_path, space)
+
     def _resume_plan(self) -> Optional[_ResumePlan]:
         path = self.checkpoint_path
         if path is None or not path.is_file():
@@ -3013,7 +3031,8 @@ class FWI:
         if meta.get("identity") != self._identity(problem):
             raise ValueError(
                 "checkpoint identity does not match the problem (simulation, "
-                "control layout, observed data, misfit or smoothing changed)"
+                "control layout, observed data, misfit or smoothing changed). "
+                'Use run(resume="model") to import compatible controls and run all stages afresh.'
             )
         stage = self.stages[index]
         expected_active = ",".join(stage.view(problem).space.blocks)
@@ -4145,13 +4164,20 @@ class FWI:
 
     # -- run ------------------------------------------------------------------
 
-    def run(self, resume: bool = True, *, execution: Any = None) -> FWIResult:
+    def run(
+        self, resume: Union[bool, Literal["model"]] = True, *, execution: Any = None
+    ) -> FWIResult:
         """Run staged inversion, optionally inside one persistent allocation.
 
         The run advances ``problem.state``: every accepted iterate is written
         to it, and it holds the final model on return (also
         :attr:`FWIResult.state`). Keep ``problem.state.copy()`` first to return
         to the starting model.
+
+        Pass ``resume="model"`` after changing the survey or mesh to load just
+        the checkpoint controls into a compatible parameterization. All stages
+        run from the beginning with fresh optimizer history. Accepted iterates
+        update the configured checkpoint.
 
         ``execution=PersistentAllocation(...)`` owns an allocation for the
         entire workflow and releases it on success, failure or interruption,
@@ -4246,7 +4272,7 @@ class FWI:
             _session_identity(executor),
         )
 
-    def _run(self, resume: bool = True) -> FWIResult:
+    def _run(self, resume: Union[bool, Literal["model"]] = True) -> FWIResult:
         """Run every stage and return the :class:`FWIResult`.
 
         With ``resume=True`` (default) a checkpoint written by an earlier run
@@ -4273,6 +4299,8 @@ class FWI:
         self._uncertainty_outputs = {}
         for key in (
             "_resume_curvature",
+            "_resume_initial_objective",
+            "_resume_regularization",
             "_resume_uncertainty",
             "_resume_optimizer",
             "_resume_local",
@@ -4283,6 +4311,11 @@ class FWI:
             "_restarts",
         ):
             self.__dict__.pop(key, None)
+        if resume == "model":
+            self._restart_model()
+            resume = False
+        elif not isinstance(resume, bool):
+            raise ValueError('resume must be True, False or "model"')
         plan = self._resume_plan() if resume else None
         if plan is not None:
             # ``_resume_plan`` built the checkpointed stage's problem.

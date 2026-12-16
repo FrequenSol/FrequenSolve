@@ -407,6 +407,7 @@ class _Shared:
         working = simulation.copy(working_name or f"{simulation.name}__{self.name}")
         self.space: BoundControlSpace = controls.bind(working)
         self.simulation = self.space.simulation
+        self.identity_simulation = self.simulation
         self.observed_source = observed
         self.observed_data = (
             observed if isinstance(observed, ObservedData) else ObservedData(observed)
@@ -545,9 +546,9 @@ class _Shared:
 
         if self._identity is None:
             try:
-                simulation: Any = self.simulation.to_fs()
+                simulation: Any = self.identity_simulation.to_fs()
             except Exception:  # pragma: no cover - defensive fallback
-                simulation = repr(self.simulation)
+                simulation = repr(self.identity_simulation)
             # A fingerprint context digests large trace weights instead of
             # inlining them; repr(misfit) would drop weights and source_delay.
             misfit: Any = self.misfit_payload.to_fs(_FingerprintContext())

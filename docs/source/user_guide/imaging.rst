@@ -1462,7 +1462,17 @@ naming the object and the fix. The current scope is:
 - For an observed ``TransientJob``, group names must be unique and match the
   inversion acquisition. The SDK matches groups by name, checks coordinates
   and components, and numbers receivers in the inversion's group order.
-  Keep the same receiver order within each group.
+  Transient FWI and extended RTM remap unique station positions within a
+  group. Keep coincident stations in their original order.
+- A time store defaults to encoded source order. With the paired solver,
+  pass ``im.TraceStoreRef(path, source_basis="source_geometry")`` to apply
+  the acquisition's static source weights to physical shots in FWI or
+  extended RTM. Pre-encode observations for source convolution filters.
+  A completed job with matching source encoding already supplies encoded traces.
+- Observations must have the simulation's sample count. The interval can
+  differ by up to one part per million if the first and last sample times
+  each agree within one hundredth of a sample. This permits ordinary float32
+  rounding without resampling.
 
 Physics and PML support follow the solver catalog entries
 ``imaging.transient.fwi.<route>.<physics>`` (fixed and free boundaries) and
@@ -2105,7 +2115,13 @@ variables estimated with one JVP per block at every stage start. A checkpoint
 written after every accepted iteration; ``run(resume=True)`` skips completed
 stages and continues an interrupted one with its remaining budget, and
 rejects a checkpoint of a different problem, block layout, stage active set or
-frequencies. Optimizer restart arrays (L-BFGS secant pairs, a scaled iterate,
+frequencies. When deliberately changing the survey or propagation mesh,
+use ``run(resume="model")`` to load just the accepted model into compatible
+controls. All stages run again with fresh optimizer history and the next
+accepted iterate updates the configured checkpoint. Use ``run(resume=False)``
+to start from the current problem state without reading the checkpoint.
+
+Optimizer restart arrays (L-BFGS secant pairs, a scaled iterate,
 coordinate scaling and curvature seeds) are float64 HDF5 files in the sibling
 ``<stem>.restart`` directory: each pair is written once when accepted, the
 checkpoint only references the files it needs, and superseded files are

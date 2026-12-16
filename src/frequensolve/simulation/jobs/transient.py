@@ -110,9 +110,10 @@ def _control_window(request: Mapping[str, Any]) -> dict[str, Any]:
         start = _number(window.get("start"), "time window start")
         end = _number(window.get("end"), "time window end")
         window.update(start=start, end=end)
-    if taper < 0 or np.any(end <= start) or np.any(2 * taper > end - start):
+    half = float(np.min(end - start)) / 2
+    if half <= 0 or not 0 <= taper <= half * (1.0 + 1.0e-6):
         raise ValueError("Time window must increase and contain both tapers")
-    window["taper"] = taper
+    window["taper"] = min(taper, half)
     return window
 
 
@@ -252,6 +253,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             {
                 "active",
                 "observed",
+                "observed_source_basis",
                 "current",
                 "gradient",
                 "objective",
@@ -269,6 +271,13 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             "control_sensitivities",
         )
         root = Path.cwd() if project is None else Path(project)
+        if config.get("observed_source_basis", "source_encoding") not in (
+            "source_encoding",
+            "source_geometry",
+        ):
+            raise ValueError(
+                "control_sensitivities.observed_source_basis must be source_geometry or source_encoding"
+            )
         for name in ("observed", "current"):
             if name in config or name == "observed":
                 path = _path(config.get(name), f"control_sensitivities.{name}")

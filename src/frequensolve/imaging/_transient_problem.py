@@ -54,7 +54,7 @@ from frequensolve.imaging._artifacts import (
     SmoothingConfig,
     unqualified_block_name,
 )
-from frequensolve.imaging._backend import fingerprint
+from frequensolve.imaging._backend import content_fingerprint, fingerprint
 from frequensolve.imaging._block_digest import block_digest
 from frequensolve.imaging.controls import ControlSpace, ControlState, ControlVector
 from frequensolve.imaging.data import ObservedData, TraceStoreRef
@@ -248,6 +248,7 @@ class _TransientContext:
 
     template: TransientJob
     store: Path
+    physical_sources: bool
     # Explicit ``slots``/``ram_slots``; ``None`` sizes the budget per job.
     replay: Optional[Dict[str, int]]
     replay_memory: float
@@ -371,11 +372,15 @@ class TransientImagingProblem(ImagingProblem):
             if workdir is not None
             else _project_path(simulation) / "imaging" / problem_name
         )
-        store = _observed_store(observed_data, template, root, simulation)
+        store, physical = _observed_store(observed_data, template, root, simulation)
         shared = _Shared(
             simulation,
             controls=controls,
-            observed=ObservedData(TraceStoreRef(store)),
+            observed=ObservedData(
+                TraceStoreRef(
+                    store, source_basis="source_geometry" if physical else None
+                )
+            ),
             misfit=Misfit.l2() if misfit is None else misfit,
             frequencies=None,
             site=site,
@@ -388,6 +393,17 @@ class TransientImagingProblem(ImagingProblem):
             time_domain=True,
         )
         shared.observed_source = observed
+        # Fingerprint the same physical sections the job will propagate, even
+        # when a caller supplies an explicit base simulation. Do not persist a
+        # second acquisition or include output files in checkpoint metadata.
+        if forward is not None:
+            identity_job = copy.copy(template)
+            identity_job.simulation = shared.simulation
+            overrides = identity_job._simulation_overrides_payload()
+            overrides.pop("Outputs", None)
+            shared.identity_simulation = identity_job._simulation_with_overrides(
+                overrides
+            )
         replay = None
         if slots is not None or ram_slots is not None:
             if slots is None:
@@ -416,6 +432,7 @@ class TransientImagingProblem(ImagingProblem):
         shared.transient = _TransientContext(  # type: ignore[attr-defined]
             template,
             store,
+            physical,
             replay,
             float(budget),
             dofs=(
@@ -680,12 +697,18 @@ class TransientImagingProblem(ImagingProblem):
         if misfit.windows and time.dt is not None:
             start, end = float(time.start), float(time.actual_end)
             wasserstein = _loss_and_comparison(misfit)[1] == "wasserstein"
+            step = float(time.dt)
+            tol = min(
+                0.01 * step,
+                np.finfo(np.float32).eps
+                * max(abs(start), abs(end), end - start + step),
+            )
             for window in misfit.windows:
-                if window.start < start - 1e-12 or window.end > end + 1e-12:
+                if window.start < start - tol or window.end > end + tol:
                     errors.append(
                         f"{window!r} lies outside the record {start:g}-{end:g} s"
                     )
-                elif wasserstein and (window.end - window.start) < float(time.dt):
+                elif wasserstein and (window.end - window.start) + 2 * tol < step:
                     errors.append(
                         f"{window!r} holds fewer than two samples of the "
                         f"{float(time.dt) * 1e3:g} ms clock; Wasserstein needs two"
@@ -895,6 +918,8 @@ class TransientImagingProblem(ImagingProblem):
             "misfit": _misfit_payload(self.misfit, self.band),
             **self._replay(),
         }
+        if context.physical_sources:
+            request["observed_source_basis"] = "source_geometry"
         if self._transient.route == "native":
             if not gradient:
                 request["value_only"] = True
@@ -1469,14 +1494,33 @@ def _observed_store(
     template: TransientJob,
     workdir: Path,
     simulation: Any,
-) -> Path:
-    """Return the observed trace store on the template clock (converting a job)."""
+) -> Tuple[Path, bool]:
+    """Resolve the store and whether its shots require forward encoding."""
 
     job = observed.transient_job
     time = template.resolved_time
     if job is not None:
-        return _store_from_job(job, time, workdir, template.effective_simulation)
+        target = template.effective_simulation
+        physical = _physical_job(job, target)
+        return _store_from_job(job, time, workdir, target), physical
     groups = observed.resolve(simulation)
+    bases = {
+        (
+            g.observed.source_basis
+            if isinstance(g.observed, TraceStoreRef)
+            else g.source_basis
+        )
+        or "source_encoding"
+        for g in groups
+        if g.observed is not None
+    }
+    if len(bases) > 1:
+        raise ValueError(
+            "One transient observation store requires a single source basis"
+        )
+    physical = _physical_basis(
+        "source_geometry" in bases, template.effective_simulation
+    )
     project = _project_path(simulation)
     files = {
         _resolve_path(
@@ -1508,7 +1552,7 @@ def _observed_store(
         t0 = float(np.asarray(h5["data/time/t0"][()]))
         samples = int(h5["data/time/value"].shape[1])
     _check_clock(f"observed store {store.name!r}", t0, dt, samples, time)
-    return store
+    return store, physical
 
 
 def _job_dofs(job: TransientJob) -> Optional[int]:
@@ -1562,10 +1606,15 @@ def _check_clock(
         return
     expected = _steps(time) + 1
     step = float(time.dt)
-    if (
-        not np.isclose(dt, step, rtol=1e-6, atol=0.0)
-        or not np.isclose(t0, float(time.start), rtol=0.0, atol=1e-6 * step)
-        or samples != expected
+    # Match Sauce's time reader. A rounded interval must not accumulate
+    # more than one hundredth of a sample of drift over the record.
+    start_error = t0 - float(time.start)
+    step_error = dt - step
+    if not (
+        samples == expected
+        and abs(step_error) <= 1e-6 * step
+        and abs(start_error) <= 0.01 * step
+        and abs(start_error + (samples - 1) * step_error) <= 0.01 * step
     ):
         raise ValueError(
             f"{label} is sampled every {dt * 1e3:g} ms from {t0:g} s ({samples} "
@@ -1576,8 +1625,35 @@ def _check_clock(
         )
 
 
-def _check_receiver_geometry(recorded: Any, target: Any) -> None:
-    """Check the physical positions in group-local receiver order."""
+def _physical_basis(physical: bool, target: Any) -> bool:
+    """Only request encoding for unencoded input and a nontrivial acquisition."""
+    encoding = target.acquisition.source_encoding
+    if not physical or encoding is None:
+        return False
+    if encoding.filters is not None:
+        raise ValueError(
+            "Pre-encode observed sources for convolution filters and use source_encoding"
+        )
+    return True
+
+
+def _physical_job(job: TransientJob, target: Any) -> bool:
+    """A completed job has already applied its own source encoding."""
+    actual = job.effective_simulation.acquisition.source_encoding
+    if actual is None:
+        return _physical_basis(True, target)
+    expected = target.acquisition.source_encoding
+    if expected is None or fingerprint(encoding=actual) != fingerprint(
+        encoding=expected
+    ):
+        raise ValueError(
+            "Observed job uses a different source encoding from the target"
+        )
+    return False
+
+
+def _receiver_order(recorded: Any, target: Any) -> Optional[np.ndarray]:
+    """Return the recorded row for each target point in common physical units."""
     from frequensolve.seismic.receivers import CoordsGrid
     from frequensolve.units import ureg
 
@@ -1597,24 +1673,42 @@ def _check_receiver_geometry(recorded: Any, target: Any) -> None:
 
     frame, actual = positions(recorded)
     expected_frame, expected = positions(target)
-    if (
-        frame != expected_frame
-        or actual.shape != expected.shape
-        or not np.allclose(actual, expected, rtol=1e-10, atol=1e-9)
-    ):
-        raise ValueError(
-            f"Observed receiver group {target.name!r} has different coordinates or ordering"
-        )
+    if frame == expected_frame and actual.shape == expected.shape:
+
+        def matches(a: np.ndarray, b: np.ndarray) -> bool:
+            return bool(np.allclose(a, b, rtol=1e-10, atol=1e-9))
+
+        if matches(actual, expected):
+            return None
+        # Preserve the acquisition order for coincident stations. A permutation
+        # is safe only if each output identifies a unique physical station.
+        src = np.lexsort(actual.T)
+        dst = np.lexsort(expected.T)
+        if matches(actual[src], expected[dst]):
+            for points in (actual[src], expected[dst]):
+                if np.any(
+                    np.all(
+                        np.isclose(points[1:], points[:-1], rtol=1e-10, atol=1e-9),
+                        axis=1,
+                    )
+                ):
+                    raise ValueError(
+                        f"Ambiguous receiver coordinates in {target.name!r}"
+                    )
+            order = np.empty_like(src)
+            order[dst] = src
+            return order
+    raise ValueError(
+        f"Observed receiver group {target.name!r} has different coordinates"
+    )
 
 
-def _store_from_job(
-    job: TransientJob, time: TimeIntegration, workdir: Path, target: SeismicSimulation
-) -> Path:
-    """Write the traces of a finished :class:`TransientJob` as one trace store."""
+def _job_traces(
+    job: TransientJob, time: TimeIntegration, target: SeismicSimulation
+) -> Any:
+    """Map completed traces to the target acquisition before flattening them."""
 
     import xarray as xr
-
-    from frequensolve.seismic.trace_conversion import convert_traces
 
     if job.control_sensitivities is not None:
         raise ValueError(
@@ -1649,7 +1743,7 @@ def _store_from_job(
     for group in groups:
         name = group.name
         original = by_name[name]
-        _check_receiver_geometry(original, group)
+        order = _receiver_order(original, group)
         data = dataset.read(name)
         if "receiver" not in data.dims or "time" not in data.dims:
             raise ValueError(
@@ -1659,6 +1753,12 @@ def _store_from_job(
         count = data.sizes["receiver"]
         if group.known_output_size is not None and count != group.known_output_size:
             raise ValueError(f"Unexpected receiver count in observed group {name!r}")
+        if order is not None:
+            if count != len(order):
+                raise ValueError(
+                    f"Cannot permute grouped receiver outputs for {name!r}"
+                )
+            data = data.isel(receiver=order)
         expected = [c.name for c in group.device.output_components()]
         labels = [c.name for c in original.device.output_components()]
         if "component" not in data.dims:
@@ -1700,9 +1800,27 @@ def _store_from_job(
     _check_clock(
         f"observed TransientJob {job.name!r}", float(times[0]), dt, times.size, time
     )
-    store = workdir / "observed" / f"{job.name}.h5"
-    store.parent.mkdir(parents=True, exist_ok=True)
-    convert_traces(combined, store, overwrite=True)
+    return combined
+
+
+def _store_from_job(
+    job: TransientJob, time: TimeIntegration, workdir: Path, target: SeismicSimulation
+) -> Path:
+    """Publish a complete immutable store, shared only by identical observations."""
+    from tempfile import TemporaryDirectory
+
+    from frequensolve.seismic.trace_conversion import convert_traces
+
+    traces = _job_traces(job, time, target)
+    directory = workdir / "observed"
+    directory.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=directory) as tmp:
+        stage = Path(tmp) / "traces.h5"
+        convert_traces(traces, stage)
+        digest = content_fingerprint(stage)["sha256"].split(":")[-1]
+        store = directory / f"{digest}.h5"
+        if not store.exists():
+            stage.replace(store)
     return store
 
 

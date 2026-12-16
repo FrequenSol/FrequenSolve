@@ -188,3 +188,85 @@ def test_selected_midpoints_agree_with_summed_frequency_batches():
         for k in (slice(2), slice(2, 4))
     ]
     xr.testing.assert_allclose(sum(parts), result.sel(x=[3]))
+
+
+def test_laplace_bins_must_match_and_time_shifts_require_real_frequencies():
+    a, b = fields(x=[0, 1], frequency=[1, 4])
+    damped = {"laplace": ("frequency", [-0.1, -0.2])}
+    zero = im.HalfShifts(time=[0])
+    with pytest.raises(ValueError, match="Laplace"):
+        im.pressure_eiv(a.assign_coords(**damped), b, zero)
+    with pytest.raises(ValueError, match="undamped"):
+        im.pressure_eiv(
+            a.assign_coords(**damped),
+            b.assign_coords(**damped),
+            im.HalfShifts(time=[0.1]),
+        )
+    xr.testing.assert_allclose(
+        im.pressure_eiv(a.assign_coords(**damped), b.assign_coords(**damped), zero),
+        im.pressure_eiv(a, b, zero),
+    )
+
+
+def test_sparse_pressure_reads_only_donor_chunks():
+    da = pytest.importorskip("dask.array")
+    import dask
+
+    reads = []
+
+    def read(j):
+        reads.append(j)
+        return np.ones((16, 2))
+
+    blocks = [
+        da.from_delayed(dask.delayed(read, pure=False)(j), (16, 2), float)
+        for j in range(64)
+    ]
+    a = xr.DataArray(
+        da.concatenate(blocks),
+        dims=("x", "frequency"),
+        coords={"x": np.arange(1024), "frequency": [1.0, 2.0]},
+    )
+    with dask.config.set(scheduler="synchronous"):
+        result = im.pressure_eiv(
+            a, a, im.HalfShifts(x=[0, 1]), midpoints={"x": [1022, 1, 1]}
+        )
+    np.testing.assert_array_equal(result, np.full((3, 2), 2.0))
+    assert sorted(reads) == [0, 0, 63, 63]
+
+
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("tile", [3, 13])
+def test_sparse_spectral_tiles_match_direct_weighted_sum(monkeypatch, paired, tile):
+    from frequensolve.imaging import extended_image
+
+    monkeypatch.setattr(extended_image, "_TILE_ELEMENTS", tile)
+    hz = np.arange(1.0, 8.0)
+    weights = hz / 5
+    tau = np.arange(-3, 4) * 0.01
+    a, b = fields(x=np.arange(60), frequency=hz)
+    shifts = (
+        im.HalfShifts.offsets([(2, t) for t in tau], dims=("x", "time"))
+        if paired
+        else im.HalfShifts(time=tau, x=[2])
+    )
+    points = [55, 3, 3, 0]
+    result = im.pressure_eiv(a, b, shifts, weights=weights, midpoints={"x": points})
+    expected = np.array(
+        [
+            [
+                (
+                    weights
+                    * a.values[x - 2].conj()
+                    * b.values[x + 2]
+                    * np.exp(4j * np.pi * hz * t)
+                ).real.sum()
+                for t in tau
+            ]
+            for x in points[:-1]
+        ]
+    )
+    np.testing.assert_allclose(
+        result.values[:-1].reshape(expected.shape), expected, atol=1e-12
+    )
+    assert np.isnan(result.values[-1]).all()

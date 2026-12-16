@@ -256,3 +256,21 @@ def test_zero_lag_is_invariant(dtype, u, v, condition):
         )
         results.append(image.sel(offset_time=0).item())
     np.testing.assert_allclose(results, expected, atol=0.0, rtol=1e-12)
+
+
+@pytest.mark.parametrize("condition", ["energy:acoustic", "energy:elastic"])
+def test_sparse_energy_with_labeled_material_and_frequency_tiles(
+    monkeypatch, condition
+):
+    from frequensolve.imaging import extended_image
+
+    a, b = dataset(23, domain="frequency"), dataset(61, domain="frequency")
+    props = dict(
+        vp=2.4, vs=1.2, rho=xr.DataArray(2.0 + a.x / 10, dims="x", coords={"x": a.x})
+    )
+    opts = dict(condition=condition, material=props)
+    shifts = im.HalfShifts(time=[-0.01, 0, 0.01], x=[0])
+    expected = im.eiv(a, b, shifts, **opts).sel(x=[5, 0, 5])
+    monkeypatch.setattr(extended_image, "_TILE_ELEMENTS", 3)
+    actual = im.eiv(a, b, shifts, midpoints={"x": [5, 0, 5]}, **opts)
+    xr.testing.assert_allclose(actual, expected)

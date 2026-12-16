@@ -1190,3 +1190,185 @@ def test_transient_observations_follow_target_receiver_order(
         ids = h5["survey/traces/receiver_id"][:]
         first = h5["data/time/value"][:, 0][np.argsort(ids)]
     np.testing.assert_array_equal(first, [1, 1, 1, 2, 2, 2])
+
+
+@pytest.mark.parametrize("section", ["Acquisition", "Mesh"])
+def test_resume_after_survey_change_can_import_just_the_model(
+    tmp_path, fake_results, section
+):
+    import copy
+
+    sim = layered_simulation(tmp_path / "model", sources=1, groups=("line",))
+    store = _store(tmp_path / "recording.h5")
+
+    def inversion(change, *, explicit=True):
+        acq = copy.deepcopy(sim.acquisition)
+        acq.receiver_groups[0].coordinates.coordinates.values[:, 1] += 60 * change
+        overrides = {
+            "Mesh": {"adapt": {"f_adapt": 15 + 10 * change}},
+            "Acquisition": acq.to_fs(),
+        }
+        template = fs.TransientJob(
+            "template",
+            sim,
+            time=TIME,
+            source=WAVELET,
+            point_source="dirac",
+            simulation_overrides={section: overrides[section]},
+        )
+        site = TransientFWISite()
+        fake_results[:] = [site]
+        problem = im.ImagingProblem.from_forward(
+            template,
+            simulation=sim if explicit else None,
+            observed=store,
+            controls=im.DepthProfile("vp", "sediment", count=4),
+            site=site,
+        )
+        site.problem = problem
+        site.target = problem.state.values + np.array([60, -40, 25, 10]) * (1 + change)
+        return (
+            im.FWI(
+                problem,
+                [im.Stage(band=(2, 5), iterations=1)],
+                checkpoint=tmp_path / "checkpoint",
+            ),
+            site,
+        )
+
+    original, _ = inversion(0)
+    accepted = original.run().state.values.copy()
+    for explicit in (True, False):
+        same, site = inversion(0, explicit=explicit)
+        np.testing.assert_array_equal(same.run().state.values, accepted)
+        assert not site.jobs
+    changed, site = inversion(1)
+    with pytest.raises(ValueError, match="checkpoint identity"):
+        changed.run()
+    assert not site.jobs
+    expected = 0.5 * np.sum((accepted - site.target) ** 2)
+    changed.run(resume="model")
+    assert site.jobs
+    assert next(iter(site.results.values()))[0] == pytest.approx(expected)
+
+
+def test_same_named_observations_are_immutable_and_rtm_maps_positions(
+    tmp_path, monkeypatch
+):
+    import xarray as xr
+
+    target = layered_simulation(tmp_path / "model", sources=1, groups=("line",))
+
+    def survey(name, shift=0):
+        sim = layered_simulation(
+            tmp_path / name, sources=1, groups=("line",), save=False
+        )
+        xyz = sim.acquisition.receiver_groups[0].coordinates.coordinates.values
+        xyz[:] = xyz[::-1].copy()
+        sim.save()
+        job = fs.TransientJob(
+            "survey", sim, time=TIME, source=WAVELET, point_source="dirac"
+        )
+        job.recording = xr.DataArray(
+            np.broadcast_to(np.array([3.0, 2.0, 1.0])[:, None] + shift, (3, 101)),
+            dims=("receiver", "time"),
+            coords={"time": np.arange(101) * DT},
+        )
+        return job
+
+    monkeypatch.setattr(
+        fs.TransientJob,
+        "traces",
+        property(
+            lambda job: SimpleNamespace(
+                open=lambda: SimpleNamespace(read=lambda name: job.recording)
+            )
+        ),
+    )
+
+    def problem(job):
+        return im.ImagingProblem(
+            target,
+            controls=im.DepthProfile("vp", "sediment", count=4),
+            observed=job,
+            site=TransientFWISite(),
+        )
+
+    obs = survey("a")
+    a = problem(obs)
+    before = a.dry_run()["fingerprint"]
+    b = problem(survey("b", 3))
+    assert a.observed_store != b.observed_store
+    assert problem(obs).observed_store == a.observed_store
+    assert a.dry_run()["fingerprint"] == before
+    template = fs.TransientJob("forward", target, time=TIME, source=WAVELET)
+    rtm = im.ExtendedImageJob.from_forward(
+        template,
+        grid=fs.CartesianGrid(x=[500, 2000, 3500], z=[40, 100], units="m"),
+        shifts=im.HalfShifts(time=[0]),
+        observed=obs,
+    )
+    rtm._stage_observations(obs)
+    path = rtm.native_job._local_path / "inputs/eiv_traces.h5"
+    for file, shift in [(path, 0), (a.observed_store, 0), (b.observed_store, 3)]:
+        with h5py.File(file) as store:
+            order = np.argsort(store["survey/traces/receiver_id"][:])
+            np.testing.assert_array_equal(
+                store["data/time/value"][:, 0][order], np.arange(1, 4) + shift
+            )
+
+
+@pytest.mark.parametrize("basis", ["source_geometry", "source_encoding"])
+def test_time_requests_carry_only_the_needed_basis(tmp_path, basis):
+    sim = layered_simulation(
+        tmp_path / "model", sources=2, groups=("line",), save=False
+    )
+    sim.acquisition.source_encoding = fs.SourceEncoding.dense([[0.0, 1.0], [1.0, 0.0]])
+    sim.save()
+    store = fs.convert_traces(
+        np.ones((2, 3, 101)),
+        tmp_path / "shots.h5",
+        dt=DT,
+        dims=("source", "receiver", "time"),
+        component="p",
+    )
+    ref = im.TraceStoreRef(store, source_basis=basis)
+    problem = im.ImagingProblem(
+        sim,
+        observed=ref,
+        controls=im.DepthProfile("vp", "sediment", count=4),
+        site=TransientFWISite(),
+        time=TIME,
+        source=WAVELET,
+    )
+    rtm = im.ExtendedImageJob.from_forward(
+        fs.TransientJob("forward", sim, time=TIME, source=WAVELET),
+        grid=fs.CartesianGrid(x=[500, 2000, 3500], z=[40, 100], units="m"),
+        shifts=im.HalfShifts(time=[0]),
+        observed=ref,
+    )
+    for config in [
+        problem.dry_run()["job"]["control_sensitivities"],
+        rtm.native_job.to_fs()["simulation"]["overrides"]["Solver"]["transient_rtm"],
+    ]:
+        assert config.get("observed_source_basis", "source_encoding") == basis
+        assert ("observed_source_basis" in config) == (basis == "source_geometry")
+        assert "source_encoding" not in config
+
+
+def test_clock_accepts_float32_but_bounds_drift():
+    from frequensolve.imaging._transient_problem import _check_clock
+
+    _check_clock("record", 0.0, float(np.float32(DT)), 101, TIME)
+    long = fs.TimeIntegration(0.0, 4000.0, dt=DT, scheme="newmark")
+    with pytest.raises(ValueError, match="simulation clock"):
+        _check_clock("record", 0.0, DT * (1 + 1e-7), long.steps + 1, long)
+
+
+def test_rounded_smooth_window_keeps_closed_endpoints(tmp_path, fake_results):
+    start, end, taper = map(np.float32, (0.1, 0.4, 0.15))
+    window = im.TimeWindow(start, end, taper)
+    problem, _ = _problem(tmp_path, fake_results, misfit=im.Misfit.l2(windows=[window]))
+    assert not problem.capabilities()["errors"]
+    request = problem.dry_run()["job"]["control_sensitivities"]
+    assert request["misfit"]["windows"][0]["taper"] == pytest.approx(0.15)
