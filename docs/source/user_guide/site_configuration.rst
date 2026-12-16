@@ -1031,6 +1031,12 @@ either way. ``frequensolve site check`` reports which runtime the configured
 installation selects. Set ``solver_runtime = false`` to always use
 ``modules``.
 
+A job never swaps the modules in for a runtime script it cannot read. When
+``runtime/env.sh`` exists but is unreadable, or ``FS_seismic`` itself cannot
+be reached, the file system holding the installation is unavailable on that
+node: the job looks again for up to 30 seconds, then stops with a message
+naming the file and the node.
+
 The common resource settings can be passed directly when constructing a
 profile-based HPC site, without creating a ``SlurmRunConfig``:
 

@@ -388,6 +388,15 @@ prepared.
   Requests carry `half_lags`; solvers without the
   `imaging.extension.half_lags` capability (FS_v0.9.0 and older) receive the
   equivalent full-delay `lags` request until they are retired.
+- SLURM jobs and `frequensolve site check` no longer fall back to the site
+  `modules` when a solver installation's `runtime/env.sh` exists but cannot be
+  read, or when the installation's `FS_seismic` cannot be reached: a shared
+  file system that has dropped off a compute node used to start the solver
+  under modules it was not built for (for example, a missing
+  `libmkl_intel_lp64.so.3`). They now look again for up to 30 s and then stop
+  with `FrequenSolve: cannot read the solver runtime ...` or `cannot reach the
+  solver ... on <node>`. Installations that ship no runtime script still use
+  the modules.
 - Native transient shards (`fs-time-step-1`, `fs-time-steps-1`) from current
   solvers store real float32 samples without the real/imaginary axis and say so
   with `/value_kind = "real"`, halving their size. `TransientDataset.read`

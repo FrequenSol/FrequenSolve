@@ -1262,7 +1262,8 @@ def test_adaptive_slurm_mpi_health_failure_is_typed_and_stops_before_sizing(
         cores_per_node=8,
         memory_per_node=1024,
     )
-    site = DummySlurmSite("project/run", config=config)
+    # No solver installation exists on this host to select a runtime from.
+    site = DummySlurmSite("project/run", config=config, solver_runtime=False)
     output = tmp_path / "logs"
     script = site._sweep_SLURM_script(
         n_tasks=1,
@@ -1381,8 +1382,8 @@ def _run_adaptive_sweep(
         cores_per_node=2,
         memory_per_node=1024,
     )
-    site = DummySlurmSite("project/run", config=config)
-    site._executable = str(solver)
+    # The fake solver is the installation: it ships no runtime script.
+    site = DummySlurmSite("project/run", config=config, solver=str(solver))
     scheduler_path = (
         Path(hpc.__file__).parent / "templates" / "sweep" / "adaptive_scheduler.py"
     )
@@ -2397,7 +2398,8 @@ def test_eikonal_batch_caps_initialization_and_task_launches(monkeypatch, tmp_pa
     launcher.chmod(0o755)
     monkeypatch.setenv("LAUNCH_LOG", str(calls))
     monkeypatch.setenv("SLURM_JOB_ID", "123")
-    site = DummySlurmSite("project/run", solver_policy="off")
+    # No solver installation exists on this host to select a runtime from.
+    site = DummySlurmSite("project/run", solver_policy="off", solver_runtime=False)
     site.config.mpi_wrapper = str(launcher)
     site.config.launcher_args = ("--fake-launch",)
     monkeypatch.setattr(site, "_sync_project", lambda project: None)
@@ -2478,12 +2480,17 @@ def test_selected_dispatcher_exports_its_installation_after_modules(monkeypatch)
     assert lines.index(export) > lines.index("module load old/solver")
 
 
-def _runtime_site(monkeypatch, tmp_path, script=None, **kwargs):
+def _runtime_site(monkeypatch, tmp_path, script=None, *, executable=True, **kwargs):
     """Return a site whose solver installation optionally ships runtime/env.sh."""
 
     monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
+    monkeypatch.setattr(hpc, "_SOLVER_RUNTIME_RETRY_SECONDS", 0)
     install = tmp_path / "install"
     install.mkdir()
+    if executable:
+        solver = install / "FS_seismic"
+        solver.write_text("#!/bin/sh\n")
+        solver.chmod(0o755)
     if script is not None:
         (install / "runtime").mkdir()
         (install / "runtime" / "env.sh").write_text(script)
@@ -2563,6 +2570,65 @@ def test_a_failing_runtime_script_stops_jobs_and_probes(monkeypatch, tmp_path, c
     assert completed.returncode != 0
     assert completed.stdout == ""
     assert "icpx not found" in completed.stderr
+    assert loaded == []
+
+
+@pytest.mark.parametrize("chained", [False, True])
+def test_an_unreadable_runtime_script_fails_instead_of_loading_modules(
+    monkeypatch, tmp_path, chained
+):
+    site = _runtime_site(
+        monkeypatch, tmp_path, script="export RUNTIME_MARK=gnu\n", solver_runtime=True
+    )
+    script = tmp_path / "install" / "runtime" / "env.sh"
+    script.chmod(0)
+    if os.access(script, os.R_OK):
+        pytest.skip("file permissions do not restrict this user")
+
+    completed, loaded = _run_runtime_setup(
+        site._runtime_setup_lines(), tmp_path, chained=chained
+    )
+
+    assert completed.returncode != 0
+    assert completed.stdout == ""
+    assert "cannot read the solver runtime" in completed.stderr
+    assert loaded == []
+
+
+@pytest.mark.parametrize("chained", [False, True])
+def test_an_unreachable_installation_fails_instead_of_loading_modules(
+    monkeypatch, tmp_path, chained
+):
+    # A file system that has dropped off the node hides the executable and the
+    # runtime script alike.
+    site = _runtime_site(monkeypatch, tmp_path, executable=False, solver_runtime=True)
+
+    completed, loaded = _run_runtime_setup(
+        site._runtime_setup_lines(), tmp_path, chained=chained
+    )
+
+    assert completed.returncode != 0
+    assert completed.stdout == ""
+    assert "cannot reach the solver" in completed.stderr
+    assert loaded == []
+
+
+def test_a_runtime_script_that_returns_during_the_wait_is_used(monkeypatch, tmp_path):
+    site = _runtime_site(
+        monkeypatch, tmp_path, script="export RUNTIME_MARK=gnu\n", solver_runtime=True
+    )
+    script = tmp_path / "install" / "runtime" / "env.sh"
+    script.chmod(0)
+    if os.access(script, os.R_OK):
+        pytest.skip("file permissions do not restrict this user")
+    lines = site._runtime_setup_lines()
+    # The first wait restores the file system.
+    restore = f"sleep() {{ chmod 644 {script}; }}"
+
+    completed, loaded = _run_runtime_setup([restore, *lines], tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.splitlines()[0].startswith("gnu|")
     assert loaded == []
 
 
