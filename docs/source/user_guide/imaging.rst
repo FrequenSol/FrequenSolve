@@ -3287,6 +3287,100 @@ The :download:`plotting script <../../../examples/cascaded_figures.py>` reads
 the saved arrays. Add ``--filtered`` to the first command to repeat illumination
 focusing after a smoothed second time derivative of the observations.
 
+One-way acoustic shot-record migration
+---------------------------------------
+
+Use ``im.ShotProfileJob`` for 2D acoustic shot records already sampled on a
+common horizontal datum. It propagates observed pressure and source spectra
+downward in Sauce. No forward job, residual or saved wavefield is required.
+For a two-way simulation or coupled physics, use ``ExtendedImageJob`` above.
+
+For example, let ``records`` contain reflection data ordered by source,
+receiver and time. The direct arrival has already been muted. Use a positive
+frequency band, the matching source spectrum and a one-sided Fourier weight.
+All traces share the same time origin. Here ``dt`` is in seconds, ``vp`` in m/s
+and position arrays are in metres. The first depth is the survey datum.
+
+.. code-block:: python
+
+   import numpy as np
+   import xarray as xr
+   import frequensolve as fs
+   from frequensolve import imaging as im
+
+   u = fs.ureg
+   nt = records.shape[-1]
+   f = np.fft.rfftfreq(nt, dt)
+   band = (f >= 3) & (f < 23) & (f < 0.5 / dt)
+   data = xr.DataArray(
+       np.fft.rfft(records, axis=-1)[..., band],
+       dims=("source", "receiver", "frequency"),
+       coords={"frequency": ("frequency", f[band], {"units": "Hz"})},
+   )
+   speed = xr.DataArray(
+       vp, dims=("z", "x"), coords={"z": z, "x": x}, attrs={"units": "m/s"},
+   )
+   shifts = im.HalfShifts.cuts(
+       x=np.arange(-20, 21) * (x[1] - x[0]) * u.m,
+       time=np.arange(-20, 21) * 7.5 * u.ms,
+   )
+   job = im.ShotProfileJob(
+       velocity=speed, observed=data, signature=np.fft.rfft(wavelet, nt)[band],
+       source_x=shot_x * u.m, receiver_x=channel_x * u.m,
+       midpoints=x[20:-20:10] * u.m, shifts=shifts,
+       padding=20, references=4, weights=np.full(band.sum(), 2.0 / nt),
+   )
+   result = job.run(solver="/path/to/fs2d_s", threads=8)
+   section = result.section                       # (z, x)
+   gathers = result.gather                        # (z, midpoint, offset)
+   h = gathers.where(gathers.offset_time == 0, drop=True).swap_dims({"offset": "offset_x"})
+
+``receiver_x`` can be shared or vary by shot. Use zero traces and a valid
+position for missing receivers. Supply ``signature`` per frequency or per
+frequency and shot. Its default is a unit impulse. The sum over shots and
+frequencies uses each real weight once. The FFT convention is the negative
+exponent in NumPy. The solver multiplies the conjugate of the source at
+the midpoint minus the spatial half-shift by the receiver at the midpoint
+plus the half-shift and by default applies :math:`\\exp(4\\pi i f \\tau)`. Check the lag sign
+when comparing to archives. Positive time shifts in the Madagascar Sigsbee
+``SRC0t`` gathers correspond to negative time shifts under the default.
+Choose ``sign_convention="source_later"`` to use their time labels.
+
+Use ``im.HalfShifts(x=..., z=..., time=...)`` for a Cartesian product,
+``im.HalfShifts.cuts`` for individual axes or ``im.HalfShifts.offsets`` for
+specified tuples. Acquisition and midpoint positions must land on the
+uniform x axis. Spatial shifts must be integer grid steps. A nonuniform
+depth axis allows a long first step through homogeneous water. Vertical
+shifts require uniform depth sampling. Pairs outside the model return NaN.
+
+The local FFTW-enabled solver uses one MPI rank and OpenMP over frequencies.
+``padding`` adds tapered samples on each side. ``references`` sets the maximum
+number of reference slownesses for split-step interpolation at each depth.
+Memory includes the input spectra, one reduced image per active thread and
+a history of the requested earlier endpoints for vertical shifts. Choose
+a subset of midpoints or separate cuts to limit the size of the gathers.
+
+Angle decomposition
+~~~~~~~~~~~~~~~~~~~
+
+Apply a local slant stack to the reduced gathers. Horizontal half-offsets
+give signed reflection half-angles. Time shifts give unsigned angles
+and require the migration velocity at each output sample. Supply structural
+slope ``slope=dz_dx`` for dipping layers. Its default is zero.
+
+.. code-block:: python
+
+   angles = np.arange(0, 65) * u.degree
+   horizontal = im.angle_gather(gathers, axis="x", angles=angles)
+   temporal = im.angle_gather(
+       gathers, axis="time", angles=angles, velocity=speed.sel(x=gathers.midpoint, method="nearest")
+   )
+
+The stack interpolates linearly along depth and sums supported shifts.
+There is no illumination correction or true-amplitude normalization.
+For the equations and examples see
+`Sava and Fomel (2006) <https://ahay.org/RSF/book/cwp/tsic/paper.pdf>`_.
+
 .. _pressure-eiv:
 
 Extended images from sampled wavefields
@@ -3339,7 +3433,7 @@ offset. The positions stay at :math:`x-h` and :math:`x+h`.
 The requested coordinates and their order are unchanged. The time
 coordinate records the convention in ``offset_time.attrs["sign_convention"]``.
 Use ``"receiver_later"`` for the original convention. The same choice
-applies when computing the image, its derivative and the adjoint.
+applies to the image, its derivative, the adjoint and shot-profile migration.
 
 Use a mapping for coordinate names known only at run time. The same
 constructor accepts Cartesian, meridional and other uniformly sampled length
