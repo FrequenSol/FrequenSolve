@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import OrderedDict
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from uuid import uuid4
@@ -259,14 +260,26 @@ class SourceAperture:
         if self.bounds is not None:
             if len(self.bounds) != centers.shape[1]:
                 raise ValueError("aperture bounds need one (min, max) per axis")
+            step = _magnitude(self.spacing, units, "spacing", default_units)
             for axis, (low, high) in enumerate(self.bounds):
-                position = centers[:, axis][:, None] + offsets[:, axis][None, :]
-                if low is not None:
-                    low = _magnitude(low, units, "bounds", default_units)
-                    keep &= np.all(position >= low, axis=0)
-                if high is not None:
-                    high = _magnitude(high, units, "bounds", default_units)
-                    keep &= np.all(position <= high, axis=0)
+                # A common aperture must fit every source. Its extreme centers
+                # suffice, avoiding a sources-by-nodes temporary.
+                for bound, sign in ((low, -1), (high, 1)):
+                    if bound is None:
+                        continue
+                    edge = _magnitude(bound, units, "bounds", default_units)
+                    center = (
+                        centers[:, axis].min() if sign < 0 else centers[:, axis].max()
+                    )
+                    position = center + offsets[:, axis]
+                    # Allow coordinate rounding at a closed edge, capped well
+                    # below one node spacing even at a large coordinate origin.
+                    pad = np.minimum(
+                        0.005 * step,
+                        np.finfo(np.float32).eps
+                        * (abs(center) + np.abs(offsets[:, axis]) + abs(edge)),
+                    )
+                    keep &= sign * (position - edge) <= pad
         if not np.any(keep):
             raise ValueError("the aperture keeps no nodes inside its bounds")
         offsets, weights = offsets[keep], weights[keep]
@@ -334,7 +347,7 @@ def _source_points(simulation: Any) -> Tuple[np.ndarray, str, Optional[str], str
     if geometry is None:
         raise ValueError("focusing needs a source geometry")
     kind = str(getattr(geometry, "kind", "scalar"))
-    if kind not in {"scalar", "monopole"}:
+    if kind not in {"scalar", "monopole", "pressure_monopole"}:
         raise NotImplementedError("spatial focusing supports scalar point sources only")
     # Bare coordinates are in the simulation's default length.
     default_units = simulation_default_units(simulation, "length")
@@ -418,15 +431,34 @@ def _swap_sources(
     from frequensolve.seismic.sources import SourceGeometry
 
     copy = simulation.copy(name)
-    copy.acquisition.set_sources(
-        SourceGeometry.points(
-            kind=kind,
-            coords=points,
-            units=units,
-            system=system,
-            names=[f"focus_{i}" for i in range(len(points))],
-        )
+    original = copy.acquisition.source_geometry
+    nodes = SourceGeometry.points(
+        kind=kind,
+        coords=points,
+        units=units,
+        system=system,
+        names=[f"focus_{i}" for i in range(len(points))],
+        defaults=original.defaults,
+        domain=original.domain,
     )
+    # Keep common strengths in the catalog defaults. Only expand per-source
+    # overrides when the input actually provides them.
+    if original.geometry_type == "Inline" and not original.is_bulk:
+        overrides = {
+            i: point
+            for i, point in enumerate(original.sources)
+            if point.amplitude is not None
+            or point.domain is not None
+            or point.kind is not None
+        }
+        if overrides:
+            for node, index in zip(nodes.sources, source_indices):
+                point = overrides.get(int(index))
+                if point is not None:
+                    node.amplitude = deepcopy(point.amplitude)
+                    node.domain = point.domain
+                    node.kind = point.kind
+    copy.acquisition.set_sources(nodes)
     copy.acquisition.set_source_encoding(encoding)
     if copy.acquisition.source_signature is not None:
         copy.acquisition.source_signature = _node_signature(

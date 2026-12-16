@@ -2795,8 +2795,11 @@ pointwise quadrature without mixing exact correlations with approximate norms.
 Auxiliary sources use sparse named encodings and zero observed data; observations
 are mapped from the original acquisition's encoded rows, including when the
 input observations use the physical-shot basis.
-Source coordinates retain their units and coordinate system, and physical-source
-signature spectra are repeated and reordered with the aperture nodes.
+Source coordinates retain their units and coordinate system. Spatial focusing
+supports explicit ``pressure_monopole`` sources as well as ``scalar`` and
+``monopole`` point sources. Aperture nodes inherit each physical source's
+amplitude and signature. Bounds include nodes on the boundary within coordinate
+roundoff, capped at 0.5% of the node spacing.
 Pointwise aperture focusing currently requires dense receiver sampling; sparse
 surveys are rejected before submission. Linear aperture focusing retains the
 original sparse receiver layout.
@@ -3057,8 +3060,9 @@ counting the origin once. The product of the two axes would have 12,800 pairs.
 
 Use ``.mean("x")`` over a chosen common aperture to average midpoints.
 For large images select the desired region before evaluation. The SDK loads
-the corresponding wavefield window plus the shift margin and allocates the
-requested output. Shots and frequency batches can be summed after imaging.
+the contributing wavefield rows and allocates the requested output.
+For sparse multidimensional offset pairs the SDK gathers donor coordinates
+together when this saves work over independent spatial selections. Shots and frequency batches can be summed after imaging.
 
 Field conventions and conditions
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -3079,7 +3083,10 @@ field once. For a simple field pair the spectral stack sums the real part of
 normalization or illumination compensation is applied.
 
 * ``pressure_correlation`` (default) accepts scalar pressure DataArrays or
-  Datasets containing ``pressure``. This is the undifferentiated pressure
+  Datasets containing ``pressure``. Labelled pressures are converted to Pa.
+  The result carries ``Pa^2`` for this unnormalized sample sum. Bare fields
+  paired with labelled ones are assumed to be in Pa. If both fields are bare,
+  their numerical convention is preserved. This is the undifferentiated pressure
   product. Sauce's native frequency-domain ``pressure`` kernel includes an
   additional angular-frequency factor with its reciprocal adjoint field.
 * ``energy:acoustic`` uses pressure and particle velocity. The sum is the
@@ -4071,6 +4078,10 @@ unit attributes can specify other compatible units. Labelled quadrature weights
 are matched by frequency and Laplace damping. Supply an unlabelled vector in
 band order. A rounded float32 band uses the corresponding solver frequencies
 when each bin matches unambiguously.
+
+AWI sizes trace batches from the frequency and lag counts to limit temporary
+matrix storage. Each trace uses the full requested lag support, and the trace
+weights retain their global normalization across batches.
 
 Optional ``regularization="gain_invariant"`` leaves zero-lag gain unpenalized
 and scales the other tap penalties with predicted power, including its derivative.

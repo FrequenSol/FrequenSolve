@@ -704,3 +704,36 @@ def test_awi_binds_rounded_band_to_problem_axis(tmp_path):
     for axis in ([2.1, 3.2, 4.301], np.asarray(f) - 1e-4j):
         with pytest.raises(ValueError, match="band"):
             im.AWIProblem(base, finite(axis))
+
+
+@pytest.mark.parametrize("pooled", [True, False])
+@pytest.mark.parametrize("kind", ["real", "complex"])
+def test_filter_workspace_preserves_global_trace_weights(monkeypatch, pooled, kind):
+    from frequensolve.imaging import awi
+
+    f = np.linspace(1.0, 12.0, 18)
+    spec = config(
+        frequencies=f,
+        quadrature_weights=np.ones(len(f)),
+        filter_lags=np.arange(-5, 6) * 0.01,
+        formulation="finite_filter",
+        filter_kind=kind,
+        regularization="gain_invariant",
+    )
+    rng = np.random.default_rng(37)
+    u, d = [
+        rng.normal(size=(11, len(f))) + 1j * rng.normal(size=(11, len(f)))
+        for _ in range(2)
+    ]
+    z = np.zeros_like(u)
+    opts = dict(
+        pool=(
+            im.ReceiverPool.from_coordinates(np.arange(len(u)), 1.1) if pooled else None
+        ),
+        trace_weights=np.arange(len(u)),
+    )
+    expected = spec.evaluate(u, z, d, z, **opts)
+    monkeypatch.setattr(awi, "_FILTER_WORKSPACE_BYTES", 1024)
+    assert awi._filter_batch_size(np.zeros((18, 11), complex)) == 1
+    for got, ref in zip(spec.evaluate(u, z, d, z, **opts), expected):
+        np.testing.assert_allclose(got, ref, rtol=1.0e-10, atol=1.0e-13)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import product
-from math import isclose
+from math import isclose, prod
 from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
@@ -17,6 +17,21 @@ from frequensolve.seismic.trace_conversion import (
     _uniform_time_step,
 )
 from frequensolve.units import is_quantity, ureg
+
+
+def _magnitudes(value: Any, unit: str, declared: Any = None) -> np.ndarray:
+    """Convert declared units after spatial selection, leaving bare arrays alone."""
+    if isinstance(value, xr.DataArray):
+        declared = value.attrs.get("units")
+        value = value.data
+    if is_quantity(value):
+        return np.asarray(value.to(unit).magnitude)
+    values = np.asarray(value)
+    if declared:
+        scale = ureg.Quantity(1.0, declared).to(unit).magnitude
+        if scale != 1:
+            values = values * scale
+    return values
 
 
 def _numbers(values: Any, unit: str) -> np.ndarray:
@@ -364,7 +379,90 @@ def _sample_tiles(
                 yield hvec, selection, bins, phase, []
 
 
-_Window = dict[str, slice | np.ndarray]
+_AxisWindow = dict[str, slice | np.ndarray]
+
+
+@dataclass(frozen=True)
+class _PointWindow:
+    """Sparse paired donors, stored and addressed by their flat spatial index."""
+
+    dims: tuple[str, ...]
+    shape: tuple[int, ...]
+    rows: np.ndarray
+
+    def select(self, field: xr.DataArray) -> xr.DataArray:
+        coords = np.unravel_index(self.rows, self.shape)
+        # A shared index dimension tells xarray to gather tuples, not their product.
+        index = {
+            d: xr.Variable("_donor", idx)
+            for d, idx in zip(self.dims, coords)
+            if d in field.dims
+        }
+        return field.isel(index)
+
+
+_Window = _AxisWindow | _PointWindow
+
+
+def _select_field(field: xr.DataArray, window: _Window, sample: str) -> xr.DataArray:
+    if isinstance(window, _PointWindow):
+        return window.select(field).transpose("_donor", ..., sample)
+    return field.isel(window).transpose(*window, ..., sample)
+
+
+def _paired_windows(
+    dims: tuple[str, ...],
+    centers: list[np.ndarray],
+    shape: tuple[int, ...],
+    shifts: dict[str, list[int]],
+    valid: np.ndarray,
+    left: _AxisWindow,
+    right: _AxisWindow,
+    material: _AxisWindow,
+    condition: str,
+) -> tuple[_Window, _Window, _Window]:
+    """Use a joint gather when axis-wise indexing would expand sparse spatial pairs."""
+    if len(shifts) < 2 or not valid.any():
+        return left, right, material
+    volume = max(_window_size(left, shape), _window_size(right, shape))
+    if prod(map(len, centers)) >= volume:
+        return left, right, material
+    offsets = np.zeros((int(valid.sum()), len(dims)), dtype=np.intp)
+    for i, d in enumerate(dims):
+        if d in shifts:
+            offsets[:, i] = np.asarray(shifts[d])[valid]
+    offsets = np.unique(offsets, axis=0)
+    # Bound the planning work by the number of rows we would otherwise read.
+    # Dense or highly overlapping apertures keep cheap rectangular views.
+    if len(offsets) * prod(map(len, centers)) >= volume:
+        return left, right, material
+    axes = [np.unique(c) for c in centers]
+    donors: list[list[np.ndarray]] = [[], []]
+    for offset in offsets:
+        valid_axes = [
+            c[(c >= abs(h)) & (c < n - abs(h))] for c, h, n in zip(axes, offset, shape)
+        ]
+        for side, sign in enumerate((-1, 1)):
+            indices = np.ix_(*(c + sign * h for c, h in zip(valid_axes, offset)))
+            donors[side].append(np.ravel_multi_index(indices, shape).ravel())
+    a, b = (
+        _PointWindow(dims, shape, np.unique(np.concatenate(rows))) for rows in donors
+    )
+    if condition == "energy:elastic":
+        mid = np.ravel_multi_index(np.ix_(*axes), shape).ravel()
+        return (
+            a,
+            b,
+            _PointWindow(dims, shape, np.unique(np.concatenate((a.rows, b.rows, mid)))),
+        )
+    return a, b, material
+
+
+def _window_size(window: _AxisWindow, shape: tuple[int, ...]) -> int:
+    return prod(
+        len(range(*idx.indices(n))) if isinstance(idx, slice) else len(idx)
+        for idx, n in zip(window.values(), shape)
+    )
 
 
 def _donor_window(centers: np.ndarray, n: int, offsets: set[int]) -> slice | np.ndarray:
@@ -425,9 +523,9 @@ def _input_windows(
                 limit = np.minimum(c, n - 1 - c).max()
                 valid &= np.abs(displacements[d]) <= limit
 
-    left_window: _Window = {}
-    right_window: _Window = {}
-    material_window: _Window = {}
+    left_window: _AxisWindow = {}
+    right_window: _AxisWindow = {}
+    material_window: _AxisWindow = {}
     for d, c, n in zip(dims, centers, field_shape):
         offsets_d = displacements.get(d, [0])
         if valid is not None and d in displacements:
@@ -449,11 +547,27 @@ def _input_windows(
                 else _donor_window(c, n, required)
             )
 
+    if valid is not None:
+        return _paired_windows(
+            dims,
+            centers,
+            field_shape,
+            displacements,
+            valid,
+            left_window,
+            right_window,
+            material_window,
+            condition,
+        )
     return left_window, right_window, material_window
 
 
 def _packed(indices: tuple, window: _Window) -> tuple:
     """Map a valid tile into compact storage, keeping contiguous tiles as views."""
+    if isinstance(window, _PointWindow):
+        return (
+            np.searchsorted(window.rows, np.ravel_multi_index(indices, window.shape)),
+        )
     result: list[slice | np.ndarray] = []
     for index, rows in zip(indices, window.values()):
         if isinstance(index, slice):
@@ -485,7 +599,9 @@ def eiv(
     """Compute an extended image from a shot's co-located sampled fields.
 
     Select pressure_correlation, energy:acoustic or energy:elastic. Pressure
-    accepts DataArrays or a Dataset variable named pressure. Energy requires
+    accepts DataArrays or a Dataset variable named pressure. Labelled pressure
+    is converted to Pa and the sample product is reported in Pa². Unlabelled
+    pressure paired with a labelled field is assumed to be in Pa. Energy requires
     Datasets with velocity on a labeled component axis, plus pressure or
     stress on a stress_component axis. Energy converts labelled fields and
     material values to Pa, m/s and kg/m³. Bare inputs retain their numerical
@@ -653,10 +769,21 @@ def eiv(
         shifts.shape[0] if shifts._paired else None,
         condition,
     )
+    if isinstance(left_window, _PointWindow):
+        contiguous = False
     energy = None
+    attrs = {}
     if condition == "pressure_correlation":
-        a = a0.isel(left_window).transpose(*dims, sample).values
-        b = b0.isel(right_window).transpose(*dims, sample).values
+
+        def pressure(field: xr.DataArray, window: _Window) -> np.ndarray:
+            selected = _select_field(field, window, sample)
+            data = selected.data
+            unit = selected.attrs.get("units")
+            if unit or is_quantity(data):
+                attrs["units"] = "Pa^2"
+            return _magnitudes(data, "Pa", unit)
+
+        a, b = pressure(a0, left_window), pressure(b0, right_window)
     else:
         assert (
             isinstance(source, xr.Dataset)
@@ -758,6 +885,7 @@ def eiv(
         dims=(*dims, *trailing),
         coords=coords,
         name=condition,
+        attrs=attrs,
     )
 
 

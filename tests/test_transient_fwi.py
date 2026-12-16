@@ -1913,3 +1913,20 @@ def test_replay_counts_propagated_fields(tmp_path, fake_results, kind, fields):
     problem.gradient()
     request = site.jobs[-1].control_sensitivities
     assert request["slots"] == request["ram_slots"] == (100 if fields == 1 else 6)
+
+
+@pytest.mark.parametrize("density", ["softplus", "signed_energy"])
+def test_reference_transport_uses_time_units(density):
+    import xarray as xr
+
+    ms = np.arange(51) * 4.0
+    u = np.exp(-(((ms - 60) / 12) ** 2))
+    d = np.exp(-(((ms - 80) / 12) ** 2))
+    fn = im.TraceWasserstein(density).value_and_gradient
+    value, dual = fn(u, d, times=ms * 0.001)
+    for t in (fs.Q_(ms, "ms"), xr.DataArray(ms, attrs={"units": "ms"})):
+        v, g = fn(u, d, times=t)
+        assert v == pytest.approx(value, rel=1e-12)
+        np.testing.assert_allclose(g, dual, atol=1.0e-14)
+    with pytest.raises(ValueError, match="units"):
+        fn(u, d, times=fs.Q_(ms, "m"))

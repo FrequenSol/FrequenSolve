@@ -621,3 +621,72 @@ def test_focusing_cache_is_bounded_and_recomputes_evicted_results(tmp_path):
     assert recomputed is not first
     assert recomputed.value == pytest.approx(first.value)
     np.testing.assert_allclose(recomputed.gradient.values, first.gradient.values)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_aperture_closed_bounds_in_physical_units(dtype):
+    from frequensolve.units import Q_
+
+    aperture = im.SourceAperture(
+        Q_(80, "m"), Q_(40, "m"), bounds=[(Q_(280, "m"), Q_(720, "m")), (None, None)]
+    )
+    expected = np.asarray([[320, 120], [680, 120]])
+    a, w, coarse = aperture.nodes(expected, "m")
+    x = (expected / 1000).astype(dtype)
+    b, u, c = aperture.nodes(x, "km")
+    assert a.shape == (9, 2)
+    np.testing.assert_allclose(a, b * 1000)
+    np.testing.assert_allclose(w, u)
+    np.testing.assert_allclose(coarse, c * 1000)
+    x[1, 0] += 0.00001
+    assert aperture.nodes(x, "km")[0].shape == (6, 2)
+
+
+@pytest.mark.parametrize("velocity,density", [("km/s", "g/cm^3"), ("m/s", "kg/m^3")])
+def test_aperture_retains_reference_and_source_units(tmp_path, velocity, density):
+    from frequensolve.seismic.sources import SourceGeometry
+    from frequensolve.units import Q_
+
+    sim, initial = _problem(tmp_path, FakeImagingSite())
+    geom = SourceGeometry.points(
+        kind="pressure_monopole",
+        coords=Q_([[1.0, 0.01], [2.0, 0.01]], "km"),
+        amplitude=Q_(2.0, "m**3/s**2"),
+    )
+    geom.sources[1].amplitude = Q_(3.0, "m**3/s**2")
+    sim.acquisition.set_sources(geom)
+    layer = sim.model.layers["sediment"]
+    layer.set_property("vp", Q_(1900, "m/s").to(velocity))
+    layer.set_property("rho", Q_(2000, "kg/m^3").to(density))
+    problem = im.ImagingProblem(
+        sim,
+        controls=im.ControlSpace(**initial.full_space.specs),
+        observed={"surface": tmp_path / "observed.h5"},
+        frequencies=[4, 6],
+        site=FakeImagingSite(),
+        name="units",
+    )
+    focus = problem.focus(
+        im.Focusing(aperture=im.SourceAperture(Q_(4, "m"), Q_(2, "m")))
+    )
+    g = focus._geometry()
+    nodes = (g["points"][:, None, :] + g["offsets"][None]).reshape(-1, 2)
+    aux = focus._aux_problem("extended", nodes, None)
+    for prop in ("vp", "rho"):
+        base = problem.simulation.model.layers["sediment"].properties[prop]
+        other = aux.simulation.model.layers["sediment"].properties[prop]
+        assert other.to_fs() == base.to_fs()
+        assert (
+            aux.space.block("model." + prop).value_units
+            == problem.space.block("model." + prop).value_units
+        )
+    state = problem.state
+    moved = im.ControlState.from_blocks(
+        problem.full_space, {k: v + 0.017 for k, v in state.blocks().items()}
+    )
+    for key, values in focus._aux_state(aux, moved).blocks().items():
+        np.testing.assert_array_equal(values, moved.blocks()[key])
+    actual = aux.simulation.acquisition.source_geometry.to_fs()
+    assert actual["kind"] == "pressure_monopole"
+    assert actual["defaults"]["amplitude"] == geom.to_fs()["defaults"]["amplitude"]
+    assert actual["sources"][-1]["amplitude"] == geom.to_fs()["sources"][1]["amplitude"]

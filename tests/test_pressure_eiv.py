@@ -384,3 +384,56 @@ def test_rounded_coordinates_do_not_hide_a_shift_or_different_bin():
     perturbed = field.assign_coords(x=("x", x, {"units": "km"}))
     with pytest.raises(ValueError, match="uniform"):
         im.eiv(perturbed, perturbed, shifts)
+
+
+def test_paired_donor_chunks_stay_joint():
+    da = pytest.importorskip("dask.array")
+    import dask
+
+    reads = []
+
+    def read(i, j):
+        reads.append((i, j))
+        return np.full((4, 4, 2), 1.0 + i + 100 * j)
+
+    grid = da.concatenate(
+        [
+            da.concatenate(
+                [
+                    da.from_delayed(
+                        dask.delayed(read, pure=False)(i, j), (4, 4, 2), float
+                    )
+                    for j in range(9)
+                ],
+                axis=1,
+            )
+            for i in range(9)
+        ],
+        axis=0,
+    )
+    field = xr.DataArray(
+        grid,
+        dims=("x", "z", "frequency"),
+        coords={"x": np.arange(36), "z": np.arange(36), "frequency": [1.0, 2.0]},
+    )
+    shifts = im.HalfShifts.offsets([(4 * j, 4 * j) for j in range(4)], dims=("x", "z"))
+    with dask.config.set(scheduler="synchronous"):
+        got = im.pressure_eiv(field, field, shifts, midpoints={"x": 16, "z": 16})
+    expected = [2 * (1 + 101 * (4 - j)) * (1 + 101 * (4 + j)) for j in range(4)]
+    np.testing.assert_array_equal(got.values.ravel(), expected)
+    assert sorted(reads) == sorted((i, i) for i in (1, 2, 3, 4, 4, 5, 6, 7))
+
+
+@pytest.mark.parametrize("axis", ["time", "frequency"])
+def test_pressure_units(axis):
+    u, v = fields(x=[0, 1, 2], **{axis: [1.0, 2.0, 3.0]})
+    shifts = im.HalfShifts(x=[-1.0, 0.0, 1.0])
+    ref = im.pressure_eiv(u, v, shifts)
+    assert "units" not in ref.attrs
+    for data in (
+        (u / 1000).assign_attrs(units="kPa"),
+        u.copy(data=ureg.Quantity(u.values / 1000, "kPa")),
+    ):
+        result = im.pressure_eiv(data, v.assign_attrs(units="Pa"), shifts)
+        xr.testing.assert_allclose(result, ref)
+        assert result.attrs["units"] == "Pa^2"

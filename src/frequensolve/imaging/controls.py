@@ -1185,7 +1185,12 @@ class _BindContext:
                     f"property {prop!r} of {subdomain!r} is already parameterized "
                     f"as {existing.id!r}"
                 )
-            existing = existing.reference
+            # Serialized controls carry their unit once, on the wrapper. Preserve
+            # it when rebuilding a block from the nested reference.
+            reference = copy.copy(existing.reference)
+            if reference.units is None:
+                reference.units = existing.units
+            existing = reference
         for other in self.model.subdomains:
             for name, candidate in other.properties.items():
                 if isinstance(candidate, ParameterizedProperty) and (

@@ -7,22 +7,14 @@ from typing import Any, Mapping
 import numpy as np
 import xarray as xr
 
-from frequensolve.imaging.extended_image import _coordinate, _same_grid, _Window
-from frequensolve.units import is_quantity, ureg
-
-
-def _magnitudes(value: Any, unit: str) -> np.ndarray:
-    """Convert declared units after spatial selection, leaving bare arrays alone."""
-    raw = value.data if isinstance(value, xr.DataArray) else value
-    declared = value.attrs.get("units") if isinstance(value, xr.DataArray) else None
-    if is_quantity(raw):
-        return np.asarray(raw.to(unit).magnitude)
-    values = np.asarray(raw)
-    if declared:
-        scale = ureg.Quantity(1.0, declared).to(unit).magnitude
-        if scale != 1:
-            values = values * scale
-    return values
+from frequensolve.imaging.extended_image import (
+    _coordinate,
+    _magnitudes,
+    _PointWindow,
+    _same_grid,
+    _select_field,
+    _Window,
+)
 
 
 def _labels(a: xr.DataArray, dim: str) -> list[str]:
@@ -69,16 +61,20 @@ def _materials(
     template: xr.DataArray,
     dims: tuple[str, ...],
     names: tuple[str, ...],
-    window: dict[str, slice | np.ndarray],
+    window: _Window,
 ) -> dict[str, np.ndarray]:
     result = {}
-    shape = tuple(
-        (
-            len(range(*index.indices(template.sizes[d])))
-            if isinstance(index, slice)
-            else len(index)
+    shape = (
+        (len(window.rows),)
+        if isinstance(window, _PointWindow)
+        else tuple(
+            (
+                len(range(*index.indices(template.sizes[d])))
+                if isinstance(index, slice)
+                else len(index)
+            )
+            for d, index in window.items()
         )
-        for d, index in window.items()
     )
     for name in names:
         if name not in material:
@@ -93,11 +89,14 @@ def _materials(
                     _coordinate(template, str(d)), _coordinate(a, str(d))
                 ):
                     raise ValueError(f"{name} coordinate {d} must match the wavefield")
-            a = a.isel({d: window[str(d)] for d in a.dims}).transpose(
-                *(d for d in dims if d in a.dims)
-            )
-            sizes = tuple(a.sizes.get(d, 1) for d in dims)
-            values = _magnitudes(a, unit).reshape(sizes)
+            if isinstance(window, _PointWindow):
+                values = _magnitudes(window.select(a), unit)
+            else:
+                a = a.isel({d: window[str(d)] for d in a.dims}).transpose(
+                    *(d for d in dims if d in a.dims)
+                )
+                sizes = tuple(a.sizes.get(d, 1) for d in dims)
+                values = _magnitudes(a, unit).reshape(sizes)
         else:
             values = _magnitudes(a, unit)
             if values.ndim:
@@ -173,11 +172,11 @@ class Energy:
                     fields[1].sel(stress_component=ordered),
                 )
         self.velocity = tuple(
-            _magnitudes(a.isel(selection).transpose(*dims, "component", sample), "m/s")
+            _magnitudes(_select_field(a, selection, sample), "m/s")
             for a, selection in zip((v, w), windows)
         )
         self.fields = tuple(
-            _magnitudes(a.isel(selection).transpose(*dims, ..., sample), "Pa")
+            _magnitudes(_select_field(a, selection, sample), "Pa")
             for a, selection in zip(fields, windows)
         )
 

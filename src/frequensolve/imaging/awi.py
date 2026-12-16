@@ -42,6 +42,27 @@ if TYPE_CHECKING:
 __all__ = ["AWI", "AWIProblem", "AWILinearization"]
 
 
+# Target workspace for a trace batch, excluding the shared basis and outputs.
+_FILTER_WORKSPACE_BYTES = 16 * 1024**2
+
+
+def _filter_batch_size(basis: np.ndarray) -> int:
+    """Budget the complex weighted basis, normal matrices and solve workspace."""
+    frequencies, lags = basis.shape
+    # einsum contracts the two shared factors first for a large batch.
+    # A smaller batch instead carries one weighted basis per trace.
+    capacity = _FILTER_WORKSPACE_BYTES // basis.itemsize
+    entries = 2 * lags**2 + 6 * frequencies + 4 * lags
+    if frequencies * lags**2 > capacity // 4:
+        entries += frequencies * lags
+    return max(1, min(512, capacity // entries))
+
+
+def _filter_normal(power: np.ndarray, basis: np.ndarray) -> np.ndarray:
+    """Keep the fast shared contraction for short filters, even for many traces."""
+    return np.einsum("nf,fi,fj->nij", power, basis.conj(), basis, optimize=True)
+
+
 def _band(values: Any) -> np.ndarray:
     """Read positive-frequency samples without discarding their Laplace line."""
     if isinstance(values, (tuple, list)) and any(is_quantity(v) for v in values):
@@ -355,13 +376,12 @@ class AWI:
         dual = np.empty_like(u)
         value = 0.0
         # Bound temporary storage independently of the number of receivers.
-        for first in range(0, len(u), 512):
-            sl = slice(first, first + 512)
+        batch = _filter_batch_size(basis)
+        for first in range(0, len(u), batch):
+            sl = slice(first, first + batch)
             scale = np.sqrt(power[sl, None])
             a, b = u[sl] / scale, d[sl] / scale
-            normal = np.einsum(
-                "nf,fi,fj->nij", q * abs(a) ** 2, basis.conj(), basis, optimize=True
-            )
+            normal = _filter_normal(q * abs(a) ** 2, basis)
             rhs = (q * a.conj() * (b - a)) @ basis.conj()
             if self.filter_kind == "real":
                 normal, rhs = normal.real, rhs.real
@@ -386,6 +406,7 @@ class AWI:
                 / energy[:, None]
             )
             p = np.linalg.solve(normal, gw[..., None])[..., 0]
+            del normal  # Release the complex backing array before building the next batch.
             spectrum, adjoint = w @ basis.T, p @ basis.T
             residual = b - a * spectrum
             dual[sl] = (
@@ -425,12 +446,11 @@ class AWI:
         gcross = np.zeros_like(cross)
         value = 0.0
         indices = np.flatnonzero(selected)
-        for first in range(0, len(indices), 512):
-            idx = indices[first : first + 512]
+        batch = _filter_batch_size(basis)
+        for first in range(0, len(indices), batch):
+            idx = indices[first : first + batch]
             pu, c = up[idx] / power[idx, None], cross[idx] / power[idx, None]
-            normal = np.einsum(
-                "nf,fi,fj->nij", q * pu, basis.conj(), basis, optimize=True
-            )
+            normal = _filter_normal(q * pu, basis)
             rhs = (q * (c - pu)) @ basis.conj()
             if self.filter_kind == "real":
                 normal, rhs = normal.real, rhs.real
@@ -454,6 +474,7 @@ class AWI:
                 * w
             )
             p = np.linalg.solve(normal, gw[..., None])[..., 0]
+            del normal  # Release the complex backing array before building the next batch.
             spectrum, adjoint = w @ basis.T, p @ basis.T
             gcross[idx] = q * adjoint / power[idx, None]
             gpower[idx] = -q * (adjoint.conj() * spectrum).real / power[idx, None]

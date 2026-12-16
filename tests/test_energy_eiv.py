@@ -339,3 +339,22 @@ def test_energy_resolves_labelled_fields_and_materials_at_different_donors():
         material=material,
     )
     np.testing.assert_allclose(img, 2 * (1 + (1000.0 * 2000.0) ** 2))
+
+
+@pytest.mark.parametrize("condition", ["energy:acoustic", "energy:elastic"])
+@pytest.mark.parametrize("domain", ["time", "frequency"])
+def test_joint_energy_donors_match_dense_grid(condition, domain):
+    s, r = (dataset(i, domain=domain).expand_dims(z=np.arange(7)) for i in (21, 27))
+    shifts = im.HalfShifts.offsets(
+        [(-2, 2, 0), (0, 0, 0), (1, -1, 0.005), (2, -2, 0), (1, -1, 0), (8, 1, 0)],
+        dims=("x", "z", "time"),
+    )
+    vs = xr.DataArray([1.2, 0, 1.2, 1.2, 1.2, 1.2, 1.2], dims="z", coords={"z": s.z})
+    opts = dict(
+        condition=condition,
+        material={"vp": 3 + s.z / 10, "rho": 2 + (s.x + s.z) / 20, "vs": vs},
+    )
+    ref = im.eiv(s, r, shifts, **opts)
+    sel = {"x": [2], "z": [3]}
+    got = im.eiv(s, r, shifts, midpoints=sel, **opts)
+    xr.testing.assert_allclose(got, ref.sel(sel))

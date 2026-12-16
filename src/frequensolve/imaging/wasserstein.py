@@ -13,6 +13,8 @@ from typing import Literal
 
 import numpy as np
 
+from frequensolve.seismic.trace_conversion import _axis
+
 __all__ = ["TraceWasserstein"]
 
 
@@ -37,16 +39,15 @@ class TraceWasserstein:
     def value_and_gradient(
         self, predicted: np.ndarray, observed: np.ndarray, *, times: np.ndarray
     ) -> tuple[float, np.ndarray]:
-        """Sum trace objectives with time samples on the last axis."""
-        if (
-            np.iscomplexobj(predicted)
-            or np.iscomplexobj(observed)
-            or np.iscomplexobj(times)
-        ):
+        """Sum squared transport times in seconds squared along the last axis.
+
+        Bare clocks use seconds. Labelled time coordinates are converted to seconds.
+        """
+        if np.iscomplexobj(predicted) or np.iscomplexobj(observed):
             raise ValueError("Wasserstein requires real time samples")
         simulated = np.asarray(predicted, dtype=np.float64)
         data = np.asarray(observed, dtype=np.float64)
-        clock = np.asarray(times, dtype=np.float64)
+        clock = _axis(times, "time")
         if simulated.ndim == 0 or simulated.shape != data.shape:
             raise ValueError("Predicted and observed traces must have the same shape")
         if clock.ndim != 1 or clock.size < 2 or simulated.shape[-1] != clock.size:
