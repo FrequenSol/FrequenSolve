@@ -607,6 +607,12 @@ def test_observed_job_traces_are_converted_on_the_clock(tmp_path, monkeypatch):
     monkeypatch.setattr(
         type(job), "traces", property(lambda _: SimpleNamespace(open=lambda: reader))
     )
+
+    # Re-exporting the recorded simulation can change the exact solver digest.
+    def unexpected_save(*args, **kwargs):
+        raise AssertionError("An inversion must not rewrite its observation job")
+
+    monkeypatch.setattr(simulation, "save", unexpected_save)
     site = TransientFWISite()
     problem = im.ImagingProblem(
         simulation,
@@ -1672,3 +1678,97 @@ def test_observed_source_filters_compare_taps_and_clock(tmp_path):
     assert original is not None
     assert original != signature(taps, dt=0.002)
     assert original != signature([[[1.0, 0.25], [1.0, 0.5]]])
+
+
+def test_external_operator_invalidates_reuse_and_warns_at_staging(
+    tmp_path, monkeypatch
+):
+    from frequensolve.imaging import _transient_problem
+
+    sim = layered_simulation(
+        tmp_path / "project", sources=2, groups=("line",), save=False
+    )
+    path = tmp_path / "weights.h5"
+
+    def write(weights):
+        with h5py.File(path, "w") as h5:
+            h5["weights"] = np.stack([weights, np.zeros_like(weights)], axis=-1).astype(
+                "f4"
+            )
+
+    write(np.eye(2))
+    sim.acquisition.source_encoding = fs.SourceEncoding.hdf5(
+        path, dataset="/weights", count=2
+    )
+    sim.save()
+    job = _recorded_job(sim, monkeypatch)
+    assert job.is_run_current()
+    migration = _extended_job(sim, job)
+    before = job.task_fingerprint(1)
+    write(np.eye(2)[::-1])
+    assert job.task_fingerprint(1) != before
+    assert not job.is_run_current()
+
+    def stop(*args):
+        raise RuntimeError("staging started")
+
+    monkeypatch.setattr(_transient_problem, "_job_traces", stop)
+    with pytest.warns(fs.SolverWarning, match="different source encoding"):
+        with pytest.raises(RuntimeError, match="staging started"):
+            migration._stage_observations(job)
+
+
+@pytest.mark.parametrize("policy", ["zero", "warn"])
+def test_missing_trace_policy_survives_both_transient_requests(
+    tmp_path, fake_results, policy
+):
+    site = TransientFWISite()
+    fake_results.append(site)
+    sim = layered_simulation(tmp_path / "project", sources=1, groups=("line",))
+    ref = im.TraceStoreRef(_store(tmp_path / "obs.h5"), missing=policy)
+    problem = im.ImagingProblem(
+        sim,
+        controls=im.DepthProfile("vp", "sediment", count=4),
+        observed=ref,
+        time=TIME,
+        source=WAVELET,
+        site=site,
+    )
+    site.problem = problem
+    site.target = problem.state.values.copy()
+    problem.value()
+    assert site.jobs[-1].control_sensitivities["observed_missing"] == policy
+    native = _extended_job(sim, ref).native_job
+    assert (
+        native.simulation_overrides["Solver"]["transient_rtm"]["observed_missing"]
+        == policy
+    )
+
+
+def test_observation_digest_shared_across_trials(tmp_path, fake_results, monkeypatch):
+    from frequensolve.simulation.jobs.serialization import JobSerializationMixin
+
+    path = tmp_path / "observed.h5"
+    original = JobSerializationMixin._sha256_file
+    reads = []
+
+    def counted(file):
+        if Path(file) == path:
+            reads.append(file)
+        return original(file)
+
+    monkeypatch.setattr(JobSerializationMixin, "_sha256_file", staticmethod(counted))
+    problem, site = _problem(tmp_path, fake_results)
+    for delta in [1.0, 2.0]:
+        problem.linearize(problem.state.values + delta, gradient=False)
+        job = site.jobs[-1]
+        job.save()
+        job.plan_tasks()
+        job.frequency_status()
+    assert len(reads) == 1
+    with h5py.File(path, "r+") as h5:
+        h5["data/time/value"][0, 0] = 2.0
+    job.fingerprint()
+    problem.linearize(problem.state.values + 2.0, gradient=False)
+    assert len(site.jobs) == 3
+    assert len(reads) == 2

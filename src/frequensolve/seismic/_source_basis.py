@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -13,6 +14,7 @@ import numpy as np
 
 from frequensolve.seismic.sources import _source_coordinate_matrix
 from frequensolve.units import ureg
+from frequensolve.util.input_hashing import file_identity
 
 
 def _rows(digest: Any, data: Any, *, pairs: bool = False, scale: Any = None) -> None:
@@ -118,7 +120,47 @@ def _encoding(encoding: Any) -> str:
     return digest.hexdigest()
 
 
-def source_basis(acquisition: Any) -> dict[str, str | None]:
+def _external_basis(key: str, value: Any) -> tuple[Any, ...] | None:
+    """Select external data and the parameters that determine its interpretation."""
+    if value is None:
+        return None
+    if key == "shots":
+        path = value.source_file or value.file
+        if path is not None:
+            return (path, value.dataset, str(value.units), str(value.system))
+    elif value.file is not None:
+        filters = value.filters
+        extra = None
+        if filters is not None:
+            taps = None
+            if filters.file is None:
+                digest = hashlib.sha256()
+                _rows(digest, filters.taps)
+                taps = digest.hexdigest()
+            extra = (filters.dt, filters.shape, filters.dataset, taps)
+        return (
+            value.file,
+            value.dataset,
+            value.frequencies_dataset,
+            value.conjugate_coefficients,
+            extra,
+        )
+    elif value.filters is not None and value.filters.file is not None:
+        weights = copy.copy(value)
+        weights.filters = None
+        return (
+            value.filters.file,
+            value.filters.dataset,
+            value.filters.dt,
+            value.filters.shape,
+            _encoding(weights),
+        )
+    return None
+
+
+def source_basis(
+    acquisition: Any, *, external_only: bool = False
+) -> dict[str, str | None]:
     """Unavailable external inputs leave that part of the comparison unknown."""
     result: dict[str, str | None] = {}
     for key, compute, value in (
@@ -126,7 +168,23 @@ def source_basis(acquisition: Any) -> dict[str, str | None]:
         ("encoding", _encoding, acquisition.source_encoding),
     ):
         try:
-            result[key] = compute(value)
+            external = _external_basis(key, value)
+            if external is not None:
+                path, *params = external
+                filters = getattr(value, "filters", None)
+                companion = (
+                    filters.file
+                    if filters is not None and value.file is not None
+                    else None
+                )
+                result[key] = file_identity(
+                    Path(path),
+                    lambda _: compute(value),
+                    scope=repr((key, params)),
+                    companion=Path(companion) if companion is not None else None,
+                )
+            elif not external_only:
+                result[key] = compute(value)
         except (OSError, LookupError, ValueError, TypeError):
             result[key] = None
     return result

@@ -7,6 +7,8 @@ from typing import Any, Mapping
 import numpy as np
 import xarray as xr
 
+from frequensolve.imaging.extended_image import _coordinate, _same_grid
+
 
 def _labels(a: xr.DataArray, dim: str) -> list[str]:
     if dim not in a.dims or dim not in a.coords:
@@ -71,10 +73,8 @@ def _materials(
             if set(a.dims) - set(dims):
                 raise ValueError(f"{name} must be static on the spatial grid")
             for d in a.dims:
-                if (
-                    d not in a.coords
-                    or not a[d].equals(template[d])
-                    or a[d].attrs.get("units") != template[d].attrs.get("units")
+                if d not in a.coords or not _same_grid(
+                    _coordinate(template, str(d)), _coordinate(a, str(d))
                 ):
                     raise ValueError(f"{name} coordinate {d} must match the wavefield")
             a = a.isel({d: window[str(d)] for d in a.dims}).transpose(

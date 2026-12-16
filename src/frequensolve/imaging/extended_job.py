@@ -235,6 +235,7 @@ def _transient_migration(
     observed: Any,
     mode: str,
     spec: dict,
+    warned: set[str],
 ) -> TransientJob:
     """Accumulate the requested offsets during the native reverse sweep."""
     if (
@@ -253,7 +254,7 @@ def _transient_migration(
         from ._transient_problem import _physical_basis, _physical_job
 
         if isinstance(observed, TransientJob):
-            if _physical_job(observed, sim):
+            if _physical_job(observed, sim, warned=warned):
                 opts["observed_source_basis"] = "source_geometry"
             observed = (
                 Path(sim.project_path)
@@ -264,6 +265,8 @@ def _transient_migration(
                 / "eiv_traces.h5"
             )
         if isinstance(observed, TraceStoreRef):
+            if observed.missing is not None:
+                opts["observed_missing"] = observed.missing
             if _physical_basis(observed.source_basis == "source_geometry", sim):
                 opts["observed_source_basis"] = "source_geometry"
             observed = observed.file
@@ -319,6 +322,7 @@ class ExtendedImageJob:
     has_observations: bool
     weights: np.ndarray | None = None
     images: _Images = field(default_factory=_Images, init=False)
+    _source_warnings: set[str] = field(default_factory=set, init=False, repr=False)
     _trace_job: TransientJob | None = field(default=None, init=False, repr=False)
 
     @property
@@ -395,7 +399,7 @@ class ExtendedImageJob:
         physics = sim.physics
         if physics not in ("acoustic", "elastic", "coupled"):
             raise ValueError("Expected acoustic, elastic or coupled physics")
-        if transient:
+        if isinstance(forward, TransientJob):
             if forward.time.method_name in _EXPLICIT_SCHEMES:
                 raise ValueError(
                     "Extended RTM requires a fixed-step implicit time scheme"
@@ -432,6 +436,7 @@ class ExtendedImageJob:
                 raise ValueError(
                     "Transient migration requires a fixed dt and no frequency weights"
                 )
+            warned: set[str] = set()
             native: TransientJob | ImageKernelJob = _transient_migration(
                 name,
                 sim,
@@ -440,6 +445,7 @@ class ExtendedImageJob:
                 observed,
                 backpropagate,
                 plan(axes, centers, shifts, None),
+                warned,
             )
         else:
             if (
@@ -484,6 +490,7 @@ class ExtendedImageJob:
         )
         if transient and isinstance(observed, TransientJob):
             job._trace_job = observed
+            job._source_warnings = warned
         return job
 
     def _stage_observations(self, observed: TransientJob) -> None:
@@ -494,13 +501,16 @@ class ExtendedImageJob:
         assert isinstance(native, TransientJob)
         from frequensolve.util.atomic import atomic_output_path
 
-        from ._transient_problem import _job_traces
+        from ._transient_problem import _job_traces, _physical_job
 
-        target = native.effective_simulation
+        target: Any = native.effective_simulation
+        # The external operator may have changed since from_forward().
+        _physical_job(observed, target, warned=self._source_warnings)
+        self._source_warnings.clear()
         (group,) = target.acquisition.receiver_groups
         data = _job_traces(observed, native.resolved_time, target)
-        # Native RTM looks up channels by number. The converter's default
-        # alphabetical numbering need not match the device declaration.
+        # Keep numeric IDs aligned with the device labels for older readers
+        # and for components without an unambiguous name.
         components = {
             c.name: i for i, c in enumerate(group.device.output_components(), 1)
         }

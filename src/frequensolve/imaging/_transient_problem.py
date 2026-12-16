@@ -57,7 +57,7 @@ from frequensolve.imaging._artifacts import (
 from frequensolve.imaging._backend import content_fingerprint, fingerprint
 from frequensolve.imaging._block_digest import block_digest
 from frequensolve.imaging.controls import ControlSpace, ControlState, ControlVector
-from frequensolve.imaging.data import ObservedData, TraceStoreRef
+from frequensolve.imaging.data import MissingPolicy, ObservedData, TraceStoreRef
 from frequensolve.imaging.misfit import Loss, Misfit, Normalization
 from frequensolve.imaging.problem import (
     _FRS_AUTHORED_KINDS,
@@ -250,6 +250,7 @@ class _TransientContext:
     template: TransientJob
     store: Path
     physical_sources: bool
+    missing: Optional[MissingPolicy]
     # Explicit ``slots``/``ram_slots``; ``None`` sizes the budget per job.
     replay: Optional[Dict[str, int]]
     replay_memory: float
@@ -366,13 +367,17 @@ class TransientImagingProblem(ImagingProblem):
             if workdir is not None
             else _project_path(simulation) / "imaging" / problem_name
         )
-        store, physical = _observed_store(observed_data, template, root, simulation)
+        store, physical, missing = _observed_store(
+            observed_data, template, root, simulation
+        )
         shared = _Shared(
             simulation,
             controls=controls,
             observed=ObservedData(
                 TraceStoreRef(
-                    store, source_basis="source_geometry" if physical else None
+                    store,
+                    source_basis="source_geometry" if physical else None,
+                    missing=missing,
                 )
             ),
             misfit=Misfit.l2() if misfit is None else misfit,
@@ -427,6 +432,7 @@ class TransientImagingProblem(ImagingProblem):
             template,
             store,
             physical,
+            missing,
             replay,
             float(budget),
             dofs=(
@@ -629,6 +635,13 @@ class TransientImagingProblem(ImagingProblem):
             "time": template._time_payload(),
             "transient_misfit": _misfit_payload(self.misfit, self.band),
         }
+        # A replaced external store must invalidate a cached evaluation even
+        # when the trial model is unchanged. All groups share a single file.
+        observed = content_fingerprint(context.store)
+        identity["observed"] = [
+            {**group, "content": {"observed": observed}}
+            for group in identity["observed"]
+        ]
         if self.regularization is not None:
             identity["transient_regularization"] = self.regularization.identity()
         return identity
@@ -922,6 +935,8 @@ class TransientImagingProblem(ImagingProblem):
             "misfit": _misfit_payload(self.misfit, self.band),
             **self._replay(),
         }
+        if context.missing is not None:
+            request["observed_missing"] = context.missing
         if context.physical_sources:
             request["observed_source_basis"] = "source_geometry"
         if self._transient.route == "native":
@@ -1498,7 +1513,7 @@ def _observed_store(
     template: TransientJob,
     workdir: Path,
     simulation: Any,
-) -> Tuple[Path, bool]:
+) -> Tuple[Path, bool, Optional[MissingPolicy]]:
     """Resolve the store and whether its shots require forward encoding."""
 
     job = observed.transient_job
@@ -1506,8 +1521,18 @@ def _observed_store(
     if job is not None:
         target = cast(SeismicSimulation, template.effective_simulation)
         physical = _physical_job(job, target)
-        return _store_from_job(job, time, workdir, target), physical
+        return _store_from_job(job, time, workdir, target), physical, None
     groups = observed.resolve(simulation)
+    policies = {
+        group.observed.missing
+        for group in groups
+        if isinstance(group.observed, TraceStoreRef)
+        and group.observed.missing is not None
+    }
+    if len(policies) > 1:
+        raise ValueError(
+            "One transient observation store requires one missing-trace policy"
+        )
     bases = {
         (
             g.observed.source_basis
@@ -1556,7 +1581,7 @@ def _observed_store(
         t0 = float(np.asarray(h5["data/time/t0"][()]))
         samples = int(h5["data/time/value"].shape[1])
     _check_clock(f"observed store {store.name!r}", t0, dt, samples, time)
-    return store, physical
+    return store, physical, next(iter(policies), None)
 
 
 def _job_dofs(job: TransientJob) -> Optional[int]:
@@ -1641,12 +1666,18 @@ def _physical_basis(physical: bool, target: Any) -> bool:
     return True
 
 
-def _physical_job(job: TransientJob, target: Any) -> bool:
+def _physical_job(
+    job: TransientJob, target: Any, *, warned: Optional[set[str]] = None
+) -> bool:
     """A completed job has already applied its own source encoding."""
     from frequensolve.seismic._source_basis import source_basis
     from frequensolve.solver_warnings import SolverWarning, warn
 
     def severe(code: str, detail: str) -> None:
+        if warned is not None:
+            if detail in warned:
+                return
+            warned.add(detail)
         warn(
             [
                 SolverWarning(
@@ -1850,21 +1881,78 @@ def _job_traces(
 def _store_from_job(
     job: TransientJob, time: TimeIntegration, workdir: Path, target: SeismicSimulation
 ) -> Path:
-    """Publish a complete immutable store, shared only by identical observations."""
+    """Reuse a staged survey while its shards, receiver map and clock are unchanged."""
     from tempfile import TemporaryDirectory
+    from uuid import uuid4
 
     from frequensolve.seismic.trace_conversion import convert_traces
+    from frequensolve.simulation.simulation import _file_status
+    from frequensolve.util.input_hashing import hashing_mode, remember_published_file
+
+    directory = workdir / "observed"
+    key = None
+    if job.result_manifest_file.is_file():
+        result = job.operation_result()
+        sources = [
+            (str(a.path), _file_status(a.path))
+            for a in result.artifacts
+            if a.role == "simulated_traces" or a.representation == "hdf5_metadata"
+        ]
+        if sources and all(status is not None for _, status in sources):
+            original = cast(SeismicSimulation, job.effective_simulation)
+            recorded = {
+                group.name: group for group in original.acquisition.receiver_groups
+            }
+            receivers = [
+                (
+                    g.name,
+                    _receiver_order(recorded[g.name], g),
+                    [c.name for c in g.device.output_components()],
+                )
+                for g in target.acquisition.receiver_groups
+                if g.name in recorded
+            ]
+            if (
+                len(receivers)
+                == len(recorded)
+                == len(target.acquisition.receiver_groups)
+            ):
+                key = fingerprint(
+                    sources=sources,
+                    job=result.fingerprints,
+                    clock=time.to_fs(),
+                    receivers=receivers,
+                ).split(":")[-1]
+    cached = getattr(job, "_staged_observations", None)
+    if key and cached and hashing_mode() != "off":
+        previous, store, status = cached
+        if (
+            previous == key
+            and store.parent == directory
+            and status is not None
+            and _file_status(store) == status
+        ):
+            return store
 
     traces = _job_traces(job, time, target)
-    directory = workdir / "observed"
     directory.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=directory) as tmp:
         stage = Path(tmp) / "traces.h5"
         convert_traces(traces, stage)
-        digest = content_fingerprint(stage)["sha256"].split(":")[-1]
-        store = directory / f"{digest}.h5"
-        if not store.exists():
+        digest = content_fingerprint(stage).get("sha256")
+        # Metadata-only exports never claim a verified content address.
+        name = digest.split(":")[-1] if digest else "metadata-" + (key or uuid4().hex)
+        store = directory / f"{name}.h5"
+        if (
+            not store.exists()
+            or not digest
+            or content_fingerprint(store).get("sha256") != digest
+        ):
             stage.replace(store)
+            if digest:
+                remember_published_file(store, digest)
+    if key:
+        job._staged_observations = (key, store, _file_status(store))
     return store
 
 

@@ -405,7 +405,16 @@ class _Shared:
         self.source_simulation = simulation
         # Jobs persist their simulation under ``<project>/simulations/<name>``;
         # work on a renamed copy so the authored simulation file stays untouched.
-        working = simulation.copy(working_name or f"{simulation.name}__{self.name}")
+        name = working_name or f"{simulation.name}__{self.name}"
+        if time_domain:
+            # Simulation.copy() first re-exports the source. Rewriting even a
+            # unit-equivalent JSON document invalidates a recorded survey.
+            # Binding below already makes an independent deep copy.
+            working = copy.copy(simulation)
+            working.name = name
+            working._file = working._save_path()
+        else:
+            working = simulation.copy(name)
         self.space: BoundControlSpace = controls.bind(working)
         self.simulation = self.space.simulation
         self.identity_simulation = self.simulation

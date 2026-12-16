@@ -561,8 +561,12 @@ class JobSerializationMixin:
         """Hash one required file or a deterministic recursive directory tree."""
 
         path = Path(path)
+        from frequensolve.util.input_hashing import file_identity
+
         if path.is_file():
-            return {"kind": "file", "sha256": cls._sha256_file(path)}
+            token = file_identity(path, cls._sha256_file)
+            key = "metadata" if token.startswith("stat:") else "sha256"
+            return {"kind": "file", key: token}
         if path.is_dir():
             digest = hashlib.sha256()
             nfiles = 0
@@ -572,7 +576,7 @@ class JobSerializationMixin:
                     file = Path(root) / name
                     relative = file.relative_to(path).as_posix()
                     record = json.dumps(
-                        [relative, cls._sha256_file(file)],
+                        [relative, file_identity(file, cls._sha256_file)],
                         ensure_ascii=False,
                         separators=(",", ":"),
                     )

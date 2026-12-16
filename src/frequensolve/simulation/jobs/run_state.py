@@ -5,6 +5,7 @@ fingerprints, summarizes convergence failures, and writes the Python-side
 ``_fs_python_run.json`` state used by status displays and incremental reruns.
 """
 
+import hashlib
 import json
 import shutil
 from dataclasses import dataclass, replace
@@ -170,7 +171,9 @@ class SkipPolicy:
             )
         if reuse is not None:
             policy = replace(policy, reuse=bool(reuse))
-        return policy
+        from frequensolve.util.input_hashing import hashing_mode
+
+        return cls.none() if hashing_mode() == "off" else policy
 
 
 class TaskRunPlan(dict):
@@ -639,46 +642,58 @@ class JobRunStateMixin:
         job_file, simulation_file = documents
         if not job_file.is_file() or not simulation_file.is_file():
             return None
+        from frequensolve.simulation.simulation import _file_status
+
         output_fingerprint = self.effective_output_request_fingerprint()
-        try:
-            artifact_metadata = json.loads(job_file.read_text(encoding="utf-8")).get(
-                "artifact_contract",
-                {},
+        job_status = _file_status(job_file)
+        cached_job = getattr(self, "_saved_job_digests", None)
+        if (
+            job_status is not None
+            and cached_job is not None
+            and cached_job[0] == job_status
+        ):
+            _, job_fingerprint, saved_output_fingerprint, reference = cached_job
+        else:
+            try:
+                raw = job_file.read_bytes()
+                saved_job = json.loads(raw)
+            except (OSError, json.JSONDecodeError):
+                return None
+            reference = saved_job.get("simulation")
+            saved_output_fingerprint = (
+                saved_job.get("artifact_contract", {})
+                .get("output_request", {})
+                .get("digest")
             )
-        except (OSError, json.JSONDecodeError):
-            return None
-        saved_output_fingerprint = artifact_metadata.get("output_request", {}).get(
-            "digest"
-        )
+            job_fingerprint = "sha256:" + hashlib.sha256(raw).hexdigest()
+            self._saved_job_digests = (
+                job_status,
+                job_fingerprint,
+                saved_output_fingerprint,
+                reference,
+            )
         if (
             saved_output_fingerprint is not None
             and saved_output_fingerprint != output_fingerprint
         ):
             return None
-        job_fingerprint = self._sha256_file(job_file)
         from frequensolve.simulation.overrides import expanded_simulation_hash
 
-        saved_job = json.loads(job_file.read_text())
-        if isinstance(saved_job.get("simulation"), Mapping):
-            from frequensolve.simulation.simulation import _file_status
-
-            key = (
-                str(simulation_file),
-                _file_status(simulation_file),
-                saved_job["simulation"],
-            )
-            cached = getattr(self, "_expanded_simulation_digest_cache", None)
-            if cached is not None and cached[0] == key:
-                simulation_digest = cached[1]
-            else:
-                simulation_digest = expanded_simulation_hash(
-                    saved_job,
-                    json.loads(simulation_file.read_text()),
-                    self._sha256_file(simulation_file),
-                )
-                self._expanded_simulation_digest_cache = (key, simulation_digest)
+        key = (str(simulation_file), _file_status(simulation_file), reference)
+        cached = getattr(self, "_expanded_simulation_digest_cache", None)
+        if cached is not None and cached[0] == key:
+            simulation_digest = cached[1]
         else:
-            simulation_digest = self._sha256_file(simulation_file)
+            if isinstance(reference, Mapping) and "overrides" in reference:
+                # The expanded document alone is hashed for override jobs.
+                simulation_digest = expanded_simulation_hash(
+                    {"simulation": reference},
+                    json.loads(simulation_file.read_bytes()),
+                    source_digest="",
+                )
+            else:
+                simulation_digest = self._sha256_file(simulation_file)
+            self._expanded_simulation_digest_cache = (key, simulation_digest)
         return {
             "job": job_fingerprint,
             "simulation": simulation_digest,

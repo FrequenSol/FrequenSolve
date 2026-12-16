@@ -861,3 +861,123 @@ def test_simulation_fingerprints_hash_each_saved_content_once(tmp_path, monkeypa
     assert job.fingerprint() != whole
     assert job.task_policy_fingerprint(1, SkipPolicy.compatible()) != compatible[0]
     assert loads.count(simulation) == 4
+
+
+@pytest.mark.parametrize(
+    ("mode", "limit", "reads"),
+    [
+        ("full", None, 2),
+        ("auto", 8, 2),
+        ("auto", 7, 0),
+        ("light", None, 0),
+        ("off", None, 0),
+    ],
+)
+def test_shared_file_hashing_policy(tmp_path, monkeypatch, mode, limit, reads):
+    import frequensolve as fs
+    from frequensolve.simulation.jobs.run_state import SkipPolicy
+
+    monkeypatch.setenv("FS_INPUT_HASHING", "full")
+    monkeypatch.setenv("FS_INPUT_HASH_MAX_BYTES", "256")
+    fs.configure_input_hashing(mode, max_bytes=limit)
+    observed = tmp_path / "observations.h5"
+    observed.write_bytes(b"12345678")
+    original = JobSerializationMixin._sha256_file
+    calls = []
+
+    def counted(path):
+        calls.append(path)
+        return original(path)
+
+    monkeypatch.setattr(JobSerializationMixin, "_sha256_file", staticmethod(counted))
+    first = JobSerializationMixin._path_content_fingerprint(observed)
+    assert BaseJob._path_content_fingerprint(observed) == first
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"87654321")
+    replacement.replace(observed)
+    second = BaseJob._path_content_fingerprint(observed)
+    assert len(calls) == reads
+    if reads:
+        assert first != second
+    else:
+        assert "metadata" in first
+    assert SkipPolicy.from_value(None).force == (mode == "off")
+
+
+def test_default_input_hashing_limit(tmp_path, monkeypatch):
+    import frequensolve as fs
+    from frequensolve.util.input_hashing import file_identity
+
+    for key in ("FS_INPUT_HASHING", "FS_INPUT_HASH_MAX_BYTES"):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
+
+    limit = 256 * 1024**2
+    path = tmp_path / "survey.h5"
+    reads = []
+
+    def read(file):
+        reads.append(file.stat().st_size)
+        return "content"
+
+    # Sparse files exercise the real size boundary without reading a survey.
+    with path.open("wb") as stream:
+        stream.truncate(limit)
+    assert file_identity(path, read) == "content"
+    with path.open("rb+") as stream:
+        stream.truncate(limit + 1)
+    assert file_identity(path, read).startswith("stat:")
+    assert reads == [limit]
+
+    fs.configure_input_hashing("full")
+    assert file_identity(path, read) == "content"
+    fs.configure_input_hashing("auto", max_bytes=limit + 1)
+    assert file_identity(path, read) == "content"
+    fs.configure_input_hashing()
+    assert file_identity(path, read).startswith("stat:")
+    assert reads == [limit, limit + 1]
+
+
+def test_concurrent_planners_share_one_input_read(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from frequensolve.util.input_hashing import file_identity
+
+    monkeypatch.setenv("FS_INPUT_HASHING", "full")
+    path = tmp_path / "observations.h5"
+    path.write_bytes(b"first")
+    ready = Barrier(4)
+    reads = []
+
+    def read(file):
+        reads.append(file)
+        return JobSerializationMixin._sha256_file(file)
+
+    def plan(_):
+        ready.wait(timeout=10)
+        return file_identity(path, read)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        digests = list(pool.map(plan, range(4)))
+    assert len(set(digests)) == 1
+    assert reads == [path]
+
+
+def test_changed_input_is_never_cached_during_hashing(tmp_path, monkeypatch):
+    from frequensolve.util.input_hashing import file_identity
+
+    monkeypatch.setenv("FS_INPUT_HASHING", "full")
+    path = tmp_path / "observations.h5"
+    path.write_bytes(b"first")
+
+    def replace_during_read(file):
+        old = JobSerializationMixin._sha256_file(file)
+        file.write_bytes(b"replacement")
+        return old
+
+    with pytest.raises(RuntimeError, match="changed while being hashed"):
+        file_identity(path, replace_during_read)
+    assert file_identity(path, JobSerializationMixin._sha256_file) == (
+        JobSerializationMixin._sha256_file(path)
+    )

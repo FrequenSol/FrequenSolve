@@ -563,6 +563,35 @@ pass) while the gradient of a multi-frequency objective is wrong by the
 factors :math:`s_\mathrm{ref}/s_t`; ``problem.check()`` includes a Taylor test
 that detects it.
 
+External input hashing
+----------------------
+
+FrequenSolve uses the following settings by default. To change them, set the
+policy before creating jobs or inversion problems. The setting applies across
+the Python process and to child processes started afterwards.
+
+.. code-block:: python
+
+   fs.configure_input_hashing("auto", max_bytes=256 * 1024**2)
+
+* ``auto`` (default) hashes content up to and including ``max_bytes`` (256 MiB)
+  and uses the same metadata as ``light`` for larger files.
+* ``full`` hashes file content regardless of size.
+* ``light`` uses file names, sizes and modification times for all external
+  data files. This can miss edits that preserve those values.
+* ``off`` avoids external data reads for hashing and forces job execution.
+  The SDK still checks job descriptions, solver contracts and checkpoint
+  integrity. Existing optimizer evaluations in memory have their own cache.
+
+Both ``auto`` and ``full`` reuse cached digests across jobs and FWI evaluations.
+The bounded in-memory cache checks the device, inode, size and nanosecond
+modification and change times before reusing a digest.
+
+Use ``fs.configure_input_hashing()`` to restore the defaults. The same
+settings are available through ``FS_INPUT_HASHING`` and
+``FS_INPUT_HASH_MAX_BYTES``. Use full mode when you need content verification.
+Changing policy may invalidate saved results.
+
 Observed data and misfit
 ------------------------
 
@@ -1492,6 +1521,11 @@ naming the object and the fix. The current scope is:
   the acquisition's static source weights to physical shots in FWI or
   extended RTM. Pre-encode observations for source convolution filters.
   A completed job with matching source encoding already supplies encoded traces.
+  RTM uses unique matching component names when the converter numbers
+  channels in a different order from the receiver device. It warns on conflicts.
+  For absent traces, ``missing="error"`` is the default. ``missing="zero"``
+  substitutes zeros before encoding and ``missing="warn"`` also warns.
+  These traces still contribute to the objective.
 - When using a recorded job, transient FWI and extended RTM compare physical
   shot order, IDs, geometry and encoding weights, including source filters.
   A severe ``fs.SolverWarning`` allows execution to continue. The solver
@@ -2143,8 +2177,11 @@ Running and resuming
 ``step_limit`` caps the RMS update of every block per iteration in optimizer
 coordinates; ``scaling="curvature"`` applies a per-block diagonal change of
 variables estimated with one JVP per block at every stage start. A checkpoint
-(``fs-optimization-checkpoint-1`` plus a ``<stem>.state.h5`` control state) is
-written after every accepted iteration; ``run(resume=True)`` skips completed
+(``fs-optimization-checkpoint-1`` plus a versioned control state) is
+written after every accepted iteration. The new state is published before
+the checkpoint switches to it. Both restart modes verify its digest.
+Use ``workflow.state_path`` to locate the current state.
+``run(resume=True)`` skips completed
 stages and continues an interrupted one with its remaining budget, and
 rejects a checkpoint of a different problem, block layout, stage active set or
 frequencies. When deliberately changing the survey or propagation mesh,
@@ -2159,11 +2196,11 @@ to start from the current problem state without reading the checkpoint.
 
 Optimizer restart arrays (L-BFGS secant pairs, a scaled iterate,
 coordinate scaling and curvature seeds) are float64 HDF5 files in the sibling
-``<stem>.restart`` directory: each pair is written once when accepted, the
-checkpoint only references the files it needs, and superseded files are
-deleted once the new checkpoint is in place. The directory therefore holds at
-most the optimizer memory plus one generation (the whole stage history with
-``BFGSUncertainty``) and is emptied when a stage completes. A resumed stage
+``<checkpoint filename>.restart`` directory. Each pair is written once when
+accepted. After publishing a checkpoint, the optimizer deletes only its
+own superseded files. It keeps the current optimizer memory (the whole stage
+history with ``BFGSUncertainty``) until the stage completes. Unrelated files
+and unreferenced files left by crashes may remain. A resumed stage
 continues with bitwise-identical L-BFGS iterates. A stage interrupted while
 computing its end-of-stage curvature or uncertainty factors resumes by
 computing only those factors, without optimizing again. Checkpoints written

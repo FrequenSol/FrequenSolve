@@ -35,7 +35,6 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
-import glob
 import hashlib
 import inspect
 import json
@@ -66,6 +65,7 @@ from scipy.sparse.linalg import LinearOperator
 
 from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.imaging._artifacts import (
+    ControlStateFile,
     ImageSet,
     control_smoothing,
 )
@@ -237,23 +237,39 @@ def _frequency_pairs(values: Sequence[Any]) -> List[List[float]]:
     return [[complex(v).real, complex(v).imag] for v in values]
 
 
-def _state_epoch(state: ControlState) -> str:
-    """Identify complete coefficients together with their basis and reference scales.
-
-    The state's own coefficient blocks are hashed in place (``fingerprint``
-    digests large arrays by their bytes), without a file representation copy.
-    """
-    space = state.space
+def _state_epoch(state: ControlStateFile, bases: Optional[str] = None) -> str:
+    """Bind a checkpoint to its full state, before selecting any active blocks."""
+    # Older patch checkpoints covered only coefficients, bases and scaling.
+    extra = (
+        {}
+        if bases is None
+        else dict(
+            model_bases=bases,
+            support=state.support,
+            min_support=state.support_min_support,
+        )
+    )
     return fingerprint(
-        blocks={name: state.values[sl] for name, sl in space.full_slices.items()},
-        control_spaces={
-            block.name: block.basis_identity
-            for block in space.resolved_blocks
-            if block.basis_identity
-        },
-        scaling=dict(state.scaling),
-        scaling_units=dict(state.scaling_units),
-    ).removeprefix("sha256:")
+        blocks=state.blocks,
+        control_spaces=state.control_spaces,
+        scaling=state.scaling,
+        scaling_units=state.scaling_units,
+        **extra,
+    ).removeprefix("sha256:")[:20]
+
+
+def _checkpoint_state(meta: Mapping[str, Any], space: ControlSpace) -> ControlState:
+    """Verify the published generation before either kind of restart adopts it."""
+    path = Path(str(meta.get("state_path", "")))
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing checkpoint control state {path}")
+    data = ControlStateFile.read(path)
+    epoch = meta.get("model_epoch")
+    if epoch is not None:
+        bases = meta["model_bases"] if meta.get("state_version") == 2 else None
+        if epoch != _state_epoch(data, bases):
+            raise ValueError("Checkpoint complete model epoch changed")
+    return ControlState.from_file(data, space)
 
 
 def rms_step_limit(
@@ -2430,7 +2446,7 @@ class FWI:
                 digest = block_digest(accepted.values).rsplit(":", 1)[-1][:20]
                 path = (
                     self.checkpoint_path.parent
-                    / f"{self.checkpoint_path.stem}.stage_{index}.{digest}.h5"
+                    / f"{self.checkpoint_path.name}.stage_{index}.{digest}.h5"
                 )
                 path.parent.mkdir(parents=True, exist_ok=True)
                 accepted.save(path)
@@ -2470,7 +2486,10 @@ class FWI:
 
         if self.checkpoint_path is None:
             return None
-        return self.checkpoint_path.with_name(self.checkpoint_path.stem + ".state.h5")
+        path = self._restart_store().published_model(owned=False)
+        if path is not None:
+            return path
+        return self.checkpoint_path.with_name(self.checkpoint_path.name + ".state.h5")
 
     def _history_path(self) -> Optional[Path]:
         spec = self._history_spec
@@ -2552,7 +2571,6 @@ class FWI:
         history: OptimizationHistory,
     ) -> Dict[str, Any]:
         problem = self._problem_for(index)
-        assert self.state_path is not None
         support = fingerprint(support=space.support_masks()).removeprefix("sha256:")
         return {
             "schema": CHECKPOINT_SCHEMA,
@@ -2577,7 +2595,6 @@ class FWI:
             "frequencies": json.dumps(_frequency_pairs(stage.frequencies)),
             **({"band_hz": json.dumps(list(stage.band))} if stage.band else {}),
             "support": support,
-            "state_path": str(self.state_path),
             "history_iteration": history.iteration_count,
             # The optimizer coordinates of mechanism blocks are physical /
             # s_ref; the checkpointed model is only meaningful under the same
@@ -2614,20 +2631,18 @@ class FWI:
         if self.checkpoint_path is None:
             return
         state = view.state_from(ControlVector(model, space))
-        assert self.state_path is not None
         self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        state_path = self.state_path
         patched = getattr(view, "patches", None) is not None
-        if patched:
-            # Publish a new immutable state before changing the checkpoint
-            # pointer, so an interrupted write cannot change an older epoch.
-            epoch = _state_epoch(state)[:20]
-            state_path = state_path.with_name(
-                f"{state_path.stem}_{epoch}{state_path.suffix}"
-            )
-        # Replace atomically: the published checkpoint may reference this file.
-        with atomic_output_path(state_path) as temporary:
-            state.save(temporary)
+        data = state.to_file()
+        bases = json.dumps(_model_bases(state.space), sort_keys=True)
+        epoch = _state_epoch(data, bases)
+        store = self._restart_store()
+        state_path = store.model_path(epoch)
+        previous = store.published_model()
+        # Leave the last committed state untouched until the pointer switches.
+        if previous != state_path or not state_path.is_file():
+            with atomic_output_path(state_path) as temporary:
+                data.write(temporary)
         metadata = self._checkpoint_metadata(
             index,
             stage,
@@ -2637,7 +2652,7 @@ class FWI:
             history=history,
         )
         metadata["state_path"] = str(state_path)
-        metadata["model_bases"] = json.dumps(_model_bases(state.space), sort_keys=True)
+        metadata.update(model_bases=bases, model_epoch=epoch, state_version=2)
         metadata.update(self._stage_declarations(index, stage, view, space))
         record = getattr(view, "_checkpoint_record", None)
         if callable(record):
@@ -2669,7 +2684,6 @@ class FWI:
             metadata["patch_runtime"] = json.dumps(
                 view._patch_runtime.checkpoint(), sort_keys=True
             )
-            metadata["model_epoch"] = epoch
             metadata["patch_updates"] = json.dumps(
                 None if self.patch_updates is None else self.patch_updates.to_dict()
             )
@@ -2682,21 +2696,16 @@ class FWI:
             metadata=metadata,
         ).save(self.checkpoint_path)
         # The new generation is published: drop everything it superseded.
-        self._restart_store().commit(restart)
-        if patched:
-            pattern = f"{glob.escape(self.state_path.stem)}_*{self.state_path.suffix}"
-            for stale in state_path.parent.glob(pattern):
-                if stale != state_path:
-                    stale.unlink(missing_ok=True)
+        store.commit(restart)
+        if previous is not None and previous != state_path:
+            previous.unlink(missing_ok=True)
 
     # -- restart arrays ---------------------------------------------------------
 
     def _restart_store(self) -> RestartStore:
         assert self.checkpoint_path is not None
         store = getattr(self, "_restarts", None)
-        if store is None or store.root != self.checkpoint_path.with_name(
-            f"{self.checkpoint_path.stem}.restart"
-        ):
+        if store is None or store.checkpoint != self.checkpoint_path:
             store = RestartStore(self.checkpoint_path)
             self._restarts = store
         return store
@@ -2915,9 +2924,6 @@ class FWI:
         meta = OptimizationCheckpoint.load(path).metadata
         if meta.get("schema") != CHECKPOINT_SCHEMA:
             raise ValueError(f"{path} is not a current FWI checkpoint")
-        state_path = Path(str(meta.get("state_path", "")))
-        if not state_path.is_file():
-            raise FileNotFoundError(f"Missing checkpoint control state {state_path}")
         # Resolve the new registry before matching control bases and sizes.
         space = self.problem.full_space.without_support()
         if "model_bases" in meta:
@@ -2933,7 +2939,7 @@ class FWI:
                 "This older checkpoint lacks control basis information. "
                 "Load it with its original problem before transferring the model."
             )
-        self.problem.state = ControlState.load(state_path, space)
+        self.problem.state = _checkpoint_state(meta, space)
 
     def _resume_plan(self) -> Optional[_ResumePlan]:
         path = self.checkpoint_path
@@ -3076,12 +3082,7 @@ class FWI:
         if callable(restore):
             recorded = meta.get("objective_record")
             restore(None if recorded is None else json.loads(recorded))
-        state_path = Path(str(meta.get("state_path", "")))
-        if not state_path.is_file():
-            raise FileNotFoundError(
-                f"checkpoint {path} references a missing control state {state_path}"
-            )
-        state = ControlState.load(state_path, problem.full_space.without_support())
+        state = _checkpoint_state(meta, problem.full_space.without_support())
         if self._transfer_enabled or self.uncertainty is not None:
             # Declarations were written from the stage view a solve uses,
             # including the workflow-level smoothing override.
@@ -3115,11 +3116,6 @@ class FWI:
                 raise ValueError(
                     "Checkpoint scaling or fixed preconditioner configuration changed"
                 )
-        if (
-            patch_record is not None
-            and meta.get("model_epoch") != _state_epoch(state)[:20]
-        ):
-            raise ValueError("Checkpoint complete model epoch changed")
         recorded = meta.get("mechanism_scaling")
         if recorded:
             scaling = {str(k): float(v) for k, v in json.loads(recorded).items()}

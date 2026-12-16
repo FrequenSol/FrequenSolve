@@ -274,3 +274,27 @@ def test_sparse_energy_with_labeled_material_and_frequency_tiles(
     monkeypatch.setattr(extended_image, "_TILE_ELEMENTS", 3)
     actual = im.eiv(a, b, shifts, midpoints={"x": [5, 0, 5]}, **opts)
     xr.testing.assert_allclose(actual, expected)
+
+
+@pytest.mark.parametrize(("unit", "factor"), [("meter", 1.0), ("km", 0.001)])
+def test_midpoint_material_with_equivalent_coordinate_units(unit, factor):
+    source, receiver = dataset(3), dataset(4)
+    x = np.arange(6) * 100.0
+    for field in (source, receiver):
+        field.coords["x"] = ("x", x, {"units": "m"})
+
+    def image(labels, units):
+        vp = xr.DataArray(
+            2000.0 + x, dims="x", coords={"x": ("x", labels, {"units": units})}
+        )
+        return im.eiv(
+            source,
+            receiver,
+            im.HalfShifts(x=[0]),
+            condition="energy:acoustic",
+            material={"vp": vp, "rho": 1000.0},
+        )
+
+    np.testing.assert_allclose(image(x * factor, unit), image(x, "m"))
+    with pytest.raises(ValueError, match="coordinate"):
+        image((x + 1) * factor, unit)

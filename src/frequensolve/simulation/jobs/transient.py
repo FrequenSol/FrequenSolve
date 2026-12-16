@@ -232,6 +232,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         self.checkpoint = checkpoint or CheckpointSchedule()
         if not isinstance(self.checkpoint, CheckpointSchedule):
             raise TypeError("Expected CheckpointSchedule")
+        self._staged_observations: tuple[str, Path, tuple[int, ...] | None] | None = (
+            None
+        )
         self.restart = None if restart is None else _path(restart, "restart")
         self.control_sensitivities = self._control_request(
             control_sensitivities, simulation.project_path
@@ -266,6 +269,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 "active",
                 "observed",
                 "observed_source_basis",
+                "observed_missing",
                 "current",
                 "gradient",
                 "objective",
@@ -283,6 +287,14 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             "control_sensitivities",
         )
         root = Path.cwd() if project is None else Path(project)
+        if config.get("observed_missing", "error") not in (
+            "error",
+            "zero",
+            "zeros",
+            "warn",
+            "warning",
+        ):
+            raise ValueError("Invalid transient observed_missing policy")
         if config.get("observed_source_basis", "source_encoding") not in (
             "source_encoding",
             "source_geometry",
@@ -718,8 +730,22 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             else operation_result_path(root, "transient")
         )
 
+    def _source_fingerprint(self, payload: dict) -> dict:
+        """Compare external operators for reuse without invalidating recorded traces."""
+        from frequensolve.seismic._source_basis import source_basis
+
+        acquisition = getattr(self.effective_simulation, "acquisition", None)
+        if acquisition is not None:
+            external = source_basis(acquisition, external_only=True)
+            if external:
+                payload["external_sources"] = external
+        return payload
+
+    def fingerprint_payload(self) -> dict:
+        return self._source_fingerprint(super().fingerprint_payload())
+
     def task_fingerprint_payload(self, task: Any) -> Any:
-        payload = super().task_fingerprint_payload(task)
+        payload = self._source_fingerprint(super().task_fingerprint_payload(task))
         if self.n_modes is not None:
             payload["azimuthal_mode"] = self.mode_for_task(task)
         return payload
@@ -2206,6 +2232,10 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         return (
             task == 1
             and state.get("fingerprint") == self.fingerprint()
+            and (
+                not state.get("source_basis")
+                or state["source_basis"] == self._recording_basis()
+            )
             and state.get("status") in {"completed", "skipped"}
             and self.results_exist()
         )

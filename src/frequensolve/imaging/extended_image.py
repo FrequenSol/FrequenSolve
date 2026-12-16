@@ -10,7 +10,6 @@ from typing import Any, Iterator, Mapping, Sequence
 import numpy as np
 import xarray as xr
 
-from frequensolve.imaging._eiv_energy import Energy
 from frequensolve.units import is_quantity, ureg
 
 
@@ -162,6 +161,14 @@ def _coordinate(field: xr.DataArray, name: str) -> np.ndarray:
     return _numbers(coord.values, unit) * scale
 
 
+def _same_grid(left: np.ndarray, right: np.ndarray) -> bool:
+    """Allow unit conversion roundoff up to a small fraction of one cell."""
+    if left.shape != right.shape:
+        return False
+    spacing = abs(left[1] - left[0]) if left.size > 1 else 0.0
+    return bool(np.allclose(left, right, rtol=0, atol=max(1.0e-12, spacing * 1.0e-5)))
+
+
 def _laplace(field: xr.DataArray) -> np.ndarray:
     """Match the SDK convention of zero damping when the coordinate is absent."""
     if "laplace" not in field.coords:
@@ -278,9 +285,13 @@ def _sample_tiles(
     last_tau = None
     for hvec, tau, index in shifts._groups():
         direct = len(tau) == 1 and tau[0] == 0 and weights is None
-        if direct or dt is not None:
-            delays = [] if direct else [_index(2 * lag, dt, "2*time") for lag in tau]
-            yield hvec, index, slice(None), None, delays
+        if direct:
+            yield hvec, index, slice(None), None, []
+            continue
+        if dt is not None:
+            yield hvec, index, slice(None), None, [
+                _index(2 * lag, dt, "2*time") for lag in tau
+            ]
             continue
         fits = len(tau) * len(samples) <= _TILE_ELEMENTS
         nf = min(len(samples), _TILE_ELEMENTS)
@@ -423,7 +434,7 @@ def eiv(
     centers = []
     for d in dims:
         x = _coordinate(a0, d)
-        if not np.array_equal(x, _coordinate(b0, d)):
+        if not _same_grid(x, _coordinate(b0, d)):
             raise ValueError(f"Fields differ on {d}")
         if d == "r" and x.min() < 0:
             raise ValueError("Radial coordinates must be nonnegative")
@@ -470,7 +481,7 @@ def eiv(
         )
         if name != "time":
             distances[name].update(abs(_index(h, steps[name], name)) for h in col)
-        elif not spectral:
+        elif dt is not None:
             for lag in col:
                 _index(2 * lag, dt, "2*tau")
     trailing = (
@@ -516,6 +527,8 @@ def eiv(
             and isinstance(receiver, xr.Dataset)
             and material is not None
         )
+        from frequensolve.imaging._eiv_energy import Energy
+
         energy = Energy(
             source,
             receiver,
