@@ -508,6 +508,14 @@ def test_capability_catalog_is_enforced_only_when_it_lists_wri(tmp_path):
         im.FWI(wri, [im.Stage(FREQUENCIES, 1)], optimizer=im.GaussNewton())
 
 
+def test_wri_rejects_an_fwi_pml_snapshot_before_submitting(tmp_path, fake):
+    problem = _problem(tmp_path, fake)
+    problem._pml_stage = object()
+    with pytest.raises(ValueError, match="FWI PML stage snapshot"):
+        problem.wri()
+    assert not fake.wri_jobs
+
+
 def test_workflows_without_wri_support_fail_early(tmp_path, fake):
     wri = _problem(tmp_path, fake).wri(1.0)
     with pytest.raises(ValueError, match="lin.normal"):

@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from frequensolve.imaging._native_regularization import BoundNativeRegularization
     from frequensolve.imaging._patch_problem import _PatchRuntime
     from frequensolve.mesh.patches import PatchSet, PreparedPatchSet
+    from frequensolve.mesh._stage_snapshot import PatchStageSnapshot
 
 from frequensolve.imaging._artifacts import (
     ControlRegistryManifest,
@@ -866,6 +867,8 @@ class ImagingProblem:
             self._patch_runtime = None
             self._prepared_patches = None
         self._patch_selection: tuple[int, ...] | None = None
+        self._pml_stage: PatchStageSnapshot | None = None
+        self._pml_simulation: Any = None
         self._active: Optional[Tuple[str, ...]] = None
         self._frequencies: Tuple[Any, ...] = tuple(self._shared.frequencies)
         self._masks: Dict[str, np.ndarray] = {}
@@ -1002,6 +1005,11 @@ class ImagingProblem:
 
         return {
             **self._shared.identity(),
+            **(
+                {"pml_stage": self._pml_stage.identity}
+                if self._pml_stage is not None
+                else {}
+            ),
             **({"patches": self.patches.to_dict()} if self.patches is not None else {}),
             **(
                 {"patch_selection": self._patch_selection}
@@ -1191,6 +1199,8 @@ class ImagingProblem:
             else None
         )
         view._patch_selection = self._patch_selection
+        view._pml_stage = self._pml_stage
+        view._pml_simulation = self._pml_simulation
         view._prepared_patches = self._prepared_patches if same_patches else None
         view._data_space = None
         view._overrides = dict(self._overrides)
@@ -1273,6 +1283,45 @@ class ImagingProblem:
         """Return this view with another misfit (or loss); see :meth:`restrict`."""
 
         return self.restrict(misfit=misfit, loss=loss)
+
+    def freeze_pml(
+        self, directory: str | Path, *, stage: PatchStageSnapshot | None = None
+    ) -> "ImagingProblem":
+        """Use the stage-entry boundary material for the PML in this view.
+
+        The stage keeps its exterior coefficients fixed while physical material
+        controls change. Create a new stage after accepting a new reference
+        model. On resume pass the original verified stage.
+        """
+        from frequensolve.mesh._stage_snapshot import PatchStageSnapshot
+        from frequensolve.simulation.simulation import BaseSimulation
+
+        if self.patches is not None:
+            raise ValueError(
+                "Patch imaging freezes its exterior during patch preparation"
+            )
+        self._ensure_registry()
+        if self._shared.baseline is None:
+            self._discover_registry()
+        if stage is None:
+            state = self._complete_state_file(self._require_state())
+            stage = PatchStageSnapshot.publish(
+                Path(directory),
+                self.simulation,
+                state,
+                None,
+                name=self.name,
+                frequencies=[complex(f) for f in self.frequencies],
+            )
+        else:
+            stage = stage.verify()
+        view = self.restrict(support="refresh")
+        view._pml_stage = stage
+        view._pml_simulation = BaseSimulation.load(
+            stage.simulation_file,
+            project_path=stage.manifest.parent,
+        )
+        return view
 
     def freeze_reliability(
         self, v: Any = None, *, relative_floor: Any = None, window: Any = None
@@ -1584,7 +1633,7 @@ class ImagingProblem:
         wants_scaling = bool(_mechanism_blocks(space))
         return FWIOperatorJob(
             shared.backend.job_name("linearize"),
-            shared.simulation,
+            self._pml_simulation if self._pml_stage is not None else shared.simulation,
             list(self._frequencies),
             action="linearize",
             active=list(space.blocks),
@@ -1599,6 +1648,7 @@ class ImagingProblem:
             covector="gradient.h5" if gradient else None,
             objective="report.json",
             control_state=control_state,
+            pml_stage=self._pml_stage,
             state_output="baseline.h5" if discover or wants_scaling else None,
             manifest="registry.json" if discover or not gradient else None,
             min_support=self.min_support,
@@ -1626,18 +1676,22 @@ class ImagingProblem:
         self.backend.run(job)
         self._check_tasks(job)
 
-    def _solver_supports(self, operation: str) -> bool:
+    def _solver_supports(
+        self, operation: str, *, require_catalog: bool = False
+    ) -> bool:
         """Whether the site's solver backend lists catalog ``operation``.
 
-        A site that cannot report its backend (or with solver checks ``off``)
-        is assumed to run a solver matching this SDK.
+        A site without a capability report is assumed compatible unless
+        ``require_catalog`` is true.
         """
 
         query = getattr(self.site, "solver_capabilities", None)
-        if not callable(query):
-            return True
-        report = query(**solver_backend_selection(self.simulation))
-        return report is None or report.supports(operation)
+        report = (
+            query(**solver_backend_selection(self.simulation))
+            if callable(query)
+            else None
+        )
+        return (not require_catalog) if report is None else report.supports(operation)
 
     @staticmethod
     def _check_tasks(job: FWIOperatorJob) -> None:
@@ -1689,7 +1743,7 @@ class ImagingProblem:
         shared = self._shared
         return FWIOperatorJob(
             shared.backend.job_name(action),
-            shared.simulation,
+            self._pml_simulation if self._pml_stage is not None else shared.simulation,
             list(frequencies),
             action=action,
             active=list(space.blocks),
@@ -1697,6 +1751,7 @@ class ImagingProblem:
             reflectivity=self._reflectivity(),
             source_controls=self._source_controls(space),
             kernel_derivative=self.kernel_derivative,
+            pml_stage=self._pml_stage,
             **kwargs,
         )
 
@@ -1733,7 +1788,7 @@ class ImagingProblem:
         """Author ``state``'s coefficients in the working simulation when inline."""
 
         shared = self._shared
-        if state is None or not self._inline_authoring():
+        if self._pml_stage is not None or state is None or not self._inline_authoring():
             return
         digest = _digest(state.values)
         if shared.installed == digest:
@@ -1763,6 +1818,9 @@ class ImagingProblem:
 
         stage = self.workdir / key.split(":")[-1][:16]
         stage.mkdir(parents=True, exist_ok=True)
+        if self._pml_stage is not None:
+            candidate = self._require_state() if state is None else state
+            return stage, self._complete_state_file(candidate).write(stage / "state.h5")
         baseline = self._shared.baseline
         if (
             state is None
