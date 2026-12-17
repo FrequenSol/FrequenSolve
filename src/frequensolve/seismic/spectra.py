@@ -17,6 +17,8 @@ import numpy as np
 from numpy.typing import ArrayLike, DTypeLike
 from xarray import DataArray
 
+from frequensolve.units import _magnitude_in
+
 __all__ = [
     "SampledWavelet",
     "TabulatedSpectrum",
@@ -103,8 +105,10 @@ def _taper_loud_ends(
 def _coordinates(
     frequencies: ArrayLike, laplace: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    f = _axis(frequencies, "frequencies", nonnegative=True)
-    laplace = float(laplace)
+    f = _axis(
+        _magnitude_in(frequencies, "Hz", "frequencies"), "frequencies", nonnegative=True
+    )
+    laplace = float(_magnitude_in(laplace, "Hz", "laplace"))
     if not np.isfinite(laplace) or laplace > 0:
         raise ValueError("laplace must be a nonpositive imaginary frequency in Hz")
     return f, f + 1j * laplace
@@ -114,6 +118,46 @@ def _jet_order(order: int) -> int:
     if isinstance(order, bool) or not isinstance(order, (int, np.integer)) or order < 0:
         raise ValueError("derivative order must be a nonnegative integer")
     return int(order)
+
+
+def _check_nyquist(f: np.ndarray, dt: float, count: int) -> None:
+    """Reject frequencies above the Nyquist frequency of a recording clock.
+
+    Clocks rebuilt from a frequency sweep, for example ``1 / df`` periods
+    split into ``2 (n - 1)`` samples with ``df`` taken from the solved
+    frequencies, put their Nyquist frequency up to about ``n`` ulps away from
+    the sweep's own top frequency. The bound therefore allows one ulp per
+    sample; that stays far below one frequency bin, ``2 / count`` of the
+    Nyquist frequency.
+    """
+
+    nyquist = 0.5 / dt
+    if np.any(f > nyquist * (1.0 + max(8, count) * np.finfo(float).eps)):
+        raise ValueError("Requested frequency exceeds recording Nyquist")
+
+
+def synthesis_clock_scale(response: Any, dt: float) -> float:
+    """Return the factor that puts a response's spectrum on a synthesis clock.
+
+    Time synthesis treats a spectrum as the DFT of a signal sampled every
+    ``dt`` seconds, which is the continuous transform divided by ``dt``. A
+    signal's :attr:`TransferFunction.continuous_scale` gives its continuous
+    transform, so the factor is ``continuous_scale / dt``. Dimensionless
+    transfer functions and objects that are not responses are unchanged.
+    """
+    scale = getattr(response, "continuous_scale", None)
+    return 1.0 if scale is None else float(scale) / float(dt)
+
+
+def _leibniz(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    """Raw derivative rows of a product from the rows of its two factors."""
+    order = len(left) - 1
+    return np.array(
+        [
+            sum(comb(k, j) * left[j] * right[k - j] for j in range(k + 1))
+            for k in range(order + 1)
+        ]
+    )
 
 
 def _finite(values: np.ndarray) -> np.ndarray:
@@ -132,6 +176,35 @@ class TransferFunction:
     """
 
     units = "1"
+
+    @property
+    def continuous_scale(self) -> float | None:
+        """Seconds that turn :meth:`at_frequencies` values into a continuous transform.
+
+        ``None`` (the default) marks a dimensionless transfer function H(f)
+        such as :class:`GainDelay`: its values do not depend on any sample
+        clock. A time signal instead returns the factor ``c`` for which
+        ``c * at_frequencies(f)`` is its continuous Fourier transform
+        ``integral x(t) exp(-2 pi i (f + i laplace) t) dt``: the sample
+        interval for a ``"dft"`` :class:`SampledWavelet`, ``1`` for an
+        ``"integral"`` one or an analytical wavelet. Responses that wrap a
+        signal report the wrapped signal's factor, and a product of responses
+        multiplies the factors of its signal factors.
+
+        Time synthesis divides the continuous transform by its own sample
+        interval, so trace amplitudes do not depend on how a signal was
+        sampled. Subclasses that represent signals override this.
+        """
+        return None
+
+    @property
+    def nyquist(self) -> float:
+        """Highest frequency in Hz at which this response is defined.
+
+        Infinite for analytical responses; a sampled recording returns its
+        Nyquist frequency. Time synthesis treats a response as zero above it.
+        """
+        return float("inf")
 
     def describe(self) -> dict[str, Any]:
         return {"type": type(self).__name__}
@@ -170,7 +243,7 @@ class TransferFunction:
 class GainDelay(TransferFunction):
     """Transfer function for constant complex gain and delay in seconds.
 
-    Positive delay is later.
+    Positive delay is later. ``delay`` may be a time quantity.
 
     A constant phase offset can be represented explicitly by a complex gain.
     A complex gain need not represent a real impulse response at DC/Nyquist.
@@ -180,7 +253,8 @@ class GainDelay(TransferFunction):
     delay: float = 0.0
 
     def __post_init__(self) -> None:
-        gain, delay = complex(self.gain), float(self.delay)
+        gain = complex(self.gain)
+        delay = float(_magnitude_in(self.delay, "s", "delay"))
         if not np.isfinite(gain) or not np.isfinite(delay):
             raise ValueError("gain and delay must be finite")
         object.__setattr__(self, "gain", gain)
@@ -226,6 +300,26 @@ class _ProductResponse(TransferFunction):
                 "Compose dimensionless responses; normalize physical samples first"
             )
 
+    @property
+    def continuous_scale(self) -> float | None:
+        scales = [
+            scale
+            for scale in (self.left.continuous_scale, self.right.continuous_scale)
+            if scale is not None
+        ]
+        return float(np.prod(scales)) if scales else None
+
+    @property
+    def nyquist(self) -> float:
+        return min(self.left.nyquist, self.right.nyquist)
+
+    @property
+    def center(self) -> float:
+        """Display time shift of the factors (analytical wavelet centres)."""
+        return float(getattr(self.left, "center", 0.0)) + float(
+            getattr(self.right, "center", 0.0)
+        )
+
     def describe(self) -> dict[str, Any]:
         return {
             "type": "Product",
@@ -255,14 +349,7 @@ class _ProductResponse(TransferFunction):
         left = self.left.frequency_jet(frequencies, laplace=laplace, order=order)
         right = self.right.frequency_jet(frequencies, laplace=laplace, order=order)
         # Leibniz rule for the product of two analytic responses.
-        return _finite(
-            np.array(
-                [
-                    sum(comb(k, j) * left[j] * right[k - j] for j in range(k + 1))
-                    for k in range(order + 1)
-                ]
-            )
-        )
+        return _finite(_leibniz(left, right))
 
 
 @dataclass(frozen=True, init=False)
@@ -273,6 +360,7 @@ class SampledWavelet(TransferFunction):
     ``normalization='dft'`` matches Sauce trace-store Fourier extraction;
     ``'integral'`` approximates the continuous transform by multiplying by dt.
     No peak normalization, window, phase conversion, or resampling is implicit.
+    ``dt`` and ``t0`` are seconds, or time quantities.
     """
 
     samples: np.ndarray
@@ -291,7 +379,8 @@ class SampledWavelet(TransferFunction):
         units: str = "1",
     ) -> None:
         samples = _axis(samples, "samples")
-        dt, t0 = float(dt), float(t0)
+        dt = float(_magnitude_in(dt, "s", "dt"))
+        t0 = float(_magnitude_in(t0, "s", "t0"))
         if not np.isfinite(dt) or dt <= 0 or not np.isfinite(t0):
             raise ValueError("dt must be positive and t0 finite, in seconds")
         if normalization not in {"dft", "integral"}:
@@ -337,6 +426,15 @@ class SampledWavelet(TransferFunction):
     def center(self) -> float:
         # Recorded time origins are physical, never an automatic display shift.
         return 0.0
+
+    @property
+    def continuous_scale(self) -> float:
+        """``dt`` for a ``"dft"`` spectrum and ``1`` for an ``"integral"`` one."""
+        return self.dt if self.normalization == "dft" else 1.0
+
+    @property
+    def nyquist(self) -> float:
+        return 0.5 / self.dt
 
     @property
     def scale(self) -> float:
@@ -398,9 +496,7 @@ class SampledWavelet(TransferFunction):
         batch_bytes: int = 64 * 1024**2,
     ) -> np.ndarray:
         f, z = _coordinates(frequencies, laplace)
-        nyquist = 0.5 / self.dt
-        if np.any(f > nyquist + 8 * np.finfo(float).eps * nyquist):
-            raise ValueError("Requested frequency exceeds recording Nyquist")
+        _check_nyquist(f, self.dt, len(self.samples))
         if not isinstance(batch_bytes, int) or batch_bytes <= 0:
             raise ValueError("batch_bytes must be a positive integer")
         count = len(self.samples)
@@ -443,9 +539,7 @@ class SampledWavelet(TransferFunction):
         """Exact raw derivatives: the time moments sum x[n] (-2 pi i t[n])^k exp(-2 pi i z t[n])."""
         order = _jet_order(order)
         f, z = _coordinates(frequencies, laplace)
-        nyquist = 0.5 / self.dt
-        if np.any(f > nyquist + 8 * np.finfo(float).eps * nyquist):
-            raise ValueError("Requested frequency exceeds recording Nyquist")
+        _check_nyquist(f, self.dt, len(self.samples))
         time = self.times
         work = np.array(
             [self.samples * (-2j * np.pi * time) ** k for k in range(order + 1)]

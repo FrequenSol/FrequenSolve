@@ -122,6 +122,11 @@ class SuperPatch(ExtraFieldsMixin):
 _SOLVER_SELECTORS = ("auto", "mumps", "pcg", "gmres", "shifted_laplace", "mr")
 _GMRES_RESTART = re.compile(r"gmres\(([1-9][0-9]*)\)")
 _SOLVER_MODES = ("fast", "robust", "memory")
+# Device selections Sauce accepts for Solver/execution.
+_EXECUTIONS = ("auto", "cpu", "gpu")
+# Sauce's default Solver/acceptance_residual: the final relative residual
+# ceiling of every iterative solve (fs-simulation-1, FS_MG options).
+_DEFAULT_ACCEPTANCE_RESIDUAL = 1e-3
 _LEGACY_SOLVE_ON = ("final", "all")
 _SOLVE_ON_DEPRECATION = (
     "SolverConfig solve_on is deprecated and ignored: the solver never read it "
@@ -143,6 +148,24 @@ def _validate_solver_selector(value: Any) -> str:
     )
 
 
+def _positive_or_none(value: Any, name: str) -> Optional[float]:
+    """Return a positive finite number or None, or raise ``ValueError``."""
+
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, Real)
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(
+            f"SolverConfig {name} must be None or a positive finite number; "
+            f"got {value!r}"
+        )
+    return float(value)
+
+
 @dataclass
 class SolverConfig(ExtraFieldsMixin):
     """Linear/nonlinear solver settings for one simulation.
@@ -160,13 +183,24 @@ class SolverConfig(ExtraFieldsMixin):
         mode: Optional solver preset: ``"fast"``, ``"robust"`` or
             ``"memory"``. None uses the backend default.
         tolerance: Solver convergence tolerance. None uses the backend default
-            (1e-3 for transient solves, 1e-4 for frequency-domain solves).
+            (1e-3 for transient solves, 1e-4 for frequency-domain solves). It
+            may not exceed ``acceptance_residual``.
+        acceptance_residual: Final relative residual ceiling of every
+            iterative solve, separate from the convergence ``tolerance``: a
+            solve that stops above it fails with ``residual_limit``. None uses
+            the backend default (1e-3). Raise it together with ``tolerance``
+            to accept looser solves, e.g.
+            ``SolverConfig(tolerance=1e-2, acceptance_residual=1e-2)``.
         max_iter: Maximum iterations. None uses the backend default.
         precision: Floating-point precision used by the solver executable;
             always serialized.
         cycle: Multigrid traversal or custom visits/anchor/coarse schedule.
         pre_smooth: Smoothing sweeps before descending to the coarser grid.
         post_smooth: Smoothing sweeps after applying the coarse correction.
+        execution: Device that runs the solve: ``"auto"`` (default, the
+            solver's own choice, omitted from solver JSON), ``"cpu"`` or
+            ``"gpu"``. ``"gpu"`` requires a GPU build and iterative fine and
+            coarse solvers (MUMPS runs on the CPU).
         **extra: Additional solver-facing fields passed through unchanged,
             for example ``grids`` or ``relaxed_assembly``.
 
@@ -185,6 +219,8 @@ class SolverConfig(ExtraFieldsMixin):
     cycle: Union[str, int, Mapping[str, Any]] = "auto"
     pre_smooth: int = 1
     post_smooth: int = 1
+    execution: str = "auto"
+    acceptance_residual: Optional[float] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
@@ -198,6 +234,8 @@ class SolverConfig(ExtraFieldsMixin):
         cycle: Union[str, int, Mapping[str, Any]] = "auto",
         pre_smooth: int = 1,
         post_smooth: int = 1,
+        execution: str = "auto",
+        acceptance_residual: Optional[float] = None,
         **kwargs: Any,
     ) -> None:
         """Create solver settings."""
@@ -224,6 +262,8 @@ class SolverConfig(ExtraFieldsMixin):
         self.cycle = copy.deepcopy(dict(cycle)) if isinstance(cycle, Mapping) else cycle
         self.pre_smooth = pre_smooth
         self.post_smooth = post_smooth
+        self.execution = execution.lower() if isinstance(execution, str) else execution
+        self.acceptance_residual = acceptance_residual
         self._validate()
         self._multigrid_fields()
         self._init_extra(None, **kwargs)
@@ -237,16 +277,18 @@ class SolverConfig(ExtraFieldsMixin):
                 "SolverConfig mode must be None, 'fast', 'robust' or 'memory'; "
                 f"got {self.mode!r}"
             )
-        tolerance = self.tolerance
-        if tolerance is not None and (
-            isinstance(tolerance, bool)
-            or not isinstance(tolerance, Real)
-            or not math.isfinite(tolerance)
-            or tolerance <= 0
-        ):
+        tolerance = _positive_or_none(self.tolerance, "tolerance")
+        acceptance = _positive_or_none(self.acceptance_residual, "acceptance_residual")
+        ceiling = _DEFAULT_ACCEPTANCE_RESIDUAL if acceptance is None else acceptance
+        if tolerance is not None and tolerance > ceiling:
+            source = "the solver default" if acceptance is None else "the configured"
             raise ValueError(
-                f"SolverConfig tolerance must be None or a positive finite number; "
-                f"got {tolerance!r}"
+                f"SolverConfig tolerance {tolerance:g} exceeds {source} "
+                f"acceptance_residual {ceiling:g}, the final residual ceiling "
+                "of every iterative solve, so solves stopping at the tolerance "
+                "would fail with residual_limit. Lower the tolerance or raise "
+                f"the ceiling with it: SolverConfig(tolerance={tolerance:g}, "
+                f"acceptance_residual={tolerance:g})."
             )
         max_iter = self.max_iter
         if max_iter is not None and (
@@ -260,6 +302,11 @@ class SolverConfig(ExtraFieldsMixin):
             )
         if self.precision not in {"single", "double"}:
             raise ValueError("Solver precision must be 'single' or 'double'")
+        if self.execution not in _EXECUTIONS:
+            raise ValueError(
+                f"SolverConfig execution must be 'auto', 'cpu' or 'gpu'; "
+                f"got {self.execution!r}"
+            )
 
     @classmethod
     def from_fs(cls, data: Mapping[str, Any]) -> "SolverConfig":
@@ -286,6 +333,8 @@ class SolverConfig(ExtraFieldsMixin):
             cycle=payload.pop("cycle", "auto"),
             pre_smooth=payload.pop("pre_smooth", 1),
             post_smooth=payload.pop("post_smooth", 1),
+            execution=payload.pop("execution", "auto"),
+            acceptance_residual=payload.pop("acceptance_residual", None),
         )
         obj._init_extra(payload)
         return obj
@@ -309,8 +358,8 @@ class SolverConfig(ExtraFieldsMixin):
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict[str, Any]:
         """Serialize solver settings for solver input.
 
-        ``solver`` is omitted when ``"auto"``; ``mode``, ``tolerance`` and
-        ``max_iter`` are omitted when None; ``precision`` is always written.
+        ``solver`` is omitted when ``"auto"``; ``mode``, ``tolerance``,
+        ``max_iter`` and ``acceptance_residual`` are omitted when None; ``precision`` is always written.
         Extras follow unchanged.
 
         Args:
@@ -331,6 +380,10 @@ class SolverConfig(ExtraFieldsMixin):
         if self.max_iter is not None:
             payload["max_iter"] = int(self.max_iter)
         payload["precision"] = self.precision
+        if self.execution != "auto":
+            payload["execution"] = self.execution
+        if self.acceptance_residual is not None:
+            payload["acceptance_residual"] = self.acceptance_residual
         payload.update(self._multigrid_fields())
         return merge_extra(
             payload,

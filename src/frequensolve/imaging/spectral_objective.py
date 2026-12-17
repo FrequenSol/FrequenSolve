@@ -186,7 +186,7 @@ class _SpectralLinearization:
 
     def ensure_gradient(self) -> Any:
         if self.gradient is None:
-            self.gradient = self.bound.gradient()
+            self.gradient = self.bound.gradient()._as_gradient()
             self.gradient._field_factory = self.field
 
     @property

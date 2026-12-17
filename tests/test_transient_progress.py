@@ -140,6 +140,16 @@ def test_completed_steps_do_not_complete_a_running_or_failed_job(run):
     assert "100/100 time steps completed" in status.message
 
 
+def test_failure_before_any_step_keeps_only_the_diagnostic(run):
+    run._status_fn = lambda run: JobStatus(
+        state="failed", return_code=1, message="task 1 (bad mechanism)"
+    )
+
+    status = run.status()
+
+    assert status.message == "task 1 (bad mechanism)"
+
+
 def test_successful_old_solver_needs_no_progress_file(run):
     run._status_fn = lambda run: JobStatus(state="completed", return_code=0)
     assert run.status().progress == 1

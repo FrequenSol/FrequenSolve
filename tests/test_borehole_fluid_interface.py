@@ -37,7 +37,10 @@ def test_fluid_interface_units_and_roundtrip():
     assert fs.BoreholeFluidInterface.from_fs(payload) == fluid
     fluid = fs.BoreholeFluidInterface(aperture=0.001, viscosity=0)
     assert fluid.to_fs()["model"] == "lower_dimensional_fluid"
-    assert fs.BoreholeFluidInterface.from_fs(fluid.to_fs()) == fluid
+    # Bare values are written in SI and come back as SI quantities.
+    restored = fs.BoreholeFluidInterface.from_fs(fluid.to_fs())
+    assert restored.aperture == 0.001 * u.m
+    assert restored.to_fs() == fluid.to_fs()
 
 
 @pytest.mark.parametrize(

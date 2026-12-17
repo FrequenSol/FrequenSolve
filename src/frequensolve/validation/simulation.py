@@ -5,7 +5,7 @@ from __future__ import annotations
 import glob
 import re
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Union
 
 import h5py
 import numpy as np
@@ -57,6 +57,14 @@ _SOURCE_KINDS = {
     "isotropic_moment",
 }
 _PROPERTY_SPACE_SCHEMA = "fs-property-space-3"
+
+
+def _length_units(ctx: Any) -> str:
+    """Return the simulation's default length, resolved like an export."""
+
+    from frequensolve.units import default_units
+
+    return _default_length_units(ctx) or default_units("length")
 
 
 def _validate_simulation(ctx: _ValidationContext) -> None:
@@ -207,6 +215,29 @@ def _validate_model(model: Any, ctx: _ValidationContext) -> None:
             path="model.attenuation_model",
             hint="Use TransientJob for gsls, or set attenuation_model='kjartansson'.",
         )
+    law = attenuation.strip().casefold() if isinstance(attenuation, str) else None
+    if ctx.workflow == "transient" and (
+        law == "kjartansson"
+        or (
+            # An unset law with attenuation settings selects the solver default.
+            law is None
+            and (
+                getattr(model, "reference_frequency", None) is not None
+                or getattr(model, "_attenuation_extra", None)
+            )
+        )
+    ):
+        ctx.report.warning(
+            "model.attenuation.ignored",
+            "Kjartansson attenuation applies to frequency-domain jobs; this "
+            "transient job runs without attenuation.",
+            path="model.attenuation_model",
+            hint="For transient attenuation, set model.attenuation = "
+            "fs.AttenuationConfig('gsls', frequency_min=..., frequency_max=...) "
+            "with a band containing the reference frequency (10 Hz unless "
+            "reference_frequency is set); set attenuation_model='none' to "
+            "silence this notice.",
+        )
 
     seen_ids: set[int] = set()
     for index, subdomain in enumerate(getattr(model, "subdomains", []) or []):
@@ -221,7 +252,167 @@ def _validate_model(model: Any, ctx: _ValidationContext) -> None:
                 )
             seen_ids.add(mesh_block_id)
         _validate_property_map(getattr(subdomain, "properties", {}), sub_path, ctx)
+        _validate_parameter_space(subdomain, sub_path, ctx)
+        _validate_anisotropy_set(subdomain, sub_path, ctx)
     _validate_property_space_artifacts(model, ctx)
+
+
+# Moduli/velocity spaces of Sauce's acoustic and isotropic elastic
+# parameterizations (problems/Physics/{Acoustic,Elastic}/physics.f90). Every
+# accepted set takes its names from one space and forbids the other spaces'.
+_PARAMETER_SPACES = {
+    "acoustic": ({"vp"}, {"sp"}, {"k"}, {"beta"}),
+    "elastic": (
+        {"vp", "vs"},
+        {"sp", "ss"},
+        {"k", "ks"},
+        {"kp", "ks"},
+        {"lambda", "mu"},
+    ),
+}
+
+
+def _parameter_family(physics: Any) -> Optional[str]:
+    name = str(physics or "").casefold()
+    if name in {"acoustic", "acoustic_axisym"}:
+        return "acoustic"
+    if name == "elastic" or name.startswith("elastic_"):
+        return "elastic"
+    return None
+
+
+def _validate_parameter_space(
+    subdomain: Any, path: str, ctx: _ValidationContext
+) -> None:
+    """Reject material properties that mix parameter spaces, which no solver set accepts."""
+
+    family = _parameter_family(
+        getattr(subdomain, "physics", None) or getattr(ctx.simulation, "physics", None)
+    )
+    if family is None:
+        return
+    spaces = _PARAMETER_SPACES[family]
+    known = set().union(*spaces)
+    names = {
+        canonical_property_name(name)
+        for name in (getattr(subdomain, "properties", None) or {})
+    }
+    used = names & known
+    if used and not any(used <= space for space in spaces):
+        accepted = ", ".join("+".join(sorted(space)) + "+rho" for space in spaces)
+        ctx.report.error(
+            "model.property_set.mixed",
+            f"{family.capitalize()} material properties {sorted(used)} mix "
+            "parameterizations; the solver accepts one of: "
+            f"{accepted}.",
+            path=f"{path}.properties",
+            hint="Give the material in a single parameterization, for example "
+            "vp, vs and rho.",
+        )
+
+
+# Sauce's transversely isotropic material sets. Elastic VTI/TTI/HTI require
+# epsilon (gamma, delta optional; phi with TTI/HTI, theta with TTI); a layer
+# without epsilon matches elastic:iso, which drops the other keys, and the
+# axisymmetric elastic families register no anisotropic set at all
+# (problems/Physics/Elastic/physics.f90). Anisotropic acoustics requires
+# epsilon and delta together with epsilon > delta >= -0.5; both zero is an
+# isotropic layer (problems/Physics/Acoustic/Transient/ti_physics.f90).
+_ELASTIC_ANISOTROPY_KEYS = ("epsilon", "gamma", "delta", "phi", "theta")
+
+
+def _scalar_property(value: Any) -> Optional[float]:
+    """Return a constant property's value, or None for fields and expressions."""
+
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return float(value)
+    if getattr(value, "expression", None) is not None:
+        return None
+    if getattr(value, "file_path", None) is not None:
+        return None
+    data = getattr(value, "darr", None)
+    if data is None or getattr(data, "ndim", None) != 0:
+        return None
+    try:
+        return float(data) * float(getattr(value, "scale", 1.0))
+    except (TypeError, ValueError):
+        return None
+
+
+def _validate_anisotropy_set(
+    subdomain: Any, path: str, ctx: _ValidationContext
+) -> None:
+    """Check Thomsen and tilt keys against the anisotropic sets the solver accepts.
+
+    Keys the selected physics merely ignores stay valid, so one model file
+    serves acoustic and elastic runs; a notice names keys that would make an
+    elastic layer look anisotropic while it runs isotropic.
+    """
+
+    simulation_physics = str(getattr(ctx.simulation, "physics", None) or "")
+    physics = str(getattr(subdomain, "physics", None) or simulation_physics).casefold()
+    properties = {
+        canonical_property_name(name): value
+        for name, value in (getattr(subdomain, "properties", None) or {}).items()
+    }
+    prop_path = f"{path}.properties"
+    if physics == "anisotropic_acoustic":
+        _validate_ti_acoustic_set(properties, prop_path, ctx)
+        return
+    if _parameter_family(physics) != "elastic":
+        return
+    given = [name for name in _ELASTIC_ANISOTROPY_KEYS if name in properties]
+    if not given:
+        return
+    if "axisym" in physics or "axisym" in simulation_physics.casefold():
+        ctx.report.warning(
+            "model.anisotropy.ignored",
+            f"Axisymmetric elastic physics is isotropic; {given} are ignored.",
+            path=prop_path,
+            hint="Use a 2D or 3D elastic simulation for anisotropic layers.",
+        )
+    elif "epsilon" not in properties:
+        ctx.report.warning(
+            "model.anisotropy.ignored",
+            f"Elastic layer gives {given} without epsilon, so it runs isotropic "
+            "and ignores them; VTI, TTI and HTI layers require epsilon.",
+            path=prop_path,
+            hint="Add epsilon (0 for no P anisotropy) to make the layer "
+            "transversely isotropic.",
+        )
+
+
+def _validate_ti_acoustic_set(
+    properties: Mapping[str, Any], path: str, ctx: _ValidationContext
+) -> None:
+    has_epsilon, has_delta = "epsilon" in properties, "delta" in properties
+    if has_epsilon != has_delta:
+        given, missing = ("epsilon", "delta") if has_epsilon else ("delta", "epsilon")
+        ctx.report.error(
+            "model.anisotropy.incomplete",
+            f"Anisotropic acoustic layer gives {given} without {missing}; the "
+            "solver requires both.",
+            path=f"{path}.{missing}",
+            hint="Give epsilon and delta together (epsilon > delta), or omit "
+            "both for an isotropic layer.",
+        )
+        return
+    if not has_epsilon:
+        return
+    epsilon = _scalar_property(properties["epsilon"])
+    delta = _scalar_property(properties["delta"])
+    if epsilon is None or delta is None or epsilon == delta == 0.0:
+        return
+    if not epsilon > delta >= -0.5:
+        kind = "elliptic" if epsilon == delta else "not transversely isotropic"
+        ctx.report.error(
+            "model.anisotropy.invalid",
+            f"Anisotropic acoustic layer with epsilon = {epsilon:g} and delta = "
+            f"{delta:g} is {kind}; the solver requires epsilon > delta >= -0.5.",
+            path=path,
+            hint="Use epsilon > delta, or set both to 0 (or omit both) for an "
+            "isotropic layer.",
+        )
 
 
 def _validate_property_space_artifacts(model: Any, ctx: _ValidationContext) -> None:
@@ -325,11 +516,21 @@ def _validate_mesh(mesh: Any, ctx: _ValidationContext) -> None:
         )
         return
 
+    if isinstance(mesh, MeshManager):
+        _validate_surface_grading_references(mesh, ctx)
     if generator is None:
         return
     system = getattr(generator, "system", None)
     if system is not None:
         _validate_system_reference(system, "mesh.generator.system", ctx)
+        if str(system) not in {"", "None", "global"}:
+            ctx.report.error(
+                "mesh.generator.system.non_global",
+                f"Mesh generator bounds are in coordinate system {str(system)!r}; "
+                "the solver reads them as a box in the global frame.",
+                path="mesh.generator.system",
+                hint="Give l_bound/u_bound in the global system.",
+            )
     units = getattr(generator, "units", None)
     if units is not None:
         _validate_units(
@@ -346,6 +547,30 @@ def _validate_mesh(mesh: Any, ctx: _ValidationContext) -> None:
             "Mesh generator requires both l_bound and u_bound.",
             path="mesh.generator",
         )
+
+
+def _validate_surface_grading_references(
+    mesh: MeshManager, ctx: _ValidationContext
+) -> None:
+    """Reject a bare borehole surface name that several boreholes share."""
+
+    from frequensolve.model.layered.borehole import resolve_surface_reference
+
+    adapt = getattr(mesh, "adapt", None)
+    model = getattr(ctx.simulation, "model", None)
+    for index, grading in enumerate(getattr(adapt, "surface_gradings", None) or []):
+        surface = getattr(grading, "surface", None)
+        if not isinstance(surface, str):
+            continue
+        resolved, candidates = resolve_surface_reference(model, surface)
+        if len(candidates) > 1 and resolved == surface:
+            ctx.report.error(
+                "mesh.surface_grading.surface.ambiguous",
+                f"Surface grading {surface!r} names a surface of more than one "
+                "borehole.",
+                path=f"mesh.adapt.surface_gradings[{index}].surface",
+                hint=f"Grade one of {', '.join(candidates)}.",
+            )
 
 
 def _validate_axisymmetric_boundary_conditions(
@@ -547,7 +772,7 @@ def _validate_source_point(
         values,
         path=f"{path}.coordinates",
         ctx=ctx,
-        units=units or _default_length_units(ctx),
+        units=units or _length_units(ctx),
         system=system,
     )
     _validate_direction(
@@ -571,6 +796,7 @@ def _validate_source_encoding(
         "JsonDense",
         "FrequencyDense",
         "HDF5Dense",
+        "TimeQuadrature",
     }:
         ctx.report.error(
             "acquisition.source_encoding.type.unsupported",
@@ -583,6 +809,9 @@ def _validate_source_encoding(
         set(geometry.point_names()) if hasattr(geometry, "point_names") else set()
     )
     point_count = getattr(geometry, "point_count", None)
+    if encoding_type == "TimeQuadrature":
+        _validate_time_quadrature_source_encoding(encoding, point_count, path, ctx)
+        return
     fields = list(getattr(encoding, "fields", []) or [])
     if encoding_type == "HDF5Dense":
         _validate_hdf5_source_encoding(encoding, geometry, path, ctx)
@@ -637,6 +866,37 @@ def _validate_source_encoding(
                     "number of physical source points.",
                     path=f"{field_path}.coefficients",
                 )
+
+
+def _validate_time_quadrature_source_encoding(
+    encoding: Any,
+    point_count: Any,
+    path: str,
+    ctx: _ValidationContext,
+) -> None:
+    """Check a compiled moving-load quadrature against Sauce's input contract.
+
+    The constructor already enforces matching finite samples. Sauce evaluates
+    the quadrature at each frequency task, so it rejects transient workflows
+    and source ids outside the physical source catalog.
+    """
+    if ctx.workflow == "transient":
+        ctx.report.error(
+            "acquisition.source_encoding.time_quadrature.workflow",
+            "TimeQuadrature source encoding requires a frequency-domain workflow.",
+            path=path,
+            hint="Transient jobs read source motion from the acquisition directly.",
+        )
+    if point_count is None:
+        return
+    try:
+        encoding.validate_dense_shape(int(point_count))
+    except ValueError as exc:
+        ctx.report.error(
+            "acquisition.source_encoding.source_ids.out_of_range",
+            str(exc),
+            path=f"{path}.source_ids",
+        )
 
 
 def _validate_hdf5_source_geometry(
@@ -701,7 +961,7 @@ def _validate_hdf5_source_geometry(
                 units=(
                     unit_expression(geometry.units)
                     if getattr(geometry, "units", None) is not None
-                    else _default_length_units(ctx)
+                    else _length_units(ctx)
                 ),
                 system=getattr(geometry, "system", None),
                 code_prefix="acquisition.source_geometry",
@@ -837,10 +1097,17 @@ def _validate_hdf5_source_encoding(
                 )
 
             point_count = getattr(geometry, "point_count", None)
-            if (
-                point_count is not None
-                and int(point_count) != matrix.shape[source_axis]
-            ):
+            sources, fields = matrix.shape[source_axis], matrix.shape[field_axis]
+            if getattr(encoding, "reciprocal_pairs", False):
+                if not frequency_dependent or sources < 2:
+                    ctx.report.error(
+                        "acquisition.source_encoding.dataset_shape",
+                        "Reciprocal pairs require shot and receiver weights at each frequency.",
+                        path=f"{path}.dataset",
+                    )
+                    return
+                sources, fields = fields + sources - 1, 2 * fields
+            if point_count is not None and int(point_count) != sources:
                 ctx.report.error(
                     "acquisition.source_encoding.source_count_mismatch",
                     "Source-encoding coefficient source count does not match "
@@ -848,18 +1115,18 @@ def _validate_hdf5_source_encoding(
                     path=f"{path}.dataset",
                 )
             field_count = getattr(encoding, "count", None)
-            if field_count is not None and int(field_count) != matrix.shape[field_axis]:
+            if field_count is not None and int(field_count) != fields:
                 ctx.report.error(
                     "acquisition.source_encoding.field_count_mismatch",
                     "Source-encoding count does not match its HDF5 dataset.",
                     path=f"{path}.count",
-                    hint=f"Use count={matrix.shape[field_axis]} or omit count.",
+                    hint=f"Use count={fields} or omit count.",
                 )
 
             _validate_optional_hdf5_names(
                 h5,
                 getattr(encoding, "field_names_dataset", None),
-                expected_length=matrix.shape[field_axis],
+                expected_length=fields,
                 path=f"{path}.field_names_dataset",
                 code_prefix="acquisition.source_encoding.field_names",
                 label="Source-encoding field names",
@@ -1054,7 +1321,7 @@ def _validate_source_reference_coordinates(
         values,
         path=path,
         ctx=ctx,
-        units=units or _default_length_units(ctx),
+        units=units or _length_units(ctx),
         system=system,
     )
 
@@ -1249,6 +1516,7 @@ def _validate_receiver_group(
             getattr(component, "field", None),
             component_path,
             ctx,
+            receiver=True,
         )
         units = getattr(component, "units", None)
         if units is not None:
@@ -1393,7 +1661,7 @@ def _validate_receiver_coordinates(
             values,
             path=path,
             ctx=ctx,
-            units=units or _default_length_units(ctx),
+            units=units or _length_units(ctx),
             system=system,
             axes=axes,
         )
@@ -1418,7 +1686,7 @@ def _validate_receiver_coordinates(
             np.asarray(upper, dtype=float),
             path=path,
             ctx=ctx,
-            units=units or _default_length_units(ctx),
+            units=units or _length_units(ctx),
             system=system,
             axes=axes or None,
         )
@@ -1442,7 +1710,7 @@ def _validate_receiver_coordinates(
             np.asarray(upper, dtype=float),
             path=path,
             ctx=ctx,
-            units=units or _default_length_units(ctx),
+            units=units or _length_units(ctx),
             system=system,
             axes=coords.axes,
         )
@@ -1495,7 +1763,7 @@ def _validate_receiver_coordinates(
                         values,
                         path=path,
                         ctx=ctx,
-                        units=coords.units or _default_length_units(ctx),
+                        units=coords.units or _length_units(ctx),
                         system=coords.system,
                         code_prefix="acquisition.receiver_coordinates",
                     )
@@ -1515,7 +1783,7 @@ def _validate_receiver_coordinates(
             np.asarray(upper, dtype=float),
             path=path,
             ctx=ctx,
-            units=coords.units or _default_length_units(ctx),
+            units=coords.units or _length_units(ctx),
             system=coords.system,
             axes=axes,
         )
@@ -1529,11 +1797,22 @@ def _validate_receiver_coordinates(
 
 
 def _validate_domain_id(
-    domain: Optional[int],
+    domain: Optional[Union[int, str]],
     path: str,
     ctx: _ValidationContext,
 ) -> None:
     if domain is None:
+        return
+    if isinstance(domain, str) and domain.strip() and not domain.strip().isdigit():
+        # A receiver or source domain may name a material layer exactly.
+        names = _model_domain_names(ctx.simulation)
+        if names and domain not in names:
+            ctx.report.error(
+                "domain.name.unknown",
+                f"Domain {domain!r} does not name a model layer or subdomain.",
+                path=path,
+                hint=f"Known names are: {sorted(names)}.",
+            )
         return
     try:
         value = int(domain)
@@ -1552,6 +1831,19 @@ def _validate_domain_id(
             path=path,
             hint=f"Known subdomain ids are: {sorted(subdomains)}.",
         )
+
+
+def _model_domain_names(simulation: Any) -> set[str]:
+    model = getattr(simulation, "model", None)
+    names = set()
+    for item in [
+        *(getattr(model, "layers", None) or []),
+        *(getattr(model, "subdomains", None) or []),
+    ]:
+        name = getattr(item, "name", None)
+        if isinstance(name, str) and name:
+            names.add(name)
+    return names
 
 
 def _model_subdomain_ids(simulation: Any) -> set[int]:

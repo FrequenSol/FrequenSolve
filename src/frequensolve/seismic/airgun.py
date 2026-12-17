@@ -26,6 +26,16 @@ class _AirgunVolumeRate(TransferFunction):
     signature: SampledWavelet
     density: float
 
+    @property
+    def continuous_scale(self) -> float | None:
+        # The volume rate is the signature divided by i*omega*rho/(4*pi):
+        # it keeps the signature's sample clock.
+        return self.signature.continuous_scale
+
+    @property
+    def nyquist(self) -> float:
+        return self.signature.nyquist
+
     def describe(self) -> dict[str, Any]:
         return {
             "type": "AirgunVolumeRate",
@@ -154,15 +164,15 @@ class AirgunSignature:
         *,
         frequencies: Any,
         laplace: Any = (0.0,),
-        out_of_plane_thickness: Any = None,
     ) -> Acquisition:
         """Create acoustic volume sources with this shared calibrated signature.
 
-        Planar 2D requires an explicit physical out-of-plane thickness: total
-        Q is spread over that thickness, not fitted to a 3D trace at one range.
-        Three-dimensional sources must omit it. Coordinate values retain the
-        usual acquisition coordinate units. Receivers/encoding can be added to
-        the returned Acquisition normally.
+        Each source injects the airgun's total volume rate. A plain 2D
+        simulation spreads it over the simulation's ``line_length`` (default
+        1 km), so set the out-of-plane length there, for example
+        ``project.new_simulation(..., dimension=2, line_length=100 * u.m)``.
+        Coordinate values retain the usual acquisition coordinate units.
+        Receivers/encoding can be added to the returned Acquisition normally.
         """
         from frequensolve.seismic.acquisition import Acquisition
         from frequensolve.seismic.source_signature import SourceSignature
@@ -171,24 +181,11 @@ class AirgunSignature:
         coordinates = np.atleast_2d(getattr(coords, "magnitude", coords))
         if coordinates.ndim != 2 or coordinates.shape[1] not in (2, 3):
             raise ValueError("coords must contain planar 2D or Cartesian 3D points")
-        amplitude = 1.0
-        if coordinates.shape[1] == 2:
-            if out_of_plane_thickness is None:
-                raise ValueError(
-                    "Planar 2D airguns require an explicit out_of_plane_thickness"
-                )
-            thickness = float(out_of_plane_thickness.to("m").magnitude)
-            if not np.isfinite(thickness) or thickness <= 0:
-                raise ValueError("out_of_plane_thickness must be finite and positive")
-            # Sauce volume injection already divides Q by a physical 1 m.
-            amplitude /= thickness
-        elif out_of_plane_thickness is not None:
-            raise ValueError("out_of_plane_thickness is only valid for planar 2D")
         return Acquisition(
             source_geometry=SourceGeometry.points(
                 kind="volume_injection",
                 coords=coords,
-                amplitude=amplitude * u.m**3 / u.s,
+                amplitude=1.0 * u.m**3 / u.s,
             ),
             source_signature=SourceSignature(
                 self.volume_rate(), frequencies=frequencies, laplace=laplace

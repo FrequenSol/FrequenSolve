@@ -83,7 +83,11 @@ def update_progress(run: Any, status: Any) -> Any:
     job = run.job
     if getattr(job, "workflow", None) != "transient":
         return
-    time = getattr(job, "resolved_time", job.time)
+    time = getattr(job, "resolved_time", getattr(job, "time", None))
+    if time is None:
+        # Postprocess jobs on a transient source (regularization callbacks)
+        # integrate nothing.
+        return
     total_per_task = time.steps if getattr(time, "dt", 1) is not None else None
     reader = getattr(run.site, "_read_transient_progress", None)
     payloads = None
@@ -155,7 +159,8 @@ def update_progress(run: Any, status: Any) -> Any:
     summary = progress_summary(status.raw["time_progress"])
     # Preserve diagnostics on failure; task counts remain available in raw status.
     if status.is_complete and not status.is_successful and status.message:
-        if not status.message.endswith(summary):
+        # A run that failed before reporting a step has no progress to add.
+        if completed is not None and not status.message.endswith(summary):
             status.message = f"{status.message}; {summary}"
     else:
         status.message = summary

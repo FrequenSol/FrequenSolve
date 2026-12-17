@@ -42,6 +42,7 @@ from numpy.typing import NDArray
 from frequensolve.inversion.optimization import (
     InexactNewtonIteration,
     InexactNewtonResult,
+    InfeasibleTrial,
     _all_finite,
     _argument,
     _bounds,
@@ -729,8 +730,10 @@ def minimize_gauss_newton_trust_region(
         limit = options.max_objective_evaluations
         if limit is not None and objective_evaluations >= limit:
             raise _EvaluationLimit
-        value = float(objective(_argument(candidate, shares_objective)))
-        objective_evaluations += 1
+        try:
+            value = float(objective(_argument(candidate, shares_objective)))
+        finally:
+            objective_evaluations += 1
         if not np.isfinite(value):
             raise ValueError("objective must return a finite scalar")
         return value
@@ -956,6 +959,7 @@ def minimize_gauss_newton_trust_region(
             if predicted > 0.0:
                 try:
                     trial_value = evaluate(trial)
+                    actual = value - trial_value
                 except _EvaluationLimit:
                     return finish(
                         False,
@@ -963,8 +967,10 @@ def minimize_gauss_newton_trust_region(
                         "objective evaluation limit reached during trust-region trials",
                         iteration - 1,
                     )
+                except InfeasibleTrial:
+                    # An unevaluable trial is rejected and the radius shrinks.
+                    trial_value, actual = value, -math.inf
                 trial_evaluations += 1
-                actual = value - trial_value
             # A trial without predicted decrease is rejected unevaluated.
             ratio = trust_region_gain_ratio(actual, predicted)
             accepted_radius = radius

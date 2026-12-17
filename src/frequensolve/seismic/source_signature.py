@@ -193,6 +193,17 @@ class _PointSpectrum:
             definition_ids[columns] = index
             digest.update(definition.encode() + b"\n")
         digest.update(definition_ids.tobytes())
+        # Seconds that turn each definition's values into a continuous
+        # transform (NaN: dimensionless), so time synthesis of traces solved
+        # with these spectra can put them on its own clock.
+        continuous_scales = np.array(
+            [
+                np.nan if scale is None else float(scale)
+                for scale in (signal.continuous_scale for signal, _ in groups.values())
+            ],
+            dtype="<f8",
+        )
+        digest.update(continuous_scales.tobytes())
         width = max(1, min(256, self.batch_bytes // max(1, source_count * 32)))
         try:
             with h5py.File(temporary, "w") as h5:
@@ -202,6 +213,7 @@ class _PointSpectrum:
                     "signal_definitions", data=definitions, dtype=h5py.string_dtype()
                 )
                 h5["signal_definition_ids"] = definition_ids
+                h5["signal_continuous_scale"] = continuous_scales
                 h5["frequency"] = self.frequencies
                 h5[f"{self.point_axis}_ids"] = np.arange(
                     1, source_count + 1, dtype=np.int64

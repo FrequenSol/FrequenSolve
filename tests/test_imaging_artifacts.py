@@ -21,6 +21,7 @@ from frequensolve.imaging._artifacts import (
     unpack_support_mask,
     unqualified_block_name,
 )
+from frequensolve.units import ureg
 
 CONTRACT_ROOT = (
     Path(__file__).parent / "contracts" / "sauce-f533e6f" / "trunk" / "contracts"
@@ -769,6 +770,42 @@ def test_image_set_reads_raw_smoothed_and_incremental_groups(tmp_path):
     assert images.image_file(1) == image_path / "image_1.h5"
 
 
+def test_image_set_converts_axes_to_the_requested_length_units(tmp_path):
+    image_path = tmp_path / "image"
+    image_path.mkdir()
+    values = np.arange(6.0)
+    with h5py.File(image_path / "image.h5", "w") as h5:
+        # Sauce writes image axes in metres.
+        _write_image_group(h5, "image/raw", values, axis_units=["m", "m"], units="m/s")
+        _write_image_group(
+            h5, "image/smoothed", values, axis_units=["km", "km"], units="km/s"
+        )
+    images = ImageSet(path=image_path, parts=1, shape=(2, 3), length_units="km")
+    for image in (images.raw["vp"], images.smoothed["vp"]):
+        assert image.coords["x"].attrs["units"] == "km"
+        assert image.coords["z"].attrs["units"] == "km"
+    np.testing.assert_allclose(images.raw["vp"].coords["x"], [0.0, 0.001, 0.002])
+    np.testing.assert_allclose(images.smoothed["vp"].coords["x"], [0.0, 1.0, 2.0])
+    # Values keep the units Sauce wrote.
+    assert images.raw["vp"].attrs["units"] == "m/s"
+
+
+def test_image_set_round_trips_mixed_grid_units_by_dimension(tmp_path):
+    with h5py.File(tmp_path / "image.h5", "w") as h5:
+        _write_image_group(
+            h5, "image/raw", np.arange(6.0), axis_units=["m", "m"], units="m/s"
+        )
+    images = ImageSet(
+        path=tmp_path, parts=1, shape=(2, 3), length_units={"z": "m", "x": "km"}
+    )
+    image = images.raw["vp"]
+    np.testing.assert_allclose(image.x, [0.0, 0.001, 0.002])
+    np.testing.assert_allclose(image.z, [0.0, 1.0])
+    assert image.x.attrs["units"] == "km"
+    assert image.z.attrs["units"] == "m"
+    assert image.attrs["units"] == "m/s"
+
+
 def test_image_set_requires_aggregate_image(tmp_path):
     image_path = tmp_path / "image"
     image_path.mkdir()
@@ -823,7 +860,10 @@ def test_smoothing_config_control_and_image_contracts():
     assert "illumination_normalization" not in control
 
     scaled = SmoothingConfig(
-        kind="tgv", wavelength_fraction=0.5, reference_wavelength=3.0, tgv_ratio=2.0
+        kind="tgv",
+        wavelength_fraction=0.5,
+        reference_wavelength=3.0 * ureg.km,
+        tgv_ratio=2.0,
     )
     control = scaled.to_control_fs()
     assert control["reference_wavelength"] == pytest.approx(3.0)
@@ -835,7 +875,7 @@ def test_smoothing_config_control_and_image_contracts():
     tik = SmoothingConfig(
         kind="l2",
         wavelength_fraction=0.5,
-        reference_wavelength=3.0,
+        reference_wavelength=3.0 * ureg.km,
         derivative_order=2,
     )
     assert tik.kind == "tikhonov"
@@ -857,13 +897,18 @@ def test_smoothing_config_control_and_image_contracts():
 def test_smoothing_reference_length_matches_sauce_without_two_pi():
     # Sauce: L = lambda*reference_wavelength (no 2*pi), alpha = L**(2p),
     # TGV (L, tgv_ratio*L**2).
-    tv = SmoothingConfig(kind="tv", wavelength_fraction=0.25, reference_wavelength=4.0)
+    tv = SmoothingConfig(
+        kind="tv", wavelength_fraction=0.25, reference_wavelength=4.0 * ureg.km
+    )
     assert tv.reference_length() == pytest.approx(1.0)
     assert tv.resolved_alpha() == pytest.approx(1.0)
     assert tv.to_image_fs()["alpha"] == pytest.approx(1.0)
     assert tv.resolved_alpha() != pytest.approx((1.0 / (2.0 * np.pi)) ** 2)
     tgv = SmoothingConfig(
-        kind="tgv", wavelength_fraction=0.25, reference_wavelength=4.0, tgv_ratio=3.0
+        kind="tgv",
+        wavelength_fraction=0.25,
+        reference_wavelength=4.0 * ureg.km,
+        tgv_ratio=3.0,
     )
     assert tgv.resolved_tgv_weights() == pytest.approx((1.0, 3.0))
 
@@ -990,3 +1035,89 @@ def test_image_set_converts_scalar_task_to_output_units(
     image = ImageSet(path=path, parts=1).read_images("raw", part=1)
     np.testing.assert_allclose(image.vp, np.arange(6.0).reshape(2, 3) * factor)
     assert image.vp.attrs["value_storage"] == "output"
+
+
+def test_image_set_keeps_gather_taps_and_reads_selected_channels(tmp_path, monkeypatch):
+    values = np.arange(54.0).reshape(9, 6)
+    names = ["numerator", "forward_illumination", "adjoint_illumination"]
+    strings = h5py.string_dtype()
+    with h5py.File(tmp_path / "image.h5", "w") as h:
+        g = h.create_group("image/extended")
+        for key, nt in (("time", 3), ("space", 2)):
+            d = g.create_dataset(key, data=values[: nt * 3])
+            d.attrs.update(
+                x0=[0.0, 0.0],
+                x1=[2000.0, 1000.0],
+                n_grid=[3, 2],
+                dims=np.array(["x", "z"], dtype=strings),
+                axis_units=np.array(["m", "m"], dtype=strings),
+                component=np.array(
+                    [f"{label}[tap={t}]" for t in range(nt) for label in names],
+                    dtype=strings,
+                ),
+                value_convention_roles=np.array(
+                    ["dual", "diagonal", "diagonal"] * nt, dtype=strings
+                ),
+                units=np.array(["m/s"] * (3 * nt), dtype=strings),
+                value_scale=[10.0] * (nt * 3),
+                value_storage="solver",
+                weights=np.arange(nt) + 0.5,
+            )
+        g["time"].attrs.update(
+            extension_kind="half_lag", half_lags_seconds=[-0.01, 0, 0.01]
+        )
+        g["space"].attrs.update(
+            extension_kind="half_offset",
+            extension_dims=np.array(["x", "z"], dtype=strings),
+            half_offset_units=np.array(["m", "km"], dtype=strings),
+            half_offsets_physical=[100.0, 0.2, -100.0, 0.2],
+        )
+    images = ImageSet(path=tmp_path, parts=1, length_units={"x": "km", "z": "m"})
+    reads = []
+    original = h5py.Dataset.__getitem__
+
+    def read(dataset, key):
+        reads.append((dataset.name, key))
+        return original(dataset, key)
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", read)
+    illum = images.gather("time", component="forward_illumination")
+    assert reads == [("/image/extended/time", (slice(1, None, 3), slice(None)))]
+    np.testing.assert_allclose(illum, values[1::3].T.reshape(2, 3, 3) / 100.0)
+    assert illum.offset_time.attrs["units"] == "s"
+    np.testing.assert_allclose(illum.offset_time, [-0.01, 0, 0.01])
+    np.testing.assert_allclose(illum.tap_weight, [0.5, 1.5, 2.5])
+    both = images.raw
+    assert both.time.dims == ("z", "x", "time_tap")
+    assert both.space.dims == ("z", "x", "space_tap")
+    np.testing.assert_allclose(both.time, values[::3].T.reshape(2, 3, 3) / 10.0)
+    assert both.time.attrs["value_storage"] == "output"
+    np.testing.assert_allclose(both.space_offset_x, [0.1, -0.1])
+    np.testing.assert_allclose(both.space_offset_z, [200, 200])
+    assert both.space_offset_x.attrs["units"] == "km"
+    assert both.space_offset_z.attrs["units"] == "m"
+    with pytest.raises(KeyError, match="channel"):
+        images.gather("space", component="unavailable")
+
+
+@pytest.mark.parametrize("chunks", [(21, 4), (3, 4)])
+def test_native_gather_reads_bounded_point_slabs(tmp_path, monkeypatch, chunks):
+    from frequensolve.imaging._artifacts import _gather_channel
+
+    monkeypatch.setattr(
+        "frequensolve.imaging._artifacts._GATHER_TILE_BYTES", 21 * 4 * 4
+    )
+    table = np.arange(21 * 11, dtype="f4").reshape(21, 11)
+    with h5py.File(tmp_path / "parts.h5", "w") as h:
+        data = h.create_dataset("taps", data=table, chunks=chunks)
+        reads = []
+        read = h5py.Dataset.__getitem__
+
+        def watch(self, key):
+            values = read(self, key)
+            reads.append(values.shape)
+            return values
+
+        monkeypatch.setattr(h5py.Dataset, "__getitem__", watch)
+        np.testing.assert_array_equal(_gather_channel(data, 2, 3), table[2::3])
+        assert reads == ([(21, 4), (21, 4), (21, 3)] if chunks[0] == 21 else [(7, 11)])

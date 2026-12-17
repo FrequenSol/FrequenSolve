@@ -7,8 +7,39 @@
 from typing import Any
 
 import numpy as np
+import xarray as xr
 from scipy.sparse import csr_matrix, issparse
 from scipy.spatial import cKDTree
+
+from frequensolve.units import Q_, _magnitude_in, is_quantity
+
+
+def _labelled_data(value: Any) -> Any:
+    """Preserve declared xarray units and avoid wrapping an existing quantity."""
+    if not isinstance(value, xr.DataArray):
+        return value
+    unit = value.attrs.get("units")
+    data = value.data
+    if is_quantity(data):
+        return data
+    if not value.ndim:
+        data = data.item()
+    return Q_(data, unit) if unit else data
+
+
+def _receiver_lengths(
+    coordinates: Any, radius: Any, sigma: Any
+) -> tuple[Any, Any, Any]:
+    coordinates, radius, sigma = map(_labelled_data, (coordinates, radius, sigma))
+    if not is_quantity(coordinates) and (is_quantity(radius) or is_quantity(sigma)):
+        raise ValueError(
+            "coordinates and radius must both carry length units when radius or sigma is labelled"
+        )
+    return (
+        _magnitude_in(coordinates, "m", "receiver coordinates"),
+        _magnitude_in(radius, "m", "radius"),
+        _magnitude_in(sigma, "m", "sigma"),
+    )
 
 
 class ReceiverPool:
@@ -120,25 +151,13 @@ class ReceiverPool:
         """Build physical-radius windows once, independently within each group.
 
         Coordinates are ``(sample, dimension)`` or 1D distance along a cable.
-        Supply both coordinates and radius as length quantities, or both as
-        numeric values in the same units. No ordering or regular spacing is
+        Pint quantities and xarray unit attributes are converted to metres.
+        Bare widths with labelled coordinates are metres. Entirely numeric
+        inputs share one length unit. No ordering or regular spacing is
         assumed. ``sample_weights`` can supply nonnegative quadrature weights
         for irregularly sampled arrays. Output centers coincide with samples.
         """
-        quantity = hasattr(coordinates, "to") and hasattr(coordinates, "magnitude")
-        if quantity != (hasattr(radius, "to") and hasattr(radius, "magnitude")):
-            raise ValueError(
-                "coordinates and radius must both carry length units or both be numeric"
-            )
-        if sigma is not None and quantity != hasattr(sigma, "to"):
-            raise ValueError("sigma and coordinates must have matching length units")
-        if quantity:
-            if sigma is not None:
-                sigma = sigma.to("m").magnitude
-            coordinates, radius = (
-                coordinates.to("m").magnitude,
-                radius.to("m").magnitude,
-            )
+        coordinates, radius, sigma = _receiver_lengths(coordinates, radius, sigma)
         if np.iscomplexobj(coordinates) or np.iscomplexobj(radius):
             raise ValueError("pool coordinates and radius must be real")
         coordinates = np.asarray(coordinates, dtype=float)
@@ -189,16 +208,30 @@ class ReceiverPool:
             points = coordinates[indices]
             signature = points.shape, points.tobytes()
             if signature not in geometries:
-                neighbors = cKDTree(points).query_ball_point(points, float(radius))
-                r = np.repeat(np.arange(len(points)), [len(a) for a in neighbors])
+                # Include boundary receivers rounded through float32 coordinates.
+                # Cap the allowance by the nearest distinct channel, as in Sauce.
+                pad = np.finfo(np.float32).eps * (
+                    2 * np.linalg.norm(points, axis=1) + radius
+                )
+                neighbors = cKDTree(points).query_ball_point(
+                    points, radius + np.minimum(pad, 0.005 * radius)
+                )
+                counts = np.array([len(a) for a in neighbors])
+                r = np.repeat(np.arange(len(points)), counts)
                 c = np.concatenate(neighbors).astype(np.intp)
-                a = np.ones(len(c))
+                distance = np.linalg.norm(points[r] - points[c], axis=1)
+                spacing = np.minimum.reduceat(
+                    np.where(distance > 0, distance, radius), np.cumsum(counts) - counts
+                )
+                tolerance = np.minimum(pad, 0.005 * spacing)
+                keep = distance <= radius + np.minimum(tolerance[r], tolerance[c])
+                r, c, distance = r[keep], c[keep], distance[keep]
                 if taper == "hann":
-                    distance = np.linalg.norm(points[r] - points[c], axis=1) / radius
-                    a = 0.5 * (1 + np.cos(np.pi * np.minimum(distance, 1)))
+                    a = 0.5 * (1 + np.cos(np.pi * np.minimum(distance / radius, 1)))
                 elif taper == "gaussian":
-                    distance = np.linalg.norm(points[r] - points[c], axis=1)
                     a = np.exp(-0.5 * (distance / sigma) ** 2)
+                else:
+                    a = np.ones(len(c))
                 geometries[signature] = r, c, a
             r, c, a = geometries[signature]
             rows.append(indices[r])

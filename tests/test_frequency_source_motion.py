@@ -284,7 +284,7 @@ def test_revisited_position_keeps_rotating_tensor_loads():
     a.source_geometry.kind = "tensor"
     a.source_geometry.sources[0].direction = [1, -1, 0]
     motion = fs.SourceMotion(
-        [0, 1], [[0, 0], [0, 0]], quadrature_dt=0.5, rotation_angles=[0, 2 * np.pi]
+        [0, 1], [[0, 0], [0, 0]], quadrature_dt=0.5, rotation_angles=[0, 360]
     )
     result = motion.frequency_acquisition(
         a, source=fs.TimeFunction.constant(), physics="elastic"

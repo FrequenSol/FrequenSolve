@@ -15,7 +15,10 @@ demo = runpy.run_path(
 
 @pytest.mark.parametrize("mode", ["mt", "csem"])
 @pytest.mark.parametrize("dim", [2, 3])
-def test_stage_em_survey(tmp_path, mode, dim):
+def test_stage_em_survey(tmp_path, mode, dim, monkeypatch):
+    # The 2D experimental Born fixture exercises the internal tensor basis.
+    if dim == 2:
+        monkeypatch.setenv("FS_INTERNAL_GRID_CONTROLS", "1")
     remote = Path("/remote/survey") / mode / "background"
     root = tmp_path / "local"
     demo["prepare_remote"](
@@ -64,6 +67,25 @@ def test_stage_em_survey(tmp_path, mode, dim):
                 grid = direction["controls/sigma"][:].reshape((5, 4), order="F")
                 assert np.count_nonzero(grid) == 1
                 assert grid[1 + j % 3, 1 + j // 3] == 1
+
+
+@pytest.mark.parametrize("mode", ["mt", "csem"])
+def test_survey_tensor_born_is_rejected_by_default(tmp_path, mode, monkeypatch):
+    monkeypatch.delenv("FS_INTERNAL_GRID_CONTROLS", raising=False)
+    with pytest.raises(ValueError, match="GridParameters are disabled.*sigma"):
+        demo["prepare_remote"](
+            tmp_path / "local",
+            Path("/remote/survey") / mode,
+            mode,
+            np.zeros(6),
+            dimension=2,
+            nx=32,
+            ranks=2,
+            backend="sycl",
+            tolerance=1e-5,
+            linearize=True,
+        )
+    assert not list((tmp_path / "local" / "upload").rglob("born*.json"))
 
 
 def test_residency_checks(tmp_path):

@@ -13,7 +13,7 @@ import copy
 import math
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional, Union
+from typing import Any, Dict, Iterable, Iterator, Mapping, Optional, Tuple, Union
 
 import numpy as np
 
@@ -23,6 +23,12 @@ from frequensolve.simulation.jobs.base import BaseJob
 from frequensolve.simulation.jobs.run_state import SkipPolicy, TaskRunPlan
 from frequensolve.simulation.outputs import JobOutputs
 from frequensolve.simulation.simulation import BaseSimulation
+from frequensolve.units import (
+    UnitInputs,
+    _as_unit_defaults,
+    _is_unitless,
+    default_units,
+)
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import ExportContext
 from frequensolve.util.physics import canonical_dimension
@@ -125,6 +131,23 @@ def _point_coordinates(value: Any, name: str, dimension: Optional[int] = None) -
     return payload
 
 
+def _with_units_tagged(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Give bare explicit points the default length and a bare tolerance seconds."""
+
+    for section in ("sources", "receivers"):
+        for point in payload[section].get("points", []):
+            coordinates = point["coordinates"]
+            if not isinstance(coordinates, Mapping):
+                coordinates = {"value": coordinates}
+            if not coordinates.get("units"):
+                coordinates = {**coordinates, "units": default_units("length")}
+            point["coordinates"] = coordinates
+    tolerance = payload.get("solver", {}).get("abs_tolerance")
+    if tolerance is not None and not isinstance(tolerance, Mapping):
+        payload["solver"]["abs_tolerance"] = {"value": tolerance, "units": "s"}
+    return payload
+
+
 def _named_points(points: Any, name: str) -> None:
     if not isinstance(points, list) or not points:
         raise ValueError(f"{name} must be a non-empty list")
@@ -210,8 +233,24 @@ class EikonalReceivers:
         }
 
 
-class EikonalConfig:
-    """Validated authoring object for Sauce's ``fs-eikonal-1`` contract."""
+class EikonalConfig(UnitInputs):
+    """Validated authoring object for Sauce's ``fs-eikonal-1`` contract.
+
+    Bare explicit point coordinates are read in the simulation's default
+    length (metres unless the project or simulation sets another).
+    """
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        defaults = _as_unit_defaults(defaults)
+        for section in ("sources", "receivers"):
+            for index, point in enumerate(self._data[section].get("points", [])):
+                coordinates = point["coordinates"]
+                if _is_unitless(coordinates):
+                    yield (
+                        f"{section}.points[{index}].coordinates",
+                        defaults.unit_for("length"),
+                        coordinates,
+                    )
 
     schema = "fs-eikonal-1"
 
@@ -223,7 +262,15 @@ class EikonalConfig:
         solver: Optional[Mapping[str, Any]] = None,
         products: Optional[Mapping[str, Any]] = None,
         output: Optional[Mapping[str, Any]] = None,
+        mesh: Optional[Mapping[str, Any]] = None,
     ):
+        """Author an Eikonal solve.
+
+        ``mesh`` optionally tightens the frequency-independent sizing Sauce
+        applies before the solve: ``aspect_limit`` (largest ratio of an
+        element's axis lengths, default 2) and ``speed_variation`` (largest
+        relative P-speed spread vmax/vmin - 1 inside one element, default 0.1).
+        """
         product_data = {
             "field": True,
             "characteristics": False,
@@ -252,6 +299,8 @@ class EikonalConfig:
                 **_mapping(output or {}, "output"),
             },
         }
+        if mesh is not None:
+            payload["mesh"] = _mapping(mesh, "mesh")
         self._validate(payload)
         self._data = payload
 
@@ -285,7 +334,14 @@ class EikonalConfig:
 
         payload = self.to_fs()
         for name, value in sections.items():
-            if name not in {"sources", "receivers", "solver", "products", "output"}:
+            if name not in {
+                "sources",
+                "receivers",
+                "solver",
+                "products",
+                "output",
+                "mesh",
+            }:
                 raise ValueError(f"Unknown Eikonal section: {name}")
             payload[name] = _mapping(value, name)
         return self.from_fs(payload)
@@ -301,7 +357,7 @@ class EikonalConfig:
             "products",
             "output",
         }
-        _unknown(payload, top, "Eikonal")
+        _unknown(payload, top | {"mesh"}, "Eikonal")
         _required(payload, top, "Eikonal")
         if payload["schema"] != cls.schema:
             raise ValueError(f"Eikonal.schema must be {cls.schema!r}")
@@ -316,6 +372,18 @@ class EikonalConfig:
             receivers_enabled=receivers["enabled"],
         )
         cls._validate_output(_mapping(payload["output"], "output"))
+        if "mesh" in payload:
+            cls._validate_mesh(_mapping(payload["mesh"], "mesh"))
+
+    @staticmethod
+    def _validate_mesh(data: Mapping[str, Any]) -> None:
+        _unknown(data, {"aspect_limit", "speed_variation"}, "mesh")
+        if "aspect_limit" in data:
+            _positive(data["aspect_limit"], "mesh.aspect_limit")
+            if float(data["aspect_limit"]) < 1:
+                raise ValueError("mesh.aspect_limit must be at least 1")
+        if "speed_variation" in data:
+            _positive(data["speed_variation"], "mesh.speed_variation")
 
     @staticmethod
     def _validate_sources(data: Mapping[str, Any]) -> None:
@@ -549,7 +617,7 @@ class EikonalJob(BaseJob):
         payload = super().to_fs(ctx, project_relative=project_relative)
         payload.pop("f_list", None)
         payload.pop("Outputs", None)
-        payload["Eikonal"] = self.eikonal.to_fs()
+        payload["Eikonal"] = _with_units_tagged(self.eikonal.to_fs())
         return payload
 
     @classmethod

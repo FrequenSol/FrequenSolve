@@ -18,6 +18,8 @@ def _simulation(tmp_path):
     simulation = fs.SeismicSimulation(
         name="parent", physics="acoustic", dimension=2, project_path=tmp_path
     )
+    # Bare acquisition coordinates below are kilometres.
+    simulation.units.defaults["length"] = "km"
     acquisition = Acquisition()
     acquisition.add_sources(
         kind="scalar", coords=[[0, 0.1], [1, 0.1], [1, 0.1], [3, 0.1]]

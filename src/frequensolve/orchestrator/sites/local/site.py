@@ -10,6 +10,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -39,6 +40,7 @@ from frequensolve.orchestrator.sites.base import (
     RunResult,
     _background_layout,
     _merge_task_status_with_plan,
+    _pack_enabled,
     _remove_emptied_directories,
     _result_relative_paths,
     _wait_for_path,
@@ -50,10 +52,12 @@ from frequensolve.orchestrator.sites.curvature import (
     read_request,
     single_rank,
 )
+from frequensolve.orchestrator.sites.execution import normalize_rank_options
 from frequensolve.orchestrator.sites.local.config import LocalSiteConfig
 from frequensolve.orchestrator.sites.local.dask_logging import (
     configure_dependency_logging,
 )
+from frequensolve.orchestrator.sites.local.dask_worker import LocalSiteNanny
 from frequensolve.orchestrator.sites.partition import TaskPartition, task_partitions
 from frequensolve.orchestrator.utils.environment import (
     NUMERIC_RUNTIME_DEFAULTS,
@@ -79,6 +83,7 @@ from frequensolve.solver import (
     solver_backend_name,
 )
 from frequensolve.solver_warnings import SolverWarning, read_solver_warnings
+from frequensolve.units import contract_value
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +96,22 @@ DASK_LOGGING_PRELOAD = "frequensolve.orchestrator.sites.local.dask_logging"
 
 # TODO: print this when running job
 # print("Dask dashboard:", site.dashboard_url or "not available")
+
+
+def _elapsed_clock() -> float:
+    """Return monotonic seconds that keep counting while the machine sleeps.
+
+    Task durations are wall-clock times, as the solver reports them. On macOS
+    and Linux ``time.monotonic`` and ``time.perf_counter`` stop during system
+    sleep, so a task frozen by a laptop sleep would report only its awake time.
+    """
+
+    if sys.platform == "darwin":
+        return time.clock_gettime(time.CLOCK_MONOTONIC)
+    boottime = getattr(time, "CLOCK_BOOTTIME", None)
+    if boottime is not None:
+        return time.clock_gettime(boottime)
+    return time.monotonic()
 
 
 def _task_log_name(task_id: int) -> str:
@@ -248,6 +269,7 @@ def _job_task_frequency(job_file: Union[str, Path], task_id: int) -> Optional[co
     frequencies = data.get("f_list")
     if frequencies is None:
         return None
+    frequencies = contract_value(frequencies, "Hz", "f_list")
     if not isinstance(frequencies, list) or task_id >= len(frequencies):
         raise ArtifactContractError(
             f"job f_list does not define local task {task_id + 1}"
@@ -454,6 +476,16 @@ def _failed_tasks_message(
     if logs:
         message = f"{message}; logs: {os.path.dirname(logs)}"
     return message
+
+
+def _failed_run_message(
+    task_status: Mapping[str, Any], task_results: Iterable[Mapping[str, Any]]
+) -> str:
+    """Return the task counts, plus each failed task's error and the log directory."""
+
+    message = _local_task_status_message(task_status)
+    failed = [result for result in task_results if not _task_result_successful(result)]
+    return f"{message}; {_failed_tasks_message(failed)}" if failed else message
 
 
 def _job_requires_postprocess(job: Any) -> bool:
@@ -696,7 +728,7 @@ def run_task(
         stdout_file = os.path.join(stdout_dir, _task_log_name(task_id))
     else:
         stdout_file = None
-    started = time.perf_counter()
+    started = _elapsed_clock()
     started_at = time.time()
     manifest_path: Optional[Path] = None
     solver_convergence: Optional[Dict[str, object]] = None
@@ -730,7 +762,7 @@ def run_task(
                     "status": "success" if successful else "error",
                     "complete": contract is not None,
                     "returncode": return_code,
-                    "duration_seconds": time.perf_counter() - started,
+                    "duration_seconds": _elapsed_clock() - started,
                     "n_ranks": n_ranks // frequency_groups,
                     "threads_per_rank": threads_per_rank,
                     "core_count": core_count // frequency_groups,
@@ -770,7 +802,7 @@ def run_task(
             "status": "error" if solver_failed else "success",
             "complete": True,
             "returncode": return_code,
-            "duration_seconds": time.perf_counter() - started,
+            "duration_seconds": _elapsed_clock() - started,
             "n_ranks": n_ranks,
             "threads_per_rank": threads_per_rank,
             "core_count": core_count,
@@ -836,7 +868,7 @@ def run_task(
             "status": "error",
             "complete": task_result is not None,
             "error": error,
-            "duration_seconds": time.perf_counter() - started,
+            "duration_seconds": _elapsed_clock() - started,
             "n_ranks": n_ranks,
             "threads_per_rank": threads_per_rank,
             "core_count": core_count,
@@ -882,6 +914,28 @@ class LocalTaskSubmission:
     futures: List["Future"]
     task_plan: Dict[str, object]
     mesh_result: Optional[Dict[str, Any]] = None
+
+
+def _require_retry_target(job: Any, *, reuse: bool) -> None:
+    """Check a local ``retry=True`` submission has an earlier run to retry.
+
+    A retry reuses the earlier run's completed tasks and reruns the failed,
+    missing or invalid ones, as every local submission without ``force``
+    does; the flag adds the guarantee that there is such a run.
+    """
+
+    if not reuse:
+        raise ValueError(
+            "retry=True reuses completed tasks; drop reuse=False, or pass "
+            "force=True to rerun every task"
+        )
+    result_path = Path(job.result_path)
+    earlier = Path(job.run_state_file).is_file() or (result_path / "_fs_run").is_dir()
+    if not earlier:
+        raise ValueError(
+            f"retry=True found no earlier run of job {job.name!r} in "
+            f"{result_path}; submit it without retry"
+        )
 
 
 @dataclass(kw_only=True)
@@ -1076,7 +1130,7 @@ class LocalSite(BaseSite):
 
         Args:
             job: The simulation job to run
-            **kwargs: Additional arguments for task configuration. Pass
+            **kwargs: Use ``ranks_per_task`` to set the MPI ranks per task. Pass
                 ``check=True`` to make ``wait()`` raise by default for failed
                 runs, or ``validate=False`` to skip SDK pre-run validation.
                 ``postprocess_only=True`` runs only the solver postprocess
@@ -1142,10 +1196,10 @@ class LocalSite(BaseSite):
         fresh_run = bool(fresh_run or skip_policy.force)
         if retry and fresh_run:
             raise ValueError("Choose retry=True or force=True, not both")
+        if retry:
+            _require_retry_target(job, reuse=reuse)
         validate = kwargs.pop("validate", True)
-        pack = bool(kwargs.pop("pack", True)) and bool(
-            getattr(job, "supports_trace_packing", True)
-        )
+        pack = _pack_enabled(job, bool(kwargs.pop("pack", True)))
         tolerate_failures = _normalize_failure_tolerance(
             kwargs.pop(
                 "tolerate_failures",
@@ -1519,7 +1573,7 @@ class LocalSite(BaseSite):
                 state="failed",
                 return_code=1,
                 job_id=run.id,
-                message=_local_task_status_message(task_status),
+                message=_failed_run_message(task_status, task_results),
                 raw={
                     "statuses": statuses,
                     "task_states": states,
@@ -1562,7 +1616,7 @@ class LocalSite(BaseSite):
                 state="failed" if task_failed else "completed",
                 return_code=1 if task_failed else 0,
                 job_id=run.id,
-                message=_local_task_status_message(task_status),
+                message=_failed_run_message(task_status, task_results),
                 raw={
                     "statuses": statuses,
                     "task_states": states,
@@ -1678,13 +1732,18 @@ class LocalSite(BaseSite):
             ]
 
             smooth_result = None
-            if _job_requires_postprocess(run.job) and task_errors:
-                # The postprocess consumes every committed frequency product;
-                # running it after a failed task only masks the task failure.
+            requires_postprocess = _job_requires_postprocess(run.job)
+            if task_errors and (
+                requires_postprocess or run.backend.get("pack_after_tasks", False)
+            ):
+                # The postprocess and the trace pack consume every committed
+                # frequency product; running them after a failed task only
+                # masks the task failure behind their own.
                 run.job.write_run_state(
                     status="failed", tasks=state_tasks, errors=task_errors
                 )
                 task_summary = _job_task_summary(run.job, state_tasks)
+                step = "solver postprocess" if requires_postprocess else "trace packing"
                 status = JobStatus(
                     state="failed",
                     return_code=1,
@@ -1692,7 +1751,7 @@ class LocalSite(BaseSite):
                     message=(
                         f"{_task_summary_message(task_summary)}; "
                         f"{_failed_tasks_message(task_errors)}; "
-                        "solver postprocess not started"
+                        f"{step} not started"
                     ),
                     raw={
                         "tasks": task_results,
@@ -1702,7 +1761,7 @@ class LocalSite(BaseSite):
                     },
                 )
                 return run._make_result(status)
-            if _job_requires_postprocess(run.job):
+            if requires_postprocess:
                 smooth_future = self._submit_local_smooth_task(run, all_futures)
                 cached_smooth_result = run.backend.get("smooth_result")
                 if cached_smooth_result is None:
@@ -1846,6 +1905,11 @@ class LocalSite(BaseSite):
                         f"{_task_summary_message(task_summary)}; failure tolerance "
                         f"exceeded ({failed} failed, tolerate_failures="
                         f"{tolerate_failures})"
+                        + (
+                            f"; {_failed_tasks_message(task_errors)}"
+                            if task_errors
+                            else ""
+                        )
                     ),
                     raw={
                         "tasks": task_results,
@@ -1871,11 +1935,15 @@ class LocalSite(BaseSite):
             }
             if smooth_result is not None:
                 raw["smooth"] = smooth_result
+            message = _task_summary_message(task_summary)
+            if task_errors:
+                # Tolerated failures complete the run but still name their errors.
+                message = f"{message}; {_failed_tasks_message(task_errors)}"
             status = JobStatus(
                 state="completed",
                 return_code=0,
                 job_id=run.id,
-                message=_task_summary_message(task_summary),
+                message=message,
                 raw=raw,
             )
             return run._make_result(status)
@@ -2048,7 +2116,7 @@ class LocalSite(BaseSite):
             task_plan = job.task_run_plan(reuse=False, force=True)
             pending_indices = list(task_plan["pending_indices"])
 
-        n_ranks = kwargs.get("procs_per_job", 1)
+        n_ranks = normalize_rank_options(kwargs).get("ranks_per_task") or 1
         max_ranks = getattr(job, "max_ranks_per_task", None)
         if max_ranks is not None and n_ranks > max_ranks:
             raise ValueError(
@@ -2195,7 +2263,7 @@ class LocalSite(BaseSite):
         Keys are zero-based task indices. Sauce reads a saved input that
         records its rank partition (see
         :mod:`frequensolve.orchestrator.sites.partition`) only on the rank
-        count that wrote it, so these tasks ignore ``procs_per_job``.
+        count that wrote it, so these tasks ignore ``ranks_per_task``.
 
         Raises:
             ValueError: If a required count exceeds ``max_ranks_per_task``.
@@ -2247,6 +2315,9 @@ class LocalSite(BaseSite):
 
         project_path = Path(path).resolve() if path is not None else None
         if isinstance(job, BaseJob):
+            if getattr(job, "workflow", None) == "transient":
+                # Transient traces are native time samples, not a frequency pack.
+                return job.traces.open(upscale, project_path=project_path)
             db = TraceDataset.from_job(job, upscale, project_path=project_path)
             return db
         if combine:
@@ -2313,7 +2384,7 @@ class LocalSite(BaseSite):
     def fetch_vtk(
         self, job: BaseJob, path: Optional[Union[str, Path]] = None
     ) -> Dict[str, Any]:
-        """Return local VTK/visualization output paths for a job.
+        """Return the local VTK/visualization output folders for a job.
 
         Args:
             job: Completed job.
@@ -2321,7 +2392,8 @@ class LocalSite(BaseSite):
                 resolved by the job artifact handle.
 
         Returns:
-            Mapping of visualization output names to local paths.
+            ``job.vtk_outputs``: each request name mapped to its output folder.
+            Requests can share a folder; their files start with the name.
         """
         return job.vtk_outputs
 
@@ -2520,6 +2592,7 @@ class LocalSite(BaseSite):
                 preload_nanny=nanny_preload,
                 scheduler_kwargs={"preload": scheduler_preload},
                 processes=True,
+                worker_class=LocalSiteNanny,
                 resources={"CPU": threads_per_worker},
             )
             self._dask_client = Client(self._dask_cluster, timeout="20s")

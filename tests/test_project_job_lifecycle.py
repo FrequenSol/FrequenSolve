@@ -553,6 +553,58 @@ def test_run_metadata_filters_output_files(tmp_path):
     ]
 
 
+def test_run_device_reports_whether_any_committed_solve_ran_on_a_gpu(tmp_path):
+    def commit(path, misc):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"status": {"state": "success"}, "misc": misc}))
+
+    operation = tmp_path / "_fs_run" / "operations" / "transient" / "result.json"
+    commit(task_result_path(tmp_path, 1), {"mg_grids": 3})
+    commit(task_result_path(tmp_path, 2), {"gpu_solve_start_ranks": 0})
+    commit(operation, {"transient_device_state_rank0": 0})
+
+    def device(tasks=(), operations=()):
+        metadata = RunMetadata(
+            result_path=tmp_path,
+            task_status={task: "success" for task in tasks},
+            operation_status={name: "success" for name in operations},
+        )
+        return RunResult(
+            job=object(),
+            status=JobStatus(state="completed", return_code=0),
+            run_metadata=metadata,
+        ).device
+
+    assert device(tasks=(1, 2), operations=("transient",)) == "cpu"
+    assert device(tasks=(3,)) is None  # nothing committed
+    commit(task_result_path(tmp_path, 2), {"gpu_solve_start_ranks": 1})
+    assert device(tasks=(1, 2)) == "gpu"
+    commit(operation, {"transient_device_state_rank0": 1})
+    assert device(operations=("transient",)) == "gpu"
+    commit(operation, {"transient_gpu_volume": 1})
+    assert device(operations=("transient",)) == "gpu"
+    assert RunResult(job=object(), status=JobStatus(state="completed")).device is None
+
+    # Solvers that record their execution choice are read from that record,
+    # even when a GPU counter of another solve kind is nonzero.
+    commit(
+        operation,
+        {
+            "transient_gpu_volume": 1,
+            "execution_transient": "cpu",
+            "execution_transient_reason": "PML histories are host-resident",
+        },
+    )
+    metadata = RunMetadata(result_path=tmp_path, operation_status={"transient": "ok"})
+    result = RunResult(
+        job=object(), status=JobStatus(state="completed"), run_metadata=metadata
+    )
+    assert result.device == "cpu"
+    assert result.device_reasons == {"transient": "PML histories are host-resident"}
+    commit(operation, {"execution_transient": "gpu", "execution_mg": "cpu"})
+    assert result.device == "gpu" and result.device_reasons == {}
+
+
 def test_trace_manifest_prefers_producer_reported_task_artifact(tmp_path):
     _, sim = _project_with_trace_simulation(tmp_path)
     job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[10.0])
@@ -631,6 +683,28 @@ def test_job_vtk_outputs_resolve_under_result_directory(tmp_path):
     assert job.paraview_outputs == job.vtk_outputs
 
 
+def test_vtk_requests_share_the_default_folder_and_split_by_name(tmp_path):
+    # vtk_outputs names folders; output_files(base=name) names one request's files.
+    _, sim = _project_with_trace_simulation(tmp_path)
+    job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[10.0])
+    job.vtk("model", properties=["vp"])
+    job.vtk("pressure", fields="pressure")
+    job.save()
+    folder = job._result_path / "ParaView"
+
+    assert job.vtk_outputs == {"model": folder, "pressure": folder}
+    metadata = RunMetadata(
+        result_path=job._result_path,
+        artifacts=tuple(
+            _run_artifact(
+                job._result_path, f"ParaView/{name}_00000.vtu", representation="vtk"
+            )
+            for name in ("model", "pressure")
+        ),
+    )
+    assert metadata.output_files(base="pressure") == [folder / "pressure_00000.vtu"]
+
+
 def test_job_save_load_persists_required_simulation_inputs(tmp_path):
     _, sim = _project_with_trace_simulation(tmp_path)
     job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[1.0, 2.0])
@@ -650,6 +724,60 @@ def test_job_save_load_persists_required_simulation_inputs(tmp_path):
     assert loaded.simulation.name == "simple"
     assert loaded.f_list == [1.0, 2.0]
     assert loaded._file == job_file
+
+
+def test_saved_job_names_its_simulation_file_and_reloads_with_its_project(tmp_path):
+    project, sim = _project_with_trace_simulation(tmp_path)
+    job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[1.0])
+    expected = (tmp_path / "project/simulations/simple/simple.json").resolve()
+    assert job.simulation_file == expected and not expected.exists()
+
+    job.save()
+
+    assert job.simulation_file == sim._file == expected
+    # A saved job is reloadable before any submission: the project JSON exists.
+    reloaded = Project.load(tmp_path / "project")
+    assert reloaded.load_job("freq").simulation_file == expected
+
+
+def test_reloaded_simulation_resaves_byte_identically(tmp_path):
+    # Integer inputs stay integers through a reload, so a job rebuilt on a
+    # loaded project has the digest of the result it produced before.
+    project, sim = _project_with_trace_simulation(tmp_path)
+    sim.mesh.set_adapt(elems_per_wave=2, order=3, f_adapt=20, f_low=5)
+    project.save()
+    saved = sim._file.read_bytes()
+    reloaded = Project.load(tmp_path / "project").simulations["simple"]
+    assert reloaded.save().read_bytes() == saved
+
+
+def test_local_retry_requires_an_earlier_run(tmp_path, monkeypatch):
+    _, sim = _project_with_trace_simulation(tmp_path)
+    job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[1.0])
+    monkeypatch.setattr(LocalSite, "_get_solver_path", lambda self: "/bin/echo")
+    site = LocalSite(solver_policy="off")
+    with pytest.raises(ValueError, match="no earlier run"):
+        site.submit(job, retry=True, validate=False)
+    with pytest.raises(ValueError, match="reuse=False"):
+        site.submit(job, retry=True, reuse=False, validate=False)
+
+
+def test_model_properties_can_be_removed_per_layer_or_model_wide(tmp_path):
+    model = fs.LayeredModel(name="m", dimension=2, x_limits=[0.0, 1.0])
+    model.add_surface(name="top", depth=0.0)
+    model.add_layer(name="water", properties={"vp": 1500.0, "rho": 1000.0})
+    model.add_surface(name="seabed", depth=0.5)
+    model.add_layer(name="rock", properties={"vp": 3000.0, "vs": 1500.0, "rho": 2400.0})
+    model.add_surface(name="bottom", depth=1.0)
+
+    removed = model.layers["rock"].remove_property("Vs")
+    assert removed.get() == 1500.0 and "vs" not in model.layers["rock"].properties
+    with pytest.raises(KeyError, match="has no property 'vs'"):
+        model.layers["rock"].remove_property("vs")
+    assert model.remove_property("vp") == ["water", "rock"]
+    assert all("vp" not in layer.properties for layer in model.layers)
+    with pytest.raises(KeyError, match="No subdomain"):
+        model.remove_property("vp")
 
 
 def test_job_loading_accepts_job_object_and_job_directory(tmp_path):
@@ -765,10 +893,9 @@ def test_time_domain_job_supports_damping_factor_and_direct_laplace(tmp_path):
     )
     expected_laplace = -math.log(10.0) / (2.0 * math.pi * 2.0)
 
-    assert [freq.real for freq in job.f_list] == [0.5, 1.0]
-    assert [freq.imag for freq in job.f_list] == pytest.approx(
-        [expected_laplace, expected_laplace]
-    )
+    # Damped sweeps keep the regular zero-frequency sample f = -i*sigma.
+    assert [freq.real for freq in job.f_list] == [0.0, 0.5, 1.0]
+    assert [freq.imag for freq in job.f_list] == pytest.approx([expected_laplace] * 3)
 
     direct = TimeDomainJob(
         name="td_direct",
@@ -779,8 +906,8 @@ def test_time_domain_job_supports_damping_factor_and_direct_laplace(tmp_path):
         laplace=0.25,
     )
 
-    assert [freq.real for freq in direct.f_list] == [0.5, 1.0]
-    assert [freq.imag for freq in direct.f_list] == pytest.approx([-0.25, -0.25])
+    assert [freq.real for freq in direct.f_list] == [0.0, 0.5, 1.0]
+    assert [freq.imag for freq in direct.f_list] == pytest.approx([-0.25] * 3)
 
 
 def test_time_domain_job_exports_half_dimension_wavenumber_contract(tmp_path):
@@ -1011,10 +1138,9 @@ def test_job_frequency_status_summary_and_task_timings(tmp_path, capsys):
         "not_run": 1,
     }
 
-    returned = job.print_frequency_summary()
+    assert job.print_frequency_summary() is None
     captured = capsys.readouterr()
 
-    assert returned["failed"] == 1
     assert "Job freq: 1/3 frequencies succeeded; 1 failed; 1 not run." in captured.out
     assert job.task_timings() == [
         {
@@ -1025,6 +1151,7 @@ def test_job_frequency_status_summary_and_task_timings(tmp_path, capsys):
             "core_hours": None,
             "status": "succeeded",
             "trace_file": trace_file,
+            "dofs": None,
         },
         {
             "task": 2,
@@ -1034,6 +1161,7 @@ def test_job_frequency_status_summary_and_task_timings(tmp_path, capsys):
             "core_hours": None,
             "status": "failed",
             "trace_file": None,
+            "dofs": None,
         },
     ]
 
@@ -1458,6 +1586,22 @@ def test_per_task_timings_accept_matching_first_task_planner_metadata(tmp_path):
     assert job.phase_timings()[0]["total_seconds"] == 2.0
 
 
+def test_job_result_path_names_the_results_directory(tmp_path):
+    _, sim = _project_with_trace_simulation(tmp_path)
+    job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[1.0])
+
+    before_save = job.result_path
+    job_file = job.save()
+    completed = RunResult(job=job, status=JobStatus(state="completed", return_code=0))
+
+    assert before_save == job_file.parent / "results"
+    assert job.result_path == job_file.parent / "results"
+    assert BaseJob.load(job_file).result_path == job.result_path
+    assert completed.result_path == job.result_path
+    with pytest.raises(AttributeError):
+        job.result_path = tmp_path
+
+
 def test_job_loading_accepts_a_structural_saved_job_source(tmp_path):
     _, sim = _project_with_trace_simulation(tmp_path)
     job = FrequencyDomainJob(name="freq", simulation=sim, f_list=[1.0])
@@ -1544,3 +1688,78 @@ def test_rebuilt_job_save_keeps_committed_tasks_current(tmp_path):
 
     assert rebuilt._file.read_bytes() == committed_bytes
     assert rebuilt.current_tasks() == [1, 2]
+
+
+def test_successful_run_without_receivers_needs_no_trace_artifacts(tmp_path):
+    from types import SimpleNamespace
+
+    from frequensolve.orchestrator.sites.base import JobStatus, RunHandle
+    from frequensolve.simulation.artifact_contract import task_result_path
+
+    project = fs.Project(name="p", path=tmp_path / "p")
+    sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
+    sim.acquisition.add_sources(kind="scalar", coords=[[0.25, 0.025]])
+    job = fs.FrequencyDomainJob(
+        name="vtk",
+        simulation=sim,
+        f_list=[5.0],
+        outputs=fs.VtkOutput.domain(name="pv", fields=["pressure"]),
+    )
+    job.save()
+    assert job.trace_outputs.groups == []
+    # The committed task lists only its ParaView output, as Sauce writes it.
+    vtu = job._result_path / "ParaView" / "pv_00000.vtu"
+    vtu.parent.mkdir(parents=True)
+    vtu.write_text("vtk")
+    result_file = task_result_path(job._result_path, 1)
+    result_file.parent.mkdir(parents=True)
+    result_file.write_text(
+        json.dumps(
+            {
+                "schema": "fs-task-result-2",
+                "partition": {
+                    "task": 1,
+                    "task_count": 1,
+                    "frequency": {"real": 5.0, "imag": 0.0},
+                },
+                "fingerprints": job._artifact_contract_fingerprints(),
+                "status": {"state": "success", "code": 0},
+                "artifacts": [
+                    {
+                        "id": "visualization:pv:0",
+                        "role": "visualization",
+                        "representation": "vtu",
+                        "schema": "vtk-unstructured-grid-1",
+                        "path": "ParaView/pv_00000.vtu",
+                        "retention": "durable",
+                        "bytes": 3,
+                    }
+                ],
+            }
+        )
+    )
+
+    run = RunHandle(site=SimpleNamespace(), job=job, id="run", mode="local")
+    result = run._make_result(JobStatus(state="completed", return_code=0))
+    assert result.status.is_successful
+    assert result.trace_manifest is None
+    assert result.output_files(suffix=".vtu") == [vtu]
+
+
+def test_preparing_a_job_writes_a_loadable_project(tmp_path):
+    from frequensolve.orchestrator.sites.base import BaseSite
+
+    project = fs.Project(name="p", path=tmp_path / "p")
+    sim = project.new_simulation(name="w", physics="acoustic", dimension=2)
+    job = fs.FrequencyDomainJob(name="j", simulation=sim, f_list=[5.0])
+    BaseSite().prepare_job(job, validate=False)
+    assert [s.name for s in fs.Project.load(project.path).simulations] == ["w"]
+
+    custom = tmp_path / "custom"
+    project = fs.Project(name="q", path=custom)
+    sim = project.new_simulation(name="w", physics="acoustic", dimension=2)
+    project.save(file="survey.json")
+    BaseSite().prepare_job(
+        fs.FrequencyDomainJob(name="j", simulation=sim, f_list=[5.0]), validate=False
+    )
+    assert sorted(path.name for path in custom.glob("*.json")) == ["survey.json"]

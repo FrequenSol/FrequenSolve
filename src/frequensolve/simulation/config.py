@@ -1,10 +1,20 @@
 """Simulation-level metadata shared by jobs, signals, and solver contracts."""
 
+from collections.abc import Mapping
 from dataclasses import InitVar, dataclass, field
-from numbers import Integral
+from numbers import Integral, Real
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+import numpy as np
+
+from frequensolve.units import (
+    Q_,
+    _units_known,
+    is_quantity,
+    quantity_to_fs,
+    reading_solver_input,
+)
 from frequensolve.util.physics import (
     _AXISYMMETRIC_DEFAULTS,
     canonical_dimension,
@@ -24,6 +34,12 @@ class SimulationConfig:
        physics (str):    Physics type for the simulator.
        dimension (int | float | str): Dimension of the simulator (2D, 2.5D, or 3D).
        axisymmetric (bool): Whether a 2D/2.5D simulation uses axisymmetric geometry.
+       line_length (pint.Quantity | dict | None): Out-of-plane length L of a
+          plain 2D simulation, such as ``Q_(1, "km")`` or
+          ``{"value": 1, "units": "km"}``. ``None`` keeps the solver default
+          of 1 km. Each 2D point source of strength A is a line source of
+          density A/L along the omitted axis, for every source kind. 2.5D,
+          axisymmetric and 3D simulations reject it.
     """
 
     name: str
@@ -31,6 +47,7 @@ class SimulationConfig:
     dimension: int | float | str
     axisymmetric: InitVar[bool] = False
     azimuthal_mode: Optional[int] = None
+    line_length: Any = None
     _axisymmetric: bool = field(default=False, init=False, repr=False)
     _file: Optional[Path] = None
 
@@ -49,6 +66,41 @@ class SimulationConfig:
         )
 
         self._validate_azimuthal_mode()
+        self._validate_line_length()
+
+    def _validate_line_length(self) -> None:
+        """Validate the plain 2D line length and keep it as a Pint length quantity."""
+        value = self.line_length
+        if value is None:
+            return
+        if isinstance(value, Mapping):
+            if set(value) != {"value", "units"}:
+                raise ValueError("line_length requires a value/units mapping")
+            value = Q_(value["value"], value["units"])
+        elif not is_quantity(value):
+            # Saved solver inputs keep the solver's bare-number unit for lengths, km.
+            if not (isinstance(value, Real) and _units_known(value)):
+                raise ValueError(
+                    "line_length needs length units, for example Q_(1, 'km')"
+                )
+            value = Q_(float(value), "km")
+        try:
+            metres = value.to("m").magnitude
+        except (TypeError, ValueError) as exc:
+            raise ValueError("line_length must be a length") from exc
+        if (
+            np.ndim(metres) != 0
+            or isinstance(metres, (bool, np.bool_))
+            or not np.isfinite(float(metres))
+            or float(metres) <= 0.0
+        ):
+            raise ValueError("line_length must be a finite positive length")
+        if self.dimension != 2 or self._axisymmetric:
+            raise ValueError(
+                "line_length applies only to plain 2D simulations; "
+                "2.5D, axisymmetric and 3D simulations reject it"
+            )
+        self.line_length = value
 
     def _validate_azimuthal_mode(self) -> None:
         """Validate a discrete real acoustic angular order independently of the job domain."""
@@ -97,6 +149,7 @@ class SimulationConfig:
         """
 
         self._validate_azimuthal_mode()
+        self._validate_line_length()
         project_path = getattr(ctx, "project_path", None)
         if project_path is None:
             project_path = getattr(self, "project_path", None)
@@ -111,9 +164,15 @@ class SimulationConfig:
                 if self.azimuthal_mode is not None
                 else {}
             ),
+            **(
+                {"line_length": quantity_to_fs(self.line_length)}
+                if self.line_length is not None
+                else {}
+            ),
         }
 
     @classmethod
+    @reading_solver_input()
     def from_fs(cls, data: Dict[str, Any]) -> "SimulationConfig":
         """Build a configuration from a solver payload.
 
@@ -131,6 +190,7 @@ class SimulationConfig:
             dimension=data.get("dimension"),
             axisymmetric=data.get("axisymmetric", False),
             azimuthal_mode=data.get("azimuthal_mode"),
+            line_length=data.get("line_length"),
         )
 
 

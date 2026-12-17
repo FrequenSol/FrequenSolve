@@ -264,6 +264,7 @@ def test_fetch_image_downloads_only_the_aggregate_image(tmp_path):
         f"{job.project_path.name}/jobs/{job.simulation.name}/{job.name}/results"
     )
     job = object.__new__(ImageKernelJob)
+    job.extra = {}
     job.simulation = SimpleNamespace(project_path=project)
     job.save_path = image.parent
     job.load_images = lambda: "image reader"
@@ -1320,6 +1321,7 @@ def test_imaging_results_keep_each_run_separate(tmp_path, monkeypatch):
     site.config = SimpleNamespace(s3_bucket="bucket")
     site._emit = lambda *_: None
     job = object.__new__(ImageKernelJob)
+    job.extra = {}
     job.__dict__.update(result_job(tmp_path / "project-a").__dict__)
     job.save_path = job._result_path / "imaging"
     result_api(site, job)

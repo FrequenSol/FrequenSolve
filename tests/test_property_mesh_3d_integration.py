@@ -30,7 +30,7 @@ def _simulation(project, name, vp):
     model.add_layer(name="sediment", properties={"vp": vp, "rho": 2.0})
     model.add_surface(name="bottom", depth=0.6)
     simulation += model
-    simulation += model.hex_mesh_generator(n=[3, 2, 2])
+    simulation += model.hex_mesh_generator(n=[3, 2, 1])
     simulation.mesh.set_adapt(
         elems_per_wave=1.0, order=2, f_low=2, f_high=2, adapt_order=False
     )

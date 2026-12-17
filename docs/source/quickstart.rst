@@ -209,7 +209,7 @@ feature set.
                name="pv",
                path="paraview",
                fields=["pressure", "velocity_z"],
-               properties=["vp", "rho", "Subdomain"],
+               properties=["vp", "rho", "Domain", "Rank"],
                show_pml=True,
                upscale=1,
                order=2,

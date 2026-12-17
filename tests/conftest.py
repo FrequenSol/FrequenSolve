@@ -6,6 +6,14 @@ import sys
 import pytest
 
 
+@pytest.fixture
+def rwi_enabled(monkeypatch):
+    """Switch on the disabled RWI implementation so its tests keep running."""
+    import frequensolve.imaging.rwi as rwi
+
+    monkeypatch.setattr(rwi, "_ENABLED", True)
+
+
 @pytest.fixture(autouse=True)
 def close_test_figures():
     """Release figures created by this test without importing optional plotting."""

@@ -6,13 +6,15 @@ run-state mixins used by concrete forward and imaging jobs.
 """
 
 import copy
+import functools
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Union
+from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Union, cast
 
 import numpy as np
 
+from frequensolve.geometry.frame import _frames_in_scope
 from frequensolve.simulation.jobs.artifacts import JobArtifactMixin
 from frequensolve.simulation.jobs.records import JobRecordMixin
 from frequensolve.simulation.jobs.remote import JobRemoteMixin
@@ -35,8 +37,12 @@ from frequensolve.units import (
     UnitInputs,
     UnitReport,
     _frequencies_in_hz,
+    _is_dataclass_instance,
     check_units,
+    is_quantity,
+    unit_expression,
     ureg,
+    using_unit_defaults,
 )
 from frequensolve.util.mixins import ExportContext
 from frequensolve.util.store import SimulationStore
@@ -371,6 +377,30 @@ class JobRecord:
         return self.from_fs(data)
 
 
+def _simulation_unit_defaults(job: Any) -> Any:
+    simulation = getattr(job, "simulation", None)
+    defaults = getattr(simulation, "unit_defaults", None)
+    return defaults() if callable(defaults) else None
+
+
+def _in_simulation_units(method: Any) -> Any:
+    """Run a job method with its simulation's default units in effect."""
+
+    if getattr(method, "_in_simulation_units", False):
+        return method
+
+    @functools.wraps(method)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with (
+            using_unit_defaults(_simulation_unit_defaults(self)),
+            _frames_in_scope(getattr(self, "simulation", None)),
+        ):
+            return method(self, *args, **kwargs)
+
+    wrapper._in_simulation_units = True  # type: ignore[attr-defined]
+    return wrapper
+
+
 @dataclass
 class BaseJob(
     UnitInputs,
@@ -403,7 +433,16 @@ class BaseJob(
         ValueError: If the name, simulation, or frequency list is invalid.
     """
 
-    _unit_inputs = {"f_list": "Hz"}
+    _unit_inputs = {"f_list": "frequency", "k_list": "wavenumber"}
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        # Every job payload is written with the simulation's default units,
+        # including the parts a subclass adds after calling super().to_fs().
+        super().__init_subclass__(**kwargs)
+        for name in ("to_fs", "validate"):
+            own = cls.__dict__.get(name)
+            if callable(own):
+                setattr(cls, name, _in_simulation_units(own))
 
     name: str
     simulation: BaseSimulation
@@ -427,7 +466,7 @@ class BaseJob(
     supports_trace_packing: ClassVar[bool] = True
     """Whether execution sites should run Sauce's trace-packing phase."""
 
-    frequency_independent: ClassVar[bool] = False
+    frequency_independent = False
     """Whether the solver contract omits a physical frequency list."""
 
     postprocess_only: ClassVar[bool] = False
@@ -452,6 +491,12 @@ class BaseJob(
         if not frequencies and not self.frequency_independent:
             raise ValueError("BaseJob requires at least one frequency")
         self.f_list = frequencies
+        for name in ("k_list", "k_weights"):
+            values = getattr(self, name)
+            if is_quantity(values):
+                if self.k_units is None:
+                    self.k_units = unit_expression(values.units)
+                setattr(self, name, values.to(self.k_units).magnitude)
         self.k_list = self._normalize_optional_real_list(self.k_list, "k_list")
         self.k_weights = self._normalize_optional_real_list(self.k_weights, "k_weights")
         if self.k_weights is not None:
@@ -558,7 +603,14 @@ class BaseJob(
                 setattr(simulation, attribute, cls.from_fs(payload))
             elif key in unit_keys:
                 unit_overrides[key] = value
-            elif key in {"physics", "dimension", "axisymmetric", "azimuthal_mode"}:
+            elif key in {
+                "physics",
+                "dimension",
+                "axisymmetric",
+                "azimuthal_mode",
+                "line_length",
+            }:
+                # Serialization validates the combination once every override is applied.
                 setattr(simulation, key, value)
             elif key == "global_coordinate_system":
                 from frequensolve.geometry.frame import CoordinateSystem
@@ -707,15 +759,43 @@ class BaseJob(
         """Find inputs of this job and its simulation given as bare numbers.
 
         Submitting the job applies the project's ``missing_units`` setting to
-        this report.
+        the report's :attr:`~frequensolve.units.UnitReport.undeclared` inputs.
 
         Returns:
-            Report of each dimensional input without units and the units
-            assumed for it. Print it to see a table.
+            Report of each dimensional input without units, the units
+            assumed for it and where they come from. Print it to see a table.
         """
 
-        return check_units(self)
+        with (
+            using_unit_defaults(_simulation_unit_defaults(self)),
+            _frames_in_scope(getattr(self, "simulation", None)),
+        ):
+            return check_units(self)
 
+    def _unitless_inputs(self, defaults: Any) -> Iterator:
+        for name, units, value in super()._unitless_inputs(defaults):
+            if name != "k_list" or self.k_units is None:
+                yield name, units, value
+
+    def _unit_children(self) -> Iterator:
+        """Yield job inputs held outside dataclass fields, such as ``time``."""
+
+        declared = (
+            {item.name for item in fields(self)}
+            if _is_dataclass_instance(self)
+            else set()
+        )
+        for name, value in vars(self).items():
+            if name.startswith("_") or name in declared or name == "simulation":
+                continue
+            if isinstance(value, (UnitInputs, list, tuple, Mapping)) or (
+                _is_dataclass_instance(value)
+            ):
+                yield name, value
+
+    to_fs = _in_simulation_units(JobSerializationMixin.to_fs)
+
+    @_in_simulation_units
     def validate(
         self,
         *,
@@ -783,6 +863,41 @@ class BaseJob(
         if self._file is not None:
             return Path(self._file).resolve()
         return (self._local_path / f"{self.name}.json").resolve()
+
+    @property
+    def simulation_file(self) -> Path:
+        """Return the simulation JSON path the job references.
+
+        :meth:`save` writes the simulation there and the job JSON names it.
+        Before the simulation is saved this is the path it will use under the
+        project layout (``simulations/<name>/<name>.json``).
+
+        Raises:
+            ValueError: If the simulation is not attached to a project.
+        """
+
+        file = getattr(self.simulation, "_file", None)
+        if file is not None:
+            return Path(file).resolve()
+        from frequensolve.simulation.simulation import SeismicSimulation
+
+        return cast(SeismicSimulation, self.simulation)._save_path()
+
+    @property
+    def result_path(self) -> Path:
+        """Return the directory that holds this job's solver results.
+
+        Solver outputs such as ``ParaView/`` files and trace packs are written
+        here, next to the job JSON (``<job directory>/results``); sites fetch
+        remote outputs into it. Unsaved jobs return the path they will use
+        under the local project layout. The directory may not exist before the
+        job runs.
+
+        Raises:
+            ValueError: If the simulation is not attached to a project.
+        """
+
+        return self._result_path
 
     @property
     def project_path(self) -> Path:

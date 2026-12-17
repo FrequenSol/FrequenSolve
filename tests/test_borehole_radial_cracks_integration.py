@@ -56,7 +56,7 @@ def test_radial_crack_transient_with_axial_pml(tmp_path):
     for name, angle in [("left", 225), ("right", 45)]:
         well.add_radial_crack(name, layer="cement", angle=angle * u.degree, fluid=water)
     sim += model
-    sim += model.hex_mesh_generator([2, 2, 2])
+    sim += model.hex_mesh_generator([2, 2, 1])
     sim.mesh.set_adapt(
         order=2, epw=0.5, f_adapt=200, guided_anisotropy=True, aspect_limit=500
     )

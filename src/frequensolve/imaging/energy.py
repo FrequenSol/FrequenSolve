@@ -44,7 +44,7 @@ def _grid_axes(grid: Any) -> Dict[str, np.ndarray]:
     }
 
 
-def _samples(value: Any, grid: Any, name: str) -> np.ndarray:
+def _samples(value: Any, grid: Any, name: str, simulation: Any = None) -> np.ndarray:
     """Validate a real scalar or a field in Cartesian storage order.
 
     Labelled arrays (``xarray.DataArray``) are aligned by dimension name and must
@@ -55,12 +55,22 @@ def _samples(value: Any, grid: Any, name: str) -> np.ndarray:
         order = tuple(reversed(grid.dims))
         if set(value.dims) != set(order) or len(value.dims) != len(order):
             raise ValueError(f"{name} dims {tuple(value.dims)} must be {order}")
+        from frequensolve.geometry.grids import _grid_tolerance
+        from frequensolve.units import ureg
+
+        units = grid._units_by_axis(simulation)
         value = value.transpose(*order)
         for dim, expected in _grid_axes(grid).items():
             if dim not in value.coords:
                 continue
-            actual = np.asarray(value.coords[dim], dtype=float)
-            tolerance = 1.0e-9 * max(abs(expected[-1] - expected[0]), 1.0)
+            axis = value.coords[dim]
+            actual = np.asarray(axis.values, dtype=float)
+            if axis.attrs.get("units"):
+                actual = (
+                    ureg.Quantity(actual, axis.attrs["units"]).to(units[dim]).magnitude
+                )
+            spacing = abs(expected[-1] - expected[0]) / max(1, len(expected) - 1)
+            tolerance = _grid_tolerance(expected, spacing)
             if actual.shape != expected.shape or not np.allclose(
                 actual, expected, rtol=0.0, atol=tolerance
             ):
@@ -134,6 +144,7 @@ class _BoundSourceEnergy(BoundPreconditioner):
     def _assemble(self) -> None:
         """Integrate sparse basis entries against the energy density (lumped metric)."""
         config, space = self.config, self.space
+        simulation = getattr(space, "simulation", None)
         from frequensolve.geometry.grids import CartesianGrid
 
         if not isinstance(config.grid, CartesianGrid):
@@ -155,7 +166,7 @@ class _BoundSourceEnergy(BoundPreconditioner):
                 weights *= rule.reshape(broadcast)
         else:
             weights = _samples(
-                config.quadrature_weights, config.grid, "quadrature_weights"
+                config.quadrature_weights, config.grid, "quadrature_weights", simulation
             )
         if np.any(weights < 0):
             raise ValueError("quadrature_weights must be nonnegative")
@@ -178,7 +189,7 @@ class _BoundSourceEnergy(BoundPreconditioner):
                 raise ValueError("SourceEnergy supports real material controls only")
             if block.name not in energy:
                 raise ValueError(f"missing source energy for {block.name!r}")
-            field = _samples(energy[block.name], config.grid, "energy")
+            field = _samples(energy[block.name], config.grid, "energy", simulation)
             if np.any(field < 0):
                 raise ValueError("source energy must be nonnegative")
             if block.transform != "identity" and block.name not in factors:
@@ -186,7 +197,10 @@ class _BoundSourceEnergy(BoundPreconditioner):
                     f"{block.name!r} needs its physical transform derivative"
                 )
             factor = _samples(
-                factors.get(block.name, 1.0), config.grid, "transform derivative"
+                factors.get(block.name, 1.0),
+                config.grid,
+                "transform derivative",
+                simulation,
             )
             _, basis, valid = vector._grid_sampling(
                 config.grid, block.name, context=config.context

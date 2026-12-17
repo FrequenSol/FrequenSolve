@@ -845,3 +845,42 @@ def test_local_implicit_strategy_rejects_legacy_fields():
         fs.RegionalTimeStepping.from_fs(
             {"strategy": "local_implicit", "implicit_buffer_layers": 1}
         )
+
+
+def test_amplification_describes_each_scheme_family():
+    n = np.array([4.0, 10.0, 40.0])
+    for scheme, order in (("gauss", 4), ("gauss", 6), ("newmark", 2)):
+        step = fs.TimeIntegration.implicit(0, 1, 0.01, scheme=scheme, order=order)
+        np.testing.assert_allclose(np.abs(step.amplification(n)), 1.0, atol=1e-12)
+    radau = fs.TimeIntegration.implicit(0, 1, 0.01, scheme="radau", order=3)
+    assert np.all(np.abs(radau.amplification(n)) < 1)
+    damped = fs.TimeIntegration.implicit(
+        0, 1, 0.01, scheme="generalized_alpha", rho_infinity=0.5
+    )
+    assert np.all(np.abs(damped.amplification(n)) < 1)
+    central = fs.TimeIntegration.explicit(0, 1, 0.01, scheme="central_difference")
+    lam = central.amplification([3.0, 4.0])
+    assert np.isnan(lam[0]) and abs(abs(lam[1]) - 1) < 1e-12
+    # The phase per period matches the period-error estimate at f_max.
+    gauss = fs.TimeIntegration.implicit(0, 1, 0.01, scheme="gauss", f_max=20.0)
+    steps = 1 / (20.0 * 0.01)
+    phase = np.angle(gauss.amplification(steps)[0]) * steps / (2 * np.pi)
+    assert 1 - phase == pytest.approx(gauss.estimated_period_error, rel=1e-9)
+
+
+def test_period_error_estimates_and_selection_cover_explicit_and_generalized_alpha():
+    central = fs.TimeIntegration.explicit(
+        0, 1, 0.001, scheme="central_difference", f_max=20.0
+    )
+    assert central.estimated_period_error < 0  # a phase lead
+    rk4 = fs.TimeIntegration.explicit(0, 1, 0.001, scheme="rk4", f_max=20.0)
+    assert rk4.estimated_period_error > 0
+    assert (
+        fs.TimeIntegration.explicit(0, 1, scheme="rk4").estimated_period_error is None
+    )
+    alpha = fs.TimeIntegration.implicit(
+        0, 2, scheme="generalized_alpha", f_max=12.0, period_error=1e-3
+    )
+    assert alpha.estimated_period_error <= 1e-3
+    assert alpha.estimated_period_error == pytest.approx(1e-3, rel=0.01)
+    assert alpha.steps * alpha.dt == pytest.approx(2.0)

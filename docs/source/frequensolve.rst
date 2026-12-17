@@ -34,7 +34,7 @@ a class by task, start here:
      - :doc:`frequensolve.validation`
    * - Declare an imaging problem: control spaces, observed data, misfit
      - :doc:`frequensolve.imaging` (``ControlSpace``, ``DepthProfile``,
-       ``GridParameters``, ``ObservedData``, ``Misfit``, ``ImagingProblem``)
+       ``MeshParameters``, ``ObservedData``, ``Misfit``, ``ImagingProblem``)
    * - Run FWI, LSRTM, RTM, sensitivity kernels, or coherent focusing
      - :doc:`frequensolve.imaging` (``FWI``, ``Stage``, ``LSRTM``, ``rtm``,
        ``sensitivity_kernel``, ``Focusing``, ``SourceAperture``)

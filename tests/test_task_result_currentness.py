@@ -46,6 +46,7 @@ def _write_task_result(
     fingerprints: dict[str, str] | None = None,
     write_payload: bool = True,
     declared_bytes: int | None = None,
+    timings: dict[str, float] | None = None,
 ) -> tuple[Path, Path]:
     relative_payload = Path("payload") / f"generation-a-task-{task}.bin"
     payload = job._result_path / relative_payload
@@ -91,6 +92,7 @@ def _write_task_result(
                         ),
                     }
                 ],
+                **({} if timings is None else {"timings": timings}),
             }
         ),
         encoding="utf-8",
@@ -331,3 +333,100 @@ def test_currentness_loads_the_consolidated_index_once(tmp_path, monkeypatch):
 
     assert job.current_tasks() == [1, 2]
     assert job.task_run_plan()["pending_indices"] == []
+
+
+def test_frequency_status_duration_is_the_solver_elapsed_time(tmp_path):
+    # Sauce's ``elapsed`` already contains the phases; a laptop sleep during the
+    # solve is part of the task's wall-clock time.
+    job = _saved_job(tmp_path, [3.0, 4.0])
+    timings = {"assembly": 1.0, "setup": 0.1, "solve_forward": 1277.9}
+    _write_task_result(job, 1, timings={**timings, "elapsed": 1279.2})
+    _write_task_result(job, 2, timings=timings)
+
+    rows = job.frequency_status()
+
+    assert rows[0]["duration_seconds"] == pytest.approx(1279.2)
+    assert rows[0]["metadata"]["duration_seconds"] == pytest.approx(1279.2)
+    assert rows[1]["duration_seconds"] == pytest.approx(1279.0)
+
+
+def _rebuilt_job(
+    tmp_path: Path, frequencies: list[complex | float]
+) -> FrequencyDomainJob:
+    """Rebuild ``_saved_job``'s inputs in fresh, unsaved objects."""
+
+    project = Project(name="project", path=tmp_path / "project")
+    simulation = project.new_simulation(
+        name="simple",
+        physics="acoustic",
+        dimension=2,
+    )
+    simulation.mesh = MeshManager(
+        HexMeshGenerator(l_bound=[0, 0], u_bound=[1, 1], n=[1, 1])
+    )
+    return FrequencyDomainJob(
+        name="frequency",
+        simulation=simulation,
+        f_list=frequencies,
+    )
+
+
+def test_rebuilt_unsaved_job_reopens_results_of_identical_inputs(tmp_path):
+    saved = _saved_job(tmp_path, [3.0])
+    _write_task_result(saved, 1)
+    job_bytes = saved._file.read_bytes()
+
+    rebuilt = _rebuilt_job(tmp_path, [3.0])
+    assert rebuilt._file is None
+
+    assert rebuilt._artifact_contract_fingerprints() == (
+        saved._artifact_contract_fingerprints()
+    )
+    assert rebuilt.current_tasks() == [1]
+    assert saved._file.read_bytes() == job_bytes
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_trace_manifest_of_rebuilt_job_is_the_same_on_every_call(tmp_path, stale):
+    from frequensolve.simulation.jobs.artifacts import TraceManifest
+
+    saved = _saved_job(tmp_path, [3.0])
+    fingerprints = saved._artifact_contract_fingerprints()
+    assert fingerprints is not None
+    if stale:
+        fingerprints["simulation"] = "f" * 64
+    _write_task_result(saved, 1, fingerprints=fingerprints)
+
+    rebuilt = _rebuilt_job(tmp_path, [3.0])
+    calls = [TraceManifest.from_job(rebuilt).files for _ in range(3)]
+
+    expected = [] if stale else [saved._result_path / "payload/generation-a-task-1.bin"]
+    assert calls == [expected] * 3
+
+
+def test_json_encoder_writes_subnormal_floats_as_signed_zeros():
+    import math
+
+    from frequensolve.util.encoders import CustomJSONEncoder, flush_subnormal_floats
+
+    subnormal = 5e-324
+    clean = {"a": [1.0, 2.0] * 40, "b": {"c": (3.0, 1e-300)}}
+    assert flush_subnormal_floats(clean) is clean
+
+    payload = {
+        "long": [1.0] * 40 + [-subnormal],
+        "rows": [[1.0, 2.0]] * 40 + [[subnormal, 2.0]],
+        "short": (1.0, -subnormal),
+        "array": np.array([1.0, subnormal]),
+        "scalar": np.float64(-subnormal),
+    }
+    decoded = json.loads(json.dumps(payload, cls=CustomJSONEncoder))
+
+    assert decoded["long"][-1] == 0.0
+    assert math.copysign(1.0, decoded["long"][-1]) == -1.0
+    assert decoded["rows"][-1] == [0.0, 2.0]
+    assert decoded["short"] == [1.0, 0.0]
+    assert math.copysign(1.0, decoded["short"][1]) == -1.0
+    assert decoded["array"] == [1.0, 0.0]
+    assert math.copysign(1.0, decoded["scalar"]) == -1.0
+    assert payload["long"][-1] == -subnormal

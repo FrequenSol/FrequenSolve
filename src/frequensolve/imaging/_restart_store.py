@@ -6,7 +6,7 @@
 
 An FWI checkpoint is a small, atomically replaced HDF5 file whose metadata is
 JSON. Control-sized restart arrays never enter that JSON; they live in the
-sibling directory ``<checkpoint stem>.restart/``, one subdirectory per stage
+sibling directory ``<checkpoint filename>.restart/``, one subdirectory per stage
 run:
 
 ``stage.h5``
@@ -26,10 +26,8 @@ run:
 
 Files are published by atomic rename and never modified afterwards. A
 checkpoint records its stage directory and every file it needs; once the
-checkpoint itself has been replaced, :meth:`RestartStore.commit` deletes all
-other files and stage directories. Crash leftovers (unreferenced files or
-temporaries) are removed by the next commit, so the store holds at most the
-optimizer's memory plus one new generation, regardless of run length.
+checkpoint itself has been replaced, :meth:`RestartStore.commit` retires
+superseded files owned by the stage. Unknown entries are left untouched.
 """
 
 from __future__ import annotations
@@ -224,11 +222,39 @@ def state_files(record: Optional[Mapping[str, Any]]) -> Set[str]:
 
 
 class RestartStore:
-    """The ``<checkpoint stem>.restart`` directory of one FWI checkpoint."""
+    """The ``<checkpoint filename>.restart`` directory of one FWI checkpoint."""
 
     def __init__(self, checkpoint: Path) -> None:
-        self.root = checkpoint.with_name(f"{checkpoint.stem}.restart")
+        self.checkpoint = checkpoint
+        self.root = checkpoint.with_name(f"{checkpoint.name}.restart")
         self._known: Dict[str, Set[str]] = {}
+
+    def model_path(self, epoch: str) -> Path:
+        """Keep the full checkpoint filename in the immutable state name."""
+        return self.checkpoint.with_name(f"{self.checkpoint.name}.state_{epoch}.h5")
+
+    def published_model(self, *, owned: bool = True) -> Optional[Path]:
+        """Read only the pointer. Never retire a legacy or unrelated path."""
+        if not self.checkpoint.is_file():
+            return None
+        try:
+            with h5py.File(self.checkpoint, "r") as h5:
+                meta = json.loads(h5.attrs.get("metadata", "{}"))
+        except (OSError, ValueError):
+            return None
+        if not meta.get("state_path"):
+            return None
+        path = Path(meta["state_path"])
+        if owned:
+            epoch = str(meta.get("model_epoch", ""))
+            if (
+                meta.get("state_version") != 2
+                or len(epoch) != 20
+                or not all(c in "0123456789abcdef" for c in epoch)
+                or path != self.model_path(epoch)
+            ):
+                return None
+        return path
 
     def new_stage(self, index: int) -> StageFiles:
         """Return a fresh directory for one run of stage ``index``."""
@@ -243,34 +269,36 @@ class RestartStore:
         if Path(name).name != name or not name.startswith("stage_"):
             raise ValueError("FWI restart record names an invalid directory")
         directory = self.root / name
-        # A record without files (e.g. no accepted pair yet) has no directory.
-        if record["files"] and not directory.is_dir():
-            raise FileNotFoundError(f"FWI restart directory {directory} is missing")
-        # Committed files are complete; anything else there is a crash leftover.
+        files = {str(entry) for entry in record["files"]}
+        if any(not item.endswith(".h5") or Path(item).name != item for item in files):
+            raise ValueError("FWI restart record names an invalid file")
+        if files and not directory.is_dir():
+            # Copy only the referenced arrays on the first legacy resume. The old
+            # checkpoint must still work if this run stops before publishing.
+            legacy = self.checkpoint.with_name(f"{self.checkpoint.stem}.restart") / name
+            if not legacy.is_dir():
+                raise FileNotFoundError(f"FWI restart directory {directory} is missing")
+            directory.mkdir(parents=True)
+            for item in files:
+                shutil.copyfile(legacy / item, directory / item)
         known = self._known.setdefault(name, set())
-        known.update(str(entry) for entry in record["files"])
+        known.update(files)
         return StageFiles(directory, known)
 
     def commit(self, record: Optional[Mapping[str, Any]]) -> None:
-        """Delete every restart file the just-saved checkpoint does not reference."""
-        if not self.root.is_dir():
-            return
-        keep_directory = None if record is None else str(record["directory"])
-        keep_files = set() if record is None else {str(n) for n in record["files"]}
-        for entry in self.root.iterdir():
-            if entry.name != keep_directory:
-                if entry.is_dir():
-                    shutil.rmtree(entry, ignore_errors=True)
-                else:
-                    entry.unlink(missing_ok=True)
-                self._known.pop(entry.name, None)
-                continue
-            known = self._known.get(entry.name)
-            for item in entry.iterdir():
-                if item.name not in keep_files:
-                    item.unlink(missing_ok=True)
-                    if known is not None:
-                        known.discard(item.name)
+        """Retire only files created or reopened for this checkpoint."""
+        active = None if record is None else record["directory"]
+        keep = set() if record is None else set(record["files"])
+        for name, known in list(self._known.items()):
+            directory = self.root / name
+            obsolete = known - keep if name == active else known.copy()
+            for item in obsolete:
+                (directory / item).unlink(missing_ok=True)
+            known.difference_update(obsolete)
+            if name != active:
+                self._known.pop(name)
+                if directory.is_dir() and not any(directory.iterdir()):
+                    directory.rmdir()
 
     def files(self) -> Set[Path]:
         """Return every file currently in the store (for diagnostics and tests)."""

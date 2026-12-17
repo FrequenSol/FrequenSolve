@@ -1,14 +1,22 @@
+import asyncio
 import io
 import json
 import logging
 import os
 import signal
 import sys
+from pathlib import Path
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
 
-from frequensolve.orchestrator.sites.base import JobStatus, RunFailedError, RunHandle
+from frequensolve.orchestrator.sites.base import (
+    JobStatus,
+    RunFailedError,
+    RunHandle,
+    RunResult,
+)
 from frequensolve.orchestrator.sites.local import LocalSite, run_task
 from frequensolve.orchestrator.sites.local import site as local_module
 from frequensolve.orchestrator.sites.local.dask_logging import (
@@ -213,6 +221,32 @@ def test_local_poll_reports_finished_futures_without_failed_count(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("workflow", ["transient", "frequency"])
+def test_local_failed_run_reports_the_solver_error_and_log_directory(
+    monkeypatch, tmp_path, workflow
+):
+    # Jobs without a postprocess step (a TransientJob) used to report only counts.
+    site, _closed = make_site(monkeypatch)
+    job = DummyJob()
+    job.workflow = workflow
+    log = tmp_path / "logs" / "task_1.log"
+    failed = {
+        "task_id": 0,
+        "status": "error",
+        "error": "Sauce task reported failed status with code 3: bad mechanism",
+        "stdout": str(log),
+    }
+    run = make_run(site, job, [DummyFuture(failed)], shutdown_on_completion=False)
+
+    status = site._poll_local_run(run)
+
+    assert status.state == "failed"
+    assert "bad mechanism" in status.message
+    assert str(log.parent) in status.message
+    with pytest.raises(RunFailedError, match="bad mechanism"):
+        RunResult(job=job, status=status).raise_for_status()
+
+
 def test_ensure_dask_retains_finished_futures_until_run_finalization(monkeypatch):
     site, _closed = make_site(monkeypatch)
     site.n_workers = 1
@@ -250,6 +284,33 @@ def test_local_wait_releases_futures_and_closes_by_default(monkeypatch, capsys):
     assert closed == [{"wait": True, "retire": True}]
     captured = capsys.readouterr()
     assert captured.out == ""
+
+
+@pytest.mark.parametrize("tolerate_failures", [0, 4])
+def test_local_wait_names_failed_task_errors_and_logs(
+    monkeypatch, tmp_path, tolerate_failures
+):
+    site, _closed = make_site(monkeypatch)
+    job = DummyJob()
+    log = tmp_path / "logs" / "task_1.log"
+    failed = {
+        "task_id": 0,
+        "status": "error",
+        "error": "Sauce task reported failed status with code 3: bad mechanism",
+        "stdout": str(log),
+    }
+    run = make_run(site, job, [DummyFuture(failed)])
+    run.backend["tolerate_failures"] = tolerate_failures
+    monkeypatch.setattr(
+        local_module, "wait", lambda futures, timeout=None: SimpleNamespace(not_done=[])
+    )
+
+    result = site._wait_local_run(run)
+
+    # Exceeding the tolerance fails the run; within it, the run completes.
+    assert result.successful == bool(tolerate_failures)
+    assert "bad mechanism" in result.status.message
+    assert str(log.parent) in result.status.message
 
 
 def test_wait_all_uses_custom_wait_finalizer(monkeypatch):
@@ -358,6 +419,42 @@ def test_run_task_local_preparation_skips_sizing(monkeypatch, tmp_path, mesh_onl
         str(job_file),
         "--mesh" if mesh_only else "--init-no-size",
     ]
+
+
+@pytest.mark.parametrize(
+    ("platform", "clock"), [("darwin", "CLOCK_MONOTONIC"), ("linux", "CLOCK_BOOTTIME")]
+)
+def test_task_durations_use_a_clock_that_counts_sleep(monkeypatch, platform, clock):
+    # time.monotonic/perf_counter stop while macOS sleeps or Linux suspends.
+    clock_id = getattr(local_module.time, clock, 7)
+    monkeypatch.setattr(local_module.sys, "platform", platform)
+    monkeypatch.setattr(local_module.time, clock, clock_id, raising=False)
+    calls = []
+    monkeypatch.setattr(
+        local_module.time, "clock_gettime", lambda which: calls.append(which) or 5.0
+    )
+
+    assert local_module._elapsed_clock() == 5.0
+    assert calls == [clock_id]
+
+
+def test_run_task_reports_elapsed_clock_duration(monkeypatch, tmp_path):
+    ticks = iter([100.0, 1379.0])
+
+    class FakeProcess:
+        def wait(self):
+            return 0
+
+    job_file = tmp_path / "job.json"
+    job_file.write_text("{}")
+    monkeypatch.setattr(
+        local_module.subprocess, "Popen", lambda args, **_: FakeProcess()
+    )
+    monkeypatch.setattr(local_module, "_elapsed_clock", lambda: next(ticks))
+
+    result = run_task(str(job_file), 0, "/solver", {}, stdout_dir=None)
+
+    assert result["duration_seconds"] == pytest.approx(1279.0)
 
 
 def test_run_task_adds_fresh_flag(monkeypatch, tmp_path):
@@ -502,7 +599,10 @@ def test_shared_fit_poll_does_not_hide_worker_failure(monkeypatch):
 
 
 @pytest.mark.parametrize("threads", [2, 8])
-def test_shared_fit_submission_is_one_indivisible_band(monkeypatch, tmp_path, threads):
+@pytest.mark.parametrize("key", ["ranks_per_task", "procs_per_job"])
+def test_shared_fit_submission_is_one_indivisible_band(
+    monkeypatch, tmp_path, threads, key
+):
     site, _ = make_site(monkeypatch)
     site.executable = "/solver"
     site.threads_per_worker = threads
@@ -531,12 +631,14 @@ def test_shared_fit_submission_is_one_indivisible_band(monkeypatch, tmp_path, th
 
     site._dask_client = FakeClient()
     monkeypatch.setattr(site, "_ensure_dask_for_tasks", lambda count: None)
+    with pytest.raises(ValueError, match="Pass either"):
+        site._submit_local_tasks(BandJob(), ranks_per_task=2, procs_per_job=1)
     if threads < 4:
         with pytest.raises(ValueError, match="at least 4"):
-            site._submit_local_tasks(BandJob(), procs_per_job=2)
+            site._submit_local_tasks(BandJob(), **{key: 2})
         assert not calls  # Refuse insufficient resources before even meshing.
         return
-    submission = site._submit_local_tasks(BandJob(), procs_per_job=2)
+    submission = site._submit_local_tasks(BandJob(), **{key: 2})
     assert submission.task_plan["pending_indices"] == [0, 1]
     assert len(submission.futures) == 1
     assert [task for task, _ in calls] == [local_module.MESH_TASK_ID, 0]
@@ -1070,6 +1172,50 @@ def test_close_uses_cluster_close_without_retiring_workers(monkeypatch):
     assert site._active_n_workers is None
 
 
+@pytest.mark.integration
+def test_close_stops_a_worker_heartbeat_before_closing_rpc(tmp_path, monkeypatch):
+    def capture_worker_errors(path, dask_worker):
+        handler = logging.FileHandler(path)
+        handler.setLevel(logging.ERROR)
+        logging.getLogger("distributed.worker").addHandler(handler)
+
+    def pause_heartbeats(marker, dask_scheduler):
+        original = dask_scheduler.handlers["heartbeat_worker"]
+
+        async def heartbeat(comm=None, **kwargs):
+            Path(marker).touch()
+            await asyncio.sleep(12)
+            return original(comm=comm, **kwargs)
+
+        dask_scheduler.handlers["heartbeat_worker"] = heartbeat
+
+    errors = tmp_path / "worker.log"
+    marker = tmp_path / "heartbeat-in-flight"
+    monkeypatch.setenv("JUPYTER_PLATFORM_DIRS", "1")
+    with LocalSite(
+        solver=sys.executable,
+        n_workers=1,
+        threads_per_worker=1,
+        memory_per_worker=512,
+        dashboard_host="127.0.0.1",
+        local_directory=tmp_path / "workers",
+    ) as site:
+        site._initialize_dask()
+        client = site._dask_client_or_raise()
+        assert client.submit(sum, [1, 2]).result(timeout=10) == 3
+        client.run(capture_worker_errors, str(errors))
+        client.run_on_scheduler(pause_heartbeats, str(marker))
+        deadline = monotonic() + 12
+        while not marker.exists() and monotonic() < deadline:
+            sleep(0.02)
+        assert marker.exists(), "Expected a heartbeat in flight before shutdown"
+
+    assert (
+        "Failed to communicate with scheduler during heartbeat"
+        not in errors.read_text()
+    )
+
+
 @pytest.mark.parametrize("skip", [False, "false"])
 def test_local_submit_skip_false_bypasses_current_skip(monkeypatch, skip):
     site, _closed = make_site(monkeypatch)
@@ -1217,6 +1363,42 @@ def test_local_wait_runs_pack_after_frequency_tasks(monkeypatch, tmp_path):
     assert not job.removed_packed
     assert job.states[-1][0] == "completed"
     assert job.states[-1][1]["pack"]["task_id"] == local_module.PACK_TASK_ID
+    assert closed == [{"wait": True, "retire": True}]
+
+
+def test_local_wait_reports_failed_task_instead_of_packing(monkeypatch, tmp_path):
+    site, closed = make_site(monkeypatch)
+    site.threads_per_worker = 2
+    submissions = []
+
+    class FakeClient:
+        def submit(self, func, job_file, task_id, *args, **kwargs):
+            submissions.append(task_id)
+            return DummyFuture({"task_id": task_id, "status": "success"})
+
+    site._dask_client = FakeClient()
+    job = DummyJob()
+    job._file = tmp_path / "job.json"
+    job._stdout_path = tmp_path / "logs"
+    reason = (
+        "Sauce task reported failed status with code 2: Linear solve did not "
+        "converge: FS_MG (primal) stopped with status max_iter"
+    )
+    futures = [DummyFuture({"task_id": 0, "status": "error", "error": reason})]
+    run = make_run(site, job, futures)
+    run.backend["pack_after_tasks"] = True
+
+    monkeypatch.setattr(
+        local_module, "wait", lambda futures, timeout=None: SimpleNamespace(not_done=[])
+    )
+
+    result = site._wait_local_run(run)
+
+    assert result.status.state == "failed"
+    assert local_module.PACK_TASK_ID not in submissions
+    assert f"task 1 ({reason})" in result.status.message
+    assert result.status.message.endswith("trace packing not started")
+    assert job.states[-1][0] == "failed"
     assert closed == [{"wait": True, "retire": True}]
 
 
@@ -1961,7 +2143,9 @@ def test_local_wait_reports_failed_frequency_tasks_without_failing_run(
 
     assert result.successful
     assert result.status.state == "completed"
-    assert result.status.message == "tasks: 1 succeeded, 1 failed, 2 complete, 2 total"
+    assert result.status.message == (
+        "tasks: 1 succeeded, 1 failed, 2 complete, 2 total; failed tasks: task 2"
+    )
     assert result.status.raw["task_summary"] == {
         "total": 2,
         "complete": 2,

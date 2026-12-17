@@ -11,6 +11,34 @@ from frequensolve.util.mixins import ExportContext
 __all__ = ["Sampling", "UniformSweepSampling"]
 
 
+def _sweep_step(frequencies: Any) -> float:
+    """Return the uniform step of solved sweep frequencies on a 0-anchored grid.
+
+    Sweeps such as ``arange(df, f_max + df / 2, df)`` carry rounding in every
+    difference, so the smallest difference can sit ulps below the step. A
+    synthesis clock built from it puts its Nyquist frequency below the sweep's
+    top frequency. When the top frequency lies on the grid of that difference,
+    the step is the top frequency divided by its bin count instead, so the
+    clock's Nyquist frequency is the top frequency.
+
+    Args:
+        frequencies: Real solved frequencies in hertz.
+
+    Returns:
+        The frequency step in hertz, or ``1.0`` for fewer than two frequencies.
+    """
+
+    f = np.sort(np.asarray(frequencies, dtype=float))
+    if f.size < 2:
+        return 1.0
+    step = float(np.diff(f).min())
+    f_max = float(f[-1])
+    bins = round(f_max / step) if step > 0 else 0
+    if bins >= 1 and abs(f_max - bins * step) <= 1.0e-6 * step:
+        return f_max / bins
+    return step
+
+
 @dataclass
 class Sampling(ABC):
     """Base class for time/frequency sampling parameter objects."""

@@ -17,6 +17,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Dict,
     List,
     Optional,
     Sequence,
@@ -204,7 +205,9 @@ class BoundRegularization:
         return _values_on(self.space, v)
 
     def _wrap(self, values: np.ndarray) -> ControlVector:
-        return ControlVector(np.asarray(values, dtype=np.float64), self.space)
+        return ControlVector(
+            np.asarray(values, dtype=np.float64), self.space
+        )._as_gradient()
 
     # -- protocol -----------------------------------------------------------------
 
@@ -803,6 +806,12 @@ class Diagonal(Preconditioner):
         probes: ``"receiver"`` (shared receiver-adjoint probes saved by the
             linearization), ``"rademacher"`` (``probe_count`` normal actions)
             or ``"unit"`` (exact diagonal, ``space.size`` normal actions).
+
+    With ``probes="receiver"`` the probes are solved by the linearization;
+    pass this preconditioner as its request so the count is stated once::
+
+        diagonal = im.Diagonal(probes="receiver", probe_count=12)
+        linearization = problem.linearize(receiver_diagonal=diagonal)
     """
 
     probe_count: int = 4
@@ -827,6 +836,17 @@ class Diagonal(Preconditioner):
             _finite_scalar(
                 self.maximum_inverse_ratio, "maximum_inverse_ratio", minimum=1.0
             )
+
+    def receiver_probe_request(self) -> Optional[Dict[str, Any]]:
+        """Return the ``linearize(receiver_diagonal=...)`` request, if any.
+
+        ``{"probes": probe_count, "seed": seed}`` for ``probes="receiver"``;
+        ``None`` for estimates that apply normal actions themselves.
+        """
+
+        if self.probes != "receiver":
+            return None
+        return {"probes": self.probe_count, "seed": self.seed or 0}
 
     def bind(self, space: ControlSpace) -> BoundPreconditioner:
         return _BoundDiagonal(self, space)

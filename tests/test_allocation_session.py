@@ -1667,9 +1667,12 @@ def test_slurm_time_left_parsing():
 
 
 @pytest.mark.parametrize("tasks", [1, 3])
-@pytest.mark.parametrize("rank_override", [None, 2])
+@pytest.mark.parametrize(
+    "options, expected",
+    [({}, 4), ({"ranks_per_task": 2}, 2), ({"procs_per_job": 2}, 2)],
+)
 def test_transient_session_uses_mesh_init_without_frequency_sizing(
-    cluster, tasks, rank_override, monkeypatch
+    cluster, tasks, options, expected, monkeypatch
 ):
     monkeypatch.setattr(cluster.site, "_read_transient_progress", lambda run: {})
     with cluster.site.session() as session:
@@ -1677,7 +1680,7 @@ def test_transient_session_uses_mesh_init_without_frequency_sizing(
         job.workflow = "transient"
         job.time = SimpleNamespace(steps=10)
         job.supports_trace_packing = False
-        run = session.submit(job, ranks_per_task=rank_override)
+        run = session.submit(job, **options)
         assert run.wait(check=True).successful
         request = published_request(session, run.id)
         assert request["scheduler"]["skip_sizing"] is True
@@ -1689,4 +1692,4 @@ def test_transient_session_uses_mesh_init_without_frequency_sizing(
         starts = [row for row in events if row["event"] == "start"]
         assert starts[0]["step"] == "mesh"
         assert sorted(row["step"] for row in starts[1:]) == list(range(1, tasks + 1))
-        assert all(row["ranks"] == (rank_override or 4) for row in starts[1:])
+        assert all(row["ranks"] == expected for row in starts[1:])

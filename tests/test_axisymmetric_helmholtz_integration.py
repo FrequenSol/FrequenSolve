@@ -224,8 +224,8 @@ def test_transient_coupled_velocity_cadence_and_restart(tmp_path):
     sparse_fields = run(sparse)
     for time in (0.2, 0.25):
         reference = dense[time]
-        v, p, s = [reference[f"{field}_1_re"] for field in fields]
-        assert set(reference.point_data) == {f"{field}_1_re" for field in fields}
+        v, p, s = [reference[f"{field}_1"] for field in fields]
+        assert set(reference.point_data) == {f"{field}_1" for field in fields}
         assert not reference.cell_data
         assert float(reference.field_data["TimeValue"][0]) == pytest.approx(time)
         assert all(np.isfinite(a).all() for a in (v, p, s))
@@ -244,5 +244,5 @@ def test_transient_coupled_velocity_cadence_and_restart(tmp_path):
         for result in comparisons:
             np.testing.assert_array_equal(result.points, reference.points)
             for field in fields:
-                a, b = result[f"{field}_1_re"], reference[f"{field}_1_re"]
+                a, b = result[f"{field}_1"], reference[f"{field}_1"]
                 assert np.linalg.norm(a - b) <= 5e-4 * np.linalg.norm(b)

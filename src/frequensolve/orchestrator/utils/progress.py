@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import builtins
 import html
 import time
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from frequensolve.orchestrator.sites.base import (
     JobStatus,
@@ -15,7 +17,103 @@ from frequensolve.orchestrator.sites.base import (
 )
 from frequensolve.orchestrator.utils.status_errors import TransientStatusReadError
 
-__all__ = ["RunMonitor", "status_table_html", "status_text", "wait", "wait_all"]
+__all__ = [
+    "ProgressGroup",
+    "RunMonitor",
+    "status_table_html",
+    "status_text",
+    "wait",
+    "wait_all",
+]
+
+_ACTIVE_GROUP: ContextVar[Optional["ProgressGroup"]] = ContextVar(
+    "frequensolve_progress_group", default=None
+)
+
+
+def _notebook_cell() -> Optional[int]:
+    """Return the execution count of the running notebook cell, if any."""
+
+    get_ipython = getattr(builtins, "get_ipython", None)
+    if not callable(get_ipython):
+        return None
+    count = getattr(get_ipython(), "execution_count", None)
+    return count if isinstance(count, int) else None
+
+
+class ProgressGroup:
+    """Show the runs of one workflow in a single notebook progress display.
+
+    Runs waited on inside ``with group:`` update one display per notebook
+    cell instead of adding a run table per wait. The display shows the runs of
+    the current wait, headed by a count of the group's earlier runs in that
+    cell; a wait in a later cell starts a new display there. Outside notebooks
+    the group changes nothing. Imaging problems use one group for all of their
+    jobs, so an iterative workflow shows one display.
+
+    Example::
+
+        group = ProgressGroup("Frequency sweep")
+        for job in jobs:
+            with group:
+                site.submit(job).wait()
+
+    Args:
+        label: Title of the display.
+    """
+
+    def __init__(self, label: str = "FrequenSolve runs") -> None:
+        self.label = str(label)
+        self._widget: Any = None
+        self._cell: Optional[int] = None
+        self._finished: Dict[str, int] = {}
+        self._tokens: List[Token] = []
+
+    def __enter__(self) -> "ProgressGroup":
+        self._tokens.append(_ACTIVE_GROUP.set(self))
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        _ACTIVE_GROUP.reset(self._tokens.pop())
+
+    def _sync_cell(self) -> None:
+        cell = _notebook_cell()
+        if cell != self._cell:
+            self._cell = cell
+            self._widget = None
+            self._finished = {}
+
+    def _note(self) -> str:
+        total = sum(self._finished.values())
+        if not total:
+            return ""
+        states = ", ".join(
+            f"{count} {state}" for state, count in sorted(self._finished.items())
+        )
+        noun = "run" if total == 1 else "runs"
+        return f"{total} earlier {noun}: {states}"
+
+    def _update(
+        self,
+        runs: List[RunHandle],
+        statuses: Dict[int, JobStatus],
+        html_type: Any,
+        display: Any,
+    ) -> None:
+        self._sync_cell()
+        payload = html_type(
+            status_table_html(runs, statuses, title=self.label, note=self._note())
+        )
+        if self._widget is None:
+            self._widget = display(payload, display_id=True)
+        else:
+            self._widget.update(payload)
+
+    def _record(self, results: Iterable[RunResult]) -> None:
+        self._sync_cell()
+        for result in results:
+            state = str(result.status.state)
+            self._finished[state] = self._finished.get(state, 0) + 1
 
 
 def wait(
@@ -192,6 +290,9 @@ class RunMonitor:
             time.sleep(interval)
 
         results = [_require_result(run) for run in handles]
+        group = _ACTIVE_GROUP.get()
+        if group is not None and self.is_notebook:
+            group._record(results)
         if check:
             for result in results:
                 result.raise_for_status()
@@ -245,12 +346,18 @@ class RunMonitor:
         if signature == self._signature:
             return
         self._signature = signature
+        for run in runs:
+            run._displayed = True
 
         if self.is_notebook:
             try:
                 from IPython.display import HTML, display
             except Exception:
                 self._emit_terminal(runs, statuses)
+                return
+            group = _ACTIVE_GROUP.get()
+            if group is not None:
+                group._update(runs, statuses, HTML, display)
                 return
             payload = status_table_html(runs, statuses)
             if self._widget is None:
@@ -298,12 +405,20 @@ def status_text(runs: list[RunHandle], statuses: Dict[int, JobStatus]) -> str:
     return "\n".join(lines)
 
 
-def status_table_html(runs: list[RunHandle], statuses: Dict[int, JobStatus]) -> str:
+def status_table_html(
+    runs: list[RunHandle],
+    statuses: Dict[int, JobStatus],
+    *,
+    title: str = "FrequenSolve runs",
+    note: str = "",
+) -> str:
     """Render the generic run progress table as HTML.
 
     Args:
         runs: Run handles being monitored.
         statuses: Latest statuses keyed by run index.
+        title: Heading of the table.
+        note: Optional text shown beside the completion count.
 
     Returns:
         HTML table suitable for notebook display.
@@ -371,8 +486,10 @@ def status_table_html(runs: list[RunHandle], statuses: Dict[int, JobStatus]) -> 
         "max-width:1040px; box-shadow:0 1px 2px rgba(31,35,40,0.08)'>"
         "<div style='display:flex; justify-content:space-between; align-items:"
         "center; gap:16px; margin-bottom:10px'>"
-        "<strong style='color:#24292f; font-size:14px'>FrequenSolve runs</strong>"
+        "<strong style='color:#24292f; font-size:14px'>"
+        f"{html.escape(title)}</strong>"
         f"<span style='color:#57606a; font-size:12px; font-weight:700'>"
+        f"{html.escape(note + '; ' if note else '')}"
         f"{complete}/{len(runs)} complete</span>"
         "</div>"
         "<table style='border-collapse:collapse; width:100%; font-size:13px; "

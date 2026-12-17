@@ -212,9 +212,55 @@ def test_transient_job_rejects_gsls_without_band(tmp_path):
         _transient_job(tmp_path, "gsls")
 
 
-def test_transient_job_rejects_kjartansson(tmp_path):
-    with pytest.raises(ValueError, match="needs model.attenuation_model='gsls'"):
-        _transient_job(tmp_path, "kjartansson")
+def _ignored_attenuation(job):
+    return [
+        issue
+        for issue in job.validate().issues
+        if issue.code == "model.attenuation.ignored"
+    ]
+
+
+def test_transient_job_runs_kjartansson_lossless_with_one_notice(tmp_path):
+    job = _transient_job(tmp_path, "kjartansson")
+
+    # The model file stays as written; the solver ignores the law in time.
+    assert job.effective_simulation.model.to_fs()["attenuation"] == {
+        "model": "kjartansson"
+    }
+    notices = _ignored_attenuation(job)
+    assert len(notices) == 1
+    assert notices[0].severity == "warning"
+    assert "runs without attenuation" in notices[0].message
+    assert "AttenuationConfig('gsls'" in notices[0].hint
+    job.validate(raise_errors=True)
+
+
+def test_transient_attenuation_notice_skips_lossless_and_gsls(tmp_path):
+    assert not _ignored_attenuation(_transient_job(tmp_path / "none", "none"))
+    assert not _ignored_attenuation(_transient_job(tmp_path / "unset", None))
+    gsls = _transient_job(tmp_path / "gsls", "gsls", GSLS_BAND)
+    assert not _ignored_attenuation(gsls)
+
+
+def test_transient_job_notices_the_default_law_behind_attenuation_settings(
+    tmp_path,
+):
+    job = _transient_job(tmp_path, None)
+    job.simulation.model.reference_frequency = 15.0
+
+    assert job.effective_simulation.model.attenuation_model is None
+    assert len(_ignored_attenuation(job)) == 1
+
+
+def test_gsls_band_must_contain_the_default_reference_frequency():
+    with pytest.raises(ValueError, match="defaults to 10 Hz"):
+        AttenuationConfig("gsls", frequency_min=20.0, frequency_max=40.0)
+    config = AttenuationConfig("gsls", frequency_min=2.0, frequency_max=10.0)
+    assert config.to_fs()["frequency_max"] == 10.0
+    explicit = AttenuationConfig(
+        "gsls", reference_frequency=30.0, frequency_min=20.0, frequency_max=40.0
+    )
+    assert explicit.to_fs()["reference_frequency"] == 30.0
 
 
 def test_transient_job_defaults_unset_attenuation_to_lossless(tmp_path):

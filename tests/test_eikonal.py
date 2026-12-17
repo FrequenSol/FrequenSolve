@@ -203,6 +203,25 @@ def test_eikonal_job_serializes_current_sauce_contract_and_roundtrips(tmp_path):
     assert not job.validate().errors
 
 
+def test_eikonal_mesh_sizing_round_trips_and_is_validated(tmp_path):
+    _, sim, _ = _eikonal_job(tmp_path)
+    job = EikonalJob("sized", sim, mesh={"aspect_limit": 4, "speed_variation": 0.05})
+    payload = job.eikonal.to_fs()
+    assert payload["mesh"] == {"aspect_limit": 4, "speed_variation": 0.05}
+    assert EikonalConfig.from_fs(payload).to_fs() == payload
+    assert "mesh" not in EikonalConfig().to_fs()
+    assert job.eikonal.with_updates(mesh={"aspect_limit": 2}).to_fs()["mesh"] == {
+        "aspect_limit": 2
+    }
+    for bad, match in [
+        ({"aspect_limit": 0.5}, "at least 1"),
+        ({"speed_variation": 0}, "speed_variation"),
+        ({"hmax": 1}, "hmax"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            EikonalConfig(mesh=bad)
+
+
 def test_eikonal_config_validates_contract_combinations(tmp_path):
     config = EikonalConfig(
         sources=EikonalSources.explicit([{"name": "source", "coordinates": [0.0, 0.0]}])

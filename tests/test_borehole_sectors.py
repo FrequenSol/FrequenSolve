@@ -66,8 +66,8 @@ def test_invalid_angles_do_not_add_a_domain(start, end):
         well.add_sector(
             "bad",
             layer="cement",
-            start_angle=start,
-            end_angle=end,
+            start_angle=start * u.degree,
+            end_angle=end * u.degree,
             physics="acoustic",
             properties={"Vp": 1500},
         )
@@ -77,10 +77,16 @@ def test_invalid_angles_do_not_add_a_domain(start, end):
 def test_overlap_rejected_and_adjacent_sectors_allowed():
     _, well = make_well()
     common = dict(layer="cement", physics="acoustic", properties={"Vp": 1500})
-    well.add_sector("first", start_angle=135, end_angle=225, **common)
+    well.add_sector(
+        "first", start_angle=135 * u.degree, end_angle=225 * u.degree, **common
+    )
     with pytest.raises(ValueError, match="overlap"):
-        well.add_sector("overlap", start_angle=135, end_angle=315, **common)
-    well.add_sector("adjacent", start_angle=225, end_angle=315, **common)
+        well.add_sector(
+            "overlap", start_angle=135 * u.degree, end_angle=315 * u.degree, **common
+        )
+    well.add_sector(
+        "adjacent", start_angle=225 * u.degree, end_angle=315 * u.degree, **common
+    )
     assert len(well.parts[-1].extra["sectors"]) == 2
 
 
@@ -90,8 +96,8 @@ def test_two_dimensional_and_central_sector_rejected():
         well.add_sector(
             "bad",
             layer="cement",
-            start_angle=135,
-            end_angle=225,
+            start_angle=135 * u.degree,
+            end_angle=225 * u.degree,
             physics="acoustic",
             properties={"Vp": 1500},
         )
@@ -100,8 +106,8 @@ def test_two_dimensional_and_central_sector_rejected():
         well.add_sector(
             "bad",
             layer="fluid",
-            start_angle=135,
-            end_angle=225,
+            start_angle=135 * u.degree,
+            end_angle=225 * u.degree,
             physics="acoustic",
             properties={"Vp": 1500},
         )
@@ -117,8 +123,8 @@ def test_site_rejects_backend_that_would_ignore_sector():
     well.add_sector(
         "water",
         layer="cement",
-        start_angle=135,
-        end_angle=225,
+        start_angle=135 * u.degree,
+        end_angle=225 * u.degree,
         physics="acoustic",
         properties={"Vp": 1500},
     )

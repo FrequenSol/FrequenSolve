@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Mapping, cast
 import h5py
 import numpy as np
 
+from frequensolve.model.attenuation import _normalize_model
 from frequensolve.simulation._transient_compat import _LegacyTransientJobAPI
 from frequensolve.simulation.artifact_contract import (
     TaskResult,
@@ -19,7 +20,9 @@ from frequensolve.simulation.artifact_contract import (
     operation_result_path,
     task_result_path,
 )
-from frequensolve.simulation.jobs.base import BaseJob
+from frequensolve.simulation.jobs.artifacts import RunMetadata
+from frequensolve.simulation.jobs.base import BaseJob, _in_simulation_units
+from frequensolve.simulation.jobs.forward import _simulation_length_units
 from frequensolve.simulation.jobs.run_state import SkipPolicy, TaskRunPlan
 from frequensolve.simulation.outputs import JobOutputs, Output
 from frequensolve.simulation.overrides import reference_overrides
@@ -39,6 +42,12 @@ from frequensolve.simulation.time import (
     _path,
     _schedule_quanta,
 )
+from frequensolve.units import (
+    _known,
+    contract_quantity,
+    contract_value,
+    contract_values,
+)
 from frequensolve.util.class_registry import register_class
 
 if TYPE_CHECKING:
@@ -46,7 +55,17 @@ if TYPE_CHECKING:
     from frequensolve.simulation.simulation import SeismicSimulation
 
 __all__ = ["TransientJob"]
+# Sauce's explicit checkpoint container (Drivers/Time/explicit.f90) and the
+# TransientStateContainer format version recorded in its /layout.
+_EXPLICIT_STATE_FILE = "explicit_state.h5"
+_EXPLICIT_STATE_VERSION = 1
 _DEFAULT_OUTPUTS = object()
+#: ``Regularization`` keys of the ``--smooth`` callback that a transient job rejects.
+_REGULARIZATION_CALLBACK_KEYS = frozenset(
+    {"operation", "inputs", "outputs", "result", "tau", "metric", "lower", "upper"}
+)
+#: Input files of a transient ``Regularization``.
+_REGULARIZATION_INPUTS = ("model", "context", "reference")
 
 
 def _spectra_only(output: Output) -> bool:
@@ -57,6 +76,8 @@ def _control_window(request: Mapping[str, Any]) -> dict[str, Any]:
     """Validate one fixed interval on the shared or receiver-specific clock."""
     window = _fields(request, {"start", "end", "taper", "receiver_ids"}, "time window")
     taper = _number(window.get("taper", 0), "time window taper")
+    start: float | np.ndarray
+    end: float | np.ndarray
     if "receiver_ids" in window:
         ids = window["receiver_ids"]
         if not isinstance(ids, (tuple, list, np.ndarray)) or np.ndim(ids) != 1:
@@ -64,6 +85,10 @@ def _control_window(request: Mapping[str, Any]) -> dict[str, Any]:
         receiver_ids = [_count(value, "receiver ID", 1) for value in ids]
         if not receiver_ids or len(receiver_ids) != len(set(receiver_ids)):
             raise ValueError("Time window receiver_ids must be nonempty and unique")
+        if max(receiver_ids) != len(receiver_ids):
+            raise ValueError(
+                "Time window receiver_ids must list every acquisition receiver once"
+            )
         endpoints = []
         for key in ("start", "end"):
             values = np.asarray(window.get(key), dtype=object)
@@ -85,9 +110,10 @@ def _control_window(request: Mapping[str, Any]) -> dict[str, Any]:
         start = _number(window.get("start"), "time window start")
         end = _number(window.get("end"), "time window end")
         window.update(start=start, end=end)
-    if taper < 0 or np.any(end <= start) or np.any(2 * taper > end - start):
+    half = float(np.min(end - start)) / 2
+    if half <= 0 or not 0 <= taper <= half * (1.0 + 1.0e-6):
         raise ValueError("Time window must increase and contain both tapers")
-    window["taper"] = taper
+    window["taper"] = min(taper, half)
     return window
 
 
@@ -114,23 +140,50 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     if the new run will write to that same directory.
 
     Set ``control_sensitivities={"observed": trace_store, "active": ["vp"]}``
-    to compute a lossless Cartesian acoustic or elastic objective and a
-    native model-control covector. This route uses fixed linear receivers,
-    Dirac sources, and CPU checkpoint replay. Optional keys are ``current`` for a
-    baseline control vector, ``slots`` and ``ram_slots`` for replay, and
-    result-relative ``gradient`` and ``objective`` filenames. The optional
-    ``misfit`` mapping selects ``comparison="focusing"``, ``"wasserstein"``, or
-    the default ``"waveform"``. All accept ``band_hz``. Focusing uses a
-    ``focus_half_width`` in seconds around zero lag. The trace comparisons
-    accept time ``windows`` with ``start``, ``end``, and optional ``taper`` in
-    seconds. Supply one-based global ``receiver_ids`` to use vectors of bounds
-    shared by all shots or source-by-receiver matrices for shot-specific bounds.
-    Waveform misfit accepts an imaging ``Loss`` as its ``objective``.
+    to compute a lossless acoustic, elastic or coupled objective and a native
+    model-control covector (the low-level form of transient FWI; see
+    ``imaging.ImagingProblem`` for the workflow API). This route uses fixed
+    acquisition, Dirac sources and host checkpoint storage. Acoustic and elastic
+    solves accept multiple MPI ranks. GPU builds can accelerate implicit stage
+    solves and explicit centered wave volumes. Coupled physics and
+    PML layers need a solver that advertises
+    ``imaging.transient.fwi.<route>.<physics>[.pml]``; sites with a known
+    catalog reject other setups before the run. Optional keys are
+    ``current`` for a baseline control vector, ``slots`` and ``ram_slots`` for
+    replay, and result-relative ``gradient`` and ``objective`` filenames. The
+    optional ``misfit`` mapping selects ``comparison="focusing"``,
+    ``"wasserstein"``, or the default ``"waveform"``. All accept ``band_hz``.
+    Focusing uses a ``focus_half_width`` in seconds around zero lag. Wasserstein
+    takes ``transport_density="softplus"`` (default) or ``"signed_energy"``,
+    which transports the squared positive and negative parts separately. The
+    trace comparisons accept time ``windows`` with ``start``, ``end``, and
+    optional ``taper`` in seconds. Receiver-specific bounds list every
+    acquisition receiver once in ``receiver_ids`` (one-based global IDs, any
+    order) and give vectors shared by all shots or source-by-receiver matrices
+    for shot-specific bounds. Waveform misfit accepts an imaging ``Loss`` as its
+    ``objective``. Solvers that advertise ``imaging.transient.waveform`` also
+    accept ``value_only`` and the registry-discovery outputs
+    ``state_output``/``manifest`` with ``min_support``. Solvers that advertise
+    ``imaging.transient.regularization`` accept a native model
+    ``Regularization`` (added to the objective, and for Tikhonov to the
+    covector; its input files ``model``, ``context`` and ``reference`` and the
+    result-relative ``context_output``) and a covector ``Smoothing`` with
+    ``raw_gradient``.
     """
 
     frequency_independent = True
     supports_trace_packing = False
     config_key = "Time"
+
+    @property
+    def max_ranks_per_task(self) -> int | None:
+        """The coupled material transpose requires the entire interface on one rank."""
+        if (
+            self.control_sensitivities is not None
+            and self.effective_simulation.physics == "coupled"
+        ):
+            return 1
+        return None
 
     def __init__(
         self,
@@ -179,6 +232,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         self.checkpoint = checkpoint or CheckpointSchedule()
         if not isinstance(self.checkpoint, CheckpointSchedule):
             raise TypeError("Expected CheckpointSchedule")
+        self._staged_observations: tuple[str, Path, tuple[int, ...] | None] | None = (
+            None
+        )
         self.restart = None if restart is None else _path(restart, "restart")
         self.control_sensitivities = self._control_request(
             control_sensitivities, simulation.project_path
@@ -212,20 +268,59 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             {
                 "active",
                 "observed",
+                "observed_source_basis",
+                "observed_missing",
                 "current",
                 "gradient",
                 "objective",
                 "misfit",
                 "slots",
                 "ram_slots",
+                "value_only",
+                "state_output",
+                "manifest",
+                "min_support",
+                "Regularization",
+                "Smoothing",
+                "raw_gradient",
             },
             "control_sensitivities",
         )
         root = Path.cwd() if project is None else Path(project)
+        if config.get("observed_missing", "error") not in (
+            "error",
+            "zero",
+            "zeros",
+            "warn",
+            "warning",
+        ):
+            raise ValueError("Invalid transient observed_missing policy")
+        if config.get("observed_source_basis", "source_encoding") not in (
+            "source_encoding",
+            "source_geometry",
+        ):
+            raise ValueError(
+                "control_sensitivities.observed_source_basis must be source_geometry or source_encoding"
+            )
         for name in ("observed", "current"):
             if name in config or name == "observed":
                 path = _path(config.get(name), f"control_sensitivities.{name}")
                 config[name] = str((root / path).resolve())
+        if "Regularization" in config:
+            config["Regularization"] = TransientJob._control_regularization(
+                config["Regularization"], root
+            )
+        if "Smoothing" in config:
+            if not isinstance(config["Smoothing"], Mapping):
+                raise TypeError("control_sensitivities.Smoothing must be a mapping")
+            config["Smoothing"] = copy.deepcopy(dict(config["Smoothing"]))
+        if "raw_gradient" in config:
+            path = _path(config["raw_gradient"], "control_sensitivities.raw_gradient")
+            if Path(path).is_absolute():
+                raise ValueError(
+                    "control_sensitivities.raw_gradient must be a result-relative HDF5 file"
+                )
+            config["raw_gradient"] = path
         if "active" in config:
             active = config["active"]
             if (
@@ -250,6 +345,26 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             raise ValueError(
                 "The control gradient and objective need distinct output files"
             )
+        for name in ("state_output", "manifest"):
+            if name in config:
+                path = _path(config[name], f"control_sensitivities.{name}")
+                if Path(path).is_absolute():
+                    raise ValueError(
+                        f"control_sensitivities.{name} must be a result-relative file"
+                    )
+                config[name] = path
+        if "value_only" in config:
+            if not isinstance(config["value_only"], bool):
+                raise ValueError("control_sensitivities.value_only must be a boolean")
+        if "min_support" in config:
+            support = _number(
+                config["min_support"], "control_sensitivities.min_support"
+            )
+            if support < 0:
+                raise ValueError(
+                    "control_sensitivities.min_support must be nonnegative"
+                )
+            config["min_support"] = support
         for name, minimum in (("slots", 1), ("ram_slots", 0)):
             if name in config:
                 config[name] = _count(
@@ -262,11 +377,67 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         return config
 
     @staticmethod
+    def _control_regularization(request: Any, root: Path) -> dict[str, Any]:
+        """Normalize a transient ``Regularization`` (Sauce evaluates it in the job).
+
+        Its configuration keys are those of the native regularization callback
+        (``SmoothingConfig.to_control_fs()``); ``model``, ``context`` and
+        ``reference`` are input control files, ``context_output`` a
+        result-relative output. The callback keys are rejected: the job adds
+        the energy to its own objective.
+        """
+        if not isinstance(request, Mapping):
+            raise TypeError("control_sensitivities.Regularization must be a mapping")
+        config = copy.deepcopy(dict(request))
+        callback = sorted(set(config) & _REGULARIZATION_CALLBACK_KEYS)
+        if callback:
+            raise ValueError(
+                "a transient job evaluates its Regularization itself; remove the "
+                f"callback keys {callback}"
+            )
+        for name in ("model", "context", "reference"):
+            if name in config:
+                path = _path(
+                    config[name], f"control_sensitivities.Regularization.{name}"
+                )
+                config[name] = str((root / path).resolve())
+        if "context_output" in config:
+            path = _path(
+                config["context_output"],
+                "control_sensitivities.Regularization.context_output",
+            )
+            if Path(path).is_absolute():
+                raise ValueError(
+                    "control_sensitivities.Regularization.context_output must be "
+                    "result-relative"
+                )
+            config["context_output"] = path
+        if "active" in config:
+            active = config["active"]
+            if (
+                not isinstance(active, (list, tuple))
+                or not active
+                or any(not isinstance(name, str) or not name.strip() for name in active)
+            ):
+                raise ValueError(
+                    "control_sensitivities.Regularization.active must name model controls"
+                )
+            config["active"] = list(active)
+        return config
+
+    @staticmethod
     def _control_misfit(request: Mapping[str, Any]) -> dict[str, Any]:
         """Serialize receiver-objective settings for the native time-domain solver."""
         config = _fields(
             request,
-            {"comparison", "objective", "band_hz", "windows", "focus_half_width"},
+            {
+                "comparison",
+                "objective",
+                "band_hz",
+                "windows",
+                "focus_half_width",
+                "transport_density",
+            },
             "transient misfit",
         )
         comparison = config.get("comparison", "waveform")
@@ -296,6 +467,16 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             config["focus_half_width"] = half_width
         elif "focus_half_width" in config:
             raise ValueError("focus_half_width requires focusing comparison")
+        if "transport_density" in config:
+            density = config["transport_density"]
+            if config["comparison"] != "wasserstein":
+                raise ValueError("transport_density requires wasserstein comparison")
+            if not isinstance(density, str) or density.lower() not in {
+                "softplus",
+                "signed_energy",
+            }:
+                raise ValueError("transport_density must be softplus or signed_energy")
+            config["transport_density"] = density.lower()
         if "band_hz" in config:
             band = config["band_hz"]
             if not isinstance(band, (tuple, list)) or len(band) != 2:
@@ -368,8 +549,14 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         if "footprint" in rows[0] or "footprint" in defaults:
             raise ValueError("Source motion does not support surface footprints")
 
+    @_in_simulation_units
     def _simulation_overrides_payload(self) -> dict:
-        """Resolve transient defaults per job, preserving explicit simulation choices."""
+        """Resolve transient defaults per job, preserving explicit simulation choices.
+
+        Bare lengths, such as acquisition motion paths, are read in the
+        simulation's default units (its own, its project's, else SI), also
+        when this runs outside ``to_fs``.
+        """
         from frequensolve.simulation.overrides import merge_simulation_overrides
 
         explicit = super()._simulation_overrides_payload()
@@ -396,11 +583,17 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         adapt = getattr(simulation.mesh, "adapt", None)
         if adapt is None and self.time.f_max is not None:
             defaults["Mesh"] = {
-                "adapt": {"elems_per_wave": 2, "order": 2, "f_adapt": self.time.f_max}
+                "adapt": {
+                    "elems_per_wave": 2,
+                    "order": 2,
+                    "f_adapt": contract_quantity(self.time.f_max, "Hz"),
+                }
             }
         elif adapt is not None:
             if adapt.f_adapt is None and self.time.f_max is not None:
-                defaults["Mesh"] = {"adapt": {"f_adapt": self.time.f_max}}
+                defaults["Mesh"] = {
+                    "adapt": {"f_adapt": contract_quantity(self.time.f_max, "Hz")}
+                }
         result = merge_simulation_overrides(defaults, explicit)
         from frequensolve.simulation._acquisition_motion import (
             compile_receivers,
@@ -440,7 +633,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 acquisition=a.to_fs(),
                 physics=simulation.physics,
                 dimension=simulation.dimension,
-                length_units=simulation.units.defaults.get("length"),
+                length_units=_simulation_length_units(simulation),
                 time=self._resolved_time_for(a).to_fs(),
                 source=self.source.to_fs(),
                 receiver_moves=receiver_moves,
@@ -472,7 +665,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 self.source,
                 simulation.physics,
                 simulation.dimension,
-                length_units=simulation.units.defaults.get("length"),
+                length_units=_simulation_length_units(simulation),
             )
             # One coherent physical experiment; ordinary stationary catalogs retain identity batching.
             a.source_encoding = SourceEncoding.dense(
@@ -498,7 +691,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 transient=True,
                 dimension=simulation.dimension,
                 steps=steps,
-                length_units=simulation.units.defaults.get("length"),
+                length_units=_simulation_length_units(simulation),
             )
         from frequensolve.util.mixins import ExportContext
 
@@ -537,8 +730,22 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             else operation_result_path(root, "transient")
         )
 
+    def _source_fingerprint(self, payload: dict) -> dict:
+        """Compare external operators for reuse without invalidating recorded traces."""
+        from frequensolve.seismic._source_basis import source_basis
+
+        acquisition = getattr(self.effective_simulation, "acquisition", None)
+        if acquisition is not None:
+            external = source_basis(acquisition, external_only=True)
+            if external:
+                payload["external_sources"] = external
+        return payload
+
+    def fingerprint_payload(self) -> dict:
+        return self._source_fingerprint(super().fingerprint_payload())
+
     def task_fingerprint_payload(self, task: Any) -> Any:
-        payload = super().task_fingerprint_payload(task)
+        payload = self._source_fingerprint(super().task_fingerprint_payload(task))
         if self.n_modes is not None:
             payload["azimuthal_mode"] = self.mode_for_task(task)
         return payload
@@ -622,8 +829,8 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         )
         if not quanta["preferred"]:
             return self.time
-        dt = _aligned_timestep(cap, quanta)
-        return self.time.with_dt(dt)
+        dt = _aligned_timestep(cap, quanta, self.time.end - self.time.start)
+        return self.time if dt is None else self.time.with_dt(_known(dt))
 
     @property
     def resolved_time(self) -> TimeIntegration:
@@ -665,7 +872,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             or grid.get("method") != time.method_name
         ):
             raise ValueError("Transient time grid does not match the requested method")
-        resolved = time.with_dt(grid["time_step"])
+        # The solver records seconds. Preserve that unit when another job
+        # reuses the grid, for example during transient inversion.
+        resolved = time.with_dt(_known(grid["time_step"]))
         assert resolved.dt is not None
         bound = float(grid["stability_bound"])
         macro_step = float(grid.get("initial_macro_step", grid["time_step"]))
@@ -718,7 +927,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 "mass_damping must be a finite nonnegative rate in inverse seconds"
             )
         if damping:
-            payload["mass_damping"] = float(damping)
+            payload["mass_damping"] = contract_quantity(float(damping), "1/s")
         if self._trace_schedule is not None:
             payload["trace_output"] = self._trace_schedule.to_fs(legacy=True)
         if any(schedules.values()) or not self.outputs.trace_enabled:
@@ -748,9 +957,12 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 )
             )
         if time.cfl is not None and time.dt is None:
-            payload["alignment"] = _schedule_quanta(
-                time.start, self._schedule_inputs(schedules, acquisition)
-            )
+            payload["alignment"] = {
+                key: contract_quantity(value, "s")
+                for key, value in _schedule_quanta(
+                    time.start, self._schedule_inputs(schedules, acquisition)
+                ).items()
+            }
         if self.n_modes is not None:
             payload["n_modes"] = self.n_modes
         if self.restart is not None:
@@ -774,7 +986,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 self.source,
                 sim.physics,
                 cast(int, sim.dimension),
-                length_units=sim.units.defaults.get("length"),
+                length_units=_simulation_length_units(sim),
             )
         return payload
 
@@ -788,7 +1000,10 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         ):
             return {"type": "dirac"}
         if hasattr(self, "_imported_point_source"):
-            return copy.deepcopy(self._imported_point_source)
+            imported = copy.deepcopy(self._imported_point_source)
+            if "f_max" in imported:
+                imported["f_max"] = contract_quantity(imported["f_max"], "Hz")
+            return imported
         if self.time.f_max is not None:
             frequency = self.time.f_max
         else:
@@ -834,7 +1049,11 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             raise ValueError(
                 "Automatic point sources require time.f_max or a positive source/mesh bandwidth"
             )
-        return {"type": "gaussian", "f_max": frequency, "amplitude_ratio": 0.98}
+        return {
+            "type": "gaussian",
+            "f_max": contract_quantity(frequency, "Hz"),
+            "amplitude_ratio": 0.98,
+        }
 
     def to_fs(self, ctx: Any = None, *, project_relative: Any = False) -> dict:
         payload = super().to_fs(ctx, project_relative=project_relative)
@@ -906,10 +1125,13 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             "Time",
         )
         n_modes = config.pop("n_modes", None)
-        mass_damping = config.pop("mass_damping", 0.0)
+        mass_damping = contract_values(config, {"mass_damping": "1/s"}).pop(
+            "mass_damping", 0.0
+        )
+        config.pop("mass_damping", None)
         point_source_config = config.pop("point_source", {"type": "dirac"})
         point_source_config = _fields(
-            point_source_config,
+            contract_values(point_source_config, {"f_max": "Hz"}),
             {"type", "f_max", "amplitude_ratio"},
             "Time.point_source",
         )
@@ -960,6 +1182,15 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                         project_path=project_path or data.get("project_path"),
                         source_project=data.get("project_path"),
                     )
+            regularization = controls.get("Regularization") or {}
+            for key in _REGULARIZATION_INPUTS:
+                if key in regularization:
+                    regularization[key] = _resolve_saved_job_path(
+                        regularization[key],
+                        base_path=base_path,
+                        project_path=project_path or data.get("project_path"),
+                        source_project=data.get("project_path"),
+                    )
         job = cls(
             data["name"],
             sim,
@@ -987,7 +1218,10 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         if requests and job.time._step_cap is not None:
             resolved_dt = job.resolved_time.dt
             if resolved_dt is None or not np.isclose(
-                config["time_step"], resolved_dt, rtol=1e-12, atol=0
+                contract_value(config["time_step"], "s", "time_step"),
+                resolved_dt,
+                rtol=1e-12,
+                atol=0,
             ):
                 raise ValueError(
                     "Saved time_step differs from the output-aligned integration grid"
@@ -1070,17 +1304,43 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                     )
         return kinds
 
+    def _validate_window_layout(self, acquisition: Any) -> None:
+        """Match receiver-specific windows to the receivers and sources the solver numbers."""
+
+        misfit = (self.control_sensitivities or {}).get("misfit") or {}
+        windows = [w for w in misfit.get("windows", ()) if "receiver_ids" in w]
+        if not windows:
+            return
+        receivers = acquisition.known_receiver_count()
+        sources = acquisition.known_source_field_count()
+        for window in windows:
+            count = len(window["receiver_ids"])
+            if receivers is not None and count != receivers:
+                raise ValueError(
+                    f"Time window receiver_ids list {count} receivers; the acquisition "
+                    f"has {receivers} and each must appear once"
+                )
+            rows = np.shape(window["start"])
+            if sources is not None and len(rows) == 2 and rows[0] != sources:
+                raise ValueError(
+                    f"Shot-specific time window bounds have {rows[0]} rows; the "
+                    f"acquisition has {sources} sources"
+                )
+
     def validate_outputs(self) -> None:
         """Validate the supported physical and output boundary before export."""
         sim: Any = self.effective_simulation
         if self.control_sensitivities is not None:
+            # Coupled physics and PML layers depend on the solver catalog,
+            # which the site checks before the run.
             if (
-                sim.physics not in {"acoustic", "elastic"}
+                sim.physics not in {"acoustic", "elastic", "coupled"}
                 or sim.axisymmetric
                 or self.n_modes is not None
             ):
                 raise ValueError(
-                    "Transient material sensitivities require Cartesian acoustic or elastic physics"
+                    "Transient material sensitivities require Cartesian acoustic, "
+                    "elastic or coupled physics"
                 )
             if self.point_source != "dirac" or self.source_motion is not None:
                 raise ValueError(
@@ -1094,6 +1354,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 raise ValueError(
                     "Transient material sensitivities write a control covector and scalar objective"
                 )
+            self._validate_window_layout(sim.acquisition)
         schedules = self._request_schedules(sim.acquisition)
         time = self._resolved_time_for(sim.acquisition)
         self._output_schedule.validate(time, legacy=True)
@@ -1503,30 +1764,10 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         if path is None:
             return 0
         if self.time.method_name in _EXPLICIT_SCHEMES:
-            try:
-                magic, *fields = (path / "explicit_latest").read_text().split()
-                generation, step, ranks = map(int, fields)
-            except ValueError as exc:
-                raise ValueError("Invalid explicit restart manifest") from exc
-            time = self.resolved_time
-            if (
-                magic != "FS_EXPLICIT_1"
-                or generation <= 0
-                or ranks < 1
-                or step < 0
-                or (time.dt is not None and step > time.steps)
-            ):
-                raise ValueError("Invalid explicit restart manifest")
-            for rank in range(ranks):
-                payload = path / f"explicit_{generation}_R{rank}.bin"
-                if not payload.is_file():
-                    raise FileNotFoundError(payload)
-            return step
-        mode = self.mode_for_task(task)
+            return self._explicit_restart_step(path, task)
         if self.n_modes is not None:
-            path = path / "modes" / f"mode_{mode:06d}"
-            if int((path / "azimuthal_mode_R00000.txt").read_text()) != mode:
-                raise ValueError("Checkpoint azimuthal_mode differs from task")
+            # Sauce checks the checkpoint's azimuthal-mode identity on restart.
+            path = path / "modes" / f"mode_{self.mode_for_task(task):06d}"
         with h5py.File(path / "newmark_manifest_R00000.h5", "r") as h5:
             layout = np.asarray(h5["layout"][()]).reshape(-1)
             scheme = np.asarray(h5["scheme"][()]).reshape(-1)
@@ -1575,6 +1816,77 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             )
         return step
 
+    def _explicit_restart_step(self, path: Path, task: Any) -> int:
+        """Read the step of an explicit ``explicit_state.h5`` checkpoint.
+
+        Sauce publishes one container per checkpoint directory (per azimuthal
+        mode under ``modes/mode_XXXXXX``), replaced atomically at every
+        checkpoint, so it always holds the latest accepted state. Its
+        ``/layout`` is ``[version, step, ranks, dimension]`` and its
+        ``/scheme`` is ``[start, end, dt, beta, gamma]``. A fixed-mesh run may
+        extend the end time; Sauce checks the integrator coefficients and the
+        partition when it opens the container.
+        """
+        if self.n_modes is not None:
+            path = path / "modes" / f"mode_{self.mode_for_task(task):06d}"
+        container = path / _EXPLICIT_STATE_FILE
+        if not container.is_file():
+            raise FileNotFoundError(
+                f"Explicit restart requires {container}, the checkpoint a "
+                "TransientJob with a checkpoint stride writes"
+            )
+        try:
+            with h5py.File(container, "r") as h5:
+                layout = np.asarray(h5["layout"][()]).reshape(-1)
+                scheme = np.asarray(h5["scheme"][()], dtype=float).reshape(-1)
+        except (OSError, KeyError) as exc:
+            raise ValueError(
+                f"Invalid explicit restart container {container}: {exc}"
+            ) from exc
+        if layout.shape != (4,) or scheme.shape != (5,):
+            raise ValueError(f"Invalid explicit restart container {container}")
+        version, step, ranks, dimension = (int(value) for value in layout)
+        if version != _EXPLICIT_STATE_VERSION:
+            raise ValueError(
+                f"Explicit restart container {container} has format version "
+                f"{version}; this SDK reads version {_EXPLICIT_STATE_VERSION}"
+            )
+        simulation = self.effective_simulation
+        if dimension != simulation.dimension:
+            raise ValueError(
+                f"Explicit restart container {container} is {dimension}D; "
+                f"this job is {simulation.dimension}D"
+            )
+        if ranks < 1:
+            raise ValueError(f"Invalid explicit restart container {container}")
+        time = self.resolved_time
+        tolerance = float(64 * np.finfo(float).eps)
+        saved_start, saved_end, saved_dt = (float(value) for value in scheme[:3])
+        if not np.isclose(saved_start, time.start, rtol=tolerance, atol=0):
+            raise ValueError(
+                f"Explicit restart starts at {saved_start:g} s; this job starts "
+                f"at {time.start:g} s"
+            )
+        if time.dt is not None and not np.isclose(
+            saved_dt, time.dt, rtol=tolerance, atol=0
+        ):
+            raise ValueError(
+                f"Explicit restart time step {saved_dt:g} s differs from this "
+                f"job's {time.dt:g} s"
+            )
+        # A CFL-chosen step is known only after the solver's mesh setup.
+        end = time.actual_end if time.dt is not None else time.end
+        if saved_end > end * (1 + tolerance):
+            raise ValueError(
+                f"Explicit restart interval ends at {saved_end:g} s, after this "
+                f"job's end {end:g} s"
+            )
+        if step < 0 or (time.dt is not None and step > time.steps):
+            raise ValueError(
+                f"Explicit restart step {step} is outside this job's interval"
+            )
+        return step
+
     def _external_input_fingerprint(self) -> Any:
         try:
             return self._refresh_external_input_fingerprint(require_inputs=True)
@@ -1587,17 +1899,39 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             return dict(recorded)
 
     def _refresh_external_input_fingerprint_for_save(self) -> None:
+        # Snapshot the submitted operator before an external file can be
+        # replaced. Publish it only when this attempt produces traces.
+        self._submitted_source_basis = self._recording_basis()
         try:
             self._external_input_fingerprint()
         except FileNotFoundError:
             self._external_input_fingerprint_cache = None
 
+    def _recording_basis(self) -> dict[str, str | None] | None:
+        if (
+            not self.outputs.trace_enabled
+            or self.control_sensitivities is not None
+            or self.n_modes is not None
+        ):
+            return None
+        from frequensolve.seismic._source_basis import source_basis
+
+        acquisition = getattr(self.effective_simulation, "acquisition", None)
+        return source_basis(acquisition) if acquisition is not None else None
+
     def _input_fingerprint_payload(self) -> dict:
+        controls = self.control_sensitivities or {}
         inputs = {
             key: self._path_content_fingerprint(Path(value))
-            for key, value in (self.control_sensitivities or {}).items()
+            for key, value in controls.items()
             if key in {"observed", "current"}
         }
+        regularization = controls.get("Regularization") or {}
+        for key in _REGULARIZATION_INPUTS:
+            if key in regularization:
+                inputs[f"regularization_{key}"] = self._path_content_fingerprint(
+                    Path(regularization[key])
+                )
         path = self._restart_path()
         if path is None:
             return inputs
@@ -1642,6 +1976,20 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     def result_manifest_file(self) -> Path:
         return self.task_manifest_file(1)
 
+    @property
+    def run_metadata(self) -> RunMetadata:
+        """Return solver and Python metadata, including transient artifacts.
+
+        A single-trajectory run commits its artifacts as the ``transient``
+        operation; an azimuthal-mode run commits them per task.
+        """
+
+        return RunMetadata.read(
+            self._result_path,
+            tasks=range(1, self.n_tasks + 1),
+            operations=("transient",) if self.n_modes is None else (),
+        )
+
     def _control_artifact(self, name: str) -> Path:
         result = self.operation_result()
         for artifact in result.artifacts:
@@ -1656,9 +2004,42 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
 
     @property
     def control_objective_value(self) -> float:
-        """Read the committed scalar receiver objective."""
+        """Read the committed objective: the trace misfit plus any native regularization."""
         with h5py.File(self._control_artifact("control_objective"), "r") as file:
             return float(file["value"][()])
+
+    @property
+    def control_objective_terms(self) -> dict[str, Any]:
+        """Return the committed objective and its parts.
+
+        ``value`` is the objective; ``misfit`` the trace term and
+        ``regularization`` the native model regularization of a
+        ``Regularization`` request (zero without one).
+        ``regularization_in_gradient`` tells whether the covector holds the
+        regularization gradient (Tikhonov) or the data term only (TV/TGV).
+        """
+        with h5py.File(self._control_artifact("control_objective"), "r") as file:
+            value = float(file["value"][()])
+            if "regularization" not in file:
+                return {
+                    "value": value,
+                    "misfit": value,
+                    "regularization": 0.0,
+                    "regularization_in_gradient": False,
+                }
+            return {
+                "value": value,
+                "misfit": float(file["misfit"][()]),
+                "regularization": float(file["regularization"][()]),
+                "regularization_in_gradient": bool(
+                    file["regularization_in_gradient"][()]
+                ),
+            }
+
+    @property
+    def control_regularization_context(self) -> Path:
+        """Return the regularization context this job prepared (no ``context`` given)."""
+        return self._control_artifact("regularization_context")
 
     @staticmethod
     def _payload_for_layout(
@@ -1692,7 +2073,15 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         return files
 
     def operation_result(self, *, result_path: Any = None, task: Any = 1) -> Any:
-        """Read a committed result and require the current saved input digests."""
+        """Read a committed result and require the current saved input digests.
+
+        A rebuilt job that was never saved in this session is saved first, as
+        submitting it would, so its identity is that of the job JSON it
+        writes: an unchanged job reopens its completed result, a changed one
+        no longer matches it.
+        """
+        # Bind (and if needed write) the saved documents before reading them.
+        expected = self._artifact_contract_fingerprints()
         saved_inputs = (
             json.loads(self.job_file.read_text())
             .get("artifact_contract", {})
@@ -1718,10 +2107,17 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 raise ValueError(
                     "Transient result angular partition does not match this task"
                 )
-        expected = self._artifact_contract_fingerprints()
         candidates = [expected] if expected is not None else []
         candidates.extend(self.downloaded_task_fingerprints())
-        if not result.successful or not any(
+        if not result.successful:
+            raise ValueError("Transient result is failed; resubmit the job to rerun it")
+        if not candidates:
+            raise ValueError(
+                "Transient result cannot be matched to the saved job inputs: "
+                "the job changed since it was saved, or it cannot be saved; "
+                "save it (job.save()) and resubmit it to rerun"
+            )
+        if not any(
             all(
                 k in p and result.fingerprints.get(k) == p[k]
                 for k in ("job", "simulation", "outputs")
@@ -1729,7 +2125,8 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             for p in candidates
         ):
             raise ValueError(
-                "Transient result is failed or does not match the saved job inputs"
+                "Transient result does not match the saved job inputs; "
+                "resubmit the job to rerun it"
             )
         return result
 
@@ -1835,6 +2232,10 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         return (
             task == 1
             and state.get("fingerprint") == self.fingerprint()
+            and (
+                not state.get("source_basis")
+                or state["source_basis"] == self._recording_basis()
+            )
             and state.get("status") in {"completed", "skipped"}
             and self.results_exist()
         )
@@ -1945,6 +2346,21 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 if k not in {"status", "tasks", "fingerprint", "task_summary"}
             }
         )
+        if (
+            complete
+            and self.outputs.trace_enabled
+            and self.control_sensitivities is None
+        ):
+            # Reuse must never stamp today's weights onto yesterday's traces.
+            if status == "skipped":
+                basis = self.run_state().get("source_basis")
+            else:
+                basis = (
+                    getattr(self, "_submitted_source_basis", None)
+                    or self._recording_basis()
+                )
+            if basis is not None:
+                payload["source_basis"] = basis
         self._write_json_file(self.run_state_file, payload)
         return self.run_state_file
 
@@ -2006,6 +2422,16 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             if self.n_modes is not None
             else self.operation_result()
         )
+
+    def _problem_size_results(self) -> list[tuple[int, Any]]:
+        """Return the committed transient results (one per azimuthal mode)."""
+        try:
+            results = self.results
+        except (OSError, ValueError):
+            return []
+        if isinstance(results, dict):
+            return [(index + 1, result) for index, result in results.items()]
+        return [(1, results)]
 
     def frequency_status(self) -> Any:
         """Report trajectories through the common task-status API."""
@@ -2180,25 +2606,23 @@ def _validate_paraview(
         )
 
 
-def _transient_attenuation_model(model: Any) -> str | None:
-    """Return the transient attenuation model, rejecting frequency-domain laws."""
-    if model is None:
-        return None
+def _transient_attenuation_model(model: Any) -> str:
+    """Return the attenuation law a transient run applies: ``"gsls"`` or ``"none"``.
+
+    Kjartansson, including the solver default an unset law resolves to, is a
+    frequency-domain law; transient runs ignore it and propagate without
+    attenuation. Validation reports that as a notice
+    (``model.attenuation.ignored``), so a model file stays usable in both job
+    types. Unknown law names are rejected.
+    """
     name = getattr(model, "attenuation_model", None)
-    normalized = name.strip().casefold() if isinstance(name, str) else name
-    if normalized not in {"none", "gsls"}:
-        shown = "kjartansson (solver default)" if name is None else repr(name)
-        raise ValueError(
-            f"TransientJob does not support model attenuation {shown}; "
-            "transient attenuation needs model.attenuation_model='gsls' "
-            "(or 'none' for lossless)"
-        )
-    if normalized == "gsls":
-        build = getattr(model, "_attenuation_config", None)
-        config = build() if callable(build) else None
-        if config is not None:
-            config.validate()
-    return normalized
+    if name is None or _normalize_model(name) != "gsls":
+        return "none"
+    build = getattr(model, "_attenuation_config", None)
+    config = build() if callable(build) else None
+    if config is not None:
+        config.validate()
+    return "gsls"
 
 
 def _transient_projection(simulation: Any) -> Any:

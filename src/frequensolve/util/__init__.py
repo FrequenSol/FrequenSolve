@@ -8,9 +8,18 @@ from typing import Any
 
 from frequensolve._exports import unique_exports
 
-_PUBLIC_MODULE_ORDER = ("fft", "fields", "mixins", "named_list", "physics", "store")
+_PUBLIC_MODULE_ORDER = (
+    "fft",
+    "fields",
+    "input_hashing",
+    "mixins",
+    "named_list",
+    "physics",
+    "store",
+)
 _PUBLIC_API_LOCK = threading.RLock()
 _PUBLIC_API_LOADED = False
+__all__: list[str]
 
 
 def _load_public_api() -> None:

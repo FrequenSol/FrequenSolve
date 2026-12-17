@@ -4,6 +4,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pytest
+import xarray as xr
 from jsonschema import Draft202012Validator
 from referencing import Registry, Resource
 
@@ -398,7 +399,7 @@ def test_fwi_linearize_matches_pinned_example_shape(tmp_path):
     assert _shape(payload["fwi_operator"]) == expected
     assert payload["control_sensitivities"] == {
         **example["control_sensitivities"],
-        "quadrature": "auto",
+        "quadrature": "wavefield",
     }
     assert payload["Imaging"] == {}
     assert payload["workflow"] == "fwi_operator"
@@ -581,7 +582,7 @@ def test_fwi_wri_payloads_match_pinned_examples(tmp_path):
     assert _shape(payload["fwi_operator"]) == example["fwi_operator"]
     assert payload["control_sensitivities"] == {
         **example["control_sensitivities"],
-        "quadrature": "auto",
+        "quadrature": "wavefield",
     }
     _round_trip(wri)
 
@@ -630,7 +631,7 @@ def test_fwi_wri_payloads_match_pinned_examples(tmp_path):
     assert _shape(payload["fwi_operator"]) == example["fwi_operator"]
     assert payload["control_sensitivities"] == {
         **example["control_sensitivities"],
-        "quadrature": "auto",
+        "quadrature": "wavefield",
     }
     loaded = _round_trip(schur)
     assert loaded.direction == tmp_path / "direction.h5"
@@ -645,7 +646,7 @@ def test_fwi_wri_payloads_match_pinned_examples(tmp_path):
         wri={"penalty": 10.0, "receiver_groups": ["pressure", "motion"]},
     )
     payload = _assert_valid(groups.to_fs())
-    assert payload["control_sensitivities"] == {"quadrature": "auto"}
+    assert payload["control_sensitivities"] == {"quadrature": "wavefield"}
 
 
 @pytest.mark.parametrize("formulation", [None, "centered", "original"])
@@ -998,7 +999,7 @@ def test_fwi_smoothing_binds_the_smooth_postprocess_to_covector_parts(tmp_path):
     )
     payload = _assert_valid(job.to_fs())
     assert payload["control_sensitivities"] == {
-        "quadrature": "auto",
+        "quadrature": "wavefield",
         "active": ["vp", "rho"],
         "gradient": str(job.covector),
         "Smoothing": {
@@ -2232,6 +2233,70 @@ def test_control_gradient_fingerprints_include_observed_and_direction(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_image_kernel_preserves_independent_tap_tables(tmp_path):
+    sim = _elastic_simulation(tmp_path)
+    grid = CartesianGrid(x=[0, 25, 50], z=[0, 25], units="m")
+    lags = {"kind": "half_lag", "units": "ms", "half_lags": [-10, 0, 10]}
+    offsets = {
+        "kind": "half_offset",
+        "range": {"x": [-1, 1]},
+        "weights": [0.5, 1, 2],
+    }
+    job = ImageKernelJob(
+        "gathers",
+        sim,
+        [5.0],
+        grid=grid,
+        images={
+            "regular": "velocity",
+            "lags": {"IC": "velocity", "extension": lags},
+            "offsets": ImageSpec("fwi:elastic", "vp", [1], extension=offsets),
+        },
+    )
+    expected = [
+        {"name": "regular", "IC": "velocity"},
+        {"name": "lags", "IC": "velocity", "extension": lags},
+        {
+            "name": "offsets",
+            "IC": "fwi:elastic",
+            "property": "vp",
+            "sources": [1],
+            "extension": offsets,
+        },
+    ]
+    images = job.to_fs()["Imaging"]["images"]
+    assert images == expected
+    assert job.images["regular"] != job.images["lags"]
+    assert "half_lag" in repr(job.images["lags"])
+    images[1]["extension"]["half_lags"][0] = -50
+    offsets["range"]["x"][0] = -5
+    loaded = BaseJob.load(job.save())
+    assert loaded.images == job.images
+    saved = loaded.to_fs()["Imaging"]["images"]
+    assert saved[1]["extension"]["half_lags"] == [-10, 0, 10]
+    assert saved[2]["extension"]["range"]["x"] == [-1, 1]
+    assert saved[2]["extension"]["weights"] == [0.5, 1, 2]
+
+
+def test_image_kernel_rejects_incompatible_extensions(tmp_path):
+    extension = {"kind": "half_offset", "range": {"x": [-1, 1]}}
+    with pytest.raises(TypeError, match="mapping"):
+        ImageSpec("velocity", extension="half_offset")
+    with pytest.raises(ValueError, match="kind"):
+        ImageSpec("velocity", extension={"kind": "unknown"})
+    with pytest.raises(ValueError, match="pointwise"):
+        ImageSpec("k_split", extension=extension)
+    with pytest.raises(ValueError, match="extended_image"):
+        ImageKernelJob(
+            "ambiguous",
+            _elastic_simulation(tmp_path),
+            [5.0],
+            grid=CartesianGrid(x=[0, 25], z=[0, 25], units="m"),
+            images={"offsets": ImageSpec("velocity", extension=extension)},
+            extended_image={},
+        )
+
+
 def test_image_kernel_rtm_serializes_imaging_block(tmp_path):
     sim = _elastic_simulation(tmp_path)
     observed = tmp_path / "observed" / "traces"
@@ -2296,6 +2361,24 @@ def test_image_kernel_rtm_serializes_imaging_block(tmp_path):
     assert loaded.extra == {"post_process": True}
     # Imaging.Smoothing reloads as its Sauce mapping; the emitted contract matches.
     assert loaded._smoothing_payload() == job._smoothing_payload()
+
+
+def test_image_kernel_images_use_the_grid_or_model_length_units(tmp_path):
+    # Images overlay ControlVector.to_grid renderings on the same grid.
+    sim = _elastic_simulation(tmp_path)
+
+    def job(grid):
+        return ImageKernelJob(
+            "rtm", sim, [5.0], grid=grid, images={"pressure": "pressure"}
+        )
+
+    grid = CartesianGrid(n=[3, 2], x0=[0.0, 0.0], x1=[1000.0, 1000.0], units="m")
+    assert job(grid)._image_length_units() == "m"
+    # Unitless grids are in the simulation's default length: SI unless set.
+    grid = CartesianGrid(n=[3, 2], x0=[0.0, 0.0], x1=[1.0, 1.0])
+    assert job(grid)._image_length_units() == "m"
+    sim.units.defaults["length"] = "km"
+    assert job(grid)._image_length_units() == "km"
 
 
 def test_image_kernel_project_relative_export_and_zero_data(tmp_path):
@@ -2598,6 +2681,67 @@ def test_smooth_job_wraps_fwi_covector_parts(tmp_path):
     assert isinstance(loaded.source_job, FWIOperatorJob)
 
 
+def test_direct_imaging_jobs_align_labelled_frequency_weights(tmp_path):
+    sim = _saved_simulation(tmp_path / "acoustic")
+    elastic = _elastic_simulation(tmp_path / "elastic")
+    grid = CartesianGrid(n=[3, 2], x0=[0.0, 0.0], x1=[1.0, 1.0])
+    weights = xr.DataArray(
+        [1.25, 0.25],
+        dims="frequency",
+        coords={
+            "frequency": (
+                "frequency",
+                np.array([0.006, 0.004], dtype="f4"),
+                {"units": "kHz"},
+            )
+        },
+    )
+    f = [4.0, 6.0]
+    image = ImageKernelJob(
+        "rtm",
+        elastic,
+        f,
+        grid=grid,
+        images={"vp": ("fwi:elastic", "vp")},
+        weights=weights,
+    )
+    smooth = SmoothJob(image, smoothing=SmoothingConfig(kind="tv"), weights=weights)
+    control = ControlGradientJob(
+        "gradient",
+        sim,
+        f,
+        kind="rtm",
+        observed="obs.h5",
+        gradient="gradient.h5",
+        active=["vp"],
+        weights=weights,
+    )
+    fwi = FWIOperatorJob(
+        "linearize",
+        sim,
+        f,
+        action="linearize",
+        active=["model.acoustic_vp"],
+        state="state.json",
+        covector="gradient.h5",
+        control_active=["vp"],
+        weights=weights,
+    )
+    for job, section in (
+        (image, "Imaging"),
+        (smooth, "Imaging"),
+        (control, "control_sensitivities"),
+        (fwi, "control_sensitivities"),
+    ):
+        assert job.to_fs()[section]["weights"] == [0.25, 1.25]
+    with pytest.raises(ValueError, match="frequency labels"):
+        SmoothJob(
+            image,
+            smoothing=SmoothingConfig(kind="tv"),
+            weights=weights.assign_coords(frequency=[1.0, 2.0]),
+        )
+
+
 def test_smooth_job_wraps_cartesian_images(tmp_path):
     sim = _elastic_simulation(tmp_path)
     grid = CartesianGrid(n=[3, 2], x0=[0.0, 0.0], x1=[1.0, 1.0])
@@ -2682,6 +2826,7 @@ def test_smooth_job_input_vector_uses_control_sensitivities_input(tmp_path):
         "source.1.position",
     ]
     assert payload["control_sensitivities"] == {
+        "quadrature": "wavefield",
         "input": str(vector),
         "gradient": str(smooth.gradient),
         "active": ["rho", "vp"],
@@ -3134,9 +3279,37 @@ def test_intersected_wri_rejects_implicit_curvature(tmp_path, quadrature):
         )
 
 
-def test_sensitivity_quadrature_defaults_to_auto(tmp_path):
+@pytest.mark.parametrize("action", ["linearize", "vjp", "jvp", "normal"])
+def test_operator_actions_default_to_the_shared_wavefield_rule(tmp_path, action):
+    # Pullbacks name the rule; Sauce's own default would sample degree-one
+    # tensor lattices at their nodes, which is not the transpose of the JVP.
+    options = {"active": ["model.vp"], "state": "state.json"}
+    if action == "linearize":
+        options["covector"] = "g.h5"
+    elif action == "vjp":
+        options.update(objective_vector="dual.h5", covector="g.h5")
+    else:
+        options["direction"] = "d.h5"
+        options["objective_vector" if action == "jvp" else "covector"] = "out.h5"
     job = FWIOperatorJob(
         "default_quadrature",
+        _saved_simulation(tmp_path),
+        [4.0],
+        action=action,
+        **options,
+    )
+    assert job.sensitivity_quadrature == "wavefield"
+    payload = _assert_valid(job.to_fs())
+    if action in {"linearize", "vjp"}:
+        assert payload["control_sensitivities"] == {"quadrature": "wavefield"}
+    else:
+        assert "control_sensitivities" not in payload
+    assert _round_trip(job).sensitivity_quadrature == "wavefield"
+
+
+def test_saved_jobs_without_a_quadrature_keep_the_solver_default(tmp_path):
+    job = FWIOperatorJob(
+        "legacy_quadrature",
         _saved_simulation(tmp_path),
         [4.0],
         action="linearize",
@@ -3144,9 +3317,11 @@ def test_sensitivity_quadrature_defaults_to_auto(tmp_path):
         state="state.json",
         covector="g.h5",
     )
-    assert job.sensitivity_quadrature == "auto"
-    assert "control_sensitivities" not in _assert_valid(job.to_fs())
-    assert _round_trip(job).sensitivity_quadrature == "auto"
+    payload = job.to_fs()
+    payload.pop("control_sensitivities")
+    legacy = FWIOperatorJob.from_fs(payload)
+    assert legacy.sensitivity_quadrature == "auto"
+    assert "control_sensitivities" not in _assert_valid(legacy.to_fs())
 
 
 def test_sensitivity_quadrature_defaults_keep_wri_curvature_discrete(tmp_path):
@@ -3159,8 +3334,10 @@ def test_sensitivity_quadrature_defaults_keep_wri_curvature_discrete(tmp_path):
         direction="direction.h5",
         wri={"penalty": 10.0},
     )
-    assert job.sensitivity_quadrature == "auto"
-    assert _assert_valid(job.to_fs())["control_sensitivities"]["quadrature"] == "auto"
+    assert job.sensitivity_quadrature == "wavefield"
+    assert (
+        _assert_valid(job.to_fs())["control_sensitivities"]["quadrature"] == "wavefield"
+    )
 
 
 @pytest.mark.parametrize(
@@ -3199,7 +3376,7 @@ def test_receiver_diagonal_quadrature_round_trip(tmp_path, quadrature, spectral)
             receiver_diagonal={},
             **options,
         )
-    expected = quadrature or "auto"
+    expected = quadrature or ("auto" if spectral else "wavefield")
     assert job.sensitivity_quadrature == expected
     payload = _assert_valid(job.to_fs())
     if quadrature is not None:
@@ -3244,3 +3421,47 @@ def test_spectral_field_storage_roundtrip(tmp_path, storage):
                 {**request, "field_memory_fraction": fraction},
                 residuals=("derivative",),
             )
+
+
+def test_load_images_opens_one_task_index_for_all_frequencies(tmp_path, monkeypatch):
+    from frequensolve.simulation.task_index import TaskIndex
+    from tests.test_operation_artifact_contract import (
+        _operation,
+        _write,
+        operation_result_path,
+    )
+    from tests.test_task_index import _write_index
+
+    job = ImageKernelJob(
+        "rtm",
+        _elastic_simulation(tmp_path),
+        [1.0, 2.0, 3.0],
+        grid=CartesianGrid(n=[3, 2], x0=[0.0, 0.0], x1=[1.0, 1.0]),
+        images={"vp": ("fwi:elastic", "vp")},
+    )
+    root = Path(job._result_path)
+    index = _write_index(root, count=3)
+    with h5py.File(index, "a") as h5:
+        h5["artifacts/role"][:] = ["image"] * 3
+        h5["artifacts/representation"][:] = ["hdf5"] * 3
+    _write(operation_result_path(root, "smooth"), _operation())
+    (root / "payloads").mkdir()
+    (root / "payloads/gradient.h5").touch()
+    (root / "opaque").mkdir()
+    for task in (1, 3):
+        (root / f"opaque/task-{task}.h5").write_bytes(b"payload")
+    original = TaskIndex.read
+    reads = []
+
+    def read(path):
+        reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(TaskIndex, "read", read)
+    images = job.load_images()
+    assert len(reads) == 1
+    assert images.image_file() == root / "payloads/gradient.h5"
+    for task in (1, 3):
+        assert images.image_file(task) == root / f"opaque/task-{task}.h5"
+    with pytest.raises(FileNotFoundError):
+        images.image_file(2)

@@ -14,6 +14,7 @@ import pytest
 
 from frequensolve import imaging as im
 from frequensolve.imaging._artifacts import ControlStateFile
+from frequensolve.imaging.rwi import RWIProblem
 from frequensolve.imaging.workflows import FWI, LBFGS, Stage
 from frequensolve.simulation import Discretization, SolverConfig
 from tests.imaging_fakes import FakeImagingSite, layered_simulation
@@ -397,7 +398,7 @@ def test_capabilities_reject_phase_objectives_interfaces_signature_df_and_extens
     _rejected(
         tmp_path,
         fake,
-        "rejects interface \\(geometry\\) controls: model.salt_top",
+        "rejects interface \\(geometry\\) controls: model.salt",
         controls=_space(salt=im.InterfaceParameters("salt_top")),
     )
     _rejected(
@@ -694,13 +695,21 @@ def test_rwi_rejects_invalid_solver(options):
         _solver_options(options)
 
 
+def test_rwi_is_disabled(setup):
+    _, problem = setup
+    with pytest.raises(NotImplementedError, match="RWI .* is disabled"):
+        problem.rwi(damping=0.01)
+    assert not hasattr(im, "RWIProblem")
+
+
+@pytest.mark.usefixtures("rwi_enabled")
 def test_rwi_selects_background_and_keeps_inner_controls_on_stage(setup):
     _, problem = setup
     rwi = problem.rwi(damping=0.01)
     assert rwi.space.blocks == ("model.vp",)
     assert rwi._reflectivity == ("reflectivity.ip",)
     stage = rwi.restrict(frequencies=[4.0], weights=[0.5])
-    assert isinstance(stage, im.RWIProblem)
+    assert isinstance(stage, RWIProblem)
     assert stage.weights == (0.5,)
     assert stage.solver["damping"] == 0.01
     with pytest.raises(NotImplementedError, match="control basis"):
@@ -709,6 +718,7 @@ def test_rwi_selects_background_and_keeps_inner_controls_on_stage(setup):
         rwi.restrict(loss="huber")
 
 
+@pytest.mark.usefixtures("rwi_enabled")
 def test_rwi_reduces_shared_fit_outputs_and_rejects_nonstationarity(setup, monkeypatch):
     from frequensolve.imaging._artifacts import ControlVectorFile
 
@@ -760,5 +770,10 @@ def test_rwi_reduces_shared_fit_outputs_and_rejects_nonstationarity(setup, monke
     point = fit.point + rwi.space.pack({"vp": np.full(VP_COUNT, 0.01)})
     assert rwi.state_from(point)["refl"][0] == 0.25
     stationary = False
-    with pytest.raises(RuntimeError, match="not stationary"):
+    # require_convergence=False returns the fixed-reflectivity gradient with a warning.
+    with pytest.warns(RuntimeWarning, match="fixed-reflectivity gradient"):
         rwi.linearize(point * 1.01)
+    strict = problem.restrict(weights=[0.5, 2.0]).rwi(damping=0.01, execution="native")
+    monkeypatch.setattr(strict._problem, "_run_job", run)
+    with pytest.raises(RuntimeError, match="not stationary"):
+        strict.linearize(point * 1.02)

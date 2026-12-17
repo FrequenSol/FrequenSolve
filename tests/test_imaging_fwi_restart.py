@@ -136,8 +136,8 @@ def test_checkpoint_storage_is_bounded_and_each_pair_is_written_once(
         # Only the checkpoint, its state and the restart store exist; never
         # per-iteration archives.
         names = {p.name for p in checkpoint.parent.iterdir()}
-        assert names == {"ckpt.h5", "ckpt.state.h5", "ckpt.restart"}
-        stage_dirs = list((checkpoint.parent / "ckpt.restart").iterdir())
+        assert names == {"ckpt.h5", workflow.state_path.name, "ckpt.h5.restart"}
+        stage_dirs = list((checkpoint.parent / "ckpt.h5.restart").iterdir())
         assert len(stage_dirs) == 1
         snapshots.append(sorted(p.name for p in stage_dirs[0].iterdir()))
 
@@ -175,24 +175,26 @@ def test_checkpoint_storage_is_bounded_and_each_pair_is_written_once(
     assert all(stage.success for stage in result.stages)
 
 
-def test_restart_store_commit_removes_superseded_and_leftover_files(tmp_path):
+def test_restart_store_retires_only_its_own_superseded_files(tmp_path):
     store = RestartStore(tmp_path / "run.h5")
     old = store.new_stage(0)
     old.put("stage.h5", dict(scaling=np.ones(3)))
     files = store.new_stage(1)
     files.put("pair_1.h5", dict(step=np.ones(3), difference=np.ones(3)))
     files.put("pair_2.h5", dict(step=np.ones(3), difference=np.ones(3)))
-    (files.directory / ".pair_3.h5.deadbeef.tmp.h5").write_bytes(b"partial")
+    unrelated = files.directory / "notes.txt"
+    unrelated.write_text("keep me")
     record = dict(
         schema=_restart_store.RESTART_SCHEMA, directory=files.name, files=["pair_2.h5"]
     )
     store.commit(record)
-    assert {p.name for p in store.files()} == {"pair_2.h5"}
+    assert {p.name for p in store.files()} == {"pair_2.h5", "notes.txt"}
     reopened = RestartStore(tmp_path / "run.h5").open_stage(record)
     arrays, _ = reopened.get("pair_2.h5")
     assert not arrays["step"].flags.writeable
     store.commit(None)
-    assert not store.files()
+    assert store.files() == {unrelated}
+    assert unrelated.read_text() == "keep me"
     with pytest.raises(ValueError, match="invalid directory"):
         store.open_stage(dict(record, directory="../elsewhere"))
     # Before its first accepted pair an unscaled optimizer needs no file: the
@@ -397,7 +399,7 @@ def test_restart_files_hold_float64_datasets_not_json(tmp_path):
     saved = OptimizationCheckpoint.load(checkpoint)
     record = json.loads(saved.metadata["restart"])
     assert len(saved.metadata["restart"]) < 1000
-    directory = checkpoint.parent / "ckpt.restart" / record["directory"]
+    directory = checkpoint.parent / "ckpt.h5.restart" / record["directory"]
     size = saved.model.size
     with h5py.File(directory / f"pair_{record['optimizer']['pairs'][-1]}.h5") as h5:
         assert h5["step"].dtype == np.float64 and h5["step"].shape == (size,)
@@ -453,7 +455,7 @@ def test_state_epoch_matches_the_file_representation_identity(tmp_path):
         scaling=saved.scaling,
         scaling_units=saved.scaling_units,
     ).removeprefix("sha256:")
-    assert _state_epoch(state) == legacy
+    assert _state_epoch(saved) == legacy[:20]
 
 
 def test_custom_penalty_declaration_is_bound_once_per_stage(tmp_path):
@@ -545,3 +547,47 @@ def test_factor_verification_streams_leaf_tiles(tmp_path):
         h5["modes"][1, 1_999_999] += 1.0
     with pytest.raises(ValueError, match="changed after they were recorded"):
         result.verify()
+
+
+def test_checkpoint_publish_failure_preserves_model_and_namespace(
+    tmp_path, monkeypatch
+):
+    checkpoint = tmp_path / "survey.h5"
+    first = _fwi(
+        tmp_path, TransferSite(), stages=1, checkpoint=checkpoint, iterations=1
+    )
+    expected = first.run().state.values.copy()
+    generation = first.state_path
+    other = _fwi(
+        tmp_path,
+        TransferSite(),
+        stages=1,
+        checkpoint=checkpoint.with_suffix(".ckpt"),
+        iterations=1,
+    )
+    other.run()
+    assert other.state_path != generation
+    assert generation.is_file()
+
+    def fail(*args, **kwargs):
+        raise OSError("interrupted checkpoint")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(OptimizationCheckpoint, "save", fail)
+        with pytest.raises(OSError, match="interrupted checkpoint"):
+            _fwi(
+                tmp_path, TransferSite(), stages=1, checkpoint=checkpoint, iterations=1
+            ).run(resume=False)
+    retry = _fwi(
+        tmp_path, TransferSite(), stages=1, checkpoint=checkpoint, iterations=1
+    )
+    np.testing.assert_array_equal(retry.run().state.values, expected)
+    assert retry.state_path == generation
+    with h5py.File(generation, "r+") as h5:
+        blocks = h5["controls"]
+        blocks[next(iter(blocks))][0] += 1
+    for resume in (True, "model"):
+        with pytest.raises(ValueError, match="epoch"):
+            _fwi(
+                tmp_path, TransferSite(), stages=1, checkpoint=checkpoint, iterations=1
+            ).run(resume=resume)

@@ -203,6 +203,35 @@ def test_gaussian_prior_and_automatic_fwi_uncertainty_round_trip(tmp_path):
 
 
 @pytest.mark.unit
+def test_labelled_gaussian_prior_preserves_physical_depth_and_scale(tmp_path):
+    problem = _problem(tmp_path, FakeImagingSite(seed=11))
+    problem.linearize()
+    profile = problem.state.to_xarray("vp")
+    assert profile.attrs["units"] == "m/s"
+    std = profile.copy(data=np.linspace(80.0, 160.0, profile.size))
+    point = problem.space.random(seed=12)
+
+    def bind(scale):
+        return im.GaussianPrior(
+            reference=problem.state, std={"vp": scale, "rho": 1.0}
+        ).bind(problem.space, problem=problem)
+
+    reference = bind(std.values)
+    labelled = bind((std[::-1] / 1000).assign_attrs(units="km/s"))
+    np.testing.assert_allclose(labelled.std, reference.std)
+    assert labelled.value(point) == pytest.approx(reference.value(point))
+    np.testing.assert_allclose(
+        labelled.gradient(point).values, reference.gradient(point).values
+    )
+    np.testing.assert_allclose(
+        labelled.curvature_diagonal(), reference.curvature_diagonal()
+    )
+    assert labelled.gradient(point).to_xarray("vp").attrs["units"] == "s/m"
+    with pytest.raises(ValueError, match="depth"):
+        bind(std.assign_coords(depth=std.depth + 5))
+
+
+@pytest.mark.unit
 def test_lattice_gaussian_prior_is_evaluated_without_a_curvature_site(tmp_path):
     # FakeImagingSite has no curvature support; lattice priors never need it.
     problem = _problem(tmp_path, FakeImagingSite(seed=11))
@@ -275,6 +304,57 @@ def test_illumination_reuses_frozen_joint_normal_and_preserves_rtm_default(tmp_p
     # A frozen calibration owns its reference even if the caller edits the vector.
     reference.values[:] *= 3
     np.testing.assert_allclose(calibration.apply(raw).values, first.values)
+
+
+@pytest.mark.parametrize("degree", [1, 3])
+def test_illumination_smooths_bspline_lattices_on_their_breakpoints(
+    tmp_path, monkeypatch, degree
+):
+    # Exercise the internal lattice geometry on the fake site only.
+    monkeypatch.setenv("FS_INTERNAL_GRID_CONTROLS", "1")
+    # Open-knot Greville abscissae crowd towards the ends; the interior keeps
+    # the breakpoint spacing that sets the box radius.
+    from frequensolve.imaging.curvature import NativeCurvature
+
+    radii = []
+    rickett = NativeCurvature.rickett
+
+    def recording(self, *args, **kwargs):
+        radii.append(tuple(int(r) for r in kwargs["smoothing_radii"]))
+        return rickett(self, *args, **kwargs)
+
+    monkeypatch.setattr(NativeCurvature, "rickett", recording)
+    lattice = im.GridParameters("vp", "sediment", shape=[5, 4], degree=degree)
+    problem = _problem(
+        tmp_path, StatisticalSite(), controls=im.ControlSpace(vp=lattice)
+    )
+    lin = problem.linearize()
+    block = lin.space.block("vp")
+    if degree == 3:
+        assert not np.allclose(
+            np.diff(block.coords["z"]), np.diff(block.coords["z"])[0]
+        )
+    # Breakpoints 1000 m (x: 4000 m / 4 spans) and 433 m (z: 1300 m / 3 spans) apart.
+    smoothing = {"x": 1500.0, "z": 400.0}
+    reference = im.ControlVector(np.linspace(1.0, 2.0, lin.space.size), lin.space)
+    calibration = lin.illumination(
+        im.ReferenceIllumination(reference=reference, smoothing=smoothing)
+    )
+    assert radii == [(2, 1)]
+    assert np.isfinite(calibration.weights.values).all()
+
+    uneven = im.GridParameters(
+        "vp",
+        "sediment",
+        nodes={"x": [0.0, 1000.0, 4000.0], "z": [200.0, 1500.0]},
+        degree=degree,
+    )
+    problem = _problem(
+        tmp_path, StatisticalSite(), controls=im.ControlSpace(vp=uneven), name="uneven"
+    )
+    lin = problem.linearize()
+    with pytest.raises(ValueError, match="regularly spaced"):
+        lin.illumination(im.ReferenceIllumination(reference=lin.space.zeros() + 1.0))
 
 
 def native_solver():

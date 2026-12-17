@@ -14,12 +14,14 @@ from frequensolve.imaging.misfit import Loss
 from frequensolve.orchestrator.sites.local.site import _read_task_result
 
 
-def job_at(tmp_path, scheme=None, **kwargs):
+def job_at(tmp_path, scheme=None, setup=None, **kwargs):
     project = fs.Project(name="p", path=tmp_path / "p")
     sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
     sim.discretization = fs.Discretization(method="Galerkin")
     sim.model.attenuation_model = "none"
     sim.mesh.set_adapt(elems_per_wave=1, f_adapt=20)
+    if setup is not None:
+        setup(sim)
     legacy = {
         "output_schedule",
         "trace_schedule",
@@ -62,7 +64,11 @@ def test_generalized_alpha_job_roundtrip(tmp_path):
 
 @pytest.mark.parametrize(
     ("comparison", "objective"),
-    [("waveform", {"objective": Loss.huber(2.5)}), ("wasserstein", {})],
+    [
+        ("waveform", {"objective": Loss.huber(2.5)}),
+        ("wasserstein", {}),
+        ("wasserstein", {"transport_density": "signed_energy"}),
+    ],
 )
 def test_native_transient_misfit_roundtrip(tmp_path, comparison, objective):
     misfit = {
@@ -79,7 +85,12 @@ def test_native_transient_misfit_roundtrip(tmp_path, comparison, objective):
     payload = job.to_fs()["control_sensitivities"]["misfit"]
     assert payload == {
         "comparison": comparison,
-        **({"objective": objective["objective"].to_fs()} if objective else {}),
+        **(
+            {"objective": objective["objective"].to_fs()}
+            if "objective" in objective
+            else {}
+        ),
+        **({k: v for k, v in objective.items() if k == "transport_density"}),
         "band_hz": [1.0, 4.0],
         "windows": [{"start": 0.2, "end": 0.8, "taper": 0.1}],
     }
@@ -102,6 +113,25 @@ def test_native_transient_focusing_roundtrip(tmp_path):
     assert restored.to_fs()["control_sensitivities"]["misfit"] == misfit
 
 
+def acquisition(sources, receivers):
+    """Return a setup hook giving the simulation point sources and pressure receivers."""
+
+    def setup(sim):
+        sim.acquisition.source_geometry = fs.SourceGeometry(
+            kind="pressure_monopole",
+            sources=[fs.PointSource([0.1 * (i + 1), 0.5]) for i in range(sources)],
+        )
+        sim.acquisition.add_receiver_group(
+            "pressure",
+            fs.ReceiverNode(
+                components=[fs.ReceiverComponent(name="p", field="pressure")]
+            ),
+            coords=[[0.1 * (i + 1), 0.2] for i in range(receivers)],
+        )
+
+    return setup
+
+
 @pytest.mark.parametrize("per_source", [False, True])
 def test_native_transient_receiver_window_roundtrip(tmp_path, per_source):
     window = {
@@ -112,6 +142,7 @@ def test_native_transient_receiver_window_roundtrip(tmp_path, per_source):
     }
     job = job_at(
         tmp_path,
+        setup=acquisition(sources=2, receivers=2),
         point_source="dirac",
         control_sensitivities={
             "observed": "observed.h5",
@@ -133,6 +164,7 @@ def test_native_transient_receiver_window_roundtrip(tmp_path, per_source):
     "override",
     [
         {"receiver_ids": [1, 1]},
+        {"receiver_ids": [1, 3]},
         {"start": [0.1]},
         {"start": [[0.1, 0.2]]},
         {"end": [0.13, 0.8]},
@@ -148,6 +180,45 @@ def test_native_transient_receiver_windows_reject_invalid_bounds(override):
     }
     with pytest.raises(ValueError, match="[Tt]ime window"):
         fs.TransientJob._control_misfit({"windows": [{**window, **override}]})
+
+
+@pytest.mark.parametrize(
+    ("sources", "receivers", "message"),
+    [
+        (2, 5, "list 2 receivers; the acquisition has 5"),
+        (3, 2, "have 2 rows; the acquisition has 3 sources"),
+    ],
+)
+def test_native_transient_receiver_windows_match_the_acquisition(
+    tmp_path, sources, receivers, message
+):
+    window = {
+        "receiver_ids": [1, 2],
+        "start": [[0.1, 0.2]] * 2,
+        "end": [[0.5, 0.8]] * 2,
+    }
+    with pytest.raises(ValueError, match=message):
+        job_at(
+            tmp_path,
+            setup=acquisition(sources=sources, receivers=receivers),
+            point_source="dirac",
+            control_sensitivities={
+                "observed": "observed.h5",
+                "misfit": {"windows": [window]},
+            },
+        )
+
+
+@pytest.mark.parametrize(
+    ("misfit", "message"),
+    [
+        ({"transport_density": "signed_energy"}, "requires wasserstein"),
+        ({"comparison": "wasserstein", "transport_density": "energy"}, "softplus or"),
+    ],
+)
+def test_native_transient_misfit_rejects_invalid_transport_density(misfit, message):
+    with pytest.raises(ValueError, match=message):
+        fs.TransientJob._control_misfit(misfit)
 
 
 def test_native_transient_misfit_rejects_an_overlapping_edge_taper(tmp_path):
@@ -271,6 +342,8 @@ def test_exact_output_times_align_at_nonzero_start(tmp_path, start):
     job.save()
     restored = fs.TransientJob.load(job.job_file)
     assert restored.resolved_time.dt == job.resolved_time.dt
+    job.time = job.resolved_time
+    assert "time.dt" not in {item.path for item in job.check_units()}
 
 
 def test_device_schedule_fallback_and_disabled_outputs(tmp_path):
@@ -542,20 +615,54 @@ def test_explicit_wave_job_roundtrip(tmp_path, scheme, physics, dimension):
     assert restored.simulation.physics == physics
 
 
+def test_transient_job_exposes_its_result_and_simulation_paths(tmp_path):
+    job = job_at(tmp_path)
+    job_dir = tmp_path / "p" / "jobs" / "wave" / "pulse"
+    assert job.result_path == (job_dir / "results").resolve()
+    assert job.simulation_file == (tmp_path / "p/simulations/wave/wave.json").resolve()
+
+
+def _explicit_state(directory, *, step, start=0.0, end=1.0, dt=0.1, dimension=2):
+    """Write the /layout and /scheme Sauce's explicit_state.h5 carries."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with h5py.File(directory / "explicit_state.h5", "w") as h5:
+        h5["layout"] = np.array([1, step, 1, dimension], dtype=np.int64)
+        h5["scheme"] = np.array([start, end, dt, 0.0, 0.5])
+
+
 def test_explicit_checkpoint_resume_job(tmp_path):
     job = job_at(tmp_path)
     job.time = fs.TimeIntegration.explicit(0, 1, dt=0.1, scheme="rk4")
     job.checkpoint = fs.CheckpointSchedule(stride=2)
     checkpoint = tmp_path / "explicit-checkpoint"
-    checkpoint.mkdir()
-    (checkpoint / "explicit_latest").write_text("FS_EXPLICIT_1 123 4 1\n")
-    (checkpoint / "explicit_123_R0.bin").write_bytes(b"wave state")
+    _explicit_state(checkpoint, step=4)
     resumed = job.with_restart(checkpoint, name="explicit-resumed")
     assert resumed.restart_step() == 4
     assert resumed.to_fs()["Time"]["checkpoint"]["stride"] == 2
-    (checkpoint / "explicit_latest").write_text("FS_EXPLICIT_1 123 11 1\n")
-    with pytest.raises(ValueError, match="Invalid explicit restart manifest"):
+
+    # A fixed-mesh run may extend the interval it was checkpointed in.
+    _explicit_state(checkpoint, step=4, end=0.6)
+    assert resumed.restart_step() == 4
+    _explicit_state(checkpoint, step=11)
+    with pytest.raises(ValueError, match="step 11 is outside"):
         resumed.restart_step()
+    _explicit_state(checkpoint, step=4, dt=0.05)
+    with pytest.raises(ValueError, match="time step"):
+        resumed.restart_step()
+    _explicit_state(checkpoint, step=4, dimension=3)
+    with pytest.raises(ValueError, match="3D"):
+        resumed.restart_step()
+    (checkpoint / "explicit_state.h5").unlink()
+    with pytest.raises(FileNotFoundError, match="explicit_state.h5"):
+        resumed.restart_step()
+
+    # With a CFL-chosen step the solver resolves dt; the SDK checks the rest.
+    job.time = fs.TimeIntegration.explicit(0, 1, scheme="rk4", cfl=0.5)
+    _explicit_state(checkpoint, step=7, dt=0.013)
+    assert job.with_restart(checkpoint, name="cfl-resumed").restart_step() == 7
+    _explicit_state(checkpoint, step=7, end=1.5, dt=0.013)
+    with pytest.raises(ValueError, match="after this job's end"):
+        job.with_restart(checkpoint, name="cfl-late")
 
 
 @pytest.mark.parametrize("scheme", ["central_difference", "rk4"])
@@ -861,7 +968,9 @@ def test_resolved_adaptive_regional_clock_checks_macro_cfl(tmp_path, macro_step,
         with pytest.raises(ValueError, match=error):
             job.result_time()
     else:
-        assert job.result_time().dt == pytest.approx(0.1)
+        job.time = job.result_time()
+        assert job.time.dt == pytest.approx(0.1)
+        assert "time.dt" not in {item.path for item in job.check_units()}
 
 
 @pytest.mark.parametrize("block", [None, 1, 3])
@@ -892,6 +1001,34 @@ def test_native_reader_and_lifecycle(tmp_path, sparse, block):
     assert job.plan_tasks(force=True)["pending_indices"] == [0]
     assert job.plan_tasks(force=True, apply=True)["removed_stale_outputs"]
     assert not job.results_exist()
+
+
+def test_rebuilt_job_reopens_its_completed_result(tmp_path):
+    def build(sim, stride=1):
+        return fs.TransientJob(
+            "pulse",
+            sim,
+            time=fs.TimeIntegration(0, 1, 0.1),
+            source=fs.TimeFunction.ricker(10, delay=0.3),
+            outputs=fs.TraceOutput(schedule=fs.TimeOutput(stride=stride)),
+        )
+
+    job = job_at(tmp_path)
+    job = build(job.simulation)
+    job.save()
+    commit(job, block=4)
+
+    # A new session rebuilds the same job without saving it.
+    project = fs.Project.load(tmp_path / "p")
+    rebuilt = build(project.simulations["wave"])
+    assert rebuilt._file is None
+    assert rebuilt.results_exist()
+    assert rebuilt.operation_result().successful
+    np.testing.assert_array_equal(
+        rebuilt.traces.open().steps, np.arange(0, rebuilt.time.steps + 1)
+    )
+    # A changed job saves its own inputs and no longer matches the result.
+    assert not build(project.simulations["wave"], stride=2).results_exist()
 
 
 def test_reader_combines_block_shards_in_step_order(tmp_path):
@@ -1231,6 +1368,20 @@ def test_remote_restart_stages_complete_directory(tmp_path):
     )
 
 
+def test_run_result_traces_open_transient_samples(tmp_path):
+    from frequensolve.orchestrator.sites.base import JobStatus, RunResult
+    from frequensolve.orchestrator.sites.local.site import LocalSite
+
+    job = job_at(
+        tmp_path, outputs=fs.TraceOutput(), output_schedule=fs.TimeOutput(stride=5)
+    )
+    commit(job)
+    result = RunResult(job=job, status=JobStatus(state="completed", return_code=0))
+    assert result.traces().read("pressure").sizes["time"] == 3
+    site = LocalSite.__new__(LocalSite)
+    assert site.fetch_traces(job).read("pressure").sizes["time"] == 3
+
+
 def test_relocated_result_reader(tmp_path):
     import shutil
 
@@ -1245,6 +1396,63 @@ def test_relocated_result_reader(tmp_path):
     data = job.traces.open(project_path=target)
     assert data.groups == ("pressure",)
     assert data.read("pressure").sizes["time"] == 3
+
+
+def test_run_metadata_lists_transient_operation_artifacts(tmp_path):
+    job = job_at(tmp_path, outputs=fs.TraceOutput())
+    assert job.run_metadata.output_files() == []
+    payload = commit(job)
+    root = job._result_path
+    paraview = []
+    for name in ("ParaView/ps.pvd", "ParaView/ps_00000.vtu", "ParaView/ps_00001.vtu"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("vtk")
+        paraview.append(
+            dict(
+                id=name,
+                role="visualization",
+                representation=name.rsplit(".", 1)[-1],
+                schema="vtk-1",
+                path=name,
+                retention="durable",
+                bytes=3,
+            )
+        )
+    payload["artifacts"] += paraview
+    job.result_manifest_file.write_text(json.dumps(payload))
+
+    for metadata in (job.run_metadata, fs.BaseJob.load(job.job_file).run_metadata):
+        assert metadata.operation_status == {"transient": "success"}
+        assert metadata.output_files(base="ps", suffix=".pvd", existing=True) == [
+            root / "ParaView/ps.pvd"
+        ]
+        assert len(metadata.output_files(base="ps", suffix=".vtu")) == 2
+        assert (
+            len(metadata.output_files(kind="simulated_traces"))
+            == len(payload["artifacts"]) - len(paraview) - 1
+        )
+
+
+def test_equal_schedules_give_identical_time_labels(tmp_path):
+    readings = []
+    for name, dt in (("coarse", 0.1), ("fine", 0.02)):
+        job = job_at(
+            tmp_path / name,
+            outputs=fs.TraceOutput(),
+            output_schedule=fs.TimeOutput(interval=0.3),
+        )
+        job.time = job.time.with_dt(dt)
+        job.save()
+        commit(job)
+        readings.append(job.traces.open().read("pressure"))
+    coarse, fine = readings
+    # 3 * 0.1 and 15 * 0.02 differ by an ulp; the labels come from the schedule.
+    np.testing.assert_array_equal(coarse["time"].values, fine["time"].values)
+    # The legacy schedule also writes the first and last steps.
+    np.testing.assert_allclose(coarse["time"].values, [0.0, 0.3, 0.6, 0.9, 1.0])
+    assert coarse["time"].attrs["units"] == "s"
+    assert coarse.attrs["units"] == "Pa"
+    assert (fine - coarse).sizes["time"] == coarse.sizes["time"]
 
 
 def test_pending_run_state_does_not_report_failure(tmp_path):
@@ -1467,10 +1675,7 @@ def test_axisymmetric_transient_velocity_configuration(tmp_path, physics):
 def test_cased_borehole_transient_example(tmp_path):
     import runpy
 
-    example = (
-        Path(__file__).parents[1]
-        / "tutorials/01_modeling_basics/axisymmetric_transient_borehole.py"
-    )
+    example = Path(__file__).parent / "fixtures/axisymmetric_transient_borehole.py"
     job = runpy.run_path(str(example))["create_job"](tmp_path / "borehole")
     assert not job.validate().errors
     model = job.simulation.model.to_fs()
@@ -1519,7 +1724,7 @@ def test_volume_injection_reports_the_initial_derivative(tmp_path):
     job = job_at(tmp_path)
     job.simulation.acquisition.add_sources(kind="volume_injection", coords=[[0.5, 0.5]])
     # The Ricker value passes the quiet-start check at this delay, but its slope fails.
-    job.source = fs.TimeFunction.ricker(10, delay=150 * fs.ureg.ms)
+    job.source = fs.TimeFunction.ricker(10, delay=115 * fs.ureg.ms)
     with pytest.raises(ValueError, match=r"volume_injection.*first derivative"):
         job.validate_outputs()
 
@@ -2049,3 +2254,22 @@ def test_wavefield_adaptive_explicit_losses(tmp_path, scheme, physics, pml, gsls
     )
     job.save()
     assert fs.TransientJob.load(job.job_file).time == time
+
+
+def test_output_interval_below_the_step_is_rejected_and_the_grid_reaches_end(
+    tmp_path,
+):
+    job = job_at(tmp_path)
+    job.time = fs.TimeIntegration.implicit(
+        0, 2, scheme="gauss", f_max=12, period_error=1e-3
+    )
+    automatic = job.time.dt
+    job += fs.VtkOutput(
+        name="pressure", fields=["pressure"], schedule=fs.TimeOutput(interval=0.03)
+    )
+    assert job.resolved_time.dt == automatic
+    assert job.resolved_time.actual_end == 2
+
+    job.outputs.vtk[0].schedule = fs.TimeOutput(interval=0.004)
+    with pytest.raises(ValueError, match="shorter than the integration step"):
+        job.to_fs()
