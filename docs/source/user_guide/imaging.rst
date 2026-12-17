@@ -2517,25 +2517,40 @@ Extension and reflectivity
 --------------------------
 
 Model extension (FWIME) attaches an auxiliary tap space to material blocks:
-one time-lag axis (``Lags``) or one spatial half-offset axis
-(``HalfOffsets``) per field, with its own inner solve. The extended problem
+one symmetric half time-lag axis (``HalfLags``) or one spatial half-offset
+axis (``HalfOffsets``) per field, with its own inner solve. The extended problem
 satisfies the same protocol as the problem, so ``im.FWI`` accepts it
-unchanged. Real and complex physical frequencies are supported by the updated
-Sauce backend. For ``f = f_real + 1j*f_imag`` and lag ``tau`` seconds, each tap
-is multiplied by ``exp(2*pi*f_imag*tau) * exp(-1j*2*pi*f_real*tau)``.
+unchanged.
+
+Both axes are symmetric. A half offset ``h`` pairs the incident field at
+``x - h`` with the adjoint field at ``x + h``; a half lag ``tau`` pairs the
+incident field at ``t - tau`` with the adjoint field at ``t + tau``, the
+time-shift imaging condition ``I(x, tau) = sum_t u(x, t - tau) a(x, t + tau)``.
+Each tap therefore delays the scattering source by ``2*tau``. Real and complex
+physical frequencies are supported. For ``f = f_real + 1j*f_imag`` and half lag
+``tau`` seconds, each tap is multiplied by
+``exp(4*pi*f_imag*tau) * exp(-1j*4*pi*f_real*tau)``.
 Adjoints retain the conjugate of the full factor; tap coordinates remain real.
 For example, declare ``frequencies=[3.0-2.0j]`` on the underlying problem;
 FrequenSolve exports ``f_list: [[3.0, -2.0]]``. Large imaginary-frequency/lag
 products can impair conditioning; Sauce rejects factors that are not
 representable in its working precision (single precision in production builds).
 
+``HalfLags`` replaced ``Lags``, which took the full source delay
+``lambda = 2*tau``. ``HalfLags(control, count, origin / 2, spacing / 2)``
+reproduces the taps of ``Lags(control, count, origin, spacing)`` exactly; halve
+``lag_scale`` as well when ``lag_penalty`` is used. The ``to_xarray`` lag
+dimension is ``tau`` (seconds). With solvers older than the
+``imaging.extension.half_lags`` capability, FrequenSolve sends the equivalent
+full-delay request.
+
 .. code-block:: python
 
-   from frequensolve.imaging.extension import Extension, Lags
+   from frequensolve.imaging.extension import Extension, HalfLags
 
    ext = Extension(
-       fields=[Lags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
-       damping=0.1, lag_penalty=1.0, lag_scale=20 * u.ms,
+       fields=[HalfLags("vp", count=5, origin=-10 * u.ms, spacing=5 * u.ms)],
+       damping=0.1, lag_penalty=1.0, lag_scale=10 * u.ms,
        tolerance=1e-6, max_iterations=100, require_convergence=True,
    )
    xp = problem.restrict(active=["vp"]).extend(ext)   # material blocks only; shares state, site and cache
@@ -2546,7 +2561,7 @@ representable in its working precision (single precision in production builds).
    B = xp.linearize(v).jacobian              # tap-space Jacobian; B.H @ r -> ExtensionVector
    solutions = xp.solve_all(v)               # one (ExtensionVector, ExtensionSolveReport) per frequency
    taps, report = xp.solve(v)                # one shared fit over the whole band
-   taps.to_xarray()["vp"].sel(lag=0).plot()
+   taps.to_xarray()["vp"].sel(tau=0).plot()
    result = im.FWI(xp, stages=stages).run()  # FWIME
 
 ``Extension`` defaults to ``frequency_coupling="shared"``. One tap vector is

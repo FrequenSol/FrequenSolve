@@ -270,18 +270,22 @@ def extension_descriptor(
     """Return the fake's per-field descriptor of ``fwi_operator.extension.fields``.
 
     ``sizes`` maps qualified block names to spatial DOF counts.  Lag
-    coordinates are seconds, half-offsets meters (one vector per offset).
+    coordinates are half lags in seconds (a legacy full-delay ``lags`` request
+    is halved and flagged, so both requests describe the same taps),
+    half-offsets meters (one vector per offset).
     """
 
     out = []
     for field in fields:
         control = unqualified_block_name(str(field["control"]))
         count = int(sizes[qualified_block_name(control)])
-        if "lags" in field:
-            lags = field["lags"]
+        legacy = "lags" in field
+        if legacy or "half_lags" in field:
+            lags = field["lags" if legacy else "half_lags"]
             units = str(lags["units"])
             coordinates = [
                 _seconds(float(lags["origin"]) + k * float(lags["spacing"]), units)
+                * (0.5 if legacy else 1.0)
                 for k in range(int(lags["count"]))
             ]
             axis = "lag"
@@ -295,6 +299,7 @@ def extension_descriptor(
             {
                 "control": control,
                 "axis": axis,
+                "legacy_lags": legacy,
                 "spatial_count": count,
                 "coordinates": coordinates,
             }
@@ -348,9 +353,11 @@ class FakeExtension:
                 scale = solver.get("lag_scale")
                 if penalty > 0.0 and scale is not None:
                     seconds = _seconds(scale["value"], scale["units"])
-                    weights = (
-                        penalty * np.abs(np.asarray(field["coordinates"])) / seconds
-                    ) ** 2
+                    # Legacy solvers penalize the full delay 2*tau.
+                    delays = np.asarray(field["coordinates"]) * (
+                        2.0 if field.get("legacy_lags") else 1.0
+                    )
+                    weights = (penalty * np.abs(delays) / seconds) ** 2
                 else:
                     weights = np.zeros(n_axis)
             else:
@@ -828,16 +835,18 @@ class FakeImagingSite(BaseSite):
         """
 
         descriptor = extension_descriptor(fields, sizes)
+        # The request convention does not change the taps (or the surrogate).
+        taps = [{k: v for k, v in f.items() if k != "legacy_lags"} for f in descriptor]
         fingerprint = _sha256(
             {
                 "kind": "extension",
                 "registry": lin.control_registry_fingerprint,
-                "fields": descriptor,
+                "fields": taps,
             }
         )
         n = int(sum(f["spatial_count"] * len(f["coordinates"]) for f in descriptor))
         B = np.zeros((lin.space.size, n), dtype=np.complex128)
-        key = [self.seed, "extension", list(lin.active), dict(lin.sizes), descriptor]
+        key = [self.seed, "extension", list(lin.active), dict(lin.sizes), taps]
         for frequency in lin.space.frequencies:
             f = complex(frequency)
             for layout in lin.space.term_layouts(frequency=frequency):
@@ -1079,8 +1088,10 @@ class FakeImagingSite(BaseSite):
                 "property": field["control"],
                 "spatial_count": int(field["spatial_count"]),
             }
-            if field["axis"] == "lag":
-                entry["seconds"] = list(field["coordinates"])
+            if field["axis"] == "lag" and field.get("legacy_lags"):
+                entry["seconds"] = [2.0 * c for c in field["coordinates"]]
+            elif field["axis"] == "lag":
+                entry["half_lag_seconds"] = list(field["coordinates"])
             else:
                 entry["half_offsets_meters"] = [list(v) for v in field["coordinates"]]
             fields.append(entry)

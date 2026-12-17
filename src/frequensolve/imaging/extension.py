@@ -1,8 +1,8 @@
 """Auxiliary model extension (FWIME) on top of an :class:`ImagingProblem`.
 
 An :class:`Extension` attaches a tap space to material control blocks: one
-time-lag axis (:class:`Lags`) or one spatial half-offset axis
-(:class:`HalfOffsets`) per field.  :meth:`ImagingProblem.extend` returns an
+symmetric half time-lag axis (:class:`HalfLags`) or one spatial half-offset
+axis (:class:`HalfOffsets`) per field.  :meth:`ImagingProblem.extend` returns an
 :class:`ExtendedProblem` that shares the state, cache, site and simulation of
 the problem and exposes Sauce's extension actions:
 
@@ -49,6 +49,7 @@ from typing import (
     Iterator,
     List,
     Mapping,
+    NoReturn,
     Optional,
     Sequence,
     Tuple,
@@ -98,6 +99,7 @@ from frequensolve.imaging.operators import (
     ReducedNormal,
 )
 from frequensolve.inversion.validation import gradient_taylor_test, real_adjoint_test
+from frequensolve.solver import EXTENSION_HALF_LAGS
 from frequensolve.units import is_quantity, unit_expression, ureg
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -110,6 +112,7 @@ __all__ = [
     "ExtensionManifest",
     "ExtensionSpace",
     "ExtensionVector",
+    "HalfLags",
     "HalfOffsets",
     "Lags",
 ]
@@ -214,15 +217,21 @@ def _control_vector_from_file(
 
 
 @dataclasses.dataclass(frozen=True)
-class Lags:
-    """Uniform time-lag axis on one material control.
+class HalfLags:
+    """Uniform symmetric half time-lag axis on one material control.
+
+    A half lag ``tau`` correlates the incident field at ``t - tau`` with the
+    adjoint field at ``t + tau`` (the time-shift imaging condition), so each tap
+    delays the scattering source by ``2 * tau``. This mirrors
+    :class:`HalfOffsets`, which samples the incident and adjoint fields at
+    ``x - h`` and ``x + h``. Lag taps are summed without a lag-spacing weight.
 
     Args:
         control: User block key of the problem's control space or the
             unqualified material control id.
-        count: Number of lags (``>= 1``).
-        origin: First lag (number in ``units`` or a time quantity).
-        spacing: Lag spacing (``> 0``; number in ``units`` or a quantity).
+        count: Number of half lags (``>= 1``).
+        origin: First half lag (number in ``units`` or a time quantity).
+        spacing: Half-lag spacing (``> 0``; number in ``units`` or a quantity).
         units: Time unit of ``origin`` and ``spacing`` (``"ms"`` by default).
     """
 
@@ -232,22 +241,23 @@ class Lags:
     spacing: Any
     units: str = "ms"
 
+    # Axis name in fs-extension-vector-1 files (``/fields/p/lag/k``).
     axis: str = dataclasses.field(default="lag", init=False, repr=False)
 
     def __post_init__(self) -> None:
         control = str(self.control).strip()
         if not control:
-            raise ValueError("Lags requires a control")
+            raise ValueError("HalfLags requires a control")
         units = str(self.units).strip()
         if not units:
-            raise ValueError("Lags requires non-empty time units")
+            raise ValueError("HalfLags requires non-empty time units")
         count = int(self.count)
         if count < 1:
-            raise ValueError("Lags count must be >= 1")
-        origin = _magnitude(self.origin, units, "Lags origin")
-        spacing = _magnitude(self.spacing, units, "Lags spacing")
+            raise ValueError("HalfLags count must be >= 1")
+        origin = _magnitude(self.origin, units, "HalfLags origin")
+        spacing = _magnitude(self.spacing, units, "HalfLags spacing")
         if spacing <= 0.0:
-            raise ValueError("Lags spacing must be positive")
+            raise ValueError("HalfLags spacing must be positive")
         object.__setattr__(self, "control", control)
         object.__setattr__(self, "units", units)
         object.__setattr__(self, "count", count)
@@ -259,23 +269,52 @@ class Lags:
         return self.count
 
     def coordinates(self) -> np.ndarray:
-        """Return the lags in seconds."""
+        """Return the half lags ``tau`` in seconds."""
 
-        lags = self.origin + self.spacing * np.arange(self.count, dtype=np.float64)
-        return _convert(lags, self.units, "s")
+        taus = self.origin + self.spacing * np.arange(self.count, dtype=np.float64)
+        return _convert(taus, self.units, "s")
 
-    def to_fs(self, control_id: Optional[str] = None) -> Dict[str, Any]:
-        """Return the ``fwi_operator.extension.fields[]`` entry."""
+    def to_fs(
+        self, control_id: Optional[str] = None, *, legacy_lags: bool = False
+    ) -> Dict[str, Any]:
+        """Return the ``fwi_operator.extension.fields[]`` entry.
 
+        ``legacy_lags`` writes the full-delay ``lags`` axis (``2 * tau``) read by
+        solvers without the ``imaging.extension.half_lags`` capability.
+        """
+
+        axis = {
+            "count": self.count,
+            "origin": self.origin,
+            "spacing": self.spacing,
+            "units": self.units,
+        }
+        if legacy_lags:
+            # Temporary (2026-12): FS_v0.9.0 and older read full source delays.
+            axis.update(origin=2.0 * self.origin, spacing=2.0 * self.spacing)
+            return {
+                "control": self.control if control_id is None else control_id,
+                "lags": axis,
+            }
         return {
             "control": self.control if control_id is None else control_id,
-            "lags": {
-                "count": self.count,
-                "origin": self.origin,
-                "spacing": self.spacing,
-                "units": self.units,
-            },
+            "half_lags": axis,
         }
+
+
+def Lags(*args: Any, **kwargs: Any) -> NoReturn:  # noqa: N802 - removed class name
+    """Removed: use :class:`HalfLags`.
+
+    ``Lags`` delayed the source by its full value ``lag``; :class:`HalfLags`
+    uses the symmetric half lag ``tau = lag / 2``.
+    """
+
+    raise TypeError(
+        "Lags (full source delay) was replaced by HalfLags (symmetric half lag "
+        "tau = lag / 2). For the same taps use HalfLags(control, count, "
+        "origin=origin / 2, spacing=spacing / 2); with lag_penalty, also halve "
+        "lag_scale. Gradients and taps are unchanged tap for tap."
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -372,7 +411,15 @@ class HalfOffsets:
         }
 
 
-ExtensionField = Union[Lags, HalfOffsets]
+ExtensionField = Union[HalfLags, HalfOffsets]
+
+
+def _field_fs(
+    field_: ExtensionField, control_id: Optional[str], legacy_lags: bool
+) -> Dict[str, Any]:
+    if isinstance(field_, HalfLags):
+        return field_.to_fs(control_id, legacy_lags=legacy_lags)
+    return field_.to_fs(control_id)
 
 
 # ---------------------------------------------------------------------------
@@ -385,10 +432,10 @@ class Extension:
     """Auxiliary model extension: fields plus the inner-solve settings.
 
     Args:
-        fields: One :class:`Lags` or :class:`HalfOffsets` per material control.
+        fields: One :class:`HalfLags` or :class:`HalfOffsets` per material control.
         damping: Positive damping amplitude (``damping**2`` enters the normal).
         lag_penalty, lag_scale: Squared lag penalty ``lag_penalty * tau /
-            lag_scale``; a nonzero penalty needs a positive time scale
+            lag_scale`` with half lag ``tau``; a nonzero penalty needs a positive time scale
             (quantity, ``(value, units)`` or seconds).
         offset_penalty, offset_scale: The same for spatial half-offsets
             (``offset_penalty * |h| / offset_scale``; length scale).
@@ -456,15 +503,15 @@ class Extension:
             raise ValueError("frequency_coupling must be 'shared' or 'independent'")
         fields = (
             [self.fields]
-            if isinstance(self.fields, (Lags, HalfOffsets))
+            if isinstance(self.fields, (HalfLags, HalfOffsets))
             else list(self.fields)
         )
         if not fields:
             raise ValueError("Extension requires at least one field")
         seen = set()
         for field_ in fields:
-            if not isinstance(field_, (Lags, HalfOffsets)):
-                raise TypeError("Extension fields must be Lags or HalfOffsets")
+            if not isinstance(field_, (HalfLags, HalfOffsets)):
+                raise TypeError("Extension fields must be HalfLags or HalfOffsets")
             if field_.control in seen:
                 raise ValueError(f"duplicate extension control {field_.control!r}")
             seen.add(field_.control)
@@ -571,8 +618,12 @@ class Extension:
 
         return tuple(field_.control for field_ in self.fields)
 
-    def solver_fs(self) -> Dict[str, Any]:
-        """Return ``extension.solver`` without the ``solution``/``report`` paths."""
+    def solver_fs(self, *, legacy_lags: bool = False) -> Dict[str, Any]:
+        """Return ``extension.solver`` without the ``solution``/``report`` paths.
+
+        ``legacy_lags`` doubles ``lag_scale`` for solvers that penalize the full
+        source delay ``2 * tau`` (see :meth:`HalfLags.to_fs`).
+        """
 
         solver: Dict[str, Any] = {
             "damping": self.damping,
@@ -585,6 +636,8 @@ class Extension:
             solver["lag_penalty"] = self.lag_penalty
         if self.lag_scale is not None:
             solver["lag_scale"] = dict(self.lag_scale)
+            if legacy_lags:
+                solver["lag_scale"]["value"] = 2.0 * float(self.lag_scale["value"])
         if self.offset_penalty > 0.0 or self.offset_scale is not None:
             solver["offset_penalty"] = self.offset_penalty
         if self.offset_scale is not None:
@@ -609,19 +662,21 @@ class Extension:
         return solver
 
     def fields_fs(
-        self, ids: Optional[Mapping[str, str]] = None
+        self, ids: Optional[Mapping[str, str]] = None, *, legacy_lags: bool = False
     ) -> List[Dict[str, Any]]:
         """Return ``extension.fields`` (``ids`` maps controls to Sauce ids)."""
 
         table = dict(ids or {})
-        return [field_.to_fs(table.get(field_.control)) for field_ in self.fields]
+        return [_field_fs(f, table.get(f.control), legacy_lags) for f in self.fields]
 
-    def to_fs(self, ids: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    def to_fs(
+        self, ids: Optional[Mapping[str, str]] = None, *, legacy_lags: bool = False
+    ) -> Dict[str, Any]:
         """Return the ``fields`` and ``solver`` parts of ``fwi_operator.extension``."""
 
         payload: Dict[str, Any] = {
-            "fields": self.fields_fs(ids),
-            "solver": self.solver_fs(),
+            "fields": self.fields_fs(ids, legacy_lags=legacy_lags),
+            "solver": self.solver_fs(legacy_lags=legacy_lags),
         }
         if self.reduced_normal is not None:
             payload["reduced_normal"] = dict(self.reduced_normal)
@@ -658,7 +713,7 @@ class Extension:
             field_ = space.field(control)
             count = space.spatial_counts[control]
             coordinates = space.axis_coordinates(control)
-            if isinstance(field_, Lags):
+            if isinstance(field_, HalfLags):
                 scale = self.lag_scale_seconds()
                 weights = (
                     np.zeros(field_.n_axis)
@@ -702,7 +757,7 @@ class ExtensionSpace:
     def __init__(self, space: ControlSpace, fields: Any) -> None:
         if isinstance(fields, Extension):
             fields = fields.fields
-        elif isinstance(fields, (Lags, HalfOffsets)):
+        elif isinstance(fields, (HalfLags, HalfOffsets)):
             fields = [fields]
         self.space = space
         self.fields: Tuple[ExtensionField, ...] = tuple(fields)
@@ -778,7 +833,7 @@ class ExtensionSpace:
         }
 
     def axis_coordinates(self, control: str) -> np.ndarray:
-        """Return the lags in seconds ``(n,)`` or half-offsets in meters ``(n, dim)``."""
+        """Return the half lags in seconds ``(n,)`` or half-offsets in meters ``(n, dim)``."""
 
         return self.field(control).coordinates()
 
@@ -792,11 +847,12 @@ class ExtensionSpace:
             out.append(entry)
         return out
 
-    def fields_fs(self) -> List[Dict[str, Any]]:
+    def fields_fs(self, *, legacy_lags: bool = False) -> List[Dict[str, Any]]:
         """Return ``fwi_operator.extension.fields`` with Sauce control ids."""
 
         return [
-            field_.to_fs(self.control_ids[field_.control]) for field_ in self.fields
+            _field_fs(field_, self.control_ids[field_.control], legacy_lags)
+            for field_ in self.fields
         ]
 
     def equivalent(self, other: "ExtensionSpace") -> bool:
@@ -974,8 +1030,8 @@ class ExtensionVector:
         """Return an ``xarray.Dataset`` with one array per control.
 
         Dimensions are the block's coordinate dimensions (or ``coefficient``)
-        times ``lag`` (seconds) or ``offset`` (index, with the half-offset
-        vectors in meters as the ``half_offset`` coordinate).
+        times ``tau`` (half lags in seconds) or ``offset`` (index, with the
+        half-offset vectors in meters as the ``half_offset`` coordinate).
         """
 
         import xarray as xr
@@ -999,8 +1055,13 @@ class ExtensionVector:
                 dims, shape = ["coefficient"], [count]
                 coords = {"coefficient": np.arange(count)}
             axis = field_.axis
-            if isinstance(field_, Lags):
-                coords[axis] = field_.coordinates()
+            if isinstance(field_, HalfLags):
+                axis = "tau"
+                coords[axis] = (
+                    axis,
+                    field_.coordinates(),
+                    {"units": "s", "long_name": "half time lag"},
+                )
             else:
                 offsets = field_.coordinates()
                 coords[axis] = np.arange(field_.n_axis)
@@ -1283,9 +1344,13 @@ class ExtensionLinearization:
         """Run the shared-band fit, or explicitly requested independent fits."""
 
         extension: dict[str, Any] = {
-            "fields": self.extension_space.fields_fs(),
+            "fields": self.extension_space.fields_fs(
+                legacy_lags=self.problem._uses_legacy_lags()
+            ),
             "solver": {
-                **self.extension.solver_fs(),
+                **self.extension.solver_fs(
+                    legacy_lags=self.problem._uses_legacy_lags()
+                ),
                 "solution": "taps.h5",
                 "report": "inner_solve.json",
             },
@@ -1588,7 +1653,9 @@ class ExtensionLinearization:
             job = self._action_job(
                 "jvp",
                 extension={
-                    "fields": self.extension_space.fields_fs(),
+                    "fields": self.extension_space.fields_fs(
+                        legacy_lags=self.problem._uses_legacy_lags()
+                    ),
                     "direction": self._tap_stem(taps, directory),
                 },
                 objective_vector="jvp.json",
@@ -1622,7 +1689,9 @@ class ExtensionLinearization:
             job = self._action_job(
                 "vjp",
                 extension={
-                    "fields": self.extension_space.fields_fs(),
+                    "fields": self.extension_space.fields_fs(
+                        legacy_lags=self.problem._uses_legacy_lags()
+                    ),
                     "covector": "vjp.h5",
                 },
                 objective_vector=stem,
@@ -1642,7 +1711,9 @@ class ExtensionLinearization:
             job = self._action_job(
                 "normal",
                 extension={
-                    "fields": self.extension_space.fields_fs(),
+                    "fields": self.extension_space.fields_fs(
+                        legacy_lags=self.problem._uses_legacy_lags()
+                    ),
                     "direction": self._tap_stem(taps, directory),
                     "covector": "normal.h5",
                 },
@@ -1713,6 +1784,7 @@ class ExtendedProblem:
         self._cache: Dict[str, ExtensionLinearization] = (
             {} if _cache is None else _cache
         )
+        self._legacy_lags: Optional[bool] = None
         report = self.capabilities()
         if report["errors"]:
             raise ValueError(
@@ -1857,6 +1929,18 @@ class ExtendedProblem:
     def is_authored(self, state: Optional[ControlState] = None) -> bool:
         return self._problem.is_authored(state)
 
+    def _uses_legacy_lags(self) -> bool:
+        """Whether the solver predates symmetric ``half_lags`` requests.
+
+        Temporary (2026-12): FS_v0.9.0 and older read full-delay ``lags``; the
+        request then carries ``2 * tau`` (see :meth:`HalfLags.to_fs`). Remove
+        once those solvers are retired.
+        """
+
+        if self._legacy_lags is None:
+            self._legacy_lags = not self._problem._solver_supports(EXTENSION_HALF_LAGS)
+        return self._legacy_lags
+
     # -- capabilities ---------------------------------------------------------
 
     def capabilities(self) -> Dict[str, Any]:
@@ -1973,7 +2057,9 @@ class ExtendedProblem:
             min_support=problem.min_support,
             misfit=problem._misfit_payload,
             extension={
-                "fields": self.extension_space.fields_fs(),
+                "fields": self.extension_space.fields_fs(
+                    legacy_lags=self._uses_legacy_lags()
+                ),
                 "manifest": "extension.json",
                 "covector": "residual.h5",
             },

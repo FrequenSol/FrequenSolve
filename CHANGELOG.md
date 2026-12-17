@@ -5,6 +5,17 @@ prepared.
 
 ## Unreleased
 
+- Extension time lags are symmetric half lags, matching `HalfOffsets`:
+  `HalfLags(control, count, origin, spacing)` correlates the incident field at
+  `t - tau` with the adjoint field at `t + tau`, so each tap delays the
+  scattering source by `2 * tau`. `HalfLags` replaces `Lags` (full source
+  delay `lag = 2 * tau`); `Lags(...)` now raises with the migration.
+  `HalfLags(c, n, origin / 2, spacing / 2)` gives the same taps as
+  `Lags(c, n, origin, spacing)`; halve `lag_scale` too when `lag_penalty` is
+  set. `ExtensionVector.to_xarray` names the lag dimension `tau` (seconds).
+  Requests carry `half_lags`; solvers without the
+  `imaging.extension.half_lags` capability (FS_v0.9.0 and older) receive the
+  equivalent full-delay `lags` request until they are retired.
 - Native transient shards (`fs-time-step-1`, `fs-time-steps-1`) from current
   solvers store real float32 samples without the real/imaginary axis and say so
   with `/value_kind = "real"`, halving their size. `TransientDataset.read`
