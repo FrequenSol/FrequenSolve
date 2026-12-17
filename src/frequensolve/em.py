@@ -418,7 +418,7 @@ class MTObjective:
         self.frequency_hz = frequency_hz
         self.dimension = dimension
 
-        def channels(values):
+        def channels(values: Any) -> np.ndarray | None:
             if values is None:
                 return None
             return np.broadcast_to(values, self.observed.shape).reshape(
@@ -455,7 +455,7 @@ class MTLinearization:
         self.residual = self._apply(response.transfer - observed)
         self.loss = float(0.5 * np.vdot(self.residual, self.residual).real)
 
-    def _apply(self, values):
+    def _apply(self, values: np.ndarray) -> np.ndarray:
         flat = values.reshape(self._shape[:-2] + (6,))
         return self._weights.apply(flat).reshape(self._shape)
 

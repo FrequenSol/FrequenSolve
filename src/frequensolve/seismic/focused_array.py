@@ -88,6 +88,7 @@ class FocusedArray:
         self.dt: float | None = None
         self.reversal_time: float | None = None
         coefficients = np.asarray(ordered.values)
+        weights: np.ndarray
         if axis == "time":
             if differences.size == 0 or not np.allclose(
                 differences, differences[0], rtol=1e-8, atol=0
@@ -133,7 +134,9 @@ class FocusedArray:
         """Number of physical elements in the array."""
         return self._weights.shape[1]
 
-    def _harmonic_weights(self, frequencies: Sequence[float]) -> np.ndarray:
+    def _harmonic_weights(
+        self, frequencies: Sequence[float] | np.ndarray
+    ) -> np.ndarray:
         requested = np.asarray(frequencies, dtype=float)
         if self.dt is not None:
             return ConvolutionFilters(self._weights, dt=self.dt).frequency_response(
@@ -152,9 +155,9 @@ class FocusedArray:
         """Return one native source field per target over the aperture."""
         if self.dt is not None and frequencies is None:
             return SourceEncoding.filtered(self._weights, dt=self.dt, names=self.names)
-        frequencies = self._axis if frequencies is None else frequencies
+        axis = self._axis if frequencies is None else frequencies
         return SourceEncoding.frequency_dense(
-            self._harmonic_weights(frequencies), frequencies, names=self.names
+            self._harmonic_weights(axis), axis, names=self.names
         )
 
     def receiver_device(
@@ -180,14 +183,13 @@ class FocusedArray:
             if len(self.names) != 1:
                 raise ValueError("Select one target for a harmonic receiver beam")
             target = 0
-        frequencies = self._axis if frequencies is None else frequencies
-        weights = self._harmonic_weights(frequencies)[:, target]
+        axis = self._axis if frequencies is None else frequencies
+        weights = self._harmonic_weights(axis)[:, target]
         signals = {
-            i + 1: TabulatedSpectrum(frequencies, values)
-            for i, values in enumerate(weights.T)
+            i + 1: TabulatedSpectrum(axis, values) for i, values in enumerate(weights.T)
         }
         component.transfer = ReceiverTransferFunction(
-            signals, frequencies=frequencies, spectral_derivative="frozen"
+            signals, frequencies=axis, spectral_derivative="frozen"
         )
         return EncodedReceiver(
             components=[component], weights=np.ones((1, self.aperture_size))
@@ -285,6 +287,7 @@ def focus_probe(
             source=source,
             outputs=TraceOutput(schedule=TimeOutput(stride=1)),
         )
+    assert frequencies is not None
     return FrequencyDomainJob(name, probe, list(frequencies), outputs=TraceOutput())
 
 
@@ -362,6 +365,7 @@ def focused_rtm_job(
             )
     store = convert_traces(observed, observed_path, component="p")
     if time is None:
+        assert frequencies is not None
         return ImageKernelJob(
             name,
             model,
