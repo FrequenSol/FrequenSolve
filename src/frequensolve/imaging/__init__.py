@@ -20,6 +20,10 @@ from frequensolve.imaging._native_mass import NativeMass as NativeMass
 from frequensolve.imaging._native_regularization import (
     NativeRegularization as NativeRegularization,
 )
+from frequensolve.imaging.angle_gather import angle_gather as angle_gather
+from frequensolve.imaging.angle_gather import (
+    angle_gather_adjoint as angle_gather_adjoint,
+)
 from frequensolve.imaging.controls import *  # noqa: F403
 from frequensolve.imaging.controls import __all__ as _controls_all
 from frequensolve.imaging.curvature import *  # noqa: F403
@@ -27,6 +31,9 @@ from frequensolve.imaging.curvature import __all__ as _curvature_all
 from frequensolve.imaging.data import *  # noqa: F403
 from frequensolve.imaging.data import __all__ as _data_all
 from frequensolve.imaging.energy import SourceEnergy as SourceEnergy
+from frequensolve.imaging.extended_image import HalfShifts as HalfShifts
+from frequensolve.imaging.extended_image import eiv as eiv
+from frequensolve.imaging.extended_image import pressure_eiv as pressure_eiv
 from frequensolve.imaging.extension import *  # noqa: F403
 from frequensolve.imaging.extension import __all__ as _extension_all
 from frequensolve.imaging.focusing import *  # noqa: F403
@@ -65,6 +72,11 @@ __all__ = unique_exports(
     [
         "PropertyMesh",
         "ReceiverBlocks",
+        "angle_gather",
+        "angle_gather_adjoint",
+        "HalfShifts",
+        "eiv",
+        "pressure_eiv",
         "Transfer",
         "NativeMass",
         "NativeRegularization",

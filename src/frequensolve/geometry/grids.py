@@ -13,6 +13,29 @@ from frequensolve.util.mixins import TypeTaggedMixin
 __all__ = ["Grid", "CartesianGrid"]
 
 
+def _grid_tolerance(x: np.ndarray, spacing: float) -> float:
+    """Allow float32 coordinate rounding up to half a percent of a cell."""
+    extent = max(abs(float(x[0])), abs(float(x[-1])))
+    # Coordinate storage and a subsequent unit conversion can each round.
+    rounding = 2 * extent * float(np.finfo(np.float32).eps)
+    if not spacing:
+        return max(1.0e-12, rounding)
+    return max(spacing * 1.0e-5, min(spacing * 0.005, rounding))
+
+
+def _uniform_step(x: np.ndarray, name: str) -> float:
+    """Check deviations from a line, so rounding of adjacent differences cancels."""
+    step = float(x[-1] - x[0]) / (len(x) - 1)
+    if (
+        not step
+        or not np.all(np.diff(x) * np.sign(step) > 0)
+        or np.max(np.abs(x - np.linspace(x[0], x[-1], len(x))))
+        > _grid_tolerance(x, abs(step))
+    ):
+        raise ValueError(f"{name} must be uniformly sampled")
+    return step
+
+
 @register_class
 @dataclass
 class Grid(TypeTaggedMixin, ABC):

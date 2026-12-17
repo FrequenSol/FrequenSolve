@@ -2591,6 +2591,100 @@ Both softenings bias the kinematics: an off-center node source is rewarded
 for mimicking the real source, so the point focus is the unbiased objective
 and the aperture is best kept small compared with the wavelength.
 
+.. _sampled-offset-angle:
+
+Subsurface offsets and angle gathers
+-------------------------------------
+
+Use ``im.eiv`` with one source field and its receiver field sampled on the
+same regular spatial axes. At a midpoint *m*, the incident field is sampled
+at *m* − *h* and the receiver field at *m* + *h*. The coordinate
+``offset_x`` is this signed **half-offset** in metres. Zero half-offset
+gives the conventional image for the same imaging condition. It differs
+from a zero-degree stack, which sums responses across the aperture.
+
+.. code-block:: python
+
+   import numpy as np
+   from frequensolve import imaging as im
+
+   shifts = im.HalfShifts(x=np.arange(-150.0, 150.1, 6.0))
+   cig = im.eiv(source, receiver, shifts, interpolation="linear")
+   migrated = cig.sel(offset_x=0)
+   angles = im.angle_gather(
+       cig, axis="x", angles=np.linspace(-45, 45, 51),
+       reduction="mean", include_fold=True,
+   )
+   supported = angles.where(angles.fold >= 10)
+
+By default spatial shifts must land on samples. For a different physical
+spacing, such as 6 m half-offsets on a 6.25 m grid, ``interpolation="linear"``
+interpolates each donor field before forming the product. It supports
+pressure correlation and acoustic inverse scattering on uniform grids.
+It never extrapolates or changes native job sampling. Choose the grid
+to resolve the wavefields before applying the interpolation. Select
+``midpoints`` or use ``HalfShifts.cuts`` for sparse requests. Keep a common
+grid, sign convention and amplitude scaling when summing shots.
+
+Acoustic inverse scattering
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``condition="isic:acoustic"`` with two xarray Datasets. Supply
+``pressure_gradient`` in Pa/m in both, with one labelled ``component``
+per spatial dimension. Supply source ``pressure`` in Pa. For frequency
+data, supply receiver ``pressure`` in Pa and undamped frequencies in Hz.
+For time data, supply receiver ``pressure_tt`` in Pa/s² evaluated on the
+original physical time clock. Compute derivatives before decimation or
+cropping. This interface consumes sampled fields directly.
+
+.. code-block:: python
+
+   cig = im.eiv(
+       source_fields, receiver_fields, shifts, condition="isic:acoustic",
+       material={"vp": speed, "rho": density}, interpolation="linear",
+   )
+
+With source *s* and receiver *r*, the discrete sum uses
+:math:`-(s\,\partial_{tt}r/v_p^2 + \nabla s\cdot\nabla r)/\rho`.
+Static midpoint speed and density use m/s and kg/m³. In frequency space
+take the real part with the source conjugated and replace the receiver
+second derivative by :math:`-(2\pi f)^2 r`. Provide the receiver field
+in forward physical time. Restore RHS scales and conjugate time-reversed
+reciprocal spectra once before use. Supply spectral quadrature and
+Fourier normalization through ``weights``. For transient integration
+multiply the sample sum by the time step. This is the fixed-background
+acoustic reflection condition. See the
+`JUDI imaging condition guide <https://slimgroup.github.io/JUDI.jl/dev/tutorials/imaging_conditions/>`_.
+
+Angle transform and transpose
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use increasing depth ``z``. Horizontal stacks sample
+:math:`z+h\tan\theta` at signed reflection half-angles in degrees.
+For ``axis="time"``, provide midpoint ``velocity`` and optional structural
+``slope=dz_dx``. Receiver-later half times sample
+:math:`z-\tau v\sqrt{1+\mathrm{slope}^2}/\cos\theta`.
+Time shifts resolve unsigned angles. A joint shift table must contain
+the requested axis with the other shifts at zero.
+
+The default ``reduction="sum"`` matches the discrete slant stack.
+``"mean"`` divides by the number of finite, in-bounds contributions per
+depth and angle. Both return NaN for unsupported samples. The optional
+``fold`` coordinate records the count. Neither reduction applies
+illumination or true-amplitude correction. See
+`Sava and Fomel (2006) <https://ahay.org/RSF/book/cwp/tsic/paper.pdf>`_.
+
+For a residual on the angle grid, use the matching transpose with the
+original gather as a support template. Preserve the axis, reduction,
+velocity and slope. The transpose acts on real samples with fixed masks
+and unweighted discrete inner products. NaN residuals are muted.
+
+.. code-block:: python
+
+   offset_gradient = im.angle_gather_adjoint(
+       angle_residual, cig, axis="x", reduction="mean"
+   )
+
 .. _imaging-extension:
 
 Extension and reflectivity

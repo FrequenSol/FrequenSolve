@@ -191,6 +191,39 @@ def _validate_extrapolate(policy: str) -> str:
     return text
 
 
+def _coordinate_order(
+    axis: np.ndarray, expected: np.ndarray, dim: str
+) -> Optional[np.ndarray]:
+    """Match labelled nodes one-to-one, allowing float32 roundoff below a fraction of the local spacing."""
+    expected = np.asarray(expected)
+    if np.array_equal(axis, expected):
+        return None
+    if axis.shape != expected.shape:
+        raise ValueError(f"Coordinate {dim!r} has the wrong length for this control")
+    src = np.argsort(axis, kind="stable")
+    dst = np.argsort(expected, kind="stable")
+    actual = axis[src]
+    target = expected[dst]
+    if not np.array_equal(actual, target):
+        if not (
+            np.issubdtype(actual.dtype, np.number)
+            and np.issubdtype(target.dtype, np.number)
+        ):
+            raise ValueError(f"Coordinate {dim!r} does not match the control nodes")
+        target = target.astype(float)
+        tolerance = 2 * np.finfo(np.float32).eps * np.maximum(1.0, np.abs(target))
+        gaps = 0.25 * np.diff(target)
+        tolerance[:-1] = np.minimum(tolerance[:-1], gaps)
+        tolerance[1:] = np.minimum(tolerance[1:], gaps)
+        if not np.all(np.abs(actual - target) <= tolerance):
+            raise ValueError(f"Coordinate {dim!r} does not match the control nodes")
+    if np.array_equal(src, dst):
+        return None
+    order = np.empty_like(src)
+    order[dst] = src
+    return order
+
+
 def _limit_value(value: Any, units: Optional[str]) -> Optional[float]:
     if value is None:
         return None

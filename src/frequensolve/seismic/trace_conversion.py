@@ -35,6 +35,190 @@ def _axis(values: Any, name: str) -> np.ndarray:
     return values
 
 
+def _labelled_axis(values: Any, name: str, *, size: int | None = None) -> np.ndarray:
+    """Normalize labeled trace coordinates before NumPy drops the units."""
+    from frequensolve.units import is_quantity, ureg
+
+    unit = {"time": "s", "time_power": "dimensionless"}.get(name, "Hz")
+    declared = None
+    if isinstance(values, xr.DataArray):
+        declared = values.attrs.get("units")
+        values = values.data
+    try:
+        if is_quantity(values):
+            values = values.to(unit).magnitude
+        elif declared:
+            values = ureg.Quantity(values, declared).to(unit).magnitude
+    except (ValueError, TypeError, LookupError, AttributeError) as error:
+        raise ValueError(
+            f"{name} coordinates must have units compatible with {unit}"
+        ) from error
+    if np.iscomplexobj(values) and name not in ("frequency", "frequencies"):
+        raise ValueError(f"{name} coordinates must be real")
+    values = np.asarray(
+        values, dtype=np.complex128 if np.iscomplexobj(values) else np.float64
+    )
+    if size is not None:
+        values = np.broadcast_to(values, (size,))
+    if values.ndim != 1 or not len(values) or not np.all(np.isfinite(values)):
+        raise ValueError(f"{name} must be a nonempty finite numeric axis")
+    return values
+
+
+def _uniform_time_step(time: np.ndarray) -> float:
+    """Fit the endpoint clock and bound float32 rounding to 0.01 sample."""
+    step = float(time[-1] - time[0]) / (time.size - 1)
+    expected = np.linspace(time[0], time[-1], time.size)
+    # Endpoint rounding affects the entire fit, including a zero crossing.
+    scale = max(abs(time[0]), abs(time[-1]))
+    tolerance = min(
+        abs(step) * 0.01,
+        max(abs(step) * 1e-5, 2 * np.finfo(np.float32).eps * scale),
+    )
+    if not step or not np.all(np.abs(time - expected) <= tolerance):
+        raise ValueError("time coordinates must be uniformly sampled")
+    return step
+
+
+def _same_time_clock(
+    start: float, step: float, samples: int, reference: float, interval: float
+) -> bool:
+    """Match the solver's interval tolerance and accumulated drift limit."""
+    offset = start - reference
+    drift = step - interval
+    return (
+        abs(drift) <= 1e-6 * abs(interval)
+        and abs(offset) <= 0.01 * abs(interval)
+        and abs(offset + (samples - 1) * drift) <= 0.01 * abs(interval)
+    )
+
+
+def _spectral_coordinates(data: xr.DataArray) -> np.ndarray:
+    """Read complex or split frequency and Laplace labels in Hz."""
+    freq = _labelled_axis(data.frequency, "frequency")
+    if "laplace" not in data.coords:
+        return freq
+    damping = data.coords["laplace"]
+    if damping.dims not in ((), ("frequency",)):
+        raise ValueError("laplace must be scalar or indexed by frequency")
+    laplace = _labelled_axis(damping, "laplace", size=len(freq))
+    if np.any(freq.imag) and not np.allclose(
+        freq.imag, laplace, rtol=float(np.finfo(np.float32).eps), atol=0
+    ):
+        raise ValueError("Conflicting complex frequency and laplace coordinates")
+    return freq.real + 1j * laplace
+
+
+def _frequency_indices(available: np.ndarray, targets: np.ndarray) -> np.ndarray:
+    """Match physical bins as in Sauce. Use -1 for absent or ambiguous bins."""
+    available = np.asarray(available, dtype=complex)
+    targets = np.asarray(targets, dtype=complex)
+    if np.array_equal(available, targets):
+        return np.arange(len(targets))
+    order = np.argsort(available.real, kind="stable")
+    axis = available.real[order]
+    result = np.full(len(targets), -1, dtype=int)
+    # Compare each axis at its own precision. A large real frequency does
+    # not make a small, physically meaningful damping term negligible.
+    eps = np.finfo(np.float32).eps
+    freq_tol = np.maximum(1.0e-10, eps * np.abs(targets.real))
+    laplace_tol = np.maximum(1.0e-10, eps * np.abs(targets.imag))
+    tolerance = np.hypot(freq_tol, laplace_tol)
+    # A neighbor within four error radii of the selected sample would
+    # make the match ambiguous. Search only that local band.
+    start = np.searchsorted(axis, targets.real - 5 * tolerance)
+    stop = np.searchsorted(axis, targets.real + 5 * tolerance, side="right")
+    for i, target in enumerate(targets):
+        candidates = order[start[i] : stop[i]]
+        if not candidates.size:
+            continue
+        bins = available[candidates]
+        delta = bins - target
+        errors = np.abs(delta)
+        errors[
+            (np.abs(delta.real) > freq_tol[i]) | (np.abs(delta.imag) > laplace_tol[i])
+        ] = np.inf
+        best = int(errors.argmin())
+        if not np.isfinite(errors[best]):
+            continue
+        if errors[best]:
+            gaps = np.abs(bins - bins[best])
+            if np.any((gaps > 0) & (gaps < 4 * errors[best])):
+                continue
+        result[i] = candidates[best]
+    return result
+
+
+def _align_spectrum(
+    values: Any,
+    frequencies: Sequence[complex] | np.ndarray,
+    label: str,
+    *,
+    real_labels: bool = False,
+) -> Any:
+    """Reindex one spectrum or a batch by physical bin before removing labels."""
+    if not isinstance(values, xr.DataArray):
+        return values
+    if "frequency" not in values.coords:
+        if "laplace" in values.coords:
+            raise ValueError("Labelled damping requires frequency coordinates")
+        return values
+    if values.frequency.dims != ("frequency",):
+        raise ValueError(f"{label} requires a frequency axis")
+    bins = _spectral_coordinates(values)
+    targets = np.asarray(frequencies, dtype=complex)
+    if (
+        real_labels
+        and "laplace" not in values.coords
+        and not np.iscomplexobj(values.frequency.data)
+    ):
+        # A real axis alone can identify bins on a single prescribed Laplace line.
+        targets = targets.real
+    indices = _frequency_indices(bins, targets)
+    if (
+        len(bins) != len(targets)
+        or np.unique(bins).size != len(bins)
+        or np.any(indices < 0)
+        or np.unique(indices).size != len(bins)
+    ):
+        raise ValueError(
+            f"{label} frequency labels must match the requested frequencies and damping uniquely"
+        )
+    return values.isel(frequency=indices)
+
+
+def _ordered_weights(
+    weights: Any,
+    frequencies: Sequence[complex] | np.ndarray,
+    *,
+    quadrature: bool = False,
+) -> Any:
+    """Align labelled weights before callers strip coordinates or validate values."""
+    labelled = isinstance(weights, xr.DataArray)
+    if not labelled and not quadrature:
+        return weights
+    if labelled and "frequency" in weights.coords:
+        if weights.dims != ("frequency",):
+            raise ValueError("Labelled weights must be indexed by frequency")
+    weights = _align_spectrum(weights, frequencies, "Weight")
+    from frequensolve.units import is_quantity, ureg
+
+    data = weights.data if labelled else weights
+    unit = weights.attrs.get("units") if labelled else None
+    try:
+        if unit and not is_quantity(data):
+            data = ureg.Quantity(data, unit)
+        if is_quantity(data):
+            target = "Hz" if quadrature and not data.dimensionless else "dimensionless"
+            data = data.to(target).magnitude
+    except (TypeError, ValueError, LookupError, AttributeError) as exc:
+        expected = "dimensionless or frequency" if quadrature else "dimensionless"
+        raise ValueError(f"Frequency weights require {expected} units") from exc
+    if np.iscomplexobj(data):
+        raise ValueError("Frequency weights must be real")
+    return data
+
+
 def _sampling(time: Any, dt: float | None, t0: float | None) -> tuple[float, float]:
     time = _axis(time, "time") if time is not None else None
     if time is not None:
