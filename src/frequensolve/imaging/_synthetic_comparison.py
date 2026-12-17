@@ -13,6 +13,7 @@ def receiver_coordinates(problem: Any) -> Any:
     """Resolve point-channel coordinates without guessing expanded device geometry."""
     from frequensolve import Q_
     from frequensolve.seismic.receivers import ReceiverNode
+    from frequensolve.units import simulation_default_units
 
     result = {}
     for term in problem.misfit.objective_terms(
@@ -26,13 +27,10 @@ def receiver_coordinates(problem: Any) -> Any:
                 "DAS channel positions or cable arc length"
             )
         coords = group.coordinates
-        units = getattr(coords, "units", None)
-        if units is None:
-            units = problem.simulation.units.defaults.get("length")
-        if units is None:
-            raise ValueError(
-                "synthetic array geometry needs explicit coordinate length units"
-            )
+        # Bare coordinates are in the simulation's default length.
+        units = getattr(coords, "units", None) or simulation_default_units(
+            problem.simulation, "length"
+        )
         result[term.id] = Q_(coords.get(), units)
     return result
 
@@ -159,6 +157,7 @@ class SyntheticComparisonLinearization:
             for weight, bound in parts:
                 if weight:
                     self.gradient = self.gradient + weight * bound.gradient()
+            self.gradient = self.gradient._as_gradient()
             self.gradient._field_factory = self.field
         self.jacobian = _Jacobian(self)
         self.normal = self.jacobian.H @ self.jacobian

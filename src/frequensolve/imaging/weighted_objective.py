@@ -9,6 +9,20 @@ from .controls import ControlVector
 __all__ = ["WeightedObjective"]
 
 
+def _check_first_order(name: str) -> None:
+    """Do not delegate a composite operator to just the first component."""
+    if name in (
+        "normal",
+        "jacobian",
+        "apply_normal",
+        "apply_normal_batch",
+        "objective_residual",
+    ):
+        raise NotImplementedError(
+            "WeightedObjective currently supports first-order FWI"
+        )
+
+
 class WeightedObjective:
     """Combine matched material-control views without custom solver launches.
 
@@ -30,6 +44,7 @@ class WeightedObjective:
             raise ValueError("Expected matched objectives and nonnegative weights")
 
     def __getattr__(self, name: Any) -> Any:
+        _check_first_order(name)
         return getattr(self.problems[0], name)
 
     @property
@@ -91,22 +106,13 @@ class _WeightedLinearization:
         self.gradient = (
             None
             if any(p.gradient is None for p in parts)
-            else self._sum([p.gradient for p in parts])
+            else self._sum([p.gradient for p in parts])._as_gradient()
         )
         if self.gradient is not None:
             self.gradient._field_factory = self.field
 
     def __getattr__(self, name: Any) -> Any:
-        if name in (
-            "normal",
-            "jacobian",
-            "apply_normal",
-            "apply_normal_batch",
-            "objective_residual",
-        ):
-            raise NotImplementedError(
-                "WeightedObjective currently supports first-order FWI"
-            )
+        _check_first_order(name)
         return getattr(self.parts[0], name)
 
     def _sum(self, vectors: Any) -> Any:

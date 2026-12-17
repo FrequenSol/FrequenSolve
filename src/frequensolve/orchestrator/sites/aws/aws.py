@@ -60,6 +60,11 @@ from frequensolve.simulation.artifact_contract import (
 from frequensolve.simulation.artifact_transfer import fetch_artifact_payloads
 from frequensolve.simulation.jobs import BaseJob, SkipPolicy
 from frequensolve.simulation.task_index import TaskIndex
+from frequensolve.solver_warnings import (
+    SolverWarning,
+    read_solver_warnings,
+    select_warning_files,
+)
 from frequensolve.util.atomic import atomic_output_path
 from frequensolve.util.setup_logger import init_logger
 
@@ -1800,6 +1805,28 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
         job = self._result_job(job)
         self.fetch_artifact_catalog(job)
         return job._result_path / "_fs_run"
+
+    def _solver_warnings(self, job: BaseJob) -> tuple[SolverWarning, ...]:
+        """List the run's warning objects, fetch them, and read them locally."""
+
+        prefix = self._s3_result_prefix(job)
+        paginator = self.s3_client.get_paginator("list_objects_v2")
+        listed: list[str] = []
+        for directory in ("_fs_run/operations/", "_fs_run/tasks/"):
+            for page in paginator.paginate(
+                Bucket=self.config.s3_bucket, Prefix=f"{prefix}/{directory}"
+            ):
+                listed.extend(
+                    str(item["Key"]).removeprefix(f"{prefix}/")
+                    for item in page.get("Contents", [])
+                )
+        files = select_warning_files(listed)
+        if not files:
+            return ()
+        with tempfile.TemporaryDirectory(prefix=".fs-warnings-") as temporary:
+            stage = Path(temporary)
+            self._download_s3_files(prefix, stage, files)
+            return read_solver_warnings(stage)
 
     def fetch_image(self, job: Any) -> Any:
         """Fetch the committed ``image`` artifacts and open them.

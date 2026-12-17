@@ -11,11 +11,11 @@ Related tutorials:
 - :download:`Acoustic modeling <../../../tutorials/01_modeling_basics/01_acoustic.ipynb>`
   for the first :term:`project`, :term:`simulation`, :term:`job`, and result
   artifacts.
-- :download:`Layered models <../../../tutorials/03_velocity_model_building/03_layered_models.ipynb>`
+- :download:`Building models <../../../tutorials/03_models_and_materials/03_building_models.ipynb>`
   for exported material and geometry contracts.
-- :download:`Traces <../../../tutorials/06_outputs/01_traces.ipynb>`
+- :download:`Traces <../../../tutorials/08_outputs/01_traces.ipynb>`
   for :term:`HDF5` trace output and :term:`TraceDataset <trace dataset>` reads.
-- :download:`ParaView and VTK <../../../tutorials/06_outputs/02_paraview_vtk.ipynb>`
+- :download:`VTK outputs for ParaView <../../../tutorials/08_outputs/02_vtk_outputs.ipynb>`
   for job-owned visualization output contracts.
 
 Authoring Flow
@@ -35,7 +35,7 @@ The core workflow is intentionally repetitive across tutorials:
      - Paths are stable and job names describe the experiment.
    * - ``project.new_simulation(...)``
      - ``fs-simulation-1``
-     - ``physics``, ``dimension``, units, coordinate systems, model, mesh, BCs, acquisition, solver settings.
+     - ``physics``, ``dimension``, plain 2D ``line_length``, units, coordinate systems, model, mesh, BCs, acquisition, solver settings.
    * - ``LayeredModel``
      - ``fs-material-model-1``
      - Surfaces, material :term:`subdomains <subdomain>`, :term:`mesh block IDs <mesh block ID>`, layer physics, and canonical property names.
@@ -92,8 +92,10 @@ reserved for EM magnetic permeability in the material catalog.
 Units and Coordinates
 ---------------------
 
-Numeric values are interpreted in the :term:`simulation`'s configured unit
-system. :term:`Pint` quantities, :term:`xarray` metadata, and coordinate-aware
+Bare numeric values are read in the default unit for their dimension: the
+:term:`simulation`'s ``units.defaults``, else the project's
+``Project(units=...)``, else SI (see :ref:`units-and-defaults`). The exported
+contracts carry the units of every such value. :term:`Pint` quantities, :term:`xarray` metadata, and coordinate-aware
 objects make those units explicit and are recommended in release-quality
 notebooks.
 

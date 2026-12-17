@@ -7,23 +7,38 @@ physical strengths in the simulation acquisition.
 from __future__ import annotations
 
 import math
-from dataclasses import KW_ONLY, dataclass, field
+import warnings
+from dataclasses import KW_ONLY, InitVar, dataclass, field, replace
 from fractions import Fraction
-from functools import cached_property
+from functools import cache, cached_property
 from numbers import Integral, Real
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, cast
 
 import numpy as np
 
-from frequensolve.seismic.spectra import SampledWavelet
+from frequensolve.seismic.spectra import (
+    SAMPLED_END_TOLERANCE,
+    SampledWavelet,
+    _coordinates,
+    _finite,
+    _jet_order,
+    _loud_ends,
+)
 from frequensolve.simulation._transient_compat import (
     _TIME_OUTPUT_ARGS,
     _deprecated_time_output_options,
     _LegacyTimeOutputAPI,
     _LegacyTimeOutputOptions,
 )
-from frequensolve.units import _scalar_in_units, is_quantity
+from frequensolve.units import (
+    UnitInputs,
+    _known,
+    _scalar_in_units,
+    contract_quantity,
+    contract_values,
+    is_quantity,
+)
 from frequensolve.util.mixins import ExtraFieldsMixin
 
 if TYPE_CHECKING:
@@ -38,6 +53,24 @@ __all__ = [
     "CheckpointSchedule",
     "TimeOutput",
 ]
+
+_TIME_CONTRACT_UNITS = {
+    "start": "s",
+    "end": "s",
+    "time_step": "s",
+    "f_0": "Hz",
+    "fit_band": "Hz",
+    "pml_frequency": "Hz",
+}
+"""Contract units of the fs-time-domain-1 keys the SDK writes."""
+
+_TIME_FUNCTION_CONTRACT_UNITS = {
+    "delay": "s",
+    "frequency": "Hz",
+    "width": "s",
+    "dt": "s",
+    "t0": "s",
+}
 
 
 def _number(value: Any, name: str) -> float:
@@ -56,7 +89,7 @@ def _count(value: Any, name: str, minimum: int = 0) -> int:
     return int(value)
 
 
-def _path(value: str | Path, name: str) -> str:
+def _path(value: object, name: str) -> str:
     if not isinstance(value, (str, Path)) or not str(value).strip():
         raise ValueError(f"{name} must be a nonempty path")
     raw = str(value)
@@ -88,11 +121,18 @@ _CHECKPOINT_METHOD_IDS = {
 _EXPLICIT_SCHEMES = {
     "central_difference": 2,
     "central_difference4": 4,
+    "explicit_generalized_alpha": 2,
     "rk4": 4,
     "imex4": 4,
 }
 _MAX_STEPS = 999_999_999_999
 _GRID_RTOL = 64 * np.finfo(float).eps
+
+
+def _time_grid_tolerance(offset: float, dt: float, origin: float = 0.0) -> float:
+    """Float32 clock rounding in steps, bounded as in Sauce time_grid_tolerance."""
+    scale = max(dt, abs(offset), abs(origin), abs(origin + offset))
+    return min(0.01, float(np.finfo(np.float32).eps) * (scale / dt))
 
 
 def _grid_integer(ratio: float) -> bool:
@@ -181,6 +221,115 @@ def _period_lag(x: float, scheme: str, b: float = 1 / 12) -> float:
     return 1 - 2 * math.atan2(x / 2, denominator) / x
 
 
+def _pade_exp(z: np.ndarray, m: int, n: int) -> np.ndarray:
+    """The [m/n] Padé approximant of exp(z)."""
+
+    def coefficient(j: int, k: int) -> float:
+        return (
+            math.factorial(m + n - j)
+            * math.factorial(k)
+            / (math.factorial(m + n) * math.factorial(j) * math.factorial(k - j))
+        )
+
+    numerator = sum(coefficient(j, m) * z**j for j in range(m + 1))
+    denominator = sum(coefficient(j, n) * (-z) ** j for j in range(n + 1))
+    return np.asarray(numerator / denominator)
+
+
+def _newmark_root(
+    w: np.ndarray, beta: float, gamma: float, alpha_m: float, explicit: bool = False
+) -> np.ndarray:
+    """Oscillating eigenvalue of a Newmark-family step on (u, dt*v, dt^2*a)."""
+    roots = []
+    for w2 in w**2:
+        # (1 - alpha_m) a1 + alpha_m a0 = -w^2 u0 (explicit) or -w^2 u1 (implicit).
+        if explicit:
+            a1 = -np.array([w2, 0.0, alpha_m]) / (1 - alpha_m)
+        else:
+            a1 = -np.array([w2, w2, alpha_m + w2 * (0.5 - beta)]) / (
+                1 - alpha_m + beta * w2
+            )
+        step = np.array(
+            [[1.0, 1.0, 0.5 - beta], [0.0, 1.0, 1.0 - gamma], [0.0, 0.0, 0.0]]
+        ) + np.outer([beta, gamma, 1.0], a1)
+        eig = np.linalg.eigvals(step)
+        roots.append(
+            eig[np.argmax(eig.imag)] if np.abs(eig).max() <= 1 + 1e-9 else np.nan
+        )
+    return np.array(roots, dtype=complex)
+
+
+def _central_root(a: np.ndarray) -> np.ndarray:
+    """Root a + i*sqrt(1 - a^2) of a central-difference recurrence."""
+    return np.where(
+        np.abs(a) <= 1, a + 1j * np.sqrt(np.clip(1 - a**2, 0, None)), np.nan
+    )
+
+
+def _amplification(
+    w: Any,
+    scheme: str,
+    *,
+    b: float = 1 / 12,
+    beta: float = 0.25,
+    gamma: float = 0.5,
+    rho_infinity: float = 0.8,
+    rho_b: float = 0.5,
+) -> np.ndarray:
+    """Per-step amplification of u'' = -omega^2 u at w = omega*dt for a method name.
+
+    Gauss and Radau IIA are the [s/s] and [s-1/s] Padé approximants of exp(z),
+    the Newmark family is the oscillating eigenvalue of its 3 x 3 step matrix,
+    and the explicit schemes are polynomials. NaN marks an unstable step.
+    """
+    w = np.atleast_1d(np.asarray(w, dtype=float))
+    z = 1j * w
+    if scheme == "gauss4":
+        lam = (1 + z / 2 + b * z**2) / (1 - z / 2 + b * z**2)
+    elif scheme[:5] in ("gauss", "radau"):
+        stages = (int(scheme[5:]) + 1) // 2
+        lam = (
+            _pade_exp(z, stages, stages)
+            if scheme.startswith("gauss")
+            else _pade_exp(z, stages - 1, stages)
+        )
+    elif scheme == "newmark":
+        lam = _newmark_root(w, beta, gamma, 0.0)
+    elif scheme == "generalized_alpha":
+        # Wood-Bossak-Zienkiewicz alpha_m with second-order beta and gamma.
+        alpha_m = (rho_infinity - 1) / (rho_infinity + 1)
+        lam = _newmark_root(w, 0.25 * (1 - alpha_m) ** 2, 0.5 - alpha_m, alpha_m)
+    elif scheme == "central_difference":
+        lam = _central_root(1 - w**2 / 2)
+    elif scheme == "central_difference4":
+        lam = _central_root(1 - w**2 / 2 + w**4 / 24)
+    elif scheme == "explicit_generalized_alpha":
+        # Hulbert-Chung explicit generalized-alpha.
+        alpha_m = (2 * rho_b - 1) / (1 + rho_b)
+        lam = _newmark_root(
+            w,
+            (5 - 3 * rho_b) / ((1 + rho_b) ** 2 * (2 - rho_b)),
+            1.5 - alpha_m,
+            alpha_m,
+            explicit=True,
+        )
+    elif scheme in ("rk4", "imex4"):
+        lam = sum(z**k / math.factorial(k) for k in range(5))
+        if scheme == "imex4":
+            # Explicit tableau of ARK4(3)6L[2]SA.
+            lam = lam + z**5 / 135 + z**6 / 1250
+    else:
+        raise ValueError(f"No amplification factor for {scheme!r}")
+    lam = np.asarray(lam, dtype=complex)
+    return np.where(np.abs(lam) <= 1 + 1e-9, lam, np.nan)
+
+
+def _amplification_lag(x: float, scheme: str, **coefficients: float) -> float:
+    """Fractional phase lag 1 - arg(lambda)/x from the amplification factor."""
+    lam = _amplification(x, scheme, **coefficients)[0]
+    return math.nan if np.isnan(lam) else 1 - float(np.angle(lam)) / x
+
+
 @dataclass(frozen=True)
 class WavefieldBand:
     """Resolution above a fraction of the instantaneous field peak.
@@ -246,8 +395,9 @@ class WavefieldAdaptivity(ExtraFieldsMixin):
     checkpointing, and restart are unsupported. Outputs precede each remesh.
     ``interval`` counts accepted timesteps between remeshing events.
     Padding is the maximum wavespeed times ``buffer_factor * interval * dt
-    + buffer_periods / source_frequency``. ``buffer_factor`` must be positive;
-    values below one predict less than a full remeshing interval of travel.
+    + buffer_periods / source_frequency``. ``buffer_factor`` defaults to 1.0
+    and must be positive. Values below one predict less than a full remeshing
+    interval of travel.
     ``backward_factor`` defaults to 1 (symmetric padding). Values in (0, 1)
     enable acoustic direction estimates: full forward and lateral reach,
     shortened backward reach. ``speed_bound="support"`` bounds speeds over
@@ -280,7 +430,7 @@ class WavefieldAdaptivity(ExtraFieldsMixin):
     wave_order: int = 4
     relative_threshold: float = 1e-3
     mesh_output: bool = False
-    buffer_factor: float = 1.5
+    buffer_factor: float = 1.0
     buffer_periods: float = 1.0
     bands: tuple[WavefieldBand, ...] | None = None
     indicator: str = "value"
@@ -407,44 +557,85 @@ class WavefieldAdaptivity(ExtraFieldsMixin):
 
 @dataclass(frozen=True)
 class RegionalTimeStepping:
-    """Select dyadic subcycling on CFL-restricting leaves."""
+    """Select dyadic subcycling on CFL-restricting leaves.
+
+    With rebalancing enabled, ``partition="total"`` balances work over a
+    macro step. ``partition="levels"`` balances each temporal level separately.
+    With an automatic macro step, leaving ``max_levels`` unset lets the solver
+    choose the clock from coarse leaves and derive the required dyadic depth.
+    ``strategy="local_implicit"`` uses a same-clock midpoint patch for cells
+    that would need more than ``max_levels`` explicit halvings.
+    """
 
     strategy: str
-    max_levels: int = 3
+    max_levels: int | None = None
     rebalance: bool = True
     write_mesh: bool = False
+    partition: str = "total"
+    implicit_above_level: int = 0
 
     def __post_init__(self) -> None:
-        if self.strategy != "local_explicit":
-            raise ValueError("regional strategy must be local_explicit")
-        levels = _count(self.max_levels, "max_levels")
-        if levels > 12:
-            raise ValueError("max_levels must be in [0, 12]")
-        object.__setattr__(self, "max_levels", levels)
+        if self.strategy not in ("local_explicit", "local_implicit"):
+            raise ValueError(
+                "regional strategy must be local_explicit or local_implicit"
+            )
+        levels = self.max_levels
+        if levels is None and self.strategy == "local_implicit":
+            levels = 3
+        if levels is not None:
+            levels = _count(levels, "max_levels")
+            if levels > 12:
+                raise ValueError("max_levels must be in [0, 12]")
+            object.__setattr__(self, "max_levels", levels)
         if not isinstance(self.rebalance, bool) or not isinstance(
             self.write_mesh, bool
         ):
             raise TypeError("rebalance and write_mesh must be booleans")
+        if self.partition not in ("total", "levels"):
+            raise ValueError("regional partition must be total or levels")
+        implicit = _count(self.implicit_above_level, "implicit_above_level")
+        if implicit and self.strategy == "local_implicit":
+            raise ValueError(
+                "local_implicit uses max_levels instead of implicit_above_level"
+            )
+        if implicit and implicit >= (3 if levels is None else levels):
+            raise ValueError("implicit_above_level must be less than max_levels")
+        object.__setattr__(self, "implicit_above_level", implicit)
 
     def to_fs(self) -> dict:
         return dict(
             strategy=self.strategy,
-            max_levels=self.max_levels,
             rebalance=self.rebalance,
             write_mesh=self.write_mesh,
+            **({"max_levels": self.max_levels} if self.max_levels is not None else {}),
+            **({"partition": self.partition} if self.partition != "total" else {}),
+            **(
+                {"implicit_above_level": self.implicit_above_level}
+                if self.implicit_above_level
+                else {}
+            ),
         )
 
     @classmethod
     def from_fs(cls, data: Mapping[str, Any]) -> RegionalTimeStepping:
         return cls(
             **_fields(
-                data, {"strategy", "max_levels", "rebalance", "write_mesh"}, "regional"
+                data,
+                {
+                    "strategy",
+                    "max_levels",
+                    "rebalance",
+                    "write_mesh",
+                    "partition",
+                    "implicit_above_level",
+                },
+                "regional",
             )
         )
 
 
 @dataclass(frozen=True)
-class TimeIntegration:
+class TimeIntegration(UnitInputs):
     """Fixed physical-time integration, using seconds and hertz.
 
     Orders 3 and 4 default to third-order Radau IIA. Order 4 is a compatibility
@@ -455,6 +646,9 @@ class TimeIntegration:
     Omitting both selectors chooses Radau-3. For ``scheme="newmark"``,
     ``beta`` and ``gamma`` default to 0.25 and 0.5. The fixed-step
     ``scheme="generalized_alpha"`` uses ``rho_infinity`` in [0, 1] (default 0.8).
+    For ``scheme="explicit_generalized_alpha"``, ``rho_b`` in [0, 1]
+    (default 0.5) sets the spectral radius where the stable oscillatory
+    pair bifurcates. Lower values damp high frequencies more strongly.
     For Gauss and Radau with explicit dt, ``fit_band=(low, high)`` in Hz minimizes peak temporal
     phase error across the band. ``f_0`` selects a single fitting frequency.
 
@@ -470,9 +664,20 @@ class TimeIntegration:
     A supplied dt is preserved. Stepping stops at the last full step at or
     before ``end``. Explicit schemes can instead choose dt from the mesh CFL
     bound at setup, scaled by ``cfl`` (default 0.9).
-    ``pml_frequency`` selects the absorbing-layer sizing frequency in Hz;
-    omit it (or use zero) to size from the source-band floor.
+    ``pml_advanced={"sizing_frequency": hz}`` overrides the automatic PML
+    geometry frequency. The default follows mesh adaptation. The legacy
+    ``pml_frequency`` keyword remains an alias.
     """
+
+    _unit_inputs = {
+        "start": "time",
+        "end": "time",
+        "dt": "time",
+        "f_0": "frequency",
+        "fit_band": "frequency",
+        "f_max": "frequency",
+        "pml_frequency": "frequency",
+    }
 
     start: float
     end: float
@@ -483,11 +688,13 @@ class TimeIntegration:
     beta: float | None = None
     gamma: float | None = None
     rho_infinity: float | None = None
+    rho_b: float | None = None
     adapt: WavefieldAdaptivity | None = None
     f_0: float | None = None
     fit_band: tuple[float, float] | None = None
     f_max: float | None = None
     pml_frequency: float | Quantity | None = None
+    pml_advanced: InitVar[Mapping[str, Any] | None] = None
     period_error: float | None = None
     window_error: float | Quantity | None = None
     cfl: float | None = None
@@ -530,13 +737,22 @@ class TimeIntegration:
             raise ValueError(f"Use TimeIntegration.explicit for {scheme}")
         return cls(start, end, dt, scheme=scheme, **kwargs)
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, pml_advanced: Mapping[str, Any] | None = None) -> None:
         start = _scalar_in_units(self.start, "s", "start")
         end = _scalar_in_units(self.end, "s", "end")
         object.__setattr__(self, "start", start)
         object.__setattr__(self, "end", end)
-        if self.pml_frequency is not None:
-            pml_frequency = _scalar_in_units(self.pml_frequency, "Hz", "pml_frequency")
+        pml_frequency = self.pml_frequency
+        if pml_advanced is not None:
+            advanced = _fields(pml_advanced, {"sizing_frequency"}, "Time.pml_advanced")
+            if "sizing_frequency" in advanced:
+                if pml_frequency is not None:
+                    raise ValueError("Duplicate PML sizing frequency")
+                pml_frequency = advanced["sizing_frequency"]
+        if pml_frequency is not None:
+            pml_frequency = _scalar_in_units(
+                pml_frequency, "Hz", "PML sizing frequency"
+            )
             if not math.isfinite(pml_frequency) or pml_frequency < 0:
                 raise ValueError("pml_frequency must be finite and nonnegative")
             object.__setattr__(self, "pml_frequency", pml_frequency)
@@ -555,11 +771,15 @@ class TimeIntegration:
             raise ValueError(f"Unknown time integration scheme {scheme!r}")
         if self.rho_infinity is not None and scheme != "generalized_alpha":
             raise ValueError("rho_infinity requires the generalized_alpha scheme")
+        if self.rho_b is not None and scheme != "explicit_generalized_alpha":
+            raise ValueError("rho_b requires the explicit_generalized_alpha scheme")
         if self.regional is not None:
             if not isinstance(self.regional, RegionalTimeStepping):
                 raise TypeError("regional must be a RegionalTimeStepping")
-            if scheme != "central_difference":
-                raise ValueError("regional stepping requires central_difference")
+            if scheme not in {"central_difference", "explicit_generalized_alpha"}:
+                raise ValueError(
+                    "regional stepping requires central_difference or explicit_generalized_alpha"
+                )
         if scheme in _EXPLICIT_SCHEMES:
             self._configure_explicit(scheme, order)
             return
@@ -596,8 +816,6 @@ class TimeIntegration:
                 )
                 if not 0 <= rho <= 1:
                     raise ValueError("rho_infinity must be in [0, 1]")
-                if self.dt is None:
-                    raise ValueError("Generalized-alpha requires an explicit dt")
                 object.__setattr__(self, "rho_infinity", rho)
             if order is None or (scheme == "radau" and order == 4):
                 order = orders[0]
@@ -652,7 +870,8 @@ class TimeIntegration:
                 raise ValueError("Error-based timestep selection requires f_max in Hz")
             if self._custom_newmark:
                 raise ValueError(
-                    "Error-based selection requires average-acceleration Newmark, Gauss or Radau"
+                    "Error-based selection requires average-acceleration Newmark, "
+                    "generalized-alpha, Gauss or Radau"
                 )
             if self.period_error is not None:
                 target = _number(self.period_error, "period_error")
@@ -668,9 +887,20 @@ class TimeIntegration:
             # is a one-time authoring cost and needs no solver or SciPy objects.
             low, high = 0.0, math.pi
             name = self.method_name
+            if name == "generalized_alpha":
+                rho = cast(float, self.rho_infinity)
+
+                def lag(x: float) -> float:
+                    return _amplification_lag(x, name, rho_infinity=rho)
+
+            else:
+
+                def lag(x: float) -> float:
+                    return _period_lag(x, name)
+
             for _ in range(80):
                 middle = (low + high) / 2
-                if _period_lag(middle, name) <= target:
+                if lag(middle) <= target:
                     low = middle
                 else:
                     high = middle
@@ -679,7 +909,8 @@ class TimeIntegration:
                 raise ValueError(
                     "TimeIntegration step count must fit the 12-digit output index"
                 )
-            dt = duration / max(1, math.ceil(n))
+            # Chosen here, not authored: check_units has no bare input to report.
+            dt = _known(duration / max(1, math.ceil(n)))
             object.__setattr__(self, "_step_cap", min(duration, duration / n))
         else:
             dt = _scalar_in_units(self.dt, "s", "dt")
@@ -710,6 +941,13 @@ class TimeIntegration:
             )
         ):
             raise ValueError("Explicit stepping supports a fixed dt or CFL selection")
+        if scheme == "explicit_generalized_alpha":
+            rho = 0.5 if self.rho_b is None else _number(self.rho_b, "rho_b")
+            if not 0 <= rho <= 1:
+                raise ValueError("rho_b must be in [0, 1]")
+            if self.adapt is not None:
+                raise ValueError("Explicit generalized-alpha requires a fixed mesh")
+            object.__setattr__(self, "rho_b", rho)
         degree = _EXPLICIT_SCHEMES[scheme]
         if order is not None and order != degree:
             raise ValueError(f"{scheme} requires order={degree}")
@@ -736,7 +974,7 @@ class TimeIntegration:
                 "dt must be positive and resolvable at the interval endpoints"
             )
         n = (end - start) / dt
-        if not math.isfinite(n) or not 1 <= self._full_steps(n) <= _MAX_STEPS:
+        if not math.isfinite(n) or not 1 <= self._full_steps(dt) <= _MAX_STEPS:
             raise ValueError(
                 "TimeIntegration requires at least one step and a 12-digit output index"
             )
@@ -771,6 +1009,7 @@ class TimeIntegration:
                 beta=self.beta,
                 gamma=self.gamma,
                 rho_infinity=self.rho_infinity,
+                rho_b=self.rho_b,
             )
             # Newmark's order is derived from gamma, including when gamma changes.
             if self.scheme != "newmark":
@@ -785,12 +1024,26 @@ class TimeIntegration:
             and changes.get("order") != 2
         ):
             values.update(f_0=self.f_0, fit_band=self.fit_band)
+        if "pml_advanced" in changes and "pml_frequency" not in changes:
+            values["pml_frequency"] = None
         values.update(changes)
         return type(self)(**values)
 
     def with_dt(self, dt: Any) -> TimeIntegration:
         """Return this interval and scheme with an explicit timestep in seconds or units."""
         return self.replace(dt=dt)
+
+    @property
+    def dt_quantity(self) -> Quantity | None:
+        """The timestep as a Pint quantity in seconds; ``dt`` is the same in bare seconds.
+
+        Either form can be passed on as another configuration's ``dt``, for
+        example ``TimeIntegration.implicit(..., dt=gauss.dt_quantity)``.
+        ``None`` until the solver chooses a CFL timestep.
+        """
+        from frequensolve.units import ureg
+
+        return None if self.dt is None else float(self.dt) * ureg.s
 
     @property
     def _custom_newmark(self) -> bool:
@@ -855,11 +1108,15 @@ class TimeIntegration:
         """Number of advances, excluding the initial state."""
         if self.dt is None:
             raise ValueError("The solver resolves the CFL timestep during mesh setup")
-        return self._full_steps((self.end - self.start) / self.dt)
+        return self._full_steps(self.dt)
 
-    @staticmethod
-    def _full_steps(ratio: float) -> int:
-        return round(ratio) if _grid_integer(ratio) else math.floor(ratio)
+    def _full_steps(self, dt: float) -> int:
+        elapsed = self.end - self.start
+        ratio = elapsed / dt
+        nearest = round(ratio)
+        if abs(ratio - nearest) <= _time_grid_tolerance(elapsed, dt, self.start):
+            return nearest
+        return math.floor(ratio)
 
     @property
     def stability_bound(self) -> float | None:
@@ -877,15 +1134,22 @@ class TimeIntegration:
 
     @property
     def estimated_period_error(self) -> float | None:
-        """Fractional phase lag at f_max; None without a supported estimate."""
-        if (
-            self.f_max is None
-            or self._custom_newmark
-            or self.cfl is not None
-            or self.scheme == "generalized_alpha"
-        ):
+        """Fractional phase lag at f_max; None without a supported estimate.
+
+        A negative value is a phase lead (explicit central differences). The
+        estimate needs ``f_max`` and a known ``dt``; a CFL-selected explicit
+        step is known only after the run (see ``TransientJob.result_time``).
+        """
+        if self.f_max is None or self.dt is None:
             return None
         x = 2 * math.pi * self.f_max * cast(float, self.dt)
+        if (
+            self.scheme in _EXPLICIT_SCHEMES
+            or self.scheme == "generalized_alpha"
+            or self._custom_newmark
+        ):
+            error = _amplification_lag(x, self.method_name, **self._coefficients())
+            return None if math.isnan(error) else error
         if self.theta_0 and self.method_name != "gauss4" and 0 < x <= math.pi:
             from ._phase_fit import phase_error
 
@@ -903,6 +1167,54 @@ class TimeIntegration:
             _period_lag(x, self.method_name, b if b is not None else 1 / 12)
             if x <= math.pi
             else None
+        )
+
+    def _coefficients(self) -> dict[str, float]:
+        """Propagator coefficients of this method for ``_amplification``."""
+        values: dict[str, float] = {}
+        if self.method_name == "gauss4" and self.dt is not None:
+            values["b"] = cast(float, self.b)
+        if self.scheme == "newmark":
+            values.update(beta=cast(float, self.beta), gamma=cast(float, self.gamma))
+        if self.rho_infinity is not None:
+            values["rho_infinity"] = self.rho_infinity
+        if self.rho_b is not None:
+            values["rho_b"] = self.rho_b
+        return values
+
+    def amplification(self, steps_per_period: Any) -> np.ndarray:
+        """Complex amplification per step of an undamped oscillation.
+
+        One step multiplies a harmonic mode by ``lambda``; the exact value is
+        ``exp(2j*pi/N)`` for ``N = steps_per_period`` (scalar or array, the
+        period divided by ``dt``). This method's scheme and coefficients are
+        used: ``rho_infinity``, ``rho_b``, Newmark ``beta``/``gamma``, and a
+        Gauss-4 ``f_0`` tuning once ``dt`` is known.
+
+        The phase error per period, as in ``estimated_period_error``, is
+        ``1 - np.angle(lam) * N / (2*pi)`` (negative for a phase lead), and the
+        amplitude lost per period is ``1 - np.abs(lam)**N``.
+
+        Args:
+            steps_per_period: Steps per oscillation period, greater than zero.
+
+        Returns:
+            Complex array of amplification factors, NaN where the step is
+            unstable.
+
+        Raises:
+            ValueError: For phase-fitted Gauss or Radau of order above four,
+                whose propagator depends on the fit.
+        """
+        if self.dt is not None and self.theta_0 and self.method_name != "gauss4":
+            raise ValueError(
+                "amplification does not cover phase-fitted Gauss or Radau above order 4"
+            )
+        steps = np.asarray(steps_per_period, dtype=float)
+        if np.any(~(steps > 0)):
+            raise ValueError("steps_per_period must be positive")
+        return _amplification(
+            2 * np.pi / steps, self.method_name, **self._coefficients()
         )
 
     @property
@@ -933,12 +1245,12 @@ class TimeIntegration:
     def to_fs(self) -> dict:
         payload = {
             "schema": "fs-time-domain-1",
-            "start": float(self.start),
-            "end": float(self.end),
+            "start": contract_quantity(float(self.start), "s"),
+            "end": contract_quantity(float(self.end), "s"),
             "method": self.method_name,
         }
         if self.dt is not None:
-            payload["time_step"] = float(self.dt)
+            payload["time_step"] = contract_quantity(float(self.dt), "s")
         if self.cfl is not None:
             payload["cfl"] = self.cfl
         if self.regional is not None:
@@ -946,18 +1258,22 @@ class TimeIntegration:
         if self.adapt is not None:
             payload["adapt"] = self.adapt.to_fs()
         if self.pml_frequency is not None:
-            payload["pml_frequency"] = float(self.pml_frequency)
+            payload["pml_advanced"] = {
+                "sizing_frequency": contract_quantity(float(self.pml_frequency), "Hz")
+            }
         if self.scheme == "newmark":
             payload["newmark"] = {"beta": self.beta, "gamma": self.gamma}
         elif self.scheme == "generalized_alpha":
             payload["generalized_alpha"] = {"rho_infinity": self.rho_infinity}
+        elif self.scheme == "explicit_generalized_alpha":
+            payload["explicit_generalized_alpha"] = {"rho_b": self.rho_b}
         elif self.fit_band is not None:
-            payload["fit_band"] = list(self.fit_band)
+            payload["fit_band"] = contract_quantity(list(self.fit_band), "Hz")
         elif self.f_0:
             if self.method_name == "gauss4":
-                payload["gauss"] = {"f_0": self.f_0}
+                payload["gauss"] = {"f_0": contract_quantity(self.f_0, "Hz")}
             else:
-                payload["f_0"] = self.f_0
+                payload["f_0"] = contract_quantity(self.f_0, "Hz")
         return payload
 
     @classmethod
@@ -978,16 +1294,25 @@ class TimeIntegration:
                 "method",
                 "newmark",
                 "generalized_alpha",
+                "explicit_generalized_alpha",
                 "gauss",
                 "f_0",
                 "fit_band",
                 "pml_frequency",
+                "pml_advanced",
                 "adapt",
                 "cfl",
                 "regional",
             },
             "TimeIntegration",
         )
+        data = contract_values(data, _TIME_CONTRACT_UNITS)
+        if "pml_advanced" in data:
+            data["pml_advanced"] = contract_values(
+                data["pml_advanced"], {"sizing_frequency": "Hz"}
+            )
+        if "gauss" in data:
+            data["gauss"] = contract_values(data["gauss"], {"f_0": "Hz"})
         if data.get("schema", "fs-time-domain-1") != "fs-time-domain-1":
             raise ValueError("Expected fs-time-domain-1")
         name = data.get("method", "newmark" if "newmark" in data else "radau3")
@@ -998,6 +1323,13 @@ class TimeIntegration:
         if name != "generalized_alpha" and "generalized_alpha" in data:
             raise ValueError(
                 "Only generalized-alpha accepts generalized_alpha coefficients"
+            )
+        if (
+            name != "explicit_generalized_alpha"
+            and "explicit_generalized_alpha" in data
+        ):
+            raise ValueError(
+                "Only explicit generalized-alpha accepts explicit_generalized_alpha coefficients"
             )
         if name != "gauss4" and "gauss" in data:
             raise ValueError("Only Gauss-4 accepts gauss coefficients")
@@ -1012,6 +1344,9 @@ class TimeIntegration:
             coefficients = _fields(
                 data.get("generalized_alpha", {}), {"rho_infinity"}, "generalized_alpha"
             )
+        elif name == "explicit_generalized_alpha":
+            scheme, order = name, 2
+            coefficients = _fields(data.get(name, {}), {"rho_b"}, name)
         elif name in _EXPLICIT_SCHEMES:
             scheme, order, coefficients = name, _EXPLICIT_SCHEMES[name], {}
         else:
@@ -1042,6 +1377,7 @@ class TimeIntegration:
             order=order,
             **coefficients,
             pml_frequency=data.get("pml_frequency"),
+            pml_advanced=data.get("pml_advanced"),
             cfl=data.get("cfl"),
             regional=(
                 RegionalTimeStepping.from_fs(data["regional"])
@@ -1069,26 +1405,128 @@ class TimeIntegration:
         return time
 
 
+@dataclass(frozen=True, init=False, eq=False)
+class _PulseWavelet(SampledWavelet):
+    """Samples of a Ricker or Gaussian TimeFunction with its exact spectrum.
+
+    ``at_frequencies`` and ``frequency_jet`` evaluate the pulse's continuous
+    Fourier transform ``W(z) = A P(z) exp(Q(z))`` analytically at complex
+    frequencies ``z = f + i laplace`` (kernel ``exp(-2 pi i z t)``), instead
+    of summing the samples. ``normalization="dft"`` divides it by ``dt``, the
+    convention of a recording's discrete transform.
+    """
+
+    function: TimeFunction
+
+    def __init__(self, function: TimeFunction, *, dt: Any, normalization: str) -> None:
+        frequency, width = function.frequency, function.width
+        if function.kind == "ricker":
+            # exp(-(pi f t)^2) and the spectrum's exp(-(f/fp)^2) fall to
+            # e^-36 at these half-width and Nyquist choices.
+            half = 6.0 / (math.pi * cast(float, frequency))
+            default_dt = 1.0 / (12.0 * cast(float, frequency))
+        else:
+            half = 6.0 * math.sqrt(2.0) * cast(float, width)
+            default_dt = math.sqrt(2.0) * math.pi * cast(float, width) / 12.0
+        step = default_dt if dt is None else _scalar_in_units(dt, "s", "dt")
+        if not math.isfinite(step) or step <= 0:
+            raise ValueError("dt must be a positive time")
+        count = int(math.ceil(2.0 * half / step)) + 1
+        t0 = cast(float, function.delay) - 0.5 * (count - 1) * step
+        times = t0 + np.arange(count) * step
+        super().__init__(
+            function.evaluate(times),
+            dt=step,
+            t0=t0,
+            normalization=normalization,
+        )
+        object.__setattr__(self, "function", function)
+
+    def describe(self) -> dict[str, Any]:
+        return {**super().describe(), "time_function": self.function.to_fs()}
+
+    def _spectrum_terms(self) -> tuple[Any, Any]:
+        """Return the polynomials ``A P(z)`` and ``Q(z)`` of the transform."""
+
+        f = self.function
+        delay = -2j * math.pi * cast(float, f.delay)
+        if f.kind == "ricker":
+            fp = cast(float, f.frequency)
+            prefactor = [0.0, 0.0, 2.0 / (math.sqrt(math.pi) * fp**3)]
+            exponent = [0.0, delay, -1.0 / fp**2]
+        else:
+            s = cast(float, f.width)
+            prefactor = [s * math.sqrt(2.0 * math.pi)]
+            exponent = [0.0, delay, -2.0 * (math.pi * s) ** 2]
+        scale = f.amplitude / (self.dt if self.normalization == "dft" else 1.0)
+        poly = np.polynomial.Polynomial
+        return poly(np.asarray(prefactor, dtype=complex) * scale), poly(
+            np.asarray(exponent, dtype=complex)
+        )
+
+    def frequency_jet(
+        self,
+        frequencies: Any,
+        *,
+        laplace: float = 0.0,
+        order: int = 1,
+        batch_bytes: int = 64 * 1024**2,
+    ) -> np.ndarray:
+        """Exact raw derivatives ``d^k W/df^k`` for ``k = 0..order``."""
+
+        order = _jet_order(order)
+        _, z = _coordinates(frequencies, laplace)
+        prefactor, exponent = self._spectrum_terms()
+        with np.errstate(over="ignore", invalid="ignore"):
+            envelope = np.exp(exponent(z))
+        slope = exponent.deriv()
+        rows = []
+        for _ in range(order + 1):
+            rows.append(prefactor(z) * envelope)
+            prefactor = prefactor.deriv() + prefactor * slope
+        return _finite(np.array(rows, dtype=np.complex128))
+
+    def at_frequencies(
+        self,
+        frequencies: Any,
+        *,
+        laplace: float = 0.0,
+        derivative: bool = False,
+        batch_bytes: int = 64 * 1024**2,
+    ) -> np.ndarray:
+        return self.frequency_jet(
+            frequencies, laplace=laplace, order=1 if derivative else 0
+        )[-1]
+
+
 @dataclass(frozen=True)
-class TimeFunction:
+class TimeFunction(UnitInputs):
     """Shared source multiplier evaluated in physical seconds.
 
     ``delay`` accepts seconds or a time quantity and shifts the function on the
-    simulation clock. A Ricker or Gaussian pulse peaks at ``delay``.
+    simulation clock. A Ricker or Gaussian pulse peaks at ``delay``; when
+    ``ricker`` or ``gaussian`` gets no delay it uses the smallest delay whose
+    value and first two derivatives are quiet at time zero (see
+    ``require_quiet_start``): ``1.24 / frequency`` for a Ricker and
+    ``4.98 * width`` for a Gaussian.
 
     Acoustic scalar/pressure monopoles and forces load its value, volume rates its first derivative, and
     isotropic moments its second derivative times local compressibility.
     Elastic forces and moments load its value. ``sampled(wavelet)`` reuses an
     existing dimensionless SampledWavelet without normalization or filtering.
     The clamped quintic spline has continuous interior derivatives through fourth
-    order, zero endpoint slope and curvature, and zero values outside the record. Derivative loads require zero endpoint samples to avoid impulses.
+    order, zero endpoint slope and curvature, and zero values outside the record.
+    Derivative loads require end samples within 1e-4 of the peak magnitude;
+    ``sampled`` tapers louder ends unless ``taper=False``.
     """
+
+    _unit_inputs = {"delay": "time", "frequency": "frequency", "width": "time"}
 
     kind: str
     amplitude: float = 1.0
     delay: float | Quantity = 0.0
-    frequency: float | None = None
-    width: float | None = None
+    frequency: float | Quantity | None = None
+    width: float | Quantity | None = None
     wavelet: SampledWavelet | None = None
 
     def __post_init__(self) -> None:
@@ -1154,26 +1592,80 @@ class TimeFunction:
         *,
         delay: float | Quantity = 0.0,
         amplitude: float = 1.0,
+        taper: bool = True,
     ) -> TimeFunction:
         """Use recorded samples on their original clock, shifted by ``delay``.
 
-        Fourier normalization is irrelevant to time-domain values. No taper,
-        resampling, amplitude normalization or automatic causal shift is applied.
-        Start the simulation before ``wavelet.t0 + delay`` for a quiet initial state.
+        Fourier normalization is irrelevant to time-domain values. No resampling,
+        amplitude normalization or automatic causal shift is applied. The source
+        is zero outside the record, so an end sample above 1e-4 of the peak
+        magnitude is a jump. ``taper=True`` removes it with ``wavelet.tapered()``,
+        the shortest smooth taper, and warns which samples it changed.
+        ``taper=False`` keeps the recording unchanged; loads that use its
+        derivatives (acoustic volume injection and isotropic moments) then
+        reject it. Start the simulation before ``wavelet.t0 + delay`` for a
+        quiet initial state.
         """
-        return cls("sampled", amplitude, delay, wavelet=wavelet)
+        function = cls("sampled", amplitude, delay, wavelet=wavelet)
+        if not taper:
+            return function
+        tapered, first, last = wavelet._tapered_ends(SAMPLED_END_TOLERANCE)
+        if not (first or last):
+            return function
+        peak = np.max(np.abs(wavelet.samples))
+        changes = [
+            f"the {name} {f'{count} samples' if count > 1 else 'sample'} "
+            f"({count * wavelet.dt:.6g} s; the {name} sample was "
+            f"{100 * abs(wavelet.samples[index]) / peak:.3g}% of the peak)"
+            for name, count, index in (("first", first, 0), ("last", last, -1))
+            if count
+        ]
+        warnings.warn(
+            f"TimeFunction.sampled tapered {' and '.join(changes)} of the "
+            "recording. The source is zero outside its record, so a nonzero end "
+            "sample is a jump. Pass taper=False to keep the recording unchanged.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return cls("sampled", amplitude, delay, wavelet=tapered)
 
     @classmethod
     def ricker(
-        cls, frequency: float, *, delay: float | Quantity, amplitude: float = 1.0
+        cls,
+        frequency: float | Quantity,
+        *,
+        delay: float | Quantity | None = None,
+        amplitude: float = 1.0,
     ) -> TimeFunction:
-        return cls("ricker", amplitude, delay, frequency=frequency)
+        """Ricker pulse of peak ``frequency``, peaking at ``delay``.
+
+        ``delay`` defaults to the quiet onset, ``1.24 / frequency``: the
+        smallest delay (rounded up to 0.01 periods) at which the value and its
+        first two derivatives are quiet at time zero.
+        """
+        function = cls("ricker", amplitude, 0.0, frequency=frequency)
+        if delay is None:
+            # A derived default, not a bare user input.
+            delay = _known(_quiet_onset("ricker") / cast(float, function.frequency))
+        return replace(function, delay=delay)
 
     @classmethod
     def gaussian(
-        cls, width: float, *, delay: float | Quantity, amplitude: float = 1.0
+        cls,
+        width: float | Quantity,
+        *,
+        delay: float | Quantity | None = None,
+        amplitude: float = 1.0,
     ) -> TimeFunction:
-        return cls("gaussian", amplitude, delay, width=width)
+        """Gaussian pulse of standard deviation ``width``, peaking at ``delay``.
+
+        ``delay`` defaults to the quiet onset, ``4.98 * width``, defined as for
+        ``ricker``.
+        """
+        function = cls("gaussian", amplitude, 0.0, width=width)
+        if delay is None:
+            delay = _known(_quiet_onset("gaussian") * cast(float, function.width))
+        return replace(function, delay=delay)
 
     @classmethod
     def sine(
@@ -1188,6 +1680,62 @@ class TimeFunction:
     @classmethod
     def step(cls, *, delay: float | Quantity, amplitude: float = 1.0) -> TimeFunction:
         return cls("step", amplitude, delay)
+
+    def as_wavelet(
+        self, *, dt: float | Quantity | None = None, normalization: str = "integral"
+    ) -> SampledWavelet:
+        """Return this pulse as a wavelet for trace synthesis and filtering.
+
+        The result is a dimensionless :class:`SampledWavelet` that
+        ``TraceDataset.time_domain(wavelet=...)`` and the other trace readers
+        accept, so a frequency-domain sweep can be read with the same pulse a
+        transient job loads::
+
+            pulse = fs.TimeFunction.ricker(8 * u.Hz, delay=0.2 * u.s)
+            gather = traces.time_domain("receivers", "p", source=1, wavelet=pulse.as_wavelet())
+
+        A Ricker or Gaussian pulse keeps its samples for display, but its
+        spectrum is the exact continuous Fourier transform, evaluated
+        analytically at the readers' real or complex (damped) frequencies.
+        The default ``dt`` resolves the whole spectrum (a Ricker is sampled at
+        ``1 / (12 frequency)``, a Gaussian at ``0.37 width``); the readers use
+        the wavelet only up to its Nyquist frequency ``0.5 / dt``. A
+        ``sampled`` function returns its recording, scaled and shifted by its
+        amplitude and delay, with the recording's clock and normalization.
+
+        Args:
+            dt: Sample interval of a Ricker or Gaussian, in seconds or as a
+                time quantity.
+            normalization: ``"integral"`` (default) makes the spectrum the
+                continuous transform; ``"dft"`` divides it by ``dt``, like the
+                discrete transform of the samples. Time synthesis gives the
+                same traces with either.
+
+        Returns:
+            A dimensionless ``SampledWavelet``.
+
+        Raises:
+            ValueError: For constant, step and sine functions, which have no
+                finite spectrum, or ``dt`` given for a ``sampled`` function.
+        """
+
+        if normalization not in {"dft", "integral"}:
+            raise ValueError("normalization must be 'dft' or 'integral'")
+        if self.kind == "sampled":
+            if dt is not None:
+                raise ValueError("A sampled function keeps its recording's dt")
+            w = cast(SampledWavelet, self.wavelet)
+            return SampledWavelet(
+                self.amplitude * w.samples,
+                dt=w.dt,
+                t0=w.t0 + cast(float, self.delay),
+                normalization=w.normalization,
+            )
+        if self.kind not in {"ricker", "gaussian"}:
+            raise ValueError(
+                f"A {self.kind} TimeFunction has no finite spectrum to use as a wavelet"
+            )
+        return _PulseWavelet(self, dt=dt, normalization=normalization)
 
     def evaluate(self, time: Any, *, derivative: int = 0) -> np.ndarray:
         """Evaluate the value or first/second derivative of the interpolant."""
@@ -1247,9 +1795,11 @@ class TimeFunction:
     def _evaluate_sampled(self, time: np.ndarray, derivative: int) -> np.ndarray:
         w = self.wavelet
         assert w is not None
-        if derivative and (w.samples[0] != 0 or w.samples[-1] != 0):
+        if derivative and any(_loud_ends(w.samples, SAMPLED_END_TOLERANCE)):
             raise ValueError(
-                "Sampled source derivatives require zero endpoint samples; pad or taper explicitly"
+                "Sampled source derivatives require end samples within "
+                f"{SAMPLED_END_TOLERANCE:g} of the peak magnitude; use "
+                "TimeFunction.sampled(wavelet) or wavelet.tapered()"
             )
         first = w.t0 + cast(float, self.delay)
         last = len(w.samples) - 1
@@ -1271,16 +1821,8 @@ class TimeFunction:
             value = np.where((q == 0) | (q == last), 0.0, value)
         return np.where(inside, value, 0.0)
 
-    def require_quiet_start(
-        self,
-        time: float | Quantity,
-        *,
-        derivative: int = 0,
-        source: str = "Transient source",
-    ) -> None:
-        """Reject an initial load inconsistent with the backend's zero state."""
-        start = _scalar_in_units(time, "s", "start")
-        value = abs(float(self.evaluate(start, derivative=derivative)))
+    def _quiet_limit(self, derivative: int) -> float:
+        """Largest magnitude of the checked channel that counts as quiet."""
         rate = (
             2 * np.pi * cast(float, self.frequency)
             if self.frequency is not None
@@ -1290,7 +1832,71 @@ class TimeFunction:
         if self.wavelet is not None:
             rate = 1 / self.wavelet.dt
             scale *= np.max(np.abs(self.wavelet.samples))
-        limit = 1e-8 * scale * rate**derivative
+        return float(SAMPLED_END_TOLERANCE * scale * rate**derivative)
+
+    def _quiet_offset(self, derivative: int) -> float:
+        """Seconds before a Ricker or Gaussian peak beyond which the channel is quiet."""
+        delay = cast(float, self.delay)
+        limit = self._quiet_limit(derivative)
+        period = (
+            1 / cast(float, self.frequency)
+            if self.kind == "ricker"
+            else cast(float, self.width)
+        )
+
+        def loud(offset: Any) -> Any:
+            # The waveform at `offset` seconds before its peak.
+            return np.abs(self.evaluate(delay - offset, derivative=derivative)) > limit
+
+        grid = np.linspace(0.0, 20 * period, 4001)
+        noisy = np.nonzero(loud(grid))[0]
+        if noisy.size == 0:
+            return 0.0
+        low, high = grid[noisy[-1]], grid[min(noisy[-1] + 1, grid.size - 1)]
+        for _ in range(60):
+            middle = 0.5 * (low + high)
+            if loud(np.asarray(middle)):
+                low = middle
+            else:
+                high = middle
+        return float(high)
+
+    def minimum_delay(
+        self, start: float | Quantity = 0.0, *, derivative: int = 0
+    ) -> float | None:
+        """Smallest source delay, in seconds, that is quiet at ``start``.
+
+        This is the delay ``require_quiet_start`` accepts for a Ricker or
+        Gaussian waveform (its value, or the given derivative, within
+        ``SAMPLED_END_TOLERANCE`` of the peak), rounded up to four significant
+        digits. Other waveforms return None.
+        """
+        if self.kind not in {"ricker", "gaussian"}:
+            return None
+        start = _scalar_in_units(start, "s", "start")
+        minimum = start + self._quiet_offset(derivative)
+        if minimum <= 0:
+            return minimum
+        unit = 10 ** (math.floor(math.log10(minimum)) - 3)
+        return float(f"{math.ceil(minimum / unit) * unit:.4g}")
+
+    def require_quiet_start(
+        self,
+        time: float | Quantity,
+        *,
+        derivative: int = 0,
+        source: str = "Transient source",
+    ) -> None:
+        """Reject an initial load inconsistent with the backend's zero state.
+
+        The waveform (or the checked derivative, scaled by its angular rate)
+        must be within ``SAMPLED_END_TOLERANCE`` of the peak amplitude at
+        ``time``, the same bound that treats sampled-wavelet ends as quiet. A
+        Ricker delayed by ``1.2 / f`` starts at about ``2e-5`` of its peak.
+        """
+        start = _scalar_in_units(time, "s", "start")
+        value = abs(float(self.evaluate(start, derivative=derivative)))
+        limit = self._quiet_limit(derivative)
         if value <= limit:
             return
         delay = cast(float, self.delay)
@@ -1303,7 +1909,10 @@ class TimeFunction:
         elif self.kind in {"constant", "sine"}:
             guidance = "Use a waveform with a quiet onset."
         else:
-            guidance = "Decrease time.start or increase the source delay."
+            minimum = self.minimum_delay(start, derivative=derivative)
+            guidance = "Decrease time.start or increase the source delay" + (
+                "." if minimum is None else f": use delay >= {minimum:.4g} s."
+            )
         raise ValueError(
             f"{source} must be initially quiet for a fresh transient run. "
             f"At time.start={start:.9g} s, the {self.kind} waveform's {channel} "
@@ -1315,16 +1924,16 @@ class TimeFunction:
         result = {
             "kind": self.kind,
             "amplitude": float(self.amplitude),
-            "delay": float(self.delay),
+            "delay": contract_quantity(float(self.delay), "s"),
         }
-        for key in ("frequency", "width"):
+        for key, units in (("frequency", "Hz"), ("width", "s")):
             if getattr(self, key) is not None:
-                result[key] = float(getattr(self, key))
+                result[key] = contract_quantity(float(getattr(self, key)), units)
         if self.wavelet is not None:
             result.update(
                 samples=self.wavelet.samples.tolist(),
-                dt=self.wavelet.dt,
-                t0=self.wavelet.t0,
+                dt=contract_quantity(self.wavelet.dt, "s"),
+                t0=contract_quantity(self.wavelet.t0, "s"),
             )
         return result
 
@@ -1335,6 +1944,7 @@ class TimeFunction:
             {"kind", "amplitude", "delay", "frequency", "width", "samples", "dt", "t0"},
             "Time.source",
         )
+        data = contract_values(data, _TIME_FUNCTION_CONTRACT_UNITS)
         if data.get("kind") == "sampled":
             if not {"samples", "dt"} <= data.keys():
                 raise ValueError("Sampled sources require samples and dt")
@@ -1346,12 +1956,31 @@ class TimeFunction:
         return cls(**{"kind": "constant", **data})
 
 
+@cache
+def _quiet_onset(kind: str) -> float:
+    """Quiet-onset delay in Ricker periods or Gaussian widths.
+
+    The smallest delay at which a unit pulse's value and first two
+    derivatives pass ``require_quiet_start`` at time zero, rounded up to 0.01.
+    """
+    pulse = (
+        TimeFunction("ricker", frequency=1.0)
+        if kind == "ricker"
+        else TimeFunction("gaussian", width=1.0)
+    )
+    offset = max(pulse._quiet_offset(derivative) for derivative in (0, 1, 2))
+    return math.ceil(round(offset * 100, 9)) / 100
+
+
 @dataclass(frozen=True)
 class CheckpointSchedule:
     """Rank-local checkpoint cadence; zero disables checkpoint writes.
 
     Relative paths resolve below the result directory. Preserve every rank's
     checkpoint and PML sidecar together when copying a restart directory.
+    The directory keeps only the latest checkpoint: each one replaces the
+    previous (implicit ``transient_state_S*.h5`` with its manifests, explicit
+    ``explicit_state.h5``). Copy the directory to keep an earlier state.
     """
 
     stride: int = 0
@@ -1370,7 +1999,7 @@ class CheckpointSchedule:
 
 
 @dataclass(frozen=True, init=False)
-class TimeOutput(_LegacyTimeOutputAPI):
+class TimeOutput(UnitInputs, _LegacyTimeOutputAPI):
     """Output at selected physical times, a physical interval, or step stride.
 
     Specify at most one of ``times``, ``interval`` and ``stride``. Intervals
@@ -1378,6 +2007,8 @@ class TimeOutput(_LegacyTimeOutputAPI):
     samples. Automatic alignment uses the nearest step or regular stride;
     ``align="exact"`` requires the requested physical cadence.
     """
+
+    _unit_inputs = {"interval": "time", "times": "time"}
 
     stride: int | None = None
     interval: float | None = None
@@ -1443,20 +2074,23 @@ class TimeOutput(_LegacyTimeOutputAPI):
             legacy or self._legacy.write_initial is not None or self.align == "exact"
         )
 
-        def aligned(value: float) -> int:
+        def aligned(value: float, origin: float = 0.0) -> int:
             n = value / cast(float, time.dt)
             if not math.isfinite(n) or abs(n) > 999_999_999_999:
                 raise ValueError("Output step exceeds the supported range")
-            if exact and not _grid_integer(n):
+            if exact and abs(n - round(n)) > _time_grid_tolerance(
+                value, cast(float, time.dt), origin
+            ):
                 raise ValueError(
                     "Output times and interval must align with the integration grid"
                 )
             return math.floor(n + 0.5)
 
         steps: np.ndarray | range
-        tolerance = _GRID_RTOL * max(
-            abs(time.start), abs(time.end), time.end - time.start
-        )
+        elapsed = time.end - time.start
+        # For a deferred CFL clock Sauce checks the final step-sized cap.
+        step = time.dt or elapsed
+        tolerance = step * _time_grid_tolerance(elapsed, step, time.start)
         if self.times is not None and (
             self.times[0] < time.start - tolerance
             or self.times[-1] > time.end + tolerance
@@ -1466,7 +2100,8 @@ class TimeOutput(_LegacyTimeOutputAPI):
             return ()  # The solver validates alignment once it knows the mesh CFL.
         if self.times is not None:
             steps = np.asarray(
-                [aligned(t - time.start) for t in self.times], dtype=np.int64
+                [aligned(t - time.start, time.start) for t in self.times],
+                dtype=np.int64,
             )
             if exact and (np.any(steps < 0) or np.any(steps > time.steps)):
                 raise ValueError(
@@ -1474,15 +2109,20 @@ class TimeOutput(_LegacyTimeOutputAPI):
                 )
             steps = np.clip(steps, 0, time.steps)
         else:
+            dt = cast(float, time.dt)
+            if self.interval is not None and self.interval < dt * (
+                1 - _time_grid_tolerance(self.interval, dt)
+            ):
+                raise ValueError(
+                    f"TimeOutput interval {self.interval:.6g} s is shorter than the "
+                    f"integration step dt = {dt:.6g} s; use interval >= {dt:.6g} s, "
+                    "or a smaller dt (TimeIntegration dt or period_error)"
+                )
             stride = (
                 aligned(self.interval)
                 if self.interval is not None
                 else (self.stride or 1)
             )
-            if exact and stride < 1:
-                raise ValueError(
-                    "Output interval must be at least one integration step"
-                )
             stride = max(1, stride)
             steps = range(stride, time.steps + 1, stride)
         return steps
@@ -1509,9 +2149,9 @@ class TimeOutput(_LegacyTimeOutputAPI):
         if self.align != "auto" and not legacy:
             payload["align"] = self.align
         if self.times is not None:
-            payload["times"] = list(self.times)
+            payload["times"] = contract_quantity(list(self.times), "s")
         elif self.interval is not None:
-            payload["interval"] = float(self.interval)
+            payload["interval"] = contract_quantity(float(self.interval), "s")
         else:
             payload["stride"] = int(self.stride or 1)
         if self._legacy.shard_samples is not None:
@@ -1527,6 +2167,7 @@ class TimeOutput(_LegacyTimeOutputAPI):
             {"stride", "interval", "times", "align", *_TIME_OUTPUT_ARGS},
             "Time.output",
         )
+        fields = contract_values(fields, {"interval": "s", "times": "s"})
         options = {
             name: fields.pop(name) for name in _TIME_OUTPUT_ARGS if name in fields
         }
@@ -1576,19 +2217,41 @@ def _schedule_quanta(
     return {"preferred": float(preferred), "exact": float(exact)}
 
 
-def _aligned_timestep(cap: float, quanta: Mapping[str, float]) -> float:
-    """Find the largest compatible step within the 10% adjustment budget."""
-    for key in ("preferred", "exact"):
-        quantum = quanta[key]
-        if quantum <= 0:
-            continue
-        ratio = quantum / cap
+def _aligned_timestep(
+    cap: float, quanta: Mapping[str, float], window: float
+) -> float | None:
+    """Find the largest step within the 10% budget that divides outputs and window.
+
+    Preferred outputs only take a step that also divides the window, so the
+    run reaches ``end``; exact output times fall back to a step that divides
+    them alone. Returns None when no step qualifies, so the caller keeps its
+    automatic grid, which divides the window.
+    """
+    span = Fraction(format(window, ".15g"))
+
+    def within_budget(quantum: Fraction) -> float | None:
+        ratio = float(quantum) / cap
         count = max(1, round(ratio) if _grid_integer(ratio) else math.ceil(ratio))
-        candidate = min(cap, quantum / count)
-        if candidate >= 0.9 * cap:
-            return candidate
+        candidate = min(cap, float(quantum) / count)
+        return candidate if candidate >= 0.9 * cap else None
+
+    for key in ("preferred", "exact"):
+        if quanta[key] <= 0:
+            continue
+        quantum = Fraction(format(quanta[key], ".15g"))
+        common = Fraction(
+            math.gcd(
+                quantum.numerator * span.denominator,
+                span.numerator * quantum.denominator,
+            ),
+            quantum.denominator * span.denominator,
+        )
+        for value in (common, quantum) if key == "exact" else (common,):
+            candidate = within_budget(value)
+            if candidate is not None:
+                return candidate
     if quanta["exact"] > 0:
         raise ValueError(
             "Exact output times require a compatible dt within 10% of the timestep cap"
         )
-    return cap
+    return None

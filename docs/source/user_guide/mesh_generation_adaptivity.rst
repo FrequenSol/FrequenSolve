@@ -8,10 +8,10 @@ properties.
 
 Related tutorials:
 
-- :download:`Meshes versus generators <../../../tutorials/04_meshing/01_mesh_vs_generators.ipynb>`
-  for generated meshes, supplied meshes, and mesh QC screenshots.
-- :download:`Adaptivity fields <../../../tutorials/04_meshing/02_adaptivity_fields.ipynb>`
-  for ``vadapt``, ``epw_mult``, ``hmin``, and ``hmax``.
+- :download:`Adaptive meshing <../../../tutorials/04_meshing/01_adaptive_meshing.ipynb>`
+  for coarse starting meshes, wavelength-adapted refinement, and adaptivity fields.
+- :download:`Coastal wedge <../../../tutorials/04_meshing/02_coastal_wedge.ipynb>`
+  for meshing a thinning water layer over a dipping seabed.
 - :download:`Gradings <../../../tutorials/04_meshing/03_gradings.ipynb>`
   for source, receiver, and surface refinement controls.
 
@@ -25,6 +25,12 @@ Generated meshes use a ``BaseMeshGenerator`` subclass wrapped by
 
    sim += model.hex_mesh_generator([8, 4])
    sim.mesh.set_adapt(elems_per_wave=2.0, order=4)
+
+``[8, 4]`` asks for 8 elements across and a target vertical edge of a quarter
+of the model height. Layer surfaces stay element boundaries: each layer gets
+the whole number of rows closest to that target, at least one, so thin layers
+stay one element thick and ``[8, 1]`` keeps one row per layer. 3D models and
+models with boreholes currently keep one row per layer.
 
 The current external mesh path supports FrequenSolve's :term:`GMP` mesh format. Public
 support for other mesh formats can be added as needed.
@@ -79,8 +85,10 @@ Volumes support intersection (``&``), union (``|``) and difference (``-``).
 Use ``cylinder.inside`` and ``cylinder.outside`` to select radial volumes.
 A bare cylinder also denotes its interior. Both volumes extend along the axis.
 For two flat ends, use two planes to define the shared axial span.
-Bare cylinder lengths use the line's units. Lines, spheres and planes use metres
-by default and accept length quantities. Graphs use the array's coordinate and
+Bare cylinder lengths use the line's units. Lines, spheres and planes read
+bare lengths in the simulation's default length (metres unless the project or
+simulation sets another; see :ref:`units-and-defaults`) and accept length
+quantities. Graphs use the array's coordinate and
 value units, or the explicit fallback. For a plane, ``positive`` is the side
 its normal points toward. For a graph, ``positive`` selects coordinates above
 the sampled value along the graph axis, and ``negative`` selects coordinates
@@ -309,6 +317,20 @@ extras) and ``"mr"`` for transient solves. ``mode`` is ``None``, ``"fast"``,
 ``"robust"`` or ``"memory"``. Unset ``solver``, ``mode``, ``tolerance`` and
 ``max_iter`` are omitted from solver JSON so the backend defaults apply;
 ``precision`` (``"single"`` or ``"double"``) is always written.
+
+``execution`` chooses the device: ``"auto"`` (default; the solver decides),
+``"cpu"`` or ``"gpu"``. ``"gpu"`` needs a GPU build and iterative fine and
+coarse solvers, because MUMPS runs on the CPU. It replaces the raw
+``simulation_overrides={"Solver/execution": "cpu"}`` passthrough, which still
+works:
+
+.. code-block:: python
+
+   sim += fs.SolverConfig(execution="cpu")
+
+A finished run reports the device it used as ``result.device`` (``"gpu"``,
+``"cpu"``, or ``None`` when no local solver result was read), for example
+``site.submit(job).wait().device``.
 
 Set the multigrid traversal with ``cycle`` and the smoothing sweeps with
 ``pre_smooth`` and ``post_smooth``. These settings can also be updated on

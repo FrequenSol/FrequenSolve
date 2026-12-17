@@ -22,13 +22,19 @@ from types import SimpleNamespace
 from typing import Any, Optional
 from uuid import uuid4
 
-from frequensolve.orchestrator.sites.base import BaseSite, JobStatus, RunHandle
+from frequensolve.orchestrator.sites.base import (
+    BaseSite,
+    JobStatus,
+    RunHandle,
+    _pack_enabled,
+)
 from frequensolve.orchestrator.sites.curvature import (
     FILE_KEYS,
     positive_count,
     read_request,
     single_rank,
 )
+from frequensolve.orchestrator.sites.execution import normalize_rank_options
 from frequensolve.orchestrator.sites.hpc.curvature import SlurmCurvatureRunner
 from frequensolve.orchestrator.sites.hpc.site import (
     _job_requires_postprocess,
@@ -1377,6 +1383,7 @@ class AllocationSession(BaseSite):
         """Queue work in this allocation; return an independently cancellable run."""
         with self._lock:
             self._require_ready()
+            options = normalize_rank_options(options)
             mode = options.pop("mode", "auto")
             if mode not in {"auto", "session", "attached"}:
                 raise ValueError("an explicit session cannot submit new batch jobs")
@@ -1408,9 +1415,7 @@ class AllocationSession(BaseSite):
             )
             fresh = fresh or skip.force
             rank_override = options.pop("ranks_per_task", None)
-            pack = bool(options.pop("pack", True)) and bool(
-                getattr(job, "supports_trace_packing", True)
-            )
+            pack = _pack_enabled(job, bool(options.pop("pack", True)))
             if options:
                 raise TypeError(
                     "Unsupported session submission option(s): "
@@ -1451,7 +1456,6 @@ class AllocationSession(BaseSite):
             limit = min(job_limit, self._config["scheduler"]["max_ranks_per_task"])
             minimum = min(self.workers.min_ranks, job_limit)
             if rank_override is not None:
-                rank_override = positive_count(rank_override, "ranks_per_task")
                 if rank_override > limit:
                     raise ValueError("ranks_per_task exceeds the worker rank limit")
                 minimum = rank_override
@@ -1582,6 +1586,9 @@ class AllocationSession(BaseSite):
 
     def fetch_logs(self, job: Any, **options: Any) -> Any:
         return self.base_site.fetch_logs(job, **options)
+
+    def _solver_warnings(self, job: Any) -> Any:
+        return self.base_site._solver_warnings(job)
 
     def fetch_wavefields(self, job: Any, **options: Any) -> Any:
         return self.base_site.fetch_wavefields(job, **options)

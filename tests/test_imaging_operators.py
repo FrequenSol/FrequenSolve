@@ -95,6 +95,24 @@ def test_jacobian_applies_jvp_and_vjp_with_typed_vectors(setup):
     assert J.T.T is J
 
 
+def test_dot_test_tolerance_follows_the_solver_precision(setup):
+    from frequensolve.imaging.operators import adjoint_test_tolerance
+
+    _fake, problem, lin, _surrogate = setup
+    solver = problem.simulation.solver
+    assert solver.precision in (None, "single")
+    # FP32 solves cannot meet a double-precision default; a wrong transpose
+    # still misses by O(1).
+    assert lin.jacobian.dot_test(seed=4)["tolerance"] == 1.0e-2
+    solver.precision = "double"
+    solver.tolerance = 1.0e-10
+    assert adjoint_test_tolerance(problem.simulation) == 1.0e-8
+    solver.tolerance = None
+    assert adjoint_test_tolerance(problem.simulation) == 1.0e-3
+    report = lin.jacobian.dot_test(seed=4, tolerance=1.0e-12)
+    assert report["tolerance"] == 1.0e-12 and report["passed"]
+
+
 def test_jacobian_memoizes_per_input_and_rejects_foreign_vectors(setup):
     fake, problem, lin, _surrogate = setup
     J = lin.jacobian

@@ -8,8 +8,23 @@ from typing import Any
 
 import h5py
 import numpy as np
+import xarray as xr
+
+from frequensolve.units import is_quantity, ureg
 
 __all__ = ["write_receiver_window"]
+
+
+def _seconds_scale(block: Any, unit: Any) -> float:
+    """Read the units of the first block without materializing a lazy table."""
+    if is_quantity(block):
+        unit = block.units
+    if isinstance(unit, bytes):
+        unit = unit.decode()
+    try:
+        return float(ureg.Quantity(1.0, unit).to("s").magnitude) if unit else 1.0
+    except (ValueError, TypeError, LookupError, AttributeError) as exc:
+        raise ValueError("receiver delays must have time units") from exc
 
 
 def write_receiver_window(
@@ -20,9 +35,10 @@ def write_receiver_window(
 ) -> str:
     """Write coefficients of ``p(t - delays)`` and return a solver dataset path.
 
-    ``delays`` is a finite, nonnegative seconds array of shape
-    ``(global_receiver, source_field)``. It may be an HDF5 dataset: preparation
-    streams bounded blocks rather than loading a survey into memory. A column
+    ``delays`` is a finite, nonnegative array of shape
+    ``(global_receiver, source_field)``. Bare values are seconds. Pint units and
+    xarray or HDF5 ``units`` attributes are converted to seconds in bounded
+    blocks, so an entire survey need not fit in memory. A column
     must match a solver source field; physical arrival picks normally require
     unencoded shots. ``coefficients`` contains ascending powers of seconds,
     through degree four. The default is ``(t-delay)**4``.
@@ -51,6 +67,7 @@ def write_receiver_window(
         delays = np.asarray(delays)
     if len(delays.shape) != 2 or min(delays.shape) <= 0:
         raise ValueError("delays must have shape (global_receiver, source_field)")
+    scale = None
     destination = Path(path).resolve()
     receivers, sources = delays.shape
     degree = coefficients.size - 1
@@ -74,7 +91,16 @@ def write_receiver_window(
             for r in range(0, receivers, chunks[1]):
                 for s in range(0, sources, chunks[2]):
                     selection = (slice(r, r + chunks[1]), slice(s, s + chunks[2]))
-                    delay = np.asarray(delays[selection])
+                    block = delays[selection]
+                    if isinstance(block, xr.DataArray):
+                        block = block.data
+                    if scale is None:
+                        scale = _seconds_scale(
+                            block, getattr(delays, "attrs", {}).get("units")
+                        )
+                    delay = np.asarray(block.magnitude if is_quantity(block) else block)
+                    if scale != 1:
+                        delay = delay * np.float64(scale)
                     if (
                         np.iscomplexobj(delay)
                         or not np.isfinite(delay).all()

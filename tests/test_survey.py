@@ -33,13 +33,14 @@ def _field(line, i1, i2, value):
 
 
 def _point(kind, line_number, point, index, x, z):
+    """An SPS 2.1 point record at easting ``x`` and elevation ``z``."""
     line = [" "] * 80
     line[0] = kind
-    _field(line, 2, 17, f"{line_number:.1f}")
-    _field(line, 18, 25, f"{point:.1f}")
-    _field(line, 26, 26, index)
+    _field(line, 2, 11, f"{line_number:.1f}")
+    _field(line, 12, 21, f"{point:.1f}")
+    _field(line, 24, 24, index)
     _field(line, 47, 55, f"{x:.1f}")
-    _field(line, 56, 65, f"{z:.1f}")
+    _field(line, 66, 71, f"{z:.1f}")
     return "".join(line) + "\n"
 
 
@@ -340,8 +341,8 @@ def test_offset_domain_survey_exports_compact_solver_rule():
         "offset_domain": {
             "metric": "horizontal",
             "absolute": True,
-            "min": 0.0,
-            "max": 1.0,
+            "min": {"value": 0.0, "units": "m"},
+            "max": {"value": 1.0, "units": "m"},
         },
     }
     assert SparseSurvey.from_fs(payload["surveys"][0]).to_fs() == payload["surveys"][0]

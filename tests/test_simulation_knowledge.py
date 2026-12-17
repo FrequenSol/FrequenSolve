@@ -256,12 +256,22 @@ def test_authoring_rules_match_public_boundaries_and_numerics():
         )
         assert boundary.has_condition(condition)
 
-    pml = fs.BoundaryCondition(conditions="pml", boundaries="x_min").to_fs()
-    assert pml["pml_wavelengths"] == boundary_rules.pml.pml_wavelengths
-    assert pml["pml_exponent"] == boundary_rules.pml.pml_exponent
-    assert pml["pml_reflectivity"] == boundary_rules.pml.pml_reflectivity
-    free = fs.BoundaryCondition(conditions="free", boundaries="z_min").to_fs()
-    assert not set(pml).intersection(free) - {"conditions", "boundaries"}
+    # A plain PML leaves its defaults to the solver; the catalog documents the
+    # SDK's view of them, and overrides serialize only on absorbing boundaries.
+    plain = fs.BoundaryCondition(conditions="pml", boundaries="x_min")
+    assert "pml_advanced" not in plain.to_fs()
+    assert plain.pml_wavelengths == boundary_rules.pml.pml_wavelengths
+    assert plain.pml_exponent == boundary_rules.pml.pml_exponent
+    assert plain.pml_reflectivity == boundary_rules.pml.pml_reflectivity
+    override = {"wavelengths": 0.75}
+    pml = fs.BoundaryCondition(
+        conditions="pml", boundaries="x_min", pml_advanced=override
+    ).to_fs()
+    assert pml["pml_advanced"] == override
+    free = fs.BoundaryCondition(
+        conditions="free", boundaries="z_min", pml_advanced=override
+    ).to_fs()
+    assert set(free) == {"conditions", "boundaries"}
     with pytest.raises(ValueError, match="requires `conditions`"):
         fs.BoundaryCondition(boundaries="x_min")
 

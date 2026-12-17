@@ -207,10 +207,10 @@ def test_rotating_named_moment_roundtrip(tmp_path, physics):
     job.source_motion = fs.SourceMotion(
         [0, 1],
         [[500, 500], [700, 500]],
-        rotation_angles=[0, 2 * np.pi],
+        rotation_angles=[0, 360],
         quadrature_dt=0.002,
     )
     job.save()
     restored = fs.TransientJob.from_fs(job.to_fs(), base_path=job.job_file.parent)
     assert restored.source_motion.to_fs() == job.source_motion.to_fs()
-    assert restored.source_motion.rotation_angles[-1] == 2 * np.pi
+    assert restored.source_motion.rotation_angles[-1] == pytest.approx(2 * np.pi)

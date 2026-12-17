@@ -5,12 +5,23 @@ fingerprints, summarizes convergence failures, and writes the Python-side
 ``_fs_python_run.json`` state used by status displays and incremental reruns.
 """
 
+import hashlib
 import json
 import shutil
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from frequensolve.simulation.artifact_contract import (
     ArtifactCatalog,
@@ -160,7 +171,9 @@ class SkipPolicy:
             )
         if reuse is not None:
             policy = replace(policy, reuse=bool(reuse))
-        return policy
+        from frequensolve.util.input_hashing import hashing_mode
+
+        return cls.none() if hashing_mode() == "off" else policy
 
 
 class TaskRunPlan(dict):
@@ -308,33 +321,46 @@ class JobRunStateMixin:
         metadata available beside the results. Task numbers are one-based to
         match solver task IDs and trace filenames.
 
+        Each row also gives the task's problem size on its finest mesh,
+        ``dofs`` (unknowns) and ``elements``, or ``None`` before the task has
+        committed a result.
+
+        ``duration_seconds`` is the task's wall-clock time from launch to exit,
+        including any time the machine slept: the solver's own ``elapsed``
+        timing when its task result is committed, otherwise the launcher's
+        measurement.
+
         Returns:
             List of rows containing task number, frequency, status, trace path,
-            current-output flag, duration, and raw metadata.
+            current-output flag, duration, problem size, and raw metadata.
         """
 
         fingerprints = self._artifact_contract_fingerprints()
+        traces = self._expects_receiver_traces()
         rows: Dict[int, Dict[str, Any]] = {}
         for task in range(1, self.n_tasks + 1):
             result = self._committed_task_result(task)
-            artifact = self._current_task_artifact(
+            current, artifact = self._current_task_outputs(
                 task,
                 fingerprints=fingerprints,
                 result=result,
+                traces=traces,
             )
-            current = artifact is not None
             trace_file = artifact.path if artifact is not None else None
             status = "succeeded" if current else "not_run"
             if result is not None and not result.successful:
                 status = "failed"
+            size = self._problem_size(result)
             rows[task] = {
                 "task": task,
                 "frequency": self._canonical_frequency_value(self.f_list[task - 1]),
                 "status": status,
                 "trace_file": trace_file,
-                "trace_exists": current,
+                "trace_exists": artifact is not None,
                 "current": current,
                 "duration_seconds": None,
+                "dofs": size["dofs"],
+                "elements": size["elements"],
                 "metadata": (
                     {}
                     if result is None
@@ -346,7 +372,7 @@ class JobRunStateMixin:
                         "timings": dict(result.timings),
                         "resources": dict(result.resources),
                         "timestamps": dict(result.timestamps),
-                        "duration_seconds": sum(result.timings.values()),
+                        "duration_seconds": result.elapsed_seconds,
                     }
                 ),
             }
@@ -456,6 +482,59 @@ class JobRunStateMixin:
 
         return self.failed_tasks(include_metadata=include_metadata)
 
+    @staticmethod
+    def _problem_size(result: Any) -> Dict[str, Optional[int]]:
+        """Return a committed result's finest-mesh ``dofs`` and ``elements``."""
+
+        metadata = getattr(result, "metadata", None)
+        misc = metadata.get("misc") if isinstance(metadata, Mapping) else None
+        size: Dict[str, Optional[int]] = {"dofs": None, "elements": None}
+        if not isinstance(misc, Mapping):
+            return size
+        for name, key in (
+            ("dofs", "fine_grid_dofs"),
+            ("elements", "fine_grid_elements"),
+        ):
+            value = misc.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                size[name] = int(value)
+        return size
+
+    def _problem_size_results(self) -> List[tuple[int, Any]]:
+        """Return ``(task, committed result)`` pairs that record a problem size."""
+
+        pairs = []
+        for task in range(1, self.n_tasks + 1):
+            result = self._committed_task_result(task)
+            if result is not None:
+                pairs.append((task, result))
+        return pairs
+
+    def task_dofs(self) -> Dict[int, int]:
+        """Return each committed task's problem size in unknowns (DOFs).
+
+        The count is the solver's total degrees of freedom on the task's
+        finest (adapted) mesh. Frequency tasks adapt their own meshes, so the
+        counts can differ between frequencies. Tasks without a committed
+        result are left out.
+
+        Example::
+
+            result = site.submit(job).wait()
+            print(job.task_dofs())  # {1: 10721, 2: 38214}
+            print(result.dofs)  # 38214, the largest
+
+        Returns:
+            Mapping from one-based task number to its DOF count.
+        """
+
+        sizes = {}
+        for task, result in self._problem_size_results():
+            dofs = self._problem_size(result)["dofs"]
+            if dofs is not None:
+                sizes[task] = dofs
+        return sizes
+
     def frequency_summary(self) -> Dict[str, int]:
         """Count succeeded, failed, and not-yet-run frequencies.
 
@@ -480,14 +559,13 @@ class JobRunStateMixin:
             summary["unassigned_failures"] = unassigned_failures
         return summary
 
-    def print_frequency_summary(self, file: Optional[Any] = None) -> Dict[str, int]:
-        """Print and return a concise frequency status summary.
+    def print_frequency_summary(self, file: Optional[Any] = None) -> None:
+        """Print a concise frequency status summary.
+
+        :meth:`frequency_summary` returns the counts as a mapping.
 
         Args:
             file: Optional text stream passed to ``print``.
-
-        Returns:
-            Same summary mapping returned by :meth:`frequency_summary`.
         """
 
         summary = self.frequency_summary()
@@ -503,7 +581,6 @@ class JobRunStateMixin:
                 "to a frequency task.",
                 file=file,
             )
-        return summary
 
     def run_state(self) -> Dict[str, Any]:
         """Return the persisted Python-side run state.
@@ -520,6 +597,33 @@ class JobRunStateMixin:
         except json.JSONDecodeError:
             return {}
 
+    def _saved_input_documents(self) -> Optional[Tuple[Path, Path]]:
+        """Return the saved job and simulation files, saving an unsaved job.
+
+        Fingerprints identify the job's inputs, not whether this object wrote
+        them: saving is deterministic, so a job rebuilt with the same inputs
+        writes the same documents and matches the results of an earlier run.
+        Returns ``None`` when the job cannot be saved, for example because its
+        simulation is not attached to a project.
+        """
+
+        simulation = getattr(self, "simulation", None)
+        job_file = getattr(self, "_file", None)
+        simulation_file = getattr(simulation, "_file", None)
+        if job_file is None or simulation_file is None:
+            save = getattr(self, "save", None)
+            if not callable(save):
+                return None
+            try:
+                save()
+            except (OSError, TypeError, ValueError):
+                return None
+            job_file = getattr(self, "_file", None)
+            simulation_file = getattr(simulation, "_file", None)
+            if job_file is None or simulation_file is None:
+                return None
+        return Path(job_file), Path(simulation_file)
+
     def _artifact_contract_fingerprints(self) -> Optional[Dict[str, str]]:
         """Return the three Sauce input digests used by task-result v2.
 
@@ -532,54 +636,64 @@ class JobRunStateMixin:
         frozen = getattr(self, "_frozen_artifact_fingerprints", None)
         if frozen is not None:
             return dict(frozen)
-        job_file = getattr(self, "_file", None)
-        simulation_file = getattr(self.simulation, "_file", None)
-        if job_file is None or simulation_file is None:
+        documents = self._saved_input_documents()
+        if documents is None:
             return None
-        job_file = Path(job_file)
-        simulation_file = Path(simulation_file)
+        job_file, simulation_file = documents
         if not job_file.is_file() or not simulation_file.is_file():
             return None
+        from frequensolve.simulation.simulation import _file_status
+
         output_fingerprint = self.effective_output_request_fingerprint()
-        try:
-            artifact_metadata = json.loads(job_file.read_text(encoding="utf-8")).get(
-                "artifact_contract",
-                {},
+        job_status = _file_status(job_file)
+        cached_job = getattr(self, "_saved_job_digests", None)
+        if (
+            job_status is not None
+            and cached_job is not None
+            and cached_job[0] == job_status
+        ):
+            _, job_fingerprint, saved_output_fingerprint, reference = cached_job
+        else:
+            try:
+                raw = job_file.read_bytes()
+                saved_job = json.loads(raw)
+            except (OSError, json.JSONDecodeError):
+                return None
+            reference = saved_job.get("simulation")
+            saved_output_fingerprint = (
+                saved_job.get("artifact_contract", {})
+                .get("output_request", {})
+                .get("digest")
             )
-        except (OSError, json.JSONDecodeError):
-            return None
-        saved_output_fingerprint = artifact_metadata.get("output_request", {}).get(
-            "digest"
-        )
+            job_fingerprint = "sha256:" + hashlib.sha256(raw).hexdigest()
+            self._saved_job_digests = (
+                job_status,
+                job_fingerprint,
+                saved_output_fingerprint,
+                reference,
+            )
         if (
             saved_output_fingerprint is not None
             and saved_output_fingerprint != output_fingerprint
         ):
             return None
-        job_fingerprint = self._sha256_file(job_file)
         from frequensolve.simulation.overrides import expanded_simulation_hash
 
-        saved_job = json.loads(job_file.read_text())
-        if isinstance(saved_job.get("simulation"), Mapping):
-            from frequensolve.simulation.simulation import _file_status
-
-            key = (
-                str(simulation_file),
-                _file_status(simulation_file),
-                saved_job["simulation"],
-            )
-            cached = getattr(self, "_expanded_simulation_digest_cache", None)
-            if cached is not None and cached[0] == key:
-                simulation_digest = cached[1]
-            else:
-                simulation_digest = expanded_simulation_hash(
-                    saved_job,
-                    json.loads(simulation_file.read_text()),
-                    self._sha256_file(simulation_file),
-                )
-                self._expanded_simulation_digest_cache = (key, simulation_digest)
+        key = (str(simulation_file), _file_status(simulation_file), reference)
+        cached = getattr(self, "_expanded_simulation_digest_cache", None)
+        if cached is not None and cached[0] == key:
+            simulation_digest = cached[1]
         else:
-            simulation_digest = self._sha256_file(simulation_file)
+            if isinstance(reference, Mapping) and "overrides" in reference:
+                # The expanded document alone is hashed for override jobs.
+                simulation_digest = expanded_simulation_hash(
+                    {"simulation": reference},
+                    json.loads(simulation_file.read_bytes()),
+                    source_digest="",
+                )
+            else:
+                simulation_digest = self._sha256_file(simulation_file)
+            self._expanded_simulation_digest_cache = (key, simulation_digest)
         return {
             "job": job_fingerprint,
             "simulation": simulation_digest,
@@ -693,20 +807,37 @@ class JobRunStateMixin:
                 return {"compatibility": digest}
         return self._artifact_contract_fingerprints()
 
-    def _current_task_artifact(
+    def _expects_receiver_traces(self) -> bool:
+        """Return whether each committed task must carry receiver traces.
+
+        A job whose simulation has no receiver groups, such as one run only for
+        its ParaView meshes, commits no ``simulated_traces`` artifact. Its tasks
+        are current from their committed results and durable outputs alone.
+        """
+
+        outputs = getattr(self, "outputs", None)
+        if getattr(outputs, "trace_enabled", True) is False:
+            return False
+        try:
+            spec = getattr(self, "trace_outputs")
+        except Exception:
+            # Keep the receiver requirement; trace reads report the error.
+            return True
+        return bool(getattr(spec, "groups", True))
+
+    def _current_task_catalog(
         self,
         task: int,
         *,
         fingerprints: Optional[Mapping[str, str]] = None,
         result: Optional[TaskResult] = None,
         catalog: Optional[TaskCatalog] = None,
-    ) -> Optional[ArtifactRecord]:
-        """Return a verified durable receiver artifact for one current task.
+    ) -> Optional[TaskCatalog]:
+        """Return the catalog proving one task's commit record is current.
 
-        Validation is control-plane only: the fixed JSON commit record is
-        checked against exact task identity and input fingerprints, then the
-        declared payload is checked with one stat call. HDF5 payloads are never
-        opened and no filename or directory scan participates in currentness.
+        The fixed JSON commit record (or consolidated index entry) is checked
+        against exact task identity and input fingerprints. ``None`` means the
+        task has no current committed result.
         """
 
         if self.preserve_task_outputs:
@@ -769,14 +900,81 @@ class JobRunStateMixin:
                 for name, digest in fingerprints.items()
             ):
                 return None
+        return catalog
+
+    def _current_task_artifact(
+        self,
+        task: int,
+        *,
+        fingerprints: Optional[Mapping[str, str]] = None,
+        result: Optional[TaskResult] = None,
+        catalog: Optional[TaskCatalog] = None,
+    ) -> Optional[ArtifactRecord]:
+        """Return a verified durable receiver artifact for one current task.
+
+        Validation is control-plane only: the fixed JSON commit record is
+        checked against exact task identity and input fingerprints, then the
+        declared payload is checked with one stat call. HDF5 payloads are never
+        opened and no filename or directory scan participates in currentness.
+        """
+
+        current = self._current_task_catalog(
+            task, fingerprints=fingerprints, result=result, catalog=catalog
+        )
+        if current is None:
+            return None
         try:
-            artifact = catalog.require_one(_RECEIVER_TRACE_REQUEST, task=task)
+            artifact = current.require_one(_RECEIVER_TRACE_REQUEST, task=task)
             stat = artifact.path.stat()
         except (ArtifactContractError, OSError):
             return None
         if not artifact.path.is_file() or stat.st_size != artifact.bytes:
             return None
         return artifact
+
+    def _current_task_outputs(
+        self,
+        task: int,
+        *,
+        fingerprints: Optional[Mapping[str, str]] = None,
+        result: Optional[TaskResult] = None,
+        catalog: Optional[TaskCatalog] = None,
+        traces: Optional[bool] = None,
+    ) -> tuple[bool, Optional[ArtifactRecord]]:
+        """Return ``(current, trace_artifact)`` for one task.
+
+        Jobs with receivers are current when their receiver trace artifact is
+        (see :meth:`_current_task_artifact`). Jobs without receivers are
+        current when the task's commit record is and every durable artifact it
+        declares is still present; ``trace_artifact`` is then any receiver
+        trace the task committed anyway, usually ``None``.
+        """
+
+        if traces is None:
+            traces = self._expects_receiver_traces()
+        if traces:
+            artifact = self._current_task_artifact(
+                task, fingerprints=fingerprints, result=result, catalog=catalog
+            )
+            return artifact is not None, artifact
+        current = self._current_task_catalog(
+            task, fingerprints=fingerprints, result=result, catalog=catalog
+        )
+        if current is None:
+            return False, None
+        for artifact in current.artifacts_for_task(task):
+            if artifact.retention != "durable":
+                continue
+            try:
+                stat = artifact.path.stat()
+            except OSError:
+                return False, None
+            if artifact.path.is_file() and stat.st_size != artifact.bytes:
+                return False, None
+        try:
+            return True, current.require_one(_RECEIVER_TRACE_REQUEST, task=task)
+        except ArtifactContractError:
+            return True, None
 
     def is_task_current(
         self,
@@ -800,7 +998,7 @@ class JobRunStateMixin:
         # ``state`` and ``manifest`` remain accepted for API compatibility but
         # are deliberately not authoritative in task-result v2.
         del state, manifest
-        return self._current_task_artifact(task) is not None
+        return self._current_task_outputs(task)[0]
 
     def current_tasks(self) -> List[int]:
         """Return one-based frequency tasks that are current for this job.
@@ -811,15 +1009,16 @@ class JobRunStateMixin:
 
         fingerprints = self._artifact_contract_fingerprints()
         catalog = self._load_task_catalog(range(1, self.n_tasks + 1))
+        traces = self._expects_receiver_traces()
         return [
             task
             for task in range(1, self.n_tasks + 1)
-            if self._current_task_artifact(
+            if self._current_task_outputs(
                 task,
                 fingerprints=fingerprints,
                 catalog=catalog,
-            )
-            is not None
+                traces=traces,
+            )[0]
         ]
 
     def _simulation_hash_for_policy(self, policy: SkipPolicy) -> str:
@@ -943,7 +1142,7 @@ class JobRunStateMixin:
     def _current_task_record(
         self,
         task: int,
-        path: Path,
+        path: Optional[Path],
     ) -> Dict[str, Any]:
         return {
             "task": task,
@@ -954,7 +1153,7 @@ class JobRunStateMixin:
                 task,
                 SkipPolicy.compatible(),
             ),
-            "path": self._stored_trace_path(path),
+            "path": None if path is None else self._stored_trace_path(path),
         }
 
     def plan_tasks(
@@ -1009,14 +1208,20 @@ class JobRunStateMixin:
         fingerprints = self._artifact_contract_fingerprints()
         catalog = self._load_task_catalog(range(1, self.n_tasks + 1))
         current_records = []
+        traces = self._expects_receiver_traces()
         for task in range(1, self.n_tasks + 1):
-            artifact = self._current_task_artifact(
+            current, artifact = self._current_task_outputs(
                 task,
                 fingerprints=fingerprints,
                 catalog=catalog,
+                traces=traces,
             )
-            if artifact is not None:
-                current_records.append(self._current_task_record(task, artifact.path))
+            if current:
+                current_records.append(
+                    self._current_task_record(
+                        task, None if artifact is None else artifact.path
+                    )
+                )
 
         current_task_numbers = {
             int(record["task"])
@@ -1134,12 +1339,14 @@ class JobRunStateMixin:
         files = []
         task_rows = []
         fingerprints = self._artifact_contract_fingerprints()
+        traces = self._expects_receiver_traces()
         for task in range(1, self.n_tasks + 1):
             committed = self._committed_task_result(task)
-            current_artifact = self._current_task_artifact(
+            previously_current, current_artifact = self._current_task_outputs(
                 task,
                 fingerprints=fingerprints,
                 result=committed,
+                traces=traces,
             )
             reported_artifact = None
             if committed is not None:
@@ -1169,7 +1376,6 @@ class JobRunStateMixin:
             raw_status = str(result.get("status", "")).strip().lower().replace(" ", "_")
             accepted_by_policy = raw_status in {"accepted", "accepted_failed"}
             task_status = self._normalized_task_status(result.get("status"))
-            previously_current = current_artifact is not None
             if not result and previously_current:
                 result = dict(previous_by_task.get(task, {}))
                 raw_status = (
@@ -1809,7 +2015,7 @@ class JobRunStateMixin:
                     "phases": dict(result.timings),
                     "resources": dict(result.resources),
                     "timestamps": dict(result.timestamps),
-                    "duration_seconds": sum(result.timings.values()),
+                    "duration_seconds": result.elapsed_seconds,
                 }
             )
         return records
@@ -1852,6 +2058,9 @@ class JobRunStateMixin:
     def _reusable_task_outputs_from_state(
         self, state: Mapping[str, Any]
     ) -> List[Dict[str, Any]]:
+        if not self._expects_receiver_traces():
+            # Cross-slot reuse copies receiver trace files; there are none.
+            return []
         manifest = self.trace_manifest
         records = self._state_task_records(state)
         source_by_fingerprint: Dict[str, Path] = {}

@@ -870,7 +870,10 @@ def test_misfit_from_fs_round_trips_terms_projection_and_hooks():
     assert restored.to_fs(groups) == payload
     assert restored.explicit_terms is not None
     assert restored.projection == ReceiverProjection.up_down(1.5e6)
-    assert restored.group_preprocess == misfit.group_preprocess
+    # the bare phase velocity was written in the default velocity units
+    assert restored.group_preprocess == {
+        "hydrophone": (Preprocess.scholte_notch(900.0 * u.m / u.s),)
+    }
 
 
 def test_misfit_from_fs_reads_legacy_objective_and_comparison_form():

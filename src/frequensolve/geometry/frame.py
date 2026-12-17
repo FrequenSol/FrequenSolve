@@ -2,15 +2,26 @@
 
 from __future__ import annotations
 
+import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple, Union, cast
 
 import numpy as np
 
 from frequensolve.units import (
+    Q_,
+    UnitInputs,
+    _as_unit_defaults,
+    _is_unitless,
+    _reading_solver_input,
+    _with_units,
+    default_units,
     is_quantity,
     quantity_to_fs,
     unit_expression,
+    ureg,
     value_and_units_to_fs,
 )
 from frequensolve.util.mixins import merge_extra
@@ -21,24 +32,32 @@ __all__ = [
     "CoordinateValue",
     "Direction",
     "SurfaceCoordinateSystem",
+    "complete_axis_alignment",
     "coordinate_value_to_fs",
     "direction_to_fs",
 ]
 
 
 @dataclass
-class CoordinateValue:
+class CoordinateValue(UnitInputs):
     """Coordinate values tagged with units and an optional coordinate system.
 
     Args:
         value: Scalar, array-like, mapping, or xarray object containing the
             coordinate values.
-        units: Optional units for ``value``. Pint units and unit strings are
-            accepted.
+        units: Optional units for ``value``: one unit, or one per component
+            in a system with angle axes. One length unit applies to the
+            length components. Pint quantities carry their own. Bare lengths
+            are in the simulation's default length (metres unless the project
+            or simulation sets another) and bare angles (``theta``, ``lon``,
+            ...) in the system's ``angle_units`` or the default angle
+            (degrees); the units of every component are written.
         system: Optional coordinate-system name that gives meaning to the
             coordinate values.
         extra: Additional solver-facing fields preserved during serialization.
     """
+
+    _unit_inputs = {"value": "length"}
 
     value: Any
     units: Optional[Any] = None
@@ -78,12 +97,32 @@ class CoordinateValue:
             optional ``units``/``system`` fields.
         """
 
-        payload = _coordinate_value_and_units_to_fs(self.value, self.units)
-        if not isinstance(payload, dict):
-            payload = {"value": payload}
+        frame = self.__dict__.get("_frame")
+        if isinstance(self.value, Mapping):
+            payload = _coordinate_value_and_units_to_fs(self.value, self.units)
+            if "value" in payload and not payload.get("units"):
+                payload["units"] = _default_component_units(
+                    self.system, payload["value"], frame
+                )
+        else:
+            payload = _coordinate_payload(
+                self.value, self.units, self.system, frame=frame
+            )
         if self.system is not None:
             payload["system"] = self.system
         return merge_extra(payload, self.extra, "CoordinateValue")
+
+    def _unitless_inputs(self, defaults: Any) -> Any:
+        """Report bare components with the units their axes give them."""
+
+        if isinstance(self.value, Mapping):
+            yield from super()._unitless_inputs(defaults)
+            return
+        if self.units is not None or not _is_unitless(self.value):
+            return
+        yield from _bare_component_inputs(
+            "value", self.value, self.system, defaults, self.__dict__.get("_frame")
+        )
 
 
 @dataclass
@@ -208,7 +247,7 @@ class Direction:
 
 
 @dataclass
-class Axis:
+class Axis(UnitInputs):
     """Named coordinate axis mapped to a physical direction.
 
     Args:
@@ -218,9 +257,12 @@ class Axis:
         positive: Optional positive orientation, primarily used by
             surface-relative axes.
         origin: Optional axis origin. Unit-bearing values are serialized with
-            ``value``/``units``.
+            ``value``/``units``; a bare origin is in the simulation's default
+            length (metres unless the project or simulation sets another).
         extra: Additional solver-facing fields preserved during serialization.
     """
+
+    _unit_inputs = {"origin": "length"}
 
     name: str
     direction: str
@@ -267,17 +309,21 @@ class Axis:
         if self.positive is not None:
             payload["positive"] = self.positive
         if self.origin is not None:
-            payload["origin"] = (
-                dict(self.origin)
-                if isinstance(self.origin, Mapping)
-                else value_and_units_to_fs(self.origin)
-            )
+            payload["origin"] = _with_units(self.origin, "length")
         return merge_extra(payload, self.extra, "Axis")
 
 
 @dataclass
-class CoordinateSystem:
+class CoordinateSystem(UnitInputs):
     """Named coordinate system used by solver inputs and xarray-backed data.
+
+    Bare lengths (``origin``, ``earth_radius``, a length ``fixed_value``) are
+    written in the simulation's default length (metres unless the project or
+    simulation sets another). Cylindrical, spherical and geographic systems
+    have angle axes; bare angles on them (in points, grids, arrays and an
+    angle ``fixed_value``) are in ``angle_units``, the simulation's default
+    angle (degrees unless the project or simulation sets another) when
+    omitted, and the system always writes that unit.
 
     Args:
         type: Coordinate-system family, such as ``"cartesian"`` or
@@ -297,8 +343,13 @@ class CoordinateSystem:
         ndim: Optional declared coordinate dimension.
         fixed_axis: Optional axis fixed to ``fixed_value``.
         fixed_value: Optional fixed coordinate value for ``fixed_axis``.
+        angle_units: Units of bare angles in this system, such as ``"deg"``
+            or ``"rad"``; the default angle when omitted. Only systems with
+            angle axes write it.
         extra: Additional solver-facing fields preserved during serialization.
     """
+
+    _unit_inputs = {"origin": "length", "earth_radius": "length"}
 
     type: str = "cartesian"
     name: Optional[str] = None
@@ -312,6 +363,7 @@ class CoordinateSystem:
     ndim: Optional[int] = None
     fixed_axis: Optional[str] = None
     fixed_value: Optional[Any] = None
+    angle_units: Optional[Any] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -432,6 +484,12 @@ class CoordinateSystem:
             return SurfaceCoordinateSystem.from_fs(payload)
         origin = CoordinateValue.from_fs(payload.pop("origin", None))
         axes = payload.pop("axes", None)
+        kind = str(payload.get("type", "")).strip().lower()
+        angle_units = payload.pop("angle_units", None)
+        if angle_units is None and kind in _ANGLE_SLOTS and _reading_solver_input():
+            # Saved input without angle_units: the solver reads its bare angles
+            # in radians.
+            angle_units = "rad"
         return cls(
             type=payload.pop("type"),
             name=payload.pop("name", None),
@@ -445,8 +503,103 @@ class CoordinateSystem:
             ndim=payload.pop("ndim", None),
             fixed_axis=payload.pop("fixed_axis", None),
             fixed_value=payload.pop("fixed_value", None),
+            angle_units=angle_units,
             extra=payload,
         )
+
+    def __post_init__(self) -> None:
+        if self.angle_units is None:
+            return
+        if is_quantity(self.angle_units):
+            self.angle_units = self.angle_units.units
+        text = unit_expression(self.angle_units).strip()
+        if _unit_dimension(text) != "angle":
+            raise ValueError(
+                f"Coordinate system {self.name!r} angle_units {text!r} is not an "
+                "angle unit; use 'deg' or 'rad'"
+            )
+        self.angle_units = text
+
+    def _kind(self) -> str:
+        return str(self.type or "").strip().lower()
+
+    def has_angles(self) -> bool:
+        """Return whether this system has angle axes (cylindrical, spherical, geographic)."""
+
+        return self._kind() in _ANGLE_SLOTS
+
+    def bare_angle_units(self) -> str:
+        """Return the units bare angles in this system are in.
+
+        ``angle_units`` when set, else the default angle in effect (the
+        simulation's or project's while it exports, degrees built in).
+        """
+
+        return self.angle_units or default_units("angle")
+
+    def storage_axis_slot(self, axis: str) -> Optional[int]:
+        """Return the zero-based storage coordinate ``axis`` names, if any.
+
+        Axis names (including renamed ``axes``) and the solver's aliases for
+        this frame kind (``radius``, ``azimuth``, ``longitude``, ...) resolve.
+        """
+
+        key = str(axis).strip().lower()
+        names = [name.lower() for name in self.storage_axis_names()]
+        if key in names:
+            return names.index(key)
+        return _AXIS_ALIASES.get(self._kind(), {}).get(key)
+
+    def axis_dimension(self, axis: str) -> str:
+        """Return ``"angle"`` or ``"length"`` for a named axis of this system.
+
+        The frame kind decides by the axis' storage coordinate (``theta`` of a
+        cylinder, ``theta``/``phi`` of a sphere, ``lon``/``lat``); names the
+        system does not have fall back to the usual angle names.
+        """
+
+        slot = self.storage_axis_slot(axis)
+        if slot is None:
+            return _fixed_value_dimension(axis)
+        return "angle" if slot in _ANGLE_SLOTS.get(self._kind(), ()) else "length"
+
+    def _component_slots(self, count: int) -> Optional[List[int]]:
+        """Return the storage coordinates of a point's ``count`` components.
+
+        Three components are the full storage coordinates; two are the
+        system's solver-plane coordinates (see :meth:`solver_plane`).
+        """
+
+        if count == 3:
+            return [0, 1, 2]
+        if count == 2:
+            plane = self.solver_plane()
+            if plane is None:
+                return [0, 2]
+            return [index for index in range(3) if index != plane[0]]
+        return None
+
+    def component_dims(self, count: int) -> Optional[List[str]]:
+        """Return ``"angle"``/``"length"`` for each of a point's ``count`` components.
+
+        ``None`` when the components cannot be matched to axes.
+        """
+
+        slots = self._component_slots(count)
+        if slots is None:
+            return None
+        angles = _ANGLE_SLOTS.get(self._kind(), ())
+        return ["angle" if slot in angles else "length" for slot in slots]
+
+    def component_axes(self, count: int) -> List[str]:
+        """Return the axis names of a point's ``count`` components."""
+
+        names = self.storage_axis_names()
+        slots = self._component_slots(count) or list(range(count))
+        return [names[slot] if slot < len(names) else str(slot) for slot in slots]
+
+    def _fixed_dimension(self) -> str:
+        return self.axis_dimension(self.fixed_axis) if self.fixed_axis else "length"
 
     def _payload(self, ctx: Any = None) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"type": self.type}
@@ -456,6 +609,14 @@ class CoordinateSystem:
             payload["origin"] = coordinate_value_to_fs(self.origin)
         if self.axis_alignment is not None:
             payload["axis_alignment"] = self.axis_alignment
+            if len(self.axis_alignment) < 3:
+                # Sauce needs all three axes; complete a partial alignment.
+                try:
+                    payload["axis_alignment"] = complete_axis_alignment(
+                        self.axis_alignment
+                    )
+                except ValueError:
+                    pass
         if self.axes is not None:
             payload["axes"] = [axis.to_fs(ctx) for axis in self.axes]
         if self.inherit_axes is not None:
@@ -463,18 +624,34 @@ class CoordinateSystem:
         if self.surface_ref is not None:
             payload["surface"] = self.surface_ref
         if self.earth_radius is not None:
-            payload["earth_radius"] = value_and_units_to_fs(self.earth_radius)
+            payload["earth_radius"] = _with_units(self.earth_radius, "length")
         if self.ndim is not None:
             payload["ndim"] = self.ndim
         if self.fixed_axis is not None:
             payload["fixed_axis"] = self.fixed_axis
         if self.fixed_value is not None:
-            payload["fixed_value"] = (
-                dict(self.fixed_value)
-                if isinstance(self.fixed_value, Mapping)
-                else value_and_units_to_fs(self.fixed_value)
+            dimension = self._fixed_dimension()
+            payload["fixed_value"] = _with_units(
+                self.fixed_value,
+                dimension,
+                self.bare_angle_units() if dimension == "angle" else None,
             )
+        if self.has_angles():
+            payload["angle_units"] = self.bare_angle_units()
         return payload
+
+    def _unitless_inputs(self, defaults: Any) -> Any:
+        """Also report a bare ``fixed_value``."""
+
+        yield from super()._unitless_inputs(defaults)
+        if _is_unitless(self.fixed_value):
+            from frequensolve.units import _as_unit_defaults
+
+            dimension = self._fixed_dimension()
+            if dimension == "angle" and self.angle_units:
+                return  # the system states the unit of its bare angles
+            units = _as_unit_defaults(defaults).unit_for(dimension)
+            yield "fixed_value", units, self.fixed_value
 
     def to_fs(self, ctx: Any = None) -> Dict[str, Any]:
         """Serialize the coordinate system for solver input.
@@ -488,6 +665,202 @@ class CoordinateSystem:
 
         payload = self._payload(ctx)
         return merge_extra(payload, self.extra, "CoordinateSystem")
+
+    def basis(self) -> np.ndarray:
+        """Return the frame's axis directions as global ``(x, y, z)`` columns.
+
+        Raises:
+            ValueError: If ``axis_alignment`` is not a valid alignment; see
+                :func:`complete_axis_alignment`.
+        """
+
+        alignment = complete_axis_alignment(self.axis_alignment)
+        return np.column_stack(
+            [_ALIGNMENT_DIRECTIONS[alignment[axis]] for axis in ("x", "y", "z")]
+        ).astype(float)
+
+    def storage_axis_names(self) -> List[str]:
+        """Return the solver's names for this frame's three coordinates."""
+
+        names = list(_STORAGE_AXIS_NAMES.get(self.type, ("x", "y", "z")))
+        for index, axis in enumerate(self.axes or []):
+            axis = Axis.from_fs(axis) if isinstance(axis, Mapping) else axis
+            if isinstance(axis, Axis):
+                direction = str(axis.direction).lower()
+                slot = {"x": 0, "y": 1, "z": 2}.get(direction)
+                if slot is None and len(self.axes or []) == 3:
+                    slot = index
+                if slot is not None:
+                    names[slot] = str(axis.name)
+        return names
+
+    def solver_plane(self) -> Optional[Tuple[int, float]]:
+        """Return how a 2D solver reduces this frame to the x-z plane.
+
+        Mirrors Sauce: without ``ndim``, a planar build fixes the frame
+        coordinate normal to the x-z plane (Cartesian: the axis aligned with
+        north/south; cylindrical: ``theta``, or ``z`` when the cylinder axis
+        is normal to the plane; spherical: ``theta``, or ``phi`` at 90 degrees
+        when the polar axis is normal). Surface frames fix their ``y`` axis.
+        An explicit ``fixed_axis`` wins, and ``ndim=3`` keeps three
+        coordinates.
+
+        Returns:
+            ``(storage index, fixed value)`` with the index zero-based and
+            angles in radians, or ``None`` when the frame keeps three
+            coordinates (2D points then use its first and last coordinates).
+        """
+
+        if self.ndim is not None and int(self.ndim) == 3:
+            return None
+        if self.type == "surface":
+            return (1, 0.0) if self.fixed_axis is None else self._explicit_plane()
+        if self.fixed_axis is not None:
+            return self._explicit_plane()
+        if self.type not in _STORAGE_AXIS_NAMES or self.type == "geographic":
+            return None
+        try:
+            basis = self.basis()
+        except ValueError:
+            return None
+        normal = [
+            index for index in range(3) if abs(abs(basis[1, index]) - 1.0) <= 1e-12
+        ]
+        if not normal:
+            return None
+        normal_axis = normal[0]
+        if self.type == "cartesian":
+            return normal_axis, 0.0
+        if normal_axis == 2:
+            return (2, 0.0) if self.type == "cylindrical" else (2, 0.5 * math.pi)
+        return 1, (0.0 if normal_axis == 1 else 0.5 * math.pi)
+
+    def _explicit_plane(self) -> Optional[Tuple[int, float]]:
+        name = str(self.fixed_axis).lower()
+        names = [axis.lower() for axis in self.storage_axis_names()]
+        aliases = _AXIS_ALIASES.get(self.type, {})
+        index = names.index(name) if name in names else aliases.get(name)
+        if index is None:
+            return None
+        value = self.fixed_value
+        if index in _ANGLE_SLOTS.get(self._kind(), ()):
+            # Angles in radians, as the solver stores them.
+            units = self.bare_angle_units()
+            if isinstance(value, Mapping):
+                units = value.get("units") or units
+                value = value.get("value")
+            try:
+                if is_quantity(value):
+                    return index, float(cast(Any, value).to("rad").magnitude)
+                return index, float(Q_(float(value or 0.0), units).to("rad").magnitude)
+            except (TypeError, ValueError):
+                return index, 0.0
+        if isinstance(value, Mapping):
+            value = value.get("value")
+        if is_quantity(value):
+            value = getattr(value, "magnitude")
+        try:
+            fixed = float(value or 0.0)
+        except (TypeError, ValueError):
+            fixed = 0.0
+        return index, fixed
+
+    def solver_plane_axes(self) -> List[str]:
+        """Return the names of the two coordinates a 2D point gives."""
+
+        names = self.storage_axis_names()
+        plane = self.solver_plane()
+        if plane is None:
+            return [names[0], names[2]]
+        return [name for index, name in enumerate(names) if index != plane[0]]
+
+    def plane_points_to_global(
+        self, points: Any, origin: Optional[Any] = None
+    ) -> np.ndarray:
+        """Map 2D frame points to global ``(x, z)`` the way Sauce does.
+
+        Args:
+            points: ``(n, 2)`` frame coordinates, lengths in one unit and
+                angles in radians.
+            origin: Frame origin in the same length unit, as ``(x, z)`` or
+                global ``(x, y, z)``. Defaults to zero.
+
+        Returns:
+            ``(n, 2)`` global ``(x, z)`` coordinates.
+        """
+
+        values = np.atleast_2d(np.asarray(points, dtype=float))
+        storage = np.zeros((values.shape[0], 3))
+        plane = self.solver_plane()
+        if plane is None:
+            storage[:, [0, 2]] = values
+        else:
+            active = [index for index in range(3) if index != plane[0]]
+            storage[:, active] = values
+            storage[:, plane[0]] = plane[1]
+        basis = self.basis()
+        if self.type == "cylindrical":
+            radius, angle, axial = storage.T
+            local = np.column_stack(
+                [radius * np.cos(angle), radius * np.sin(angle), axial]
+            )
+        elif self.type == "spherical":
+            radius, azimuth, polar = storage.T
+            local = np.column_stack(
+                [
+                    radius * np.sin(polar) * np.cos(azimuth),
+                    radius * np.sin(polar) * np.sin(azimuth),
+                    radius * np.cos(polar),
+                ]
+            )
+        else:
+            local = storage
+        shift = np.zeros(3)
+        if origin is not None:
+            origin_values = np.asarray(origin, dtype=float).reshape(-1)
+            shift = (
+                np.array([origin_values[0], 0.0, origin_values[1]])
+                if origin_values.size == 2
+                else origin_values
+            )
+        global_points = shift + local @ basis.T
+        return global_points[:, [0, 2]]
+
+    def leaves_solver_plane(self) -> bool:
+        """Return whether this frame's 2D points leave the x-z plane.
+
+        A reduction set by hand, such as ``fixed_axis="z"`` on a cylinder
+        whose axis points down, spans a plane other than x-z; the solver
+        would project such points onto x-z.
+        """
+
+        plane = self.solver_plane()
+        if plane is None or self.type in {"surface", "geographic"}:
+            return False
+        try:
+            basis = self.basis()
+        except ValueError:
+            return False
+        samples = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 0.7], [2.0, 1.3]])
+        storage = np.zeros((samples.shape[0], 3))
+        active = [index for index in range(3) if index != plane[0]]
+        storage[:, active] = samples
+        storage[:, plane[0]] = plane[1]
+        if self.type == "cylindrical":
+            radius, angle, axial = storage.T
+            storage = np.column_stack(
+                [radius * np.cos(angle), radius * np.sin(angle), axial]
+            )
+        elif self.type == "spherical":
+            radius, azimuth, polar = storage.T
+            storage = np.column_stack(
+                [
+                    radius * np.sin(polar) * np.cos(azimuth),
+                    radius * np.sin(polar) * np.sin(azimuth),
+                    radius * np.cos(polar),
+                ]
+            )
+        return bool(np.any(np.abs((storage @ basis.T)[:, 1]) > 1e-9))
 
     def with_offset(
         self,
@@ -646,7 +1019,9 @@ class CoordinateSystem:
 
         if self.type == "surface":
             return self.on_surface(values, units=units, offset=offset)
-        return CoordinateValue(values, units=units, system=self.name)
+        value = CoordinateValue(values, units=units, system=self.name)
+        value.__dict__["_frame"] = self
+        return value
 
     def on_surface(
         self,
@@ -792,6 +1167,577 @@ class SurfaceCoordinateSystem(CoordinateSystem):
         payload.pop("type", None)
         payload["_type"] = "SurfaceCoordinateSystem"
         return merge_extra(payload, self.extra, "SurfaceCoordinateSystem")
+
+
+_ANGLE_AXES = {
+    "theta",
+    "phi",
+    "azimuth",
+    "polar",
+    "colatitude",
+    "lon",
+    "longitude",
+    "lat",
+    "latitude",
+}
+
+# Zero-based storage coordinates that hold angles, per frame kind, as Sauce
+# classifies them. Every other coordinate is a length.
+_ANGLE_SLOTS: Dict[str, Tuple[int, ...]] = {
+    "cylindrical": (1,),
+    "spherical": (1, 2),
+    "geographic": (0, 1),
+}
+
+# Coordinate systems that names resolve to while a simulation exports, checks
+# or validates its inputs (see :func:`_frames_in_scope`).
+_FRAMES_IN_SCOPE: ContextVar[Optional[Mapping[str, "CoordinateSystem"]]] = ContextVar(
+    "frequensolve_coordinate_systems", default=None
+)
+
+
+def _simulation_frames(source: Any) -> Dict[str, "CoordinateSystem"]:
+    """Return ``{name: system}`` for a simulation or an iterable of systems."""
+
+    systems: List[Any] = []
+    if source is None:
+        return {}
+    if isinstance(source, Mapping):
+        systems = list(source.values())
+    elif hasattr(source, "coordinate_systems"):
+        systems = [getattr(source, "global_coordinate_system", None)]
+        systems += list(getattr(source, "coordinate_systems", None) or [])
+    else:
+        systems = list(source)
+    frames: Dict[str, CoordinateSystem] = {}
+    for system in systems:
+        if isinstance(system, Mapping):
+            system = CoordinateSystem.from_fs(system)
+        if isinstance(system, CoordinateSystem) and system.name is not None:
+            frames[str(system.name)] = system
+    return frames
+
+
+@contextmanager
+def _frames_in_scope(source: Any) -> Iterator[Mapping[str, "CoordinateSystem"]]:
+    """Resolve coordinate-system names against ``source`` inside the block.
+
+    Exports, unit checks and validation put their simulation's systems in
+    scope, so a point, grid or array naming a system writes the units of that
+    system's axes: the default angle (or the system's ``angle_units``) on its
+    angle axes, the default length on the others.
+
+    Args:
+        source: A simulation, an iterable of :class:`CoordinateSystem`, a
+            mapping of name to system, or ``None`` to keep the systems already
+            in scope.
+    """
+
+    if source is None:
+        yield _FRAMES_IN_SCOPE.get() or {}
+        return
+    token = _FRAMES_IN_SCOPE.set(_simulation_frames(source))
+    try:
+        yield _FRAMES_IN_SCOPE.get() or {}
+    finally:
+        _FRAMES_IN_SCOPE.reset(token)
+
+
+def _resolve_frame(system: Any) -> Optional["CoordinateSystem"]:
+    """Return the coordinate system ``system`` names, if it can be found.
+
+    Args:
+        system: A :class:`CoordinateSystem`, a serialized system mapping, or
+            a system name, resolved against the simulation whose inputs are
+            being exported or checked.
+
+    Returns:
+        The system, or ``None`` for ``None``, ``"global"`` without a global
+        system in scope, and names no system in scope carries.
+    """
+
+    if system is None:
+        return None
+    if isinstance(system, CoordinateSystem):
+        return system
+    if isinstance(system, Mapping):
+        return CoordinateSystem.from_fs(system)
+    return (_FRAMES_IN_SCOPE.get() or {}).get(str(system))
+
+
+def _frame_of(system: Any, fallback: Any = None) -> Optional["CoordinateSystem"]:
+    """Resolve ``system``; ``fallback`` is the frame the value was made in."""
+
+    frame = _resolve_frame(system)
+    if frame is None and isinstance(fallback, CoordinateSystem):
+        if system is None or str(system) == str(fallback.name):
+            return fallback
+    return frame
+
+
+def _value_count(value: Any) -> Optional[int]:
+    """Return the number of components per point of a coordinate value."""
+
+    try:
+        shape = np.shape(value)
+    except (TypeError, ValueError):
+        return None
+    return int(shape[-1]) if shape else None
+
+
+def _unit_dimension(units: Any) -> Optional[str]:
+    """Return ``"angle"``, ``"length"`` or ``None`` for a unit expression."""
+
+    from frequensolve.units import BUILTIN_DEFAULT_UNITS, ureg
+
+    try:
+        unit = ureg.Unit(unit_expression(units))
+    except Exception:
+        return None
+    for dimension in ("angle", "length"):
+        reference = ureg.Unit(BUILTIN_DEFAULT_UNITS[dimension])
+        if unit.dimensionality == reference.dimensionality:
+            return dimension
+    return None
+
+
+def _axis_unit_error(
+    what: str, units: Any, dimension: str, axis: str, frame: Any
+) -> ValueError:
+    example = "'deg' or 'rad'" if dimension == "angle" else "'m' or 'km'"
+    where = f" of coordinate system {frame.name!r}" if frame is not None else ""
+    return ValueError(
+        f"{what} units {unit_expression(units)!r} do not fit {dimension} axis "
+        f"{axis!r}{where}: use {dimension} units such as {example}"
+    )
+
+
+def _coordinate_units(
+    system: Any,
+    count: Optional[int],
+    units: Any = None,
+    *,
+    what: str = "Coordinate",
+    frame: Any = None,
+) -> Any:
+    """Return the units written for ``count`` coordinate components in ``system``.
+
+    In a frame with angles (cylindrical, spherical, geographic) every
+    component gets its own unit: given per-component units are checked
+    against their axis, one given unit applies to the components of its
+    dimension, and the others take their default (the system's
+    ``angle_units``, else the default angle, on angle axes; the default
+    length elsewhere). Without angles, or when the system or the component
+    count cannot be resolved, one unit is written: ``units`` or the default
+    length; the solver applies it to the length axes and reads angles in the
+    system's ``angle_units``.
+
+    Args:
+        system: Coordinate-system name, object or ``None`` (global).
+        count: Components per point, ``None`` when unknown.
+        units: ``None``, one unit, or one entry (unit or ``None``) per
+            component.
+        what: Name of the value for error messages.
+        frame: The system the value was made in, used when ``system`` is not
+            in scope.
+
+    Returns:
+        One unit expression, or a list of one per component.
+
+    Raises:
+        ValueError: A unit does not fit its axis, or a list has the wrong
+            length.
+    """
+
+    resolved = _frame_of(system, frame)
+    listed = isinstance(units, (list, tuple))
+    dims = None if resolved is None or count is None else resolved.component_dims(count)
+    if (
+        resolved is None
+        or count is None
+        or dims is None
+        or ("angle" not in dims and not listed)
+    ):
+        if listed:
+            return [_units_or_length(entry) for entry in units]
+        return _units_or_length(units)
+    names = resolved.component_axes(count)
+    defaults = [
+        resolved.bare_angle_units() if dim == "angle" else default_units("length")
+        for dim in dims
+    ]
+    if units is None or (isinstance(units, str) and not units.strip()):
+        return defaults
+    if not listed:
+        shared = unit_expression(units)
+        dimension = _unit_dimension(shared)
+        if dimension is None:
+            raise _axis_unit_error(what, shared, dims[0], names[0], resolved)
+        return [
+            shared if dim == dimension else default
+            for dim, default in zip(dims, defaults)
+        ]
+    if len(units) != len(dims):
+        raise ValueError(
+            f"{what} units must be one unit or one per component ({len(dims)}), "
+            f"got {len(units)}"
+        )
+    out = []
+    for entry, dim, name, default in zip(units, dims, names, defaults):
+        if entry is None or (isinstance(entry, str) and not entry.strip()):
+            out.append(default)
+            continue
+        text = unit_expression(entry)
+        if _unit_dimension(text) != dim:
+            raise _axis_unit_error(what, text, dim, name, resolved)
+        out.append(text)
+    return out
+
+
+def _units_or_length(units: Any) -> str:
+    if units is None or (isinstance(units, str) and not units.strip()):
+        return default_units("length")
+    return unit_expression(units)
+
+
+def _nested_items(value: Any) -> Any:
+    """Return ``value`` as nested lists of scalars, keeping Pint quantities."""
+
+    if is_quantity(value):
+        magnitude = value.magnitude
+        if np.ndim(magnitude) == 0:
+            return value
+        return [_nested_items(item * value.units) for item in magnitude]
+    if isinstance(value, np.ndarray):
+        return value.item() if value.ndim == 0 else [_nested_items(v) for v in value]
+    if isinstance(value, (list, tuple)):
+        return [_nested_items(item) for item in value]
+    return value
+
+
+def _point_rows(value: Any) -> Tuple[List[List[Any]], List[int]]:
+    """Return the points of ``value`` as rows of scalars, keeping quantities."""
+
+    nested = _nested_items(value)
+    shape: List[int] = []
+    probe = nested
+    while isinstance(probe, list):
+        shape.append(len(probe))
+        probe = probe[0] if probe else None
+    if not shape:
+        return [[nested]], [1]
+    count = shape[-1]
+    rows: List[List[Any]] = []
+
+    def collect(item: Any, depth: int) -> None:
+        if depth == len(shape) - 1:
+            if not isinstance(item, list) or len(item) != count:
+                raise ValueError(f"coordinate points must have {count} components")
+            rows.append(item)
+            return
+        for entry in item:
+            collect(entry, depth + 1)
+
+    collect(nested, 0)
+    return rows, shape
+
+
+def _split_coordinate_quantities(
+    value: Any, units: Any = None, frame: Any = None
+) -> Tuple[np.ndarray, Any]:
+    """Return ``(values, units)`` with Pint quantities stripped to numbers.
+
+    Given ``units`` (one unit, or one entry per component) convert the
+    quantities they fit; other quantities keep their own units. Points whose
+    quantities all share one dimension outside a frame with angles keep one
+    unit, the given one or the first quantity's, which plain values beside
+    them share (a Cartesian point). Otherwise every component keeps its own
+    units, and components without quantities take the given units, or
+    ``None`` to be read in their axis default.
+
+    Args:
+        value: Coordinate values, possibly holding Pint quantities.
+        units: ``None``, one unit, or one entry per component.
+        frame: The coordinate system, when known.
+
+    Returns:
+        ``(float64 values, units)``; ``units`` is ``None``, one unit, or a list.
+    """
+
+    if _first_quantity_units(value) is None:
+        return np.asarray(value, dtype=np.float64), units
+    listed = isinstance(units, (list, tuple))
+    if is_quantity(value) and np.ndim(value.magnitude) == 0:
+        target = unit_expression(value.units)
+        if not listed and units is not None:
+            if _unit_dimension(unit_expression(units)) == _unit_dimension(target):
+                target = unit_expression(units)
+        return np.asarray(value.to(target).magnitude, dtype=np.float64), target
+    rows, shape = _point_rows(value)
+    count = shape[-1]
+    if listed and len(units) != count:
+        raise ValueError(
+            f"Coordinate units must be one unit or one per component ({count}), "
+            f"got {len(units)}"
+        )
+    given = (
+        [None if entry is None else unit_expression(entry) for entry in units]
+        if listed
+        else [None if units is None else unit_expression(units)] * count
+    )
+    found = [_first_quantity_units([row[k] for row in rows]) for k in range(count)]
+    kinds = {_unit_dimension(entry) for entry in found if entry is not None}
+    dims = None if frame is None else frame.component_dims(count)
+    shared = None if listed else given[0]
+    one_unit = (
+        not listed
+        and (dims is None or "angle" not in dims)
+        and len(kinds) == 1
+        and (shared is None or _unit_dimension(shared) in kinds)
+    )
+    if one_unit:
+        target = shared or unit_expression(next(e for e in found if e is not None))
+        targets: List[Optional[str]] = [target] * count
+    else:
+        targets = []
+        for k in range(count):
+            entry = given[k]
+            if found[k] is not None:
+                # Quantities keep their units unless the given ones fit them;
+                # a quantity that is neither an angle nor a length must convert.
+                found_dim = _unit_dimension(found[k])
+                if entry is None or (
+                    found_dim is not None and _unit_dimension(entry) != found_dim
+                ):
+                    entry = unit_expression(found[k])
+            elif not listed and entry is not None:
+                # One given unit applies to the bare components it fits.
+                if dims is not None and _unit_dimension(entry) != dims[k]:
+                    entry = None
+            targets.append(entry)
+    out = np.empty((len(rows), count), dtype=np.float64)
+    for k in range(count):
+        for index, row in enumerate(rows):
+            item = row[k]
+            if is_quantity(item):
+                out[index, k] = float(item.to(targets[k]).magnitude)
+            else:
+                out[index, k] = float(item)
+    return out.reshape(shape), (targets[0] if one_unit else targets)
+
+
+def _coordinate_payload(
+    value: Any,
+    units: Any = None,
+    system: Any = None,
+    *,
+    what: str = "Coordinate",
+    frame: Any = None,
+) -> Dict[str, Any]:
+    """Return ``{"value", "units"}`` for coordinates in ``system``.
+
+    Pint quantities set the units of their components, ``units`` the rest,
+    and bare components take their axis' default (see
+    :func:`_coordinate_units`).
+    """
+
+    resolved = _frame_of(system, frame)
+    if units is None and hasattr(value, "attrs") and not is_quantity(value):
+        units = value.attrs.get("units") or None
+    plain = value
+    if _first_quantity_units(value) is not None:
+        plain, units = _split_coordinate_quantities(value, units, resolved)
+    return {
+        "value": _coordinate_plain_value(plain),
+        "units": _coordinate_units(
+            system, _value_count(plain), units, what=what, frame=resolved
+        ),
+    }
+
+
+def _default_component_units(system: Any, value: Any, frame: Any = None) -> Any:
+    """Return the units a bare coordinate value in ``system`` is written with."""
+
+    return _coordinate_units(system, _value_count(value), None, frame=frame)
+
+
+def _bare_component_inputs(
+    name: str, value: Any, system: Any, defaults: Any, frame: Any = None
+) -> Iterator[Tuple[str, str, Any]]:
+    """Yield ``(name, units, values)`` for bare coordinates in ``system``.
+
+    Components on angle axes are reported apart, in the units they are read
+    in (the system's ``angle_units`` or the default angle).
+    """
+
+    defaults = _as_unit_defaults(defaults)
+    length = defaults.unit_for("length")
+    resolved = _frame_of(system, frame)
+    count = _value_count(value)
+    dims = None if resolved is None or count is None else resolved.component_dims(count)
+    if resolved is None or count is None or dims is None or "angle" not in dims:
+        yield name, length, value
+        return
+    try:
+        columns = np.asarray(value, dtype=float).reshape(-1, count)
+    except (TypeError, ValueError):
+        yield name, length, value
+        return
+    names = resolved.component_axes(count)
+    lengths = [k for k, dim in enumerate(dims) if dim == "length"]
+    if lengths and np.any(columns[:, lengths] != 0):
+        yield name, length, columns[:, lengths]
+    if resolved.angle_units:
+        return  # the system states the unit of its bare angles
+    angle = defaults.unit_for("angle")
+    for k, dim in enumerate(dims):
+        if dim == "angle" and np.any(columns[:, k] != 0):
+            yield f"{name}[{names[k]}]", angle, columns[:, k]
+
+
+def _bare_coordinate_inputs(
+    name: str,
+    values: Any,
+    units: Any,
+    system: Any,
+    defaults: Any,
+    frame: Any = None,
+) -> Iterator[Tuple[str, str, Any]]:
+    """Yield ``check_units`` entries for coordinate components without units.
+
+    A unit given for every component applies only to the components of its
+    dimension; the others are bare (see :func:`_bare_component_inputs`).
+    """
+
+    if units is None:
+        if _is_unitless(values):
+            yield from _bare_component_inputs(name, values, system, defaults, frame)
+        return
+    defaults = _as_unit_defaults(defaults)
+    resolved = _frame_of(system, frame)
+    try:
+        columns = np.asarray(values, dtype=float)
+    except (TypeError, ValueError):
+        return
+    count = columns.shape[-1] if columns.ndim else 0
+    if not count:
+        return
+    rows = columns.reshape(-1, count)
+    listed = isinstance(units, (list, tuple))
+    dims = None if resolved is None else resolved.component_dims(count)
+    if resolved is None or dims is None:
+        bare = [k for k, entry in enumerate(units) if entry is None] if listed else []
+        if bare and np.any(rows[:, bare] != 0):
+            yield name, defaults.unit_for("length"), rows[:, bare]
+        return
+    if listed:
+        given = list(units)
+    else:
+        fits = _unit_dimension(units)
+        given = [units if dim == fits else None for dim in dims]
+    lengths = [k for k, dim in enumerate(dims) if dim == "length" and given[k] is None]
+    if lengths and np.any(rows[:, lengths] != 0):
+        yield name, defaults.unit_for("length"), rows[:, lengths]
+    if resolved.angle_units:
+        return  # the system states the unit of its bare angles
+    names = resolved.component_axes(count)
+    for k, dim in enumerate(dims):
+        if dim == "angle" and given[k] is None and np.any(rows[:, k] != 0):
+            yield f"{name}[{names[k]}]", defaults.unit_for("angle"), rows[:, k]
+
+
+def _same_units(left: Any, right: Any) -> bool:
+    """Return whether two coordinate unit specs name the same units."""
+
+    lefts = list(left) if isinstance(left, (list, tuple)) else [left]
+    rights = list(right) if isinstance(right, (list, tuple)) else [right]
+    if len(lefts) == 1:
+        lefts = lefts * len(rights)
+    if len(rights) == 1:
+        rights = rights * len(lefts)
+    if len(lefts) != len(rights):
+        return False
+    for a, b in zip(lefts, rights):
+        try:
+            if (
+                abs(
+                    ureg.Quantity(1.0, unit_expression(a)).m_as(unit_expression(b))
+                    - 1.0
+                )
+                > 1e-12
+            ):
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _coordinate_frame(system: Any, stashed: Any = None) -> Tuple[Any, Any]:
+    """Return ``(system name, frame)`` for a coordinate system or its name."""
+
+    if isinstance(system, CoordinateSystem):
+        return system.name, system
+    return system, stashed
+
+
+def _is_angle_axis(name: Optional[str]) -> bool:
+    """Return whether an axis name is an angle in the frame kinds that use it.
+
+    Prefer :meth:`CoordinateSystem.axis_dimension` when the frame is known.
+    """
+
+    return str(name or "").strip().lower() in _ANGLE_AXES
+
+
+def _fixed_value_dimension(axis: Optional[str]) -> str:
+    return "angle" if _is_angle_axis(axis) else "length"
+
+
+def _axis_default_units(system: Any, axis: Optional[str]) -> str:
+    """Return the units bare values on ``axis`` of ``system`` are in."""
+
+    if _axis_dimension(system, axis) == "length":
+        return default_units("length")
+    frame = _resolve_frame(system)
+    return frame.bare_angle_units() if frame is not None else default_units("angle")
+
+
+def _axis_units(
+    system: Any, axis: str, units: Any = None, *, shared: bool = False, what: str
+) -> Optional[str]:
+    """Return the units written for values on ``axis`` of ``system``.
+
+    ``units`` must fit the axis dimension (angle units on angle axes, length
+    units elsewhere). A ``shared`` unit, one given for every axis, applies
+    only to the axes of its dimension; ``None`` is returned for the others.
+    Without units the axis default is returned.
+
+    Raises:
+        ValueError: A unit does not fit the axis.
+    """
+
+    dimension = _axis_dimension(system, axis)
+    if units is None or (isinstance(units, str) and not units.strip()):
+        return _axis_default_units(system, axis)
+    text = unit_expression(units.units if is_quantity(units) else units)
+    fits = _unit_dimension(text)
+    if fits == dimension:
+        return text
+    if shared and fits in ("angle", "length"):
+        return None
+    raise _axis_unit_error(what, text, dimension, axis, _resolve_frame(system))
+
+
+def _axis_dimension(system: Any, axis: Optional[str]) -> str:
+    """Return ``"angle"`` or ``"length"`` for ``axis`` of ``system``.
+
+    The frame decides when it can be resolved; otherwise the axis name does.
+    """
+
+    frame = _resolve_frame(system)
+    if frame is not None and axis is not None:
+        return frame.axis_dimension(axis)
+    return _fixed_value_dimension(axis)
 
 
 def _split_quantity(
@@ -946,6 +1892,117 @@ def _surface_coordinate_values(lateral: Any, offset: Optional[Any] = None) -> An
     return np.column_stack([values, offset_values]).tolist()
 
 
+_ALIGNMENT_DIRECTIONS: Dict[str, Tuple[float, float, float]] = {
+    "east": (1.0, 0.0, 0.0),
+    "west": (-1.0, 0.0, 0.0),
+    "north": (0.0, 1.0, 0.0),
+    "south": (0.0, -1.0, 0.0),
+    "down": (0.0, 0.0, 1.0),
+    "up": (0.0, 0.0, -1.0),
+}
+_DEFAULT_ALIGNMENT = {"x": "east", "y": "north", "z": "down"}
+_STORAGE_AXIS_NAMES: Dict[str, Tuple[str, str, str]] = {
+    "cartesian": ("x", "y", "z"),
+    "cylindrical": ("r", "theta", "z"),
+    "spherical": ("r", "theta", "phi"),
+    "geographic": ("lon", "lat", "depth"),
+    "surface": ("x", "y", "z"),
+}
+# Sauce's kind-specific fixed-axis and receiver-axis aliases (zero-based).
+_AXIS_ALIASES: Dict[str, Dict[str, int]] = {
+    "cartesian": {"east": 0, "west": 0, "north": 1, "south": 1, "down": 2, "up": 2},
+    "cylindrical": {"radius": 0, "azimuth": 1, "axial": 2},
+    "spherical": {"radius": 0, "azimuth": 1, "polar": 2},
+    "geographic": {"east": 0, "longitude": 0, "north": 1, "latitude": 1},
+    "surface": {
+        "below": 2,
+        "down": 2,
+        "depth": 2,
+        "above": 2,
+        "up": 2,
+        "elevation": 2,
+        "height": 2,
+    },
+}
+
+
+def complete_axis_alignment(alignment: Optional[Mapping[str, str]]) -> Dict[str, str]:
+    """Return a right-handed ``x``/``y``/``z`` axis alignment.
+
+    ``axis_alignment`` names the global direction (east, west, north, south,
+    down or up) of a frame's ``x``, ``y`` and ``z`` axes, and Sauce needs a
+    right-handed set. Axes left out are completed from the given ones: two
+    given axes fix the third by the right-hand rule, and with one given axis
+    the first perpendicular default (``x`` east, then ``z`` down, then ``y``
+    north) is kept before the third follows. A 2D frame therefore needs only
+    its in-plane axes: ``{"x": "east", "z": "up"}`` completes with ``y``
+    south.
+
+    Args:
+        alignment: Partial or complete alignment, or ``None`` for the default
+            east/north/down frame.
+
+    Returns:
+        Complete alignment mapping ``x``, ``y`` and ``z`` to direction names.
+
+    Raises:
+        ValueError: For unknown axes or directions, parallel axes, or a
+            complete alignment that is left-handed.
+    """
+
+    given: Dict[str, np.ndarray] = {}
+    for key, value in (alignment or {}).items():
+        axis = str(key).strip().lower()
+        if axis not in {"x", "y", "z"}:
+            raise ValueError(f"axis_alignment keys must be x, y or z; got {key!r}")
+        direction = str(value).strip().lower()
+        if direction not in _ALIGNMENT_DIRECTIONS:
+            choices = ", ".join(_ALIGNMENT_DIRECTIONS)
+            raise ValueError(
+                f"axis_alignment[{axis!r}] = {value!r} is not one of {choices}"
+            )
+        given[axis] = np.asarray(_ALIGNMENT_DIRECTIONS[direction])
+    for first, second in (("x", "y"), ("x", "z"), ("y", "z")):
+        if first in given and second in given and abs(given[first] @ given[second]):
+            raise ValueError(
+                f"axis_alignment axes {first} and {second} must be perpendicular"
+            )
+    if not given:
+        given = {
+            axis: np.asarray(_ALIGNMENT_DIRECTIONS[name])
+            for axis, name in _DEFAULT_ALIGNMENT.items()
+        }
+    if len(given) == 1:
+        (only,) = given
+        for axis in ("x", "z", "y"):
+            default = np.asarray(_ALIGNMENT_DIRECTIONS[_DEFAULT_ALIGNMENT[axis]])
+            if axis != only and not abs(default @ given[only]):
+                given[axis] = default
+                break
+    if len(given) == 2:
+        if "z" not in given:
+            given["z"] = np.cross(given["x"], given["y"])
+        elif "x" not in given:
+            given["x"] = np.cross(given["y"], given["z"])
+        else:
+            given["y"] = np.cross(given["z"], given["x"])
+    if np.cross(given["x"], given["y"]) @ given["z"] < 0.5:
+        expected = _direction_name(np.cross(given["x"], given["y"]))
+        raise ValueError(
+            "axis_alignment must be right-handed (z = x cross y); with these x "
+            f"and y, z is {expected!r}. Give only the axes you need and the "
+            "rest are completed."
+        )
+    return {axis: _direction_name(given[axis]) for axis in ("x", "y", "z")}
+
+
+def _direction_name(vector: np.ndarray) -> str:
+    for name, direction in _ALIGNMENT_DIRECTIONS.items():
+        if np.allclose(vector, direction):
+            return name
+    raise ValueError(f"Not an axis-aligned direction: {vector}")
+
+
 def coordinate_value_to_fs(value: Any) -> Any:
     """Serialize coordinate-like values for solver input.
 
@@ -960,8 +2017,21 @@ def coordinate_value_to_fs(value: Any) -> Any:
     if isinstance(value, CoordinateValue):
         return value.to_fs()
     if is_quantity(value):
-        return _coordinate_value_and_units_to_fs(value)
-    return _coordinate_plain_value(value)
+        return _coordinate_payload(value)
+    if isinstance(value, Mapping):
+        payload = _coordinate_plain_value(value)
+        if "value" in payload:
+            payload["units"] = _coordinate_units(
+                payload.get("system"),
+                _value_count(payload["value"]),
+                payload.get("units") or None,
+            )
+        return payload
+    plain = _coordinate_plain_value(value)
+    if _is_unitless(plain):
+        # Bare coordinates are lengths in the simulation's default length.
+        return {"value": plain, "units": default_units("length")}
+    return plain
 
 
 def direction_to_fs(value: Any) -> Any:

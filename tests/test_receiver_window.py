@@ -180,3 +180,33 @@ def test_window_contents_invalidate_problem_cache_and_stage_identity(tmp_path):
     with h5py.File(window, "r+") as handle:
         handle["coefficients"][...] *= 2.0
     assert shared.identity() != identity
+
+
+def test_stream_labelled_picks_in_seconds(tmp_path):
+    import xarray as xr
+
+    import frequensolve as fs
+
+    ms = np.full((257, 65), 250.0, dtype="f4")
+    with h5py.File(tmp_path / "picks.h5", "w") as src:
+        picks = src.create_dataset("delay", data=ms)
+        picks.attrs["units"] = np.bytes_("ms")
+        for j, delays in enumerate(
+            (
+                picks,
+                fs.Q_(ms, "ms"),
+                xr.DataArray(ms, attrs={"units": "ms"}),
+                xr.DataArray(fs.Q_(ms, "ms")),
+            )
+        ):
+            path = tmp_path / f"window{j}.h5"
+            im.write_receiver_window(path, delays)
+            with h5py.File(path) as store:
+                assert store.attrs["delay_units"] == "s"
+                np.testing.assert_array_equal(
+                    store["coefficients"][:, -1, -1], [0.25**4, -0.0625, 0.375, -1, 1]
+                )
+        picks.attrs["units"] = "m"
+        with pytest.raises(ValueError, match="time units"):
+            im.write_receiver_window(tmp_path / "invalid.h5", picks)
+        assert not (tmp_path / "invalid.h5").exists()

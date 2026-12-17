@@ -39,12 +39,16 @@ from __future__ import annotations
 
 import hashlib
 from collections import OrderedDict
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from uuid import uuid4
 
 import h5py
 import numpy as np
+import xarray as xr
+
+from frequensolve.units import Q_, is_quantity, simulation_default_units
 
 from .controls import (
     _MATERIAL_KINDS,
@@ -60,11 +64,27 @@ __all__ = ["Focusing", "FocusingLinearization", "FocusingProblem", "SourceApertu
 _STRATEGIES = ("linear", "pointwise")
 
 
-def _magnitude(value: Any, units: str, name: str) -> float:
-    """Return ``value`` in ``units`` (plain numbers are taken as ``units``)."""
+def _magnitude(
+    value: Any, units: str, name: str, default: Optional[str] = None
+) -> float:
+    """Return ``value`` in ``units``; plain numbers are in ``default`` (or ``units``)."""
 
-    if hasattr(value, "to") and hasattr(value, "magnitude"):
-        number = float(value.to(units).magnitude)
+    if isinstance(value, xr.DataArray):
+        if value.size != 1:
+            raise ValueError(f"{name} must be a scalar")
+        declared = value.attrs.get("units")
+        value = value.data
+        if not is_quantity(value):
+            value = np.asarray(value).item()
+            if declared:
+                value = Q_(value, declared)
+    if is_quantity(value):
+        try:
+            number = float(np.asarray(value.to(units).magnitude).item())
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must have units compatible with {units}") from exc
+    elif default is not None and default != units:
+        number = float(Q_(float(value), default).to(units).magnitude)
     else:
         number = float(value)
     if not np.isfinite(number):
@@ -75,6 +95,8 @@ def _magnitude(value: Any, units: str, name: str) -> float:
 def lag_kernel(frequencies: Sequence[Any], window: float) -> np.ndarray:
     """Return ``K_ff' = exp(-2 pi^2 sigma^2 (f - f')^2)`` on the real frequency parts."""
 
+    if window == 0:
+        return np.broadcast_to(1.0, (len(frequencies), len(frequencies)))
     f = np.array([complex(value).real for value in frequencies], dtype=np.float64)
     return np.exp(-2.0 * np.pi**2 * window**2 * (f[:, None] - f[None, :]) ** 2)
 
@@ -85,6 +107,8 @@ def coherent_focus(
     rows: Sequence[Tuple[np.ndarray, np.ndarray]],
     kernel: np.ndarray,
     source_weights: Optional[np.ndarray] = None,
+    *,
+    frequency_weights: Optional[Sequence[float]] = None,
 ) -> Tuple[float, np.ndarray, np.ndarray]:
     """Return ``(J, G, ratio)`` of the coherent focus over modeled/observed rows.
 
@@ -92,24 +116,46 @@ def coherent_focus(
         d, o: Modeled and observed values in one row ordering.
         rows: Per frequency ``(indices, source)`` with zero-based source ids.
         kernel: Lag kernel over the same frequencies.
+        source_weights: Relative weights in the mean over sources.
+        frequency_weights: Measure for the cross spectrum and both energies.
 
     ``G = 2 dJ/d conj(d)``; sources with no modeled or observed energy do not
     enter the mean.
     """
 
     n_f = len(rows)
+    band = (
+        np.ones(n_f)
+        if frequency_weights is None
+        else np.asarray(frequency_weights, float)
+    )
+    if band.shape != (n_f,) or not np.all(np.isfinite(band)) or np.any(band < 0):
+        raise ValueError(
+            "frequency weights must be finite, nonnegative and match the band"
+        )
     n_s = 1 + max(int(source.max()) for _, source in rows if source.size)
     C = np.zeros((n_f, n_s), complex)
     Nd = np.zeros(n_s)
     No = np.zeros(n_s)
     for t, (index, source) in enumerate(rows):
-        np.add.at(C[t], source, np.conj(d[index]) * o[index])
-        np.add.at(Nd, source, np.abs(d[index]) ** 2)
-        np.add.at(No, source, np.abs(o[index]) ** 2)
+        if not band[t]:
+            continue
+        dt, ot = d[index], o[index]
+        np.add.at(C[t], source, band[t] * np.conj(dt) * ot)
+        np.add.at(Nd, source, band[t] * np.abs(dt) ** 2)
+        np.add.at(No, source, band[t] * np.abs(ot) ** 2)
     valid = (Nd > 0) & (No > 0)
     if not np.any(valid):
         raise ValueError("focusing needs nonzero modeled and observed data")
-    KC = kernel @ C
+    # The broadcast kernel at zero window has identical rows and columns.
+    if (
+        isinstance(kernel, np.ndarray)
+        and kernel.strides == (0, 0)
+        and kernel.shape == (n_f, n_f)
+    ):
+        KC = np.broadcast_to(kernel[0, 0] * C.sum(axis=0), C.shape)
+    else:
+        KC = kernel @ C
     E = np.real(np.sum(np.conj(C) * KC, axis=0))
     c = np.where(valid, Nd * No, 1.0)
     ratio = np.where(valid, E / c, 0.0)
@@ -131,11 +177,15 @@ def coherent_focus(
     scale = -2.0 * weights
     G = np.zeros_like(d)
     for t, (index, source) in enumerate(rows):
+        if not band[t]:
+            continue
         ok = valid[source]
         s = source[ok]
         idx = index[ok]
-        G[idx] = scale[s] * (
-            np.conj(KC[t, s]) * o[idx] / c[s] - ratio[s] * d[idx] / Nd[s]
+        G[idx] = (
+            band[t]
+            * scale[s]
+            * (np.conj(KC[t, s]) * o[idx] / c[s] - ratio[s] * d[idx] / Nd[s])
         )
     # Clamp roundoff at the mathematical bounds, after using the exact derivative.
     ratio = np.clip(ratio, 0.0, 1.0)
@@ -180,16 +230,18 @@ class SourceAperture:
 
     Args:
         half_width: Taper half-width ``h`` (length; plain numbers are in the
-            source geometry's units).  Node weights are
+            simulation's default length, ``m`` unless ``Project(units=...)``
+            says otherwise).  Node weights are
             ``prod_i (1 + cos(pi x_i / h)) / 2``.
-        spacing: Node spacing (``h / spacing`` nodes per half axis).
+        spacing: Node spacing (``h / spacing`` nodes per half axis), a length
+            like ``half_width``.
         coarse: Nodes per axis of the coarse subset on which the pointwise
             strategy evaluates normalized focus (``>= 2``; ratios are
             interpolated multilinearly elsewhere).
         bounds: Optional per-axis ``(minimum, maximum)`` absolute coordinates
-            (geometry units, ``None`` for open); nodes outside are dropped,
-            e.g. ``[(None, None), (0.001, None)]`` keeps nodes below a free
-            surface at depth zero.
+            (lengths like ``half_width``, ``None`` for open); nodes outside
+            are dropped, e.g. ``[(None, None), (1.0, None)]`` keeps nodes
+            below a free surface at depth zero.
     """
 
     def __init__(
@@ -215,14 +267,26 @@ class SourceAperture:
             "bounds": self.bounds,
         }
 
-    def offsets(self, dim: int, units: str) -> Tuple[np.ndarray, np.ndarray]:
-        """Return node offsets ``(K, dim)`` and taper weights ``(K,)`` in ``units``."""
+    def offsets(
+        self, dim: int, units: str, default_units: Optional[str] = None
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Return node offsets ``(K, dim)`` and taper weights ``(K,)`` in ``units``.
 
-        h = _magnitude(self.half_width, units, "half_width")
-        step = _magnitude(self.spacing, units, "spacing")
-        if h <= 0 or step <= 0 or step > h:
+        Plain numbers are in ``default_units`` (the simulation's default
+        length), else in ``units``.
+        """
+
+        h = _magnitude(self.half_width, units, "half_width", default_units)
+        step = _magnitude(self.spacing, units, "spacing", default_units)
+        if h <= 0 or step <= 0:
             raise ValueError("aperture needs 0 < spacing <= half_width")
-        n = int(round(h / step))
+        ratio = h / step
+        # Keep round-to-even at half-cell ties across units and float32 inputs.
+        pad = min(0.005, 2 * float(np.finfo(np.float32).eps) * max(1.0, ratio))
+        if ratio < 1.0 - pad:
+            raise ValueError("aperture needs 0 < spacing <= half_width")
+        tie = np.floor(ratio) + 0.5
+        n = int(round(tie if abs(ratio - tie) <= pad else ratio))
         axis = np.arange(-(n - 1), n) * (h / n)
         grids = np.meshgrid(*([axis] * dim), indexing="ij")
         offsets = np.stack([g.ravel() for g in grids], 1)
@@ -230,21 +294,39 @@ class SourceAperture:
         return offsets, weights
 
     def nodes(
-        self, centers: np.ndarray, units: str
+        self, centers: np.ndarray, units: str, default_units: Optional[str] = None
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Return kept offsets, weights and the coarse subset for ``centers`` (all sources)."""
+        """Return kept offsets, weights and the coarse subset for ``centers`` (all sources).
 
-        offsets, weights = self.offsets(centers.shape[1], units)
+        ``centers`` are in ``units``; plain aperture lengths and bounds are in
+        ``default_units`` (else ``units``).
+        """
+
+        offsets, weights = self.offsets(centers.shape[1], units, default_units)
         keep = weights > 0
         if self.bounds is not None:
             if len(self.bounds) != centers.shape[1]:
                 raise ValueError("aperture bounds need one (min, max) per axis")
+            step = _magnitude(self.spacing, units, "spacing", default_units)
             for axis, (low, high) in enumerate(self.bounds):
-                position = centers[:, axis][:, None] + offsets[:, axis][None, :]
-                if low is not None:
-                    keep &= np.all(position >= float(low), axis=0)
-                if high is not None:
-                    keep &= np.all(position <= float(high), axis=0)
+                # A common aperture must fit every source. Its extreme centers
+                # suffice, avoiding a sources-by-nodes temporary.
+                for bound, sign in ((low, -1), (high, 1)):
+                    if bound is None:
+                        continue
+                    edge = _magnitude(bound, units, "bounds", default_units)
+                    center = (
+                        centers[:, axis].min() if sign < 0 else centers[:, axis].max()
+                    )
+                    position = center + offsets[:, axis]
+                    # Allow coordinate rounding at a closed edge, capped well
+                    # below one node spacing even at a large coordinate origin.
+                    pad = np.minimum(
+                        0.005 * step,
+                        np.finfo(np.float32).eps
+                        * (abs(center) + np.abs(offsets[:, axis]) + abs(edge)),
+                    )
+                    keep &= sign * (position - edge) <= pad
         if not np.any(keep):
             raise ValueError("the aperture keeps no nodes inside its bounds")
         offsets, weights = offsets[keep], weights[keep]
@@ -312,9 +394,10 @@ def _source_points(simulation: Any) -> Tuple[np.ndarray, str, Optional[str], str
     if geometry is None:
         raise ValueError("focusing needs a source geometry")
     kind = str(getattr(geometry, "kind", "scalar"))
-    if kind not in {"scalar", "monopole"}:
+    if kind not in {"scalar", "monopole", "pressure_monopole"}:
         raise NotImplementedError("spatial focusing supports scalar point sources only")
-    default_units = simulation.units.defaults.get("length", "km")
+    # Bare coordinates are in the simulation's default length.
+    default_units = simulation_default_units(simulation, "length")
     units = unit_expression(geometry.units or default_units)
     system = geometry.system
     coordinates: list[np.ndarray] | np.ndarray
@@ -395,15 +478,34 @@ def _swap_sources(
     from frequensolve.seismic.sources import SourceGeometry
 
     copy = simulation.copy(name)
-    copy.acquisition.set_sources(
-        SourceGeometry.points(
-            kind=kind,
-            coords=points,
-            units=units,
-            system=system,
-            names=[f"focus_{i}" for i in range(len(points))],
-        )
+    original = copy.acquisition.source_geometry
+    nodes = SourceGeometry.points(
+        kind=kind,
+        coords=points,
+        units=units,
+        system=system,
+        names=[f"focus_{i}" for i in range(len(points))],
+        defaults=original.defaults,
+        domain=original.domain,
     )
+    # Keep common strengths in the catalog defaults. Only expand per-source
+    # overrides when the input actually provides them.
+    if original.geometry_type == "Inline" and not original.is_bulk:
+        overrides = {
+            i: point
+            for i, point in enumerate(original.sources)
+            if point.amplitude is not None
+            or point.domain is not None
+            or point.kind is not None
+        }
+        if overrides:
+            for node, index in zip(nodes.sources, source_indices):
+                point = overrides.get(int(index))
+                if point is not None:
+                    node.amplitude = deepcopy(point.amplitude)
+                    node.domain = point.domain
+                    node.kind = point.kind
+    copy.acquisition.set_sources(nodes)
     copy.acquisition.set_source_encoding(encoding)
     if copy.acquisition.source_signature is not None:
         copy.acquisition.source_signature = _node_signature(
@@ -504,7 +606,9 @@ class FocusingLinearization:
         self.state = state
         self.point = state.vector(self.space)
         self.value = float(value)
-        self.gradient = gradient
+        self.gradient = (
+            None if gradient is None else gradient._as_gradient(dimensionless=True)
+        )
         self.ratio = ratio
         self.details = dict(details or {})
 
@@ -729,8 +833,21 @@ class FocusingProblem:
                     result[index] = table[row_key]
         return result
 
-    def _kernel(self) -> np.ndarray:
-        return lag_kernel(self._problem.frequencies, self.focusing.window)
+    def _evaluate_focus(
+        self,
+        lin: Any,
+        observed: np.ndarray,
+        source_weights: Optional[np.ndarray] = None,
+    ) -> Tuple[float, np.ndarray, np.ndarray]:
+        # Aperture jobs supply the rows. The active stage sets the frequency measure.
+        return coherent_focus(
+            lin.simulated().values,
+            observed,
+            _rows(lin),
+            lag_kernel(lin.frequencies, self.focusing.window),
+            source_weights,
+            frequency_weights=self._problem.weights,
+        )
 
     def _on_space(self, vector: ControlVector) -> ControlVector:
         """Map an auxiliary problem's covector onto this view's space (material blocks)."""
@@ -751,9 +868,7 @@ class FocusingProblem:
         # Only the receiver state is needed here; the material gradient comes
         # from the focusing dual below, not the baseline L2 objective.
         lin = self._problem.linearize(state, gradient=False)
-        J, G, ratio = coherent_focus(
-            lin.simulated().values, lin.observed().values, _rows(lin), self._kernel()
-        )
+        J, G, ratio = self._evaluate_focus(lin, lin.observed().values)
         grad = lin.modeled_vjp(G) if gradient else None
         return FocusingLinearization(
             self, state=state, value=J, gradient=grad, ratio=ratio
@@ -772,7 +887,11 @@ class FocusingProblem:
                 raise ValueError(
                     "auxiliary focusing geometry requires a source aperture"
                 )
-            offsets, w, coarse = aperture.nodes(points[source], units)
+            offsets, w, coarse = aperture.nodes(
+                points[source],
+                units,
+                simulation_default_units(simulation, "length"),
+            )
             interp = _interpolation(offsets, coarse)
             aux["geometry"] = dict(
                 points=points,
@@ -877,9 +996,7 @@ class FocusingProblem:
 
     def _linear(self, state: ControlState, gradient: bool) -> FocusingLinearization:
         lin = self._extended(state)
-        J, G, ratio = coherent_focus(
-            lin.simulated().values, self._observations(lin), _rows(lin), self._kernel()
-        )
+        J, G, ratio = self._evaluate_focus(lin, self._observations(lin))
         grad = self._on_space(lin.modeled_vjp(G)) if gradient else None
         return FocusingLinearization(
             self, state=state, value=J, gradient=grad, ratio=ratio
@@ -912,13 +1029,10 @@ class FocusingProblem:
         g = self._geometry()
         R, Kc = len(g["source"]), len(g["coarse"])
         coarse = self._coarse(state)
-        dc = coarse.simulated().values
         observed = self._observations(coarse, repeats=Kc)
         # Integrating interpolated ratios is equivalent to this coarse quadrature.
         weights = (g["w"] / g["w"].sum()) @ g["interp"]
-        J, G, ratios = coherent_focus(
-            dc, observed, _rows(coarse), self._kernel(), np.tile(weights, R)
-        )
+        J, G, ratios = self._evaluate_focus(coarse, observed, np.tile(weights, R))
         grad = self._on_space(coarse.modeled_vjp(G)) if gradient else None
         ratio = ratios.reshape(R, Kc) @ g["interp"].T
         return FocusingLinearization(

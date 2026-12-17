@@ -642,3 +642,179 @@ def test_array_binding_keeps_shots_and_components_separate(tmp_path):
     restricted = view.restrict(active=["vp"])
     assert restricted.synthetic_array == array
     np.testing.assert_allclose(restricted._bind_array(collection).apply(labels), labels)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_symmetric_lag_grid_accepts_only_roundoff_at_zero(dtype):
+    values = np.arange(-0.1, 0.101, 0.004, dtype=dtype)
+    original = values.copy()
+    settings = dict(
+        frequencies=np.arange(2.0, 12.0),
+        quadrature_weights=np.ones(10),
+        formulation="finite_filter",
+    )
+    band = config(**settings, filter_lags=values)
+    assert band.filter_lags[25] == 0.0
+    np.testing.assert_array_equal(values, original)
+    with pytest.raises(ValueError, match="zero lag"):
+        config(**settings, filter_lags=values + 0.001)
+
+
+def test_physical_band_lags_and_quadrature_alignment():
+    import xarray as xr
+
+    import frequensolve as fs
+
+    f = np.array([2.0, 3.0, 4.0])
+    q = xr.DataArray(
+        [1.0, 2.0, 3.0],
+        dims="frequency",
+        coords={
+            "frequency": ("frequency", f / 1000, {"units": "kHz"}),
+            "laplace": -0.1,
+        },
+        attrs={"units": "Hz"},
+    )
+    cfg = config(
+        frequencies=fs.Q_((f - 0.1j) / 1000, "kHz"),
+        quadrature_weights=q[::-1],
+        formulation="finite_filter",
+        filter_lags=xr.DataArray([-50.0, 0.0, 50.0], attrs={"units": "ms"}),
+    )
+    np.testing.assert_allclose(cfg.frequencies, f - 0.1j)
+    assert cfg.quadrature_weights == (1, 2, 3)
+    assert cfg.filter_lags == (-0.05, 0, 0.05)
+    for bad in (
+        q.assign_coords(laplace=-0.2),
+        q.assign_coords(frequency=[2, 3, 3]),
+        q.assign_coords(frequency=[2, 3, 4.001]),
+    ):
+        with pytest.raises(ValueError, match="frequency labels"):
+            config(frequencies=f - 0.1j, quadrature_weights=bad)
+    with pytest.raises(ValueError, match="units"):
+        config(quadrature_weights=fs.Q_(f, "m"))
+    with pytest.raises(ValueError, match="units"):
+        config(formulation="finite_filter", filter_lags=fs.Q_([-1, 0, 1], "m"))
+
+
+def test_awi_binds_rounded_band_to_problem_axis(tmp_path):
+    import frequensolve as fs
+    from tests.imaging_fakes import FakeImagingSite
+    from tests.test_imaging_problem import _problem
+
+    f = [2.1, 3.2, 4.3]
+    _, base = _problem(tmp_path, FakeImagingSite(seed=7), frequencies=f)
+
+    def finite(axis):
+        return config(
+            frequencies=axis, formulation="finite_filter", filter_lags=[-0.01, 0, 0.01]
+        )
+
+    raw = finite(np.asarray(f, dtype="f4"))
+    view = im.AWIProblem(base, raw)
+    assert view.config.frequencies == tuple(f) != raw.frequencies
+    assert (
+        view.restrict(frequencies=fs.Q_(np.array(f) / 1000, "kHz")).config
+        == view.config
+    )
+    for axis in ([2.1, 3.2, 4.301], np.asarray(f) - 1e-4j):
+        with pytest.raises(ValueError, match="band"):
+            im.AWIProblem(base, finite(axis))
+
+
+@pytest.mark.parametrize("pooled", [True, False])
+@pytest.mark.parametrize("kind", ["real", "complex"])
+def test_filter_workspace_preserves_global_trace_weights(monkeypatch, pooled, kind):
+    from frequensolve.imaging import awi
+
+    f = np.linspace(1.0, 12.0, 18)
+    spec = config(
+        frequencies=f,
+        quadrature_weights=np.ones(len(f)),
+        filter_lags=np.arange(-5, 6) * 0.01,
+        formulation="finite_filter",
+        filter_kind=kind,
+        regularization="gain_invariant",
+    )
+    rng = np.random.default_rng(37)
+    u, d = [
+        rng.normal(size=(11, len(f))) + 1j * rng.normal(size=(11, len(f)))
+        for _ in range(2)
+    ]
+    z = np.zeros_like(u)
+    opts = dict(
+        pool=(
+            im.ReceiverPool.from_coordinates(np.arange(len(u)), 1.1) if pooled else None
+        ),
+        trace_weights=np.arange(len(u)),
+    )
+    expected = spec.evaluate(u, z, d, z, **opts)
+    monkeypatch.setattr(awi, "_FILTER_WORKSPACE_BYTES", 1024)
+    assert awi._filter_batch_size(np.zeros((18, 11), complex)) == 1
+    for got, ref in zip(spec.evaluate(u, z, d, z, **opts), expected):
+        np.testing.assert_allclose(got, ref, rtol=1.0e-10, atol=1.0e-13)
+
+
+def test_awi_preserves_split_laplace_band_and_accepts_float32_rounding():
+    import xarray as xr
+
+    f = np.array([1, 1.4, 2])
+    q = xr.DataArray(
+        [0.2, 0.5, 0.3],
+        dims="frequency",
+        coords={
+            "frequency": ("frequency", f / 1000, {"units": "kHz"}),
+            "laplace": (
+                "frequency",
+                [-0.2, float(np.float32(-0.2)), -0.2],
+                {"units": "Hz"},
+            ),
+        },
+    )
+    expected = config(frequencies=f - 0.2j)
+    assert config(frequencies=q.frequency, quadrature_weights=q[::-1]) == expected
+    assert config(frequencies=q.frequency.assign_coords(laplace=-0.2)) == expected
+    with pytest.raises(ValueError, match="constant"):
+        config(
+            frequencies=q.frequency.assign_coords(
+                laplace=("frequency", [-0.2, -0.21, -0.2])
+            )
+        )
+    with pytest.raises(ValueError, match="Conflicting"):
+        config(
+            frequencies=q.frequency.assign_coords(laplace=-0.2).astype(complex) - 0.25j
+        )
+
+
+@pytest.mark.parametrize("kind", ["student_t", "huber", "tukey"])
+def test_awi_resolves_physical_thresholds_only_in_time_metric(kind):
+    import xarray as xr
+
+    from frequensolve.units import ureg
+
+    def make(value):
+        args = {"c2": value} if kind == "student_t" else {"delta": value}
+        return im.Loss(kind=kind, **args)
+
+    squared = kind == "student_t"
+    unit = "ms^2" if squared else "ms"
+    value = 25 if squared else 5
+    for explicit in (
+        xr.DataArray(value, attrs={"units": unit}),
+        ureg.Quantity(value, unit),
+    ):
+        loss = make(explicit)
+        spec = config(
+            loss=loss, formulation="finite_filter", filter_lags=[-0.01, 0, 0.01]
+        )
+        assert spec.loss.to_fs() == pytest.approx(
+            make(0.005 ** (2 if squared else 1)).to_fs()
+        )
+        with pytest.raises(ValueError, match="dimensionless"):
+            im.Misfit(loss=loss)
+    with pytest.raises(ValueError, match="incompatible"):
+        config(
+            loss=make(1 * ureg.m),
+            formulation="finite_filter",
+            filter_lags=[-0.01, 0, 0.01],
+        )

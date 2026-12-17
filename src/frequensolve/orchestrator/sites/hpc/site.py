@@ -69,10 +69,15 @@ from frequensolve.orchestrator.sites.base import (
     _background_layout,
     _check_if_notebook,
     _merge_task_status_with_plan,
+    _pack_enabled,
     _result_relative_paths,
 )
 from frequensolve.orchestrator.sites.config import BaseSiteConfig
 from frequensolve.orchestrator.sites.config_file import _host_tmp_path_for_config
+from frequensolve.orchestrator.sites.execution import (
+    RANK_ALIASES,
+    normalize_rank_options,
+)
 from frequensolve.orchestrator.sites.hpc.auth import SlurmAuthenticator
 from frequensolve.orchestrator.sites.hpc.enterprise import (
     BUNDLE_MANIFEST_RELATIVE,
@@ -165,6 +170,12 @@ from frequensolve.solver import (
     resolve_solver_policy,
     solver_backend_name,
 )
+from frequensolve.solver_warnings import (
+    SolverWarning,
+    read_solver_warnings,
+    select_warning_files,
+)
+from frequensolve.units import contract_value
 from frequensolve.util.atomic import atomic_output_path
 from frequensolve.util.setup_logger import init_logger
 
@@ -280,8 +291,16 @@ def _quote_runtime_environment_value(value: str) -> str:
 # executables were built against.
 SOLVER_RUNTIME_SCRIPT = PurePosixPath("runtime") / "env.sh"
 
+# How often, and how many seconds apart, a job looks again for a runtime script
+# or solver installation it cannot read before failing: shared cluster file
+# systems drop off single compute nodes for seconds to minutes.
+_SOLVER_RUNTIME_RETRIES = 3
+_SOLVER_RUNTIME_RETRY_SECONDS = 10
 
-def _solver_runtime_command(script: str, fallback: Sequence[str]) -> str:
+
+def _solver_runtime_command(
+    script: str, fallback: Sequence[str], executable: str
+) -> str:
     """Return one shell command that sources ``script`` or runs ``fallback``.
 
     The command is a single line so that login-node probes can chain it with
@@ -290,9 +309,24 @@ def _solver_runtime_command(script: str, fallback: Sequence[str]) -> str:
     status is the script's, so ``set -e`` jobs and ``&&`` chains stop when the
     runtime cannot be selected. The selected runtime is reported on stderr,
     which keeps probe output parseable.
+
+    ``fallback`` serves only an installation that ships no runtime script:
+    its solver ``executable`` is reachable and the script does not exist. A
+    script that exists but cannot be read, or an installation whose
+    executable cannot be reached, is a file system that has dropped off the
+    node; the command looks again a few times, then fails with that reason
+    rather than running the solver under a runtime it was not built for.
     """
 
     quoted = shlex.quote(script)
+    solver = shlex.quote(executable)
+    unreachable = f"[ ! -r {quoted} ] && {{ [ -e {quoted} ] || [ ! -x {solver} ]; }}"
+    wait = (
+        f"fs_runtime_wait=0; while {unreachable} && "
+        f'[ "$fs_runtime_wait" -lt {_SOLVER_RUNTIME_RETRIES} ]; do '
+        f"sleep {_SOLVER_RUNTIME_RETRY_SECONDS}; "
+        "fs_runtime_wait=$((fs_runtime_wait + 1)); done; "
+    )
     selected = (
         f"if [ -r {quoted} ]; then "
         "case $- in *u*) fs_runtime_nounset=1; set +u ;; *) fs_runtime_nounset= ;; esac; "
@@ -301,8 +335,20 @@ def _solver_runtime_command(script: str, fallback: Sequence[str]) -> str:
         f"printf 'FrequenSolve solver runtime: %s\\n' {quoted} >&2; "
         '[ "$fs_runtime_status" -eq 0 ]; '
     )
+    unreadable = (
+        f"elif [ -e {quoted} ]; then "
+        "printf 'FrequenSolve: cannot read the solver runtime %s on %s; "
+        "its file system may be unavailable on this node\\n' "
+        f'{quoted} "$(uname -n)" >&2; false; '
+        f"elif [ ! -x {solver} ]; then "
+        "printf 'FrequenSolve: cannot reach the solver %s on %s; "
+        "its file system may be unavailable on this node\\n' "
+        f'{solver} "$(uname -n)" >&2; false; '
+    )
     otherwise = " && ".join(fallback) if fallback else ":"
-    return f"{selected}else {otherwise}; fi"
+    # The group keeps the retry loop and the selection one command, so a
+    # preceding `&&` still gates all of it.
+    return f"{{ {wait}{selected}{unreadable}else {otherwise}; fi; }}"
 
 
 # ----------------------------------
@@ -507,12 +553,6 @@ class SlurmLoginCredentials(Credentials):
     ssh_key_env: str = "SSH_PASSPHRASE"
 
 
-_RANK_ALIASES = {
-    "procs_per_node": "ranks_per_node",
-    "procs_per_task": "ranks_per_task",
-}
-
-
 def rank_memory_gib(shape: Any, ranks_per_node: int) -> float:
     """Return each rank's memory budget in GiB on a partition's nodes.
 
@@ -540,23 +580,6 @@ def partition_gpus_per_node(site_config: Any, partition: Optional[str]) -> int:
             return 0
         shape = site_config
     return max(0, int(getattr(shape, "gpus_per_node", 0) or 0))
-
-
-def _normalize_rank_aliases(values: Mapping[str, Any]) -> Dict[str, Any]:
-    """Return keyword values with legacy process names normalized to ranks."""
-
-    normalized = dict(values)
-    for old, new in _RANK_ALIASES.items():
-        if old not in normalized:
-            continue
-        old_value = normalized.pop(old)
-        if old_value is None:
-            continue
-        new_value = normalized.get(new)
-        if new_value is not None and new_value != old_value:
-            raise ValueError(f"Pass either {new!r} or {old!r}, not both")
-        normalized[new] = old_value
-    return normalized
 
 
 def _normalize_failure_tolerance(value: Any, *, default: Optional[int] = 4):
@@ -665,7 +688,7 @@ class SlurmRunConfig:
         session_command_timeout: float = _SESSION_COMMAND_TIMEOUT,
         **aliases,
     ):
-        values = _normalize_rank_aliases(
+        values = normalize_rank_options(
             {
                 "ranks_per_node": ranks_per_node,
                 "ranks_per_task": ranks_per_task,
@@ -756,7 +779,7 @@ class SlurmRunConfig:
     def field_names(cls) -> set[str]:
         """Return dataclass field names accepted as run-config overrides."""
 
-        return {item.name for item in dataclass_fields(cls)} | set(_RANK_ALIASES)
+        return {item.name for item in dataclass_fields(cls)} | set(RANK_ALIASES)
 
     def merged(self, **overrides) -> "SlurmRunConfig":
         """Return a copy with non-``None`` overrides applied.
@@ -768,7 +791,7 @@ class SlurmRunConfig:
             New ``SlurmRunConfig`` instance.
         """
 
-        overrides = _normalize_rank_aliases(overrides)
+        overrides = normalize_rank_options(overrides)
         values = {
             "queue": self.queue,
             "nodes": self.nodes,
@@ -808,7 +831,7 @@ class SlurmRunConfig:
             as run-config fields.
         """
 
-        overrides = _normalize_rank_aliases(overrides)
+        overrides = normalize_rank_options(overrides)
         run_keys = self.field_names()
         config = self.merged(**{k: v for k, v in overrides.items() if k in run_keys})
         if config.queue is None:
@@ -1028,7 +1051,7 @@ class SlurmSite(BaseSite):
                 raise ValueError("Enterprise HPC requires an explicit known-hosts file")
         self.solver = solver
         if storage is not None and storage not in _STORAGE_VARIABLES:
-            raise ValueError("storage must be 'work' or 'scratch', got " f"{storage!r}")
+            raise ValueError(f"storage must be 'work' or 'scratch', got {storage!r}")
         if storage is not None and work_dir not in {None, ""}:
             raise ValueError(
                 "storage selects the default work_dir; remove work_dir, or set "
@@ -1396,7 +1419,7 @@ class SlurmSite(BaseSite):
                 self.fetch_outputs(job)
             return handle
 
-        if not getattr(job, "supports_trace_packing", True):
+        if not _pack_enabled(job, bool(extra_kwargs.get("pack", True))):
             extra_kwargs["pack"] = False
         max_ranks = getattr(job, "max_ranks_per_task", None)
         if (
@@ -2770,11 +2793,37 @@ class SlurmSite(BaseSite):
             return None
         return job._result_path / "_fs_run"
 
+    def _solver_warnings(self, job: BaseJob) -> tuple[SolverWarning, ...]:
+        """List and fetch the run's warning files, then read them locally.
+
+        One login command lists the candidates and one exact transfer fetches
+        them into a temporary directory, so the local result directory is
+        never mixed with metadata from a different run.
+        """
+
+        remote_root = self._remote_result_dir(job)
+        listing = self.run_login(
+            f"cd {shlex.quote(str(remote_root))} && "
+            "find _fs_run/operations _fs_run/tasks -mindepth 2 -maxdepth 2 -type f "
+            "\\( -name 'warnings*.json' -o -name result.json \\) 2>/dev/null || true"
+        )
+        files = select_warning_files(listing.splitlines())
+        if not files:
+            return ()
+        with tempfile.TemporaryDirectory(prefix=".fs-warnings-") as temporary:
+            stage = Path(temporary)
+            self._transfer.get_files(remote_root, stage, files)
+            return read_solver_warnings(stage)
+
     def fetch_vtk(self, job: BaseJob):
         """Get configured VTK/visualization files from the remote site.
 
         Args:
             job: A BaseJob object.
+
+        Returns:
+            ``job.vtk_outputs``: each request name mapped to its local output
+            folder. Requests can share a folder; their files start with the name.
         """
 
         fetched = self.fetch_artifacts(
@@ -3203,7 +3252,7 @@ class SlurmSite(BaseSite):
         if frequencies is None:
             return None
         try:
-            return len(frequencies)
+            return len(contract_value(frequencies, "Hz", "f_list"))
         except TypeError:
             return None
 
@@ -3844,7 +3893,9 @@ class SlurmSite(BaseSite):
         lines = (
             list(module_runtime)
             if script is None
-            else [_solver_runtime_command(script, module_runtime)]
+            else [
+                _solver_runtime_command(script, module_runtime, self._get_solver_path())
+            ]
         )
         lines.extend(
             exports({**_HPC_RUNTIME_DEFAULTS, **dict(partition_environment or {})})
@@ -4094,13 +4145,11 @@ class SlurmSite(BaseSite):
             _safe_slurm_directive(notify_on, "notify_on"),
         )
         notify_email = _safe_slurm_directive(notify_email, "notify_email")
-        rank_values = _normalize_rank_aliases(
+        rank_values = normalize_rank_options(
             {
                 "ranks_per_node": ranks_per_node,
                 **{
-                    key: kwargs.pop(key)
-                    for key in tuple(_RANK_ALIASES)
-                    if key in kwargs
+                    key: kwargs.pop(key) for key in tuple(RANK_ALIASES) if key in kwargs
                 },
             }
         )
@@ -4143,8 +4192,8 @@ class SlurmSite(BaseSite):
         # Pinned tasks need no memory estimates; initialize without sizing.
         mesh_only_init = bool(kwargs.pop("mesh_only_init", False))
         if mesh_only_init:
-            # Transient trajectories have no frequency sizing checkpoint. Give
-            # each unpinned trajectory the configured rank allowance.
+            # A transient trajectory uses the full batch allowance. A smaller
+            # ranks_per_task would leave workers idle. Keep partition pins.
             for task in task_indices:
                 task_ranks.setdefault(
                     task, min(n_nodes * ranks_per_node, max_ranks_per_task)

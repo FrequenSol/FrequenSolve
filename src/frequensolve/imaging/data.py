@@ -307,6 +307,36 @@ class TraceStoreRef:
 
 ObservedRef = Union[Path, TraceStoreRef]
 
+_TRACE_STORE_SCHEMA = "fs_seismic_trace_store_v1"
+
+
+def _is_trace_store_file(path: Path) -> bool:
+    """Whether ``path`` is an existing trace store (``convert_traces``), not a packed trace root.
+
+    Sauce reads a plain observed path as a packed FrequenSolve trace root
+    (``fs-traces-packed-1``) and opens the receiver group's dataset in it; a
+    trace store must be sent as an ``HDF5TraceStore`` descriptor instead.
+    """
+
+    if path.suffix.lower() not in {".h5", ".hdf5"} or not path.is_file():
+        return False
+    import h5py
+
+    try:
+        with h5py.File(path, "r") as h5:
+            schema = h5.get("survey/schema_version")
+            if not isinstance(schema, h5py.Dataset):
+                return False
+            value = np.asarray(schema[()]).reshape(-1)
+    except OSError:
+        return False
+    if value.size == 0:
+        return False
+    first = value[0]
+    if isinstance(first, bytes):
+        first = first.decode("utf-8", "replace")
+    return str(first) == _TRACE_STORE_SCHEMA
+
 
 def _observed_ref_from_value(value: Any) -> ObservedRef:
     if isinstance(value, TraceStoreRef):
@@ -317,7 +347,8 @@ def _observed_ref_from_value(value: Any) -> ObservedRef:
         text = str(value).strip()
         if not text:
             raise ValueError("observed trace reference must be non-empty")
-        return Path(text)
+        path = Path(text)
+        return TraceStoreRef(path) if _is_trace_store_file(path) else path
     raise TypeError(
         "observed trace references must be a path stem, a TraceStoreRef, or an "
         "HDF5TraceStore mapping"
@@ -444,6 +475,14 @@ def _is_job(value: Any) -> bool:
     return hasattr(value, "trace_path") and hasattr(value, "f_list")
 
 
+def _is_transient_job(value: Any) -> bool:
+    """Whether ``value`` is a :class:`~frequensolve.TransientJob` (time traces)."""
+
+    from frequensolve.simulation.jobs.transient import TransientJob
+
+    return isinstance(value, TransientJob)
+
+
 def _job_trace_stem(job: Any) -> Path:
     """Return a finished job's packed trace product, else its trace root.
 
@@ -461,22 +500,26 @@ def _job_trace_stem(job: Any) -> Path:
 
 
 def _sorted_f_map(metadata: Mapping[str, Any]) -> List[Any]:
-    return [
-        freq
-        for _, freq in sorted(metadata["f_map"].items(), key=lambda item: int(item[0]))
-    ]
+    damping = metadata.get("laplace_map", {})
+    frequencies = []
+    for key, value in sorted(metadata["f_map"].items(), key=lambda item: int(item[0])):
+        laplace = damping.get(int(key), damping.get(str(key), 0.0))
+        frequencies.append(complex(value, laplace) if laplace else value)
+    return frequencies
 
 
 @dataclass(frozen=True)
 class _ObservedSource:
     """Normalized form of one observed-data argument."""
 
-    kind: Literal["job", "stem", "mapping", "dataset", "ref", "zero"]
+    kind: Literal["job", "stem", "mapping", "dataset", "ref", "zero", "transient"]
     stem: Optional[Path] = None
     ref: Optional[TraceStoreRef] = None
     groups: Mapping[str, ObservedRef] = field(default_factory=dict)
     known_groups: Optional[Tuple[str, ...]] = None
     frequencies: Optional[Tuple[Any, ...]] = None
+    job: Any = None
+    manifest: Any = None
 
     def ref_for(
         self,
@@ -490,6 +533,12 @@ class _ObservedSource:
 
         if self.kind == "zero":
             return None
+        if self.kind == "transient":
+            raise ValueError(
+                f"observed data are the time traces of TransientJob {self.job.name!r}; "
+                "use them in a time-domain ImagingProblem (omit frequencies=) or "
+                "observe a FrequencyDomainJob for frequency-domain imaging"
+            )
         if self.kind == "mapping":
             if group not in self.groups:
                 return None
@@ -533,6 +582,12 @@ def _normalize_source(value: Any, *, label: str) -> _ObservedSource:
         return _ObservedSource(kind="zero")
     if isinstance(value, ObservedData):
         raise TypeError(f"{label} cannot be another ObservedData")
+    if _is_transient_job(value):
+        groups = tuple(
+            str(group.name)
+            for group in value.effective_simulation.acquisition.receiver_groups
+        )
+        return _ObservedSource(kind="transient", known_groups=groups or None, job=value)
     if _is_job(value):
         groups = tuple(
             str(name)
@@ -541,15 +596,16 @@ def _normalize_source(value: Any, *, label: str) -> _ObservedSource:
         )
         return _ObservedSource(
             kind="job",
+            job=value,
             stem=_job_trace_stem(value),
             known_groups=groups or None,
             frequencies=tuple(value.f_list),
         )
     if _is_trace_dataset(value):
         metadata = value.metadata
-        packed = [entry["path"] for entry in metadata.get("packed_entries", [])]
+        packed = value.manifest.packed_file
         if packed:
-            stem = Path(packed[0]).parent
+            stem = Path(packed)
         elif value.files:
             stem = Path(value.files[0]).parent
         else:
@@ -557,6 +613,7 @@ def _normalize_source(value: Any, *, label: str) -> _ObservedSource:
         groups = tuple(str(name) for name in getattr(value.manifest, "groups", ()))
         return _ObservedSource(
             kind="dataset",
+            manifest=value.manifest,
             stem=stem,
             known_groups=groups or None,
             frequencies=tuple(_sorted_f_map(metadata)),
@@ -566,20 +623,22 @@ def _normalize_source(value: Any, *, label: str) -> _ObservedSource:
     if isinstance(value, Mapping):
         if "_type" in value:
             return _ObservedSource(kind="ref", ref=TraceStoreRef.from_fs(value))
-        groups: Dict[str, ObservedRef] = {}
+        references: Dict[str, ObservedRef] = {}
         for name, item in value.items():
             if isinstance(item, ObservedGroup):
                 raise TypeError(
                     f"{label} mapping values must be paths or trace-store references"
                 )
-            groups[str(name)] = _observed_ref_from_value(item)
-        if not groups:
+            references[str(name)] = _observed_ref_from_value(item)
+        if not references:
             raise ValueError(f"{label} mapping must name at least one receiver group")
-        return _ObservedSource(kind="mapping", groups=groups)
+        return _ObservedSource(kind="mapping", groups=references)
     if isinstance(value, (str, Path)):
         text = str(value).strip()
         if not text:
             raise ValueError(f"{label} path must be non-empty")
+        if _is_trace_store_file(Path(text)):
+            return _ObservedSource(kind="ref", ref=TraceStoreRef(Path(text)))
         return _ObservedSource(kind="stem", stem=Path(text))
     raise TypeError(
         f"{label} must be a forward job, a path stem, a mapping of receiver group "
@@ -608,9 +667,15 @@ class ObservedData:
       group;
     * a mapping from receiver group name to a path stem, ``.h5`` file,
       :class:`TraceStoreRef`, or ``HDF5TraceStore`` mapping;
+    * in either path form, an existing trace store (``convert_traces``
+      output) is referenced as a :class:`TraceStoreRef`;
     * a :class:`~frequensolve.seismic.traces.TraceDataset` whose packed trace
       root and frequency map are used;
-    * a :class:`TraceStoreRef` shared by every receiver group.
+    * a :class:`TraceStoreRef` shared by every receiver group;
+    * a :class:`~frequensolve.TransientJob`: its time traces make the
+      :class:`~frequensolve.imaging.ImagingProblem` a time-domain (transient
+      FWI) problem that reuses the job's clock, source wavelet and point-source
+      treatment (:attr:`domain` is ``"time"``).
 
     Args:
         source: Observed data in one of the forms above.
@@ -634,6 +699,13 @@ class ObservedData:
         frequencies: Optional[Iterable[Any]] = None,
     ) -> None:
         self._source = _normalize_source(source, label="observed")
+        if self._source.kind == "transient" and (
+            derivatives or frequencies is not None
+        ):
+            raise ValueError(
+                "observed time traces of a TransientJob take no derivatives= or "
+                "frequencies=; a transient problem compares the traces directly"
+            )
         self._derivatives: Dict[str, _ObservedSource] = {}
         for axis, value in dict(derivatives or {}).items():
             key = str(axis).strip()
@@ -661,6 +733,36 @@ class ObservedData:
         """Return the inferred or explicit frequencies, if known."""
 
         return None if self._frequencies is None else list(self._frequencies)
+
+    @property
+    def domain(self) -> Literal["time", "frequency"]:
+        """Return ``"time"`` for time traces, ``"frequency"`` for spectra.
+
+        Time traces come from a :class:`~frequensolve.TransientJob` or from a
+        trace store holding time samples (``fs.convert_traces``) without
+        explicit frequencies. A frequency-domain problem can still image a
+        time-sample store: Sauce transforms it at the solved frequencies.
+        """
+
+        if self._source.kind == "transient":
+            return "time"
+        if self._frequencies is None:
+            refs: List[Any] = (
+                [self._source.ref]
+                if self._source.kind == "ref"
+                else list(self._source.groups.values())
+            )
+            if refs and all(
+                isinstance(ref, TraceStoreRef) and ref.has_time_samples for ref in refs
+            ):
+                return "time"
+        return "frequency"
+
+    @property
+    def transient_job(self) -> Any:
+        """Return the observed :class:`~frequensolve.TransientJob`, if any."""
+
+        return self._source.job if self._source.kind == "transient" else None
 
     @property
     def source_basis(self) -> Optional[str]:
@@ -773,6 +875,7 @@ class _DataSegment:
     components: Tuple[str, ...]
     sources: Tuple[int, ...]
     receivers: Tuple[int, ...]
+    units: Tuple[str, ...] = ()
 
     @property
     def shape(self) -> Tuple[int, int, int]:
@@ -896,6 +999,8 @@ class DataSpace:
                 group has no components.
         """
 
+        from ._trace_units import output_units
+
         source_count = simulation.acquisition.known_source_field_count()
         if source_count is None:
             raise ValueError(
@@ -928,6 +1033,7 @@ class DataSpace:
                     components=components,
                     sources=sources,
                     receivers=receivers,
+                    units=output_units(group, simulation),
                 )
             )
         return cls(frequencies=frequencies, segments=segments, dtype=dtype)
@@ -972,11 +1078,13 @@ class DataSpace:
             index = int(frequency)
             if 0 <= index < len(self.frequencies):
                 return index
+        from frequensolve.seismic.trace_conversion import _frequency_indices
+
         values = np.asarray(self.frequencies, dtype=complex)
-        matches = np.nonzero(np.isclose(values, complex(frequency)))[0]
-        if matches.size != 1:
+        matched = int(_frequency_indices(values, np.asarray([complex(frequency)]))[0])
+        if matched < 0 or np.count_nonzero(values == values[matched]) != 1:
             raise ValueError(f"frequency {frequency!r} is not in the data space")
-        return int(matches[0])
+        return matched
 
     @property
     def size(self) -> int:
@@ -1054,7 +1162,14 @@ class DataSpace:
                 raise ValueError("DataVector belongs to a different DataSpace")
             return np.array(data.values, dtype=self.dtype, copy=True)
         if _is_trace_dataset(data):
-            return self.pack(self._dataset_from_trace_dataset(data))
+            # Each group has its own receiver and component axes. Avoid
+            # xarray padding a ragged acquisition to their Cartesian union.
+            return np.concatenate(
+                [
+                    self._segment_from_trace_dataset(data, seg, seg.group).reshape(-1)
+                    for seg in self.segments
+                ]
+            )
         if isinstance(data, (xr.Dataset, Mapping)):
             chunks = []
             for segment in self.segments:
@@ -1081,7 +1196,25 @@ class DataSpace:
                 raise ValueError(
                     f"Trace group '{segment.group}' is missing dimensions {missing}"
                 )
-            values = da.transpose(*_DATA_DIMS).data
+            from ._trace_units import convert_components
+
+            # Xarray aligns groups onto common axes. Select only this group's labels.
+            if "frequency" in da.indexes:
+                da = self._at_frequencies(da, interpolate=False)
+            for dim, labels in zip(
+                _DATA_DIMS[1:], (segment.sources, segment.components, segment.receivers)
+            ):
+                if dim not in da.indexes or np.array_equal(
+                    da[dim].values, np.asarray(labels)
+                ):
+                    continue
+                if not da.indexes[dim].is_unique:
+                    raise ValueError(f"Ambiguous labels on {dim} for {segment.group!r}")
+                index = da.indexes[dim].get_indexer(labels)
+                if np.any(index < 0):
+                    raise ValueError(f"Missing {dim} labels for {segment.group!r}")
+                da = da.isel({dim: index})
+            values = convert_components(da, segment.units).transpose(*_DATA_DIMS).data
         else:
             values = data
         values = np.asarray(values, dtype=self.dtype)
@@ -1092,38 +1225,126 @@ class DataSpace:
             )
         return values.reshape(-1)
 
-    def _dataset_from_trace_dataset(self, traces: Any) -> xr.Dataset:
-        data_vars = {}
-        for segment in self.segments:
-            values = np.zeros((len(self.frequencies), *segment.shape), dtype=self.dtype)
-            for isource, source in enumerate(segment.sources):
-                for icomp, component in enumerate(segment.components):
-                    fd = traces.fd(segment.group, component, source=source)
-                    if "frequency" in fd.dims:
-                        fd = fd.interp(
-                            frequency=list(self.frequencies),
-                            kwargs={"fill_value": 0},
-                        )
-                    fd_values = (
-                        fd.data.compute() if hasattr(fd.data, "compute") else fd.data
+    def _segment_from_trace_dataset(
+        self, traces: Any, segment: _DataSegment, group: str
+    ) -> np.ndarray:
+        """Read ``segment``'s block from the trace group ``group``."""
+
+        values = np.zeros((len(self.frequencies), *segment.shape), dtype=self.dtype)
+        # A packed frequency is stored across shots. Share one lazy graph so
+        # each physical chunk is materialized once, even for many sources.
+        # TraceDataset subclasses may implement a gather-only data source.
+        from frequensolve.seismic.traces import TraceDataset
+
+        from ._trace_units import scale
+
+        raw = (
+            traces.store.read_h5(group) if type(traces).fd is TraceDataset.fd else None
+        )
+        if raw is not None and set(raw.dims) == {*_DATA_DIMS, "complex"}:
+            from dask.local import get_sync
+
+            selected = self._at_frequencies(raw).sel(
+                source=list(segment.sources), component=list(segment.components)
+            )
+            fd = (
+                selected.sel(complex="real") + 1j * selected.sel(complex="imag")
+            ).fillna(0)
+            if segment.units:
+                factors = [
+                    scale(
+                        traces.store._physical_value_attrs(
+                            group, c, segment.sources[0]
+                        ).get("units", ""),
+                        unit,
                     )
-                    values[:, isource, icomp, :] = np.asarray(fd_values).reshape(
-                        len(self.frequencies), len(segment.receivers)
-                    )
-            data_vars[segment.group] = self._group_array(values, segment)
-        return xr.Dataset(data_vars)
+                    for c, unit in zip(segment.components, segment.units)
+                ]
+                if any(factor != 1 for factor in factors):
+                    fd = fd * xr.DataArray(factors, dims="component")
+            # Write blocks directly to their final positions without assembling
+            # a second full result in the Dask client.
+            fd.transpose(*_DATA_DIMS).data.store(values, lock=False, scheduler=get_sync)
+            return values
+
+        for isource, source in enumerate(segment.sources):
+            for icomp, component in enumerate(segment.components):
+                fd = traces.fd(group, component, source=source)
+                factor = (
+                    scale(str(fd.attrs.get("units") or ""), segment.units[icomp])
+                    if segment.units
+                    else 1.0
+                )
+                if "frequency" in fd.dims:
+                    fd = self._at_frequencies(fd)
+                fd_values = (
+                    fd.data.compute() if hasattr(fd.data, "compute") else fd.data
+                )
+                values[:, isource, icomp, :] = np.asarray(fd_values).reshape(
+                    len(self.frequencies), len(segment.receivers)
+                )
+                if factor != 1:
+                    values[:, isource, icomp, :] *= factor
+        return values
+
+    def _at_frequencies(
+        self, fd: xr.DataArray, *, interpolate: bool = True
+    ) -> xr.DataArray:
+        """Gather exact or rounded samples before interpolating undamped traces."""
+        from frequensolve.seismic.trace_conversion import (
+            _frequency_indices,
+            _spectral_coordinates,
+        )
+
+        targets = np.asarray(self.frequencies, dtype=complex)
+        available = _spectral_coordinates(fd)
+        if np.array_equal(available, targets):
+            return fd
+        if not interpolate and len(np.unique(available)) != len(available):
+            raise ValueError("Ambiguous labels on frequency")
+        indices = _frequency_indices(available, targets)
+        missing = indices < 0
+        if not missing.any():
+            return fd.isel(frequency=indices)
+        if not interpolate or np.any(targets.imag) or np.any(available.imag):
+            raise ValueError(
+                f"trace data have no samples at frequencies {targets[missing].tolist()}; "
+                f"available: {available.tolist()}"
+            )
+        if len(available) == 1:
+            selected = fd.isel(frequency=np.zeros(targets.size, dtype=int))
+            return selected.assign_coords(frequency=targets.real).where(
+                xr.DataArray(~missing, dims="frequency"), 0.0
+            )
+        # Do not lose a rounded endpoint just because another sample needs interpolation.
+        x = targets.real.copy()
+        x[~missing] = available.real[indices[~missing]]
+        return (
+            fd.assign_coords(frequency=available.real)
+            .interp(frequency=x, kwargs={"fill_value": 0})
+            .assign_coords(frequency=targets.real)
+        )
 
     def _group_array(self, values: np.ndarray, segment: _DataSegment) -> xr.DataArray:
+        # Per-variable metadata avoids collisions between groups using the
+        # same component names with different physical units.
+        attrs: dict[str, Any] = {}
+        if any(segment.units):
+            if len(set(segment.units)) == 1:
+                attrs["units"] = segment.units[0]
+            else:
+                attrs["component_units"] = dict(zip(segment.components, segment.units))
         return xr.DataArray(
             values,
             dims=_DATA_DIMS,
             coords={
-                "frequency": list(self.frequencies),
+                "frequency": ("frequency", list(self.frequencies), {"units": "Hz"}),
                 "source": list(segment.sources),
                 "component": list(segment.components),
                 "receiver": list(segment.receivers),
             },
             name=segment.group,
+            attrs=attrs,
         )
 
     def unpack(self, vector: Any) -> xr.Dataset:
@@ -1145,6 +1366,10 @@ class DataSpace:
             )
             offset += n
         return xr.Dataset(data_vars)
+
+    def _active_row_counts(self, group: str) -> Optional[Sequence[int]]:
+        """Active rows per frequency before padding, or None for a dense segment."""
+        return None
 
     # -- objective rows ----------------------------------------------------
 

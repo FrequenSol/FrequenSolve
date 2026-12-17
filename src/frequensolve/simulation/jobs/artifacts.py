@@ -33,6 +33,9 @@ from frequensolve.simulation.artifact_contract import (
     ArtifactContractError,
     ArtifactRecord,
     ArtifactRequest,
+    load_operation_result,
+    operation_result_path,
+    task_result_path,
 )
 from frequensolve.simulation.task_index import (
     TaskIndex,
@@ -52,6 +55,65 @@ __all__ = [
 ]
 
 
+# Solver counters that are positive only when a solve or time step ran on a GPU:
+# the resident FS_MG solve, the implicit transient device state and the
+# explicit device volume. Solvers that record their execution choice (misc
+# ``execution_<solve>``) are read from that record instead.
+_GPU_COUNTERS = (
+    "gpu_solve_start_ranks",
+    "transient_device_state_rank0",
+    "transient_gpu_volume",
+)
+_EXECUTION_PREFIX = "execution_"
+_EXECUTION_REASON_SUFFIX = "_reason"
+
+
+def _result_misc(path: Path) -> Optional[Mapping[str, Any]]:
+    """Return one committed result's ``misc`` record, ``{}`` without one."""
+
+    try:
+        result = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(result, Mapping):
+        return None
+    misc = result.get("misc")
+    return misc if isinstance(misc, Mapping) else {}
+
+
+def _executions(misc: Mapping[str, Any]) -> Dict[str, str]:
+    """Return the solver's recorded device per solve (``gpu`` or ``cpu``)."""
+
+    return {
+        key[len(_EXECUTION_PREFIX) :]: value
+        for key, value in misc.items()
+        if key.startswith(_EXECUTION_PREFIX)
+        and not key.endswith(_EXECUTION_REASON_SUFFIX)
+        and value in {"gpu", "cpu"}
+    }
+
+
+def _result_device(path: Path) -> Optional[str]:
+    """Return the device one committed task or operation result ran on.
+
+    The solver records the device it chose for each solve or stepper as misc
+    ``execution_<solve>``; results from solvers without that record fall back
+    to the GPU activity counters.
+    """
+
+    misc = _result_misc(path)
+    if misc is None:
+        return None
+    executions = _executions(misc)
+    if executions:
+        return "gpu" if "gpu" in executions.values() else "cpu"
+    gpu = any(
+        isinstance(misc.get(key), (int, float)) and misc[key] > 0
+        for key in _GPU_COUNTERS
+    )
+    return "gpu" if gpu else "cpu"
+
+
 @dataclass(frozen=True)
 class RunMetadata:
     """Logical task artifacts and Python orchestration state for one run."""
@@ -61,12 +123,29 @@ class RunMetadata:
     artifacts: tuple[ArtifactRecord, ...] = ()
     task_status: Dict[int, str] = field(default_factory=dict)
     tasks: Mapping[int, TaskIndexEntry] = field(default_factory=dict)
+    operation_status: Dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def read(
-        cls, result_path: Union[str, Path], *, tasks: Iterable[int] = ()
+        cls,
+        result_path: Union[str, Path],
+        *,
+        tasks: Iterable[int] = (),
+        operations: Iterable[str] = (),
     ) -> "RunMetadata":
-        """Read the fixed task index and Python state without discovery."""
+        """Read the fixed task index and Python state without discovery.
+
+        Args:
+            result_path: Job result directory.
+            tasks: One-based solver tasks whose committed results to read.
+            operations: Non-frequency operations, such as ``"transient"``,
+                whose committed results to read from their fixed paths. An
+                operation that has not committed a result is skipped.
+
+        Returns:
+            Run metadata with the artifacts of every committed task and
+            operation.
+        """
 
         result_path = _as_path(result_path)
         state_path = result_path / "_fs_python_run.json"
@@ -93,23 +172,88 @@ class RunMetadata:
             artifacts = index.artifacts
             task_status = {task: entry.status for task, entry in index.tasks.items()}
             indexed_tasks = index.tasks
+        operation_status = {}
+        for operation in dict.fromkeys(operations):
+            if not operation_result_path(result_path, operation).is_file():
+                continue
+            committed = load_operation_result(result_path, operation)
+            artifacts = artifacts + committed.artifacts
+            operation_status[operation] = committed.state
         return cls(
             state=dict(state),
             result_path=result_path,
             artifacts=artifacts,
             task_status=task_status,
             tasks=indexed_tasks,
+            operation_status=operation_status,
         )
 
     @property
     def successful(self) -> bool:
-        """Return whether Python state or every indexed task is successful."""
+        """Return whether Python state or every task and operation succeeded."""
 
         if self.state:
             return self.state.get("status") in {"completed", "skipped"}
-        return bool(self.task_status) and all(
-            status in {"success", "skipped"} for status in self.task_status.values()
+        statuses = [*self.task_status.values(), *self.operation_status.values()]
+        return bool(statuses) and all(
+            status in {"success", "skipped"} for status in statuses
         )
+
+    @property
+    def device(self) -> Optional[str]:
+        """Return the device the solver ran on: ``"gpu"``, ``"cpu"`` or ``None``.
+
+        ``"gpu"`` means at least one committed task or operation ran its
+        solves or time steps on a GPU, ``"cpu"`` that every committed result
+        ran on the CPU, and ``None`` that no committed result could be read.
+        ``SolverConfig(execution=...)`` chooses the device; with ``"auto"``
+        the solver uses a GPU when its build and the machine have one.
+        """
+
+        if self.result_path is None:
+            return None
+        devices = {
+            device
+            for device in map(_result_device, self._committed_result_paths())
+            if device
+        }
+        if not devices:
+            return None
+        return "gpu" if "gpu" in devices else "cpu"
+
+    @property
+    def device_reasons(self) -> Dict[str, str]:
+        """Return why the solver kept each automatic solve on the CPU.
+
+        Keys are the solver's solve names (for example ``transient``), values
+        the first missing GPU capability it recorded as misc
+        ``execution_<solve>_reason``. Empty when every solve ran where it was
+        asked to, or for solvers that do not record execution choices.
+        """
+
+        reasons: Dict[str, str] = {}
+        for path in self._committed_result_paths():
+            misc = _result_misc(path) or {}
+            for key, value in misc.items():
+                if (
+                    key.startswith(_EXECUTION_PREFIX)
+                    and key.endswith(_EXECUTION_REASON_SUFFIX)
+                    and isinstance(value, str)
+                    and value
+                ):
+                    solve = key[len(_EXECUTION_PREFIX) : -len(_EXECUTION_REASON_SUFFIX)]
+                    reasons.setdefault(solve, value)
+        return reasons
+
+    def _committed_result_paths(self) -> list[Path]:
+        if self.result_path is None:
+            return []
+        paths = [task_result_path(self.result_path, task) for task in self.task_status]
+        paths += [
+            operation_result_path(self.result_path, operation)
+            for operation in self.operation_status
+        ]
+        return paths
 
     def output_files(
         self,
@@ -183,6 +327,10 @@ class TraceManifest:
         artifacts: Solver-reported artifacts associated with the run.
         run: Parsed run metadata associated with the result directory.
         artifact_contract: Producer contract used to resolve trace payloads.
+        moving_receivers: Moving receiver groups of a frequency-domain job,
+            keyed by group: requested ``frequencies`` (complex hertz, in task
+            order), recording ``times`` in seconds, physical
+            ``receiver_count`` and per-time ``coordinates`` in metres.
     """
 
     files: List[Path]
@@ -202,6 +350,7 @@ class TraceManifest:
     artifact_contract: Optional[str] = None
     pack: Optional[TracePackManifest] = None
     wavefield_packs: tuple[TracePackManifest, ...] = ()
+    moving_receivers: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def from_job(
@@ -328,6 +477,11 @@ class TraceManifest:
             artifact_contract=artifact_contract,
             pack=pack,
             wavefield_packs=wavefield_packs,
+            moving_receivers=(
+                _moving_receiver_catalog(job, output.frequencies)
+                if receiver_output
+                else {}
+            ),
         )
 
     @classmethod
@@ -677,6 +831,14 @@ class TraceManifest:
             "time_reconstruction": copy.deepcopy(self.time_reconstruction),
             "artifacts": [artifact.to_fs() for artifact in self.artifacts],
         }
+        if self.moving_receivers:
+            payload["moving_receivers"] = {
+                group: {
+                    "times": np.asarray(catalog["times"], dtype=float).tolist(),
+                    "receiver_count": int(catalog["receiver_count"]),
+                }
+                for group, catalog in self.moving_receivers.items()
+            }
         if self.artifact_contract is not None:
             payload["artifact_contract"] = self.artifact_contract
         return payload
@@ -1255,10 +1417,17 @@ class JobArtifactMixin:
 
     @property
     def vtk_outputs(self) -> dict:
-        """Return configured VTK/visualization outputs.
+        """Return the folder each VTK/visualization request writes into.
+
+        Requests share the default ``ParaView`` folder unless they set
+        ``path=``; the solver names each request's files after the request:
+        ``<name>_<index>.vtu`` (or ``.vtr``/``.xmf``) per frequency or snapshot,
+        plus ``<name>.pvd`` (or ``.xmf``) listing transient snapshots. Use
+        ``output_files(base=name)`` on the run result or
+        ``job.run_metadata`` for one request's files.
 
         Returns:
-            Mapping from visualization output name to output path.
+            Mapping from visualization request name to its output folder.
         """
         self.outputs.ensure_unique_names()
         return {out.name: self._result_path / out.path for out in self.outputs.vtk}
@@ -1476,6 +1645,38 @@ class JobArtifactMixin:
         if not path.is_absolute():
             path = self.project_path / path
         return path
+
+
+def _moving_receiver_catalog(
+    job: Any, frequencies: Iterable[Any]
+) -> Dict[str, Dict[str, Any]]:
+    """Return the frequency-domain motion catalog of a job's moving receiver groups.
+
+    Moving receivers of a frequency-domain job are stored as a time-major path
+    catalog; synthesis needs its recording times, the physical receiver count,
+    and every requested frequency in task order.
+    """
+
+    if getattr(job, "receiver_times", None) is None:
+        return {}
+    from frequensolve.simulation._acquisition_motion import (
+        receiver_trace_coordinates,
+    )
+
+    requested = np.asarray([complex(value) for value in frequencies], dtype=complex)
+    catalog: Dict[str, Dict[str, Any]] = {}
+    for group in job.effective_simulation.acquisition.receiver_groups:
+        sampling = group.extra.get("motion_sampling")
+        if sampling is None or sampling.get("transient"):
+            continue
+        times = np.asarray(sampling["times"], dtype=float)
+        catalog[group.name] = {
+            "frequencies": requested,
+            "times": times,
+            "receiver_count": int(sampling["receiver_count"]),
+            "coordinates": receiver_trace_coordinates(job, group.name, times),
+        }
+    return catalog
 
 
 def _real_frequency(value: Union[float, complex]) -> float:

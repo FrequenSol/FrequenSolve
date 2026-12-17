@@ -12,21 +12,33 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple, Union, overload
 import numpy as np
 import xarray as xr
 
+from frequensolve._property_names import property_default_units
 from frequensolve.model.property import Property
-from frequensolve.units import is_quantity, unit_expression, ureg
+from frequensolve.units import default_units, is_quantity, unit_expression, ureg
 
 
-def _property_units(prop: Property) -> Optional[str]:
+def _property_units(prop: Property, name: Optional[str] = None) -> Optional[str]:
+    """Return a property's units; bare values of ``name`` use its default."""
+
     if prop.units:
         return unit_expression(prop.units)
     if prop.data is not None and hasattr(prop.data, "attrs"):
         units = prop.data.attrs.get("units")
         if units:
             return unit_expression(units)
-    return None
+    if name is None or getattr(prop, "expression", None) is not None:
+        # Expressions carry the units of their operands when evaluated.
+        return None
+    return property_default_units(name)
 
 
-def _axis_units(units: Optional[Dict[str, Any]]) -> Dict[str, Optional[str]]:
+def _surface_units(surface: Any) -> str:
+    """Return a surface's depth units, the default length for bare depths."""
+
+    return _property_units(surface.depth) or default_units("length")
+
+
+def _axis_units(units: Optional[Mapping[str, Any]]) -> Dict[str, Optional[str]]:
     units = dict(units or {})
     out: Dict[str, Optional[str]] = {"x": None, "y": None, "z": None}
     for key, value in units.items():
@@ -99,14 +111,6 @@ def _coerce_domain_limits(
     return out, units
 
 
-def _convert_surface_value(
-    value: float,
-    surface: Any,
-    target_units: Optional[str],
-) -> float:
-    return _convert_units(value, _property_units(surface.depth), target_units)
-
-
 def _convert_dataarray_units(
     data: xr.DataArray,
     source_units: Optional[str],
@@ -132,7 +136,9 @@ def _convert_surface_depth(
     surface: Any,
     target_units: Optional[str],
 ) -> xr.DataArray:
-    return _convert_dataarray_units(depth, _property_units(surface.depth), target_units)
+    if target_units is None:
+        return _convert_dataarray_units(depth, _property_units(surface.depth), None)
+    return _convert_dataarray_units(depth, _surface_units(surface), target_units)
 
 
 def _inline_dataarray_to_fs(data: xr.DataArray) -> Dict[str, Any]:

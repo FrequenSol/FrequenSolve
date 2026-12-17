@@ -18,6 +18,7 @@ __all__ = [
 _PHYSICS_ALIASES = {
     "acoustic": "acoustic",
     "acoustic_axisym": "acoustic_axisym",
+    "anisotropic_acoustic": "anisotropic_acoustic",
     "elastic": "elastic",
     "elastic_axisym": "elastic_axisym",
     "elastic_axisym_torsion": "elastic_axisym_torsion",
@@ -108,7 +109,7 @@ def supported_dimensions_for_physics(
     """
 
     canonical = canonical_physics(physics)
-    if canonical in _AXISYMMETRIC_PHYSICS:
+    if canonical in _AXISYMMETRIC_PHYSICS or canonical == "anisotropic_acoustic":
         return (2,)
     return (2, 2.5, 3)
 
@@ -171,6 +172,13 @@ def normalize_simulation_physics(
 
     if axisymmetric and dimension is not None and canonical_dimension(dimension) != 2:
         raise ValueError("axisymmetric simulations require dimension=2")
+
+    if (
+        canonical == "anisotropic_acoustic"
+        and dimension is not None
+        and canonical_dimension(dimension) != 2
+    ):
+        raise ValueError("anisotropic_acoustic requires Cartesian dimension=2")
 
     return canonical, axisymmetric
 

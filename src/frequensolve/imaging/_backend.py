@@ -56,7 +56,7 @@ from frequensolve.imaging._artifacts import (
 )
 from frequensolve.imaging._block_digest import block_digest
 from frequensolve.imaging.data import DataSpace, DataVector
-from frequensolve.imaging.jobs import FWIOperatorJob, _task_path
+from frequensolve.imaging.jobs import ControlGradientJob, FWIOperatorJob, _task_path
 from frequensolve.orchestrator.sites.base import (
     BaseSite,
     RunHandle,
@@ -64,6 +64,7 @@ from frequensolve.orchestrator.sites.base import (
     _remove_emptied_directories,
 )
 from frequensolve.orchestrator.sites.execution import resolve_execution
+from frequensolve.orchestrator.utils.progress import ProgressGroup
 from frequensolve.project import Project
 from frequensolve.simulation.jobs.base import BaseJob
 
@@ -205,6 +206,10 @@ def frequency_weights(
     values = job.weights if weights is None else weights
     if values is None:
         return np.ones(job.n_tasks, dtype=np.float64)
+    if weights is not None:
+        from frequensolve.seismic.trace_conversion import _ordered_weights
+
+        values = _ordered_weights(weights, job.f_list)
     array = np.asarray(values, dtype=np.float64).reshape(-1)
     if array.size != job.n_tasks:
         raise ValueError(
@@ -230,6 +235,17 @@ def _require_file(path: Path, what: str) -> Path:
 # ---------------------------------------------------------------------------
 
 
+def _read_covector(path: Path) -> ControlVectorFile:
+    """Read one task covector in either layout Sauce writes.
+
+    ``fs-control-vector-1`` files (``covector``) and native
+    ``/controls/<block>`` vectors (WRI's ``model_covector``) are both
+    accepted; the file's ``/schema`` decides.
+    """
+
+    return ControlVectorFile.read(path)
+
+
 def task_covectors(
     job: FWIOperatorJob,
     factors: Optional[Sequence[Mapping[str, float]]] = None,
@@ -241,10 +257,10 @@ def task_covectors(
     first = None
     for task in _tasks(job):
         path = _require_file(job.covector_file(task), f"task {task} covector")
-        part = ControlVectorFile.read(path, native=False)
+        part = _read_covector(path)
         if first is None:
-            first = (part.names, part.sizes)
-        elif (part.names, part.sizes) != first:
+            first = (part.native, part.names, part.sizes)
+        elif (part.native, part.names, part.sizes) != first:
             raise ValueError(f"{path} has a different block layout than task 1")
         if factors is not None:
             for name in part.blocks:
@@ -273,6 +289,8 @@ def reduce_covectors(
     differ), so the block layout and material-basis identities must agree;
     the reduced file preserves those identities and carries task 1's fingerprints.
     ``output`` selects the covector of one entry of a multi-direction normal.
+    Task parts may use either covector layout (see :func:`_read_covector`);
+    the reduction keeps it.
     """
 
     weight = frequency_weights(job, weights)
@@ -295,7 +313,7 @@ def reduce_covectors(
         path = _require_file(
             job.covector_file(task, output=output), f"task {task} covector"
         )
-        part = ControlVectorFile.read(path, native=False)
+        part = _read_covector(path)
         if first is None:
             first = part
             blocks = {
@@ -303,6 +321,8 @@ def reduce_covectors(
             }
             support = {name: part.support_mask(name) for name in part.blocks}
             continue
+        if part.native != first.native:
+            raise ValueError(f"{path} has a different vector layout than task 1")
         if part.names != first.names or part.sizes != first.sizes:
             raise ValueError(f"{path} has a different block layout than task 1")
         if part.control_spaces != first.control_spaces:
@@ -320,6 +340,7 @@ def reduce_covectors(
         support={name: mask for name, mask in support.items() if not mask.all()},
         support_min_support=first.support_min_support,
         control_spaces=dict(first.control_spaces),
+        native=first.native,
     )
 
 
@@ -585,6 +606,14 @@ class Backend:
         self._worker_seconds = 0.0
         self._unmeasured_runs = 0
         self._recorders: Dict[int, List[BaseJob]] = {}
+        # Every job of this backend shares one notebook progress display.
+        self.progress = ProgressGroup(f"FrequenSolve runs: {self.prefix}")
+        # ``job -> ((name, authored inputs), ...)``: inputs a job was built
+        # from without keeping them (a problem's control space), reported
+        # with the job's own when the site checks its units at submission.
+        self.unit_sources: Optional[Callable[[BaseJob], Sequence[Tuple[str, Any]]]] = (
+            None
+        )
 
     @property
     def site(self) -> BaseSite:
@@ -740,12 +769,22 @@ class Backend:
             raise NotImplementedError(
                 "This site does not yet launch shared-frequency workers; use LocalSite or the native --frequency-groups launcher"
             )
+        self._attach_unit_sources(job)
         self._stage_remote_inputs(job)
         handle = self.site.submit(
             job, **self._options(postprocess_only=postprocess_only)
         )
         self._record(job)
         return handle
+
+    def _attach_unit_sources(self, job: BaseJob) -> None:
+        """Record the authored inputs behind ``job`` for its unit check."""
+
+        if self.unit_sources is None or "_unit_sources" in vars(job):
+            return
+        sources = tuple(self.unit_sources(job))
+        if sources:
+            job.__dict__["_unit_sources"] = sources
 
     def _stage_remote_inputs(self, job: BaseJob) -> None:
         """Upload operator inputs written on this machine to a remote site.
@@ -810,8 +849,9 @@ class Backend:
                 when the run does not succeed.
         """
 
-        handle = self.submit(job, postprocess_only=postprocess_only)
-        result = handle.wait(check=check)
+        with self.progress:
+            handle = self.submit(job, postprocess_only=postprocess_only)
+            result = handle.wait(check=check)
         self._record_timing(result, handle)
         return result
 
@@ -834,6 +874,7 @@ class Backend:
         extra = {"shutdown_on_completion": False} if keep_cluster else {}
         try:
             for job in jobs:
+                self._attach_unit_sources(job)
                 self._stage_remote_inputs(job)
             handles = [
                 site.submit(job, **self._options(postprocess_only=False), **extra)
@@ -841,7 +882,8 @@ class Backend:
             ]
             for job in jobs:
                 self._record(job)
-            results = site.wait_all(handles, check=check)
+            with self.progress:
+                results = site.wait_all(handles, check=check)
             for result, handle in zip(results, handles):
                 self._record_timing(result, handle)
             return results
@@ -851,14 +893,16 @@ class Backend:
 
     def run_preparation(self, job: BaseJob, *, check: bool = True) -> RunResult:
         """Account geometry-only preparation with the site's default rank profile."""
-        handle = self.site.submit(job)
-        self._record(job)
-        result = handle.wait(check=check)
+        self._attach_unit_sources(job)
+        with self.progress:
+            handle = self.site.submit(job)
+            self._record(job)
+            result = handle.wait(check=check)
         self._record_timing(result, handle)
         return result
 
-    def release_background(self, job: FWIOperatorJob) -> int:
-        """Delete a linearize job's native background checkpoint everywhere.
+    def release_background(self, job: Union[FWIOperatorJob, ControlGradientJob]) -> int:
+        """Delete a linearization or paired migration's native checkpoints everywhere.
 
         Removes the files :func:`background_checkpoint_files` lists, with the
         directories they leave empty (``<stem>/generations/<run>/`` and its
@@ -1023,8 +1067,10 @@ class LinearizationEntry:
 _BACKGROUND_ROLES = ("checkpoint", "background_shard", "background_state")
 
 
-def background_checkpoint_files(job: FWIOperatorJob) -> Tuple[List[str], int]:
-    """Return a linearize job's background checkpoint files and their size.
+def background_checkpoint_files(
+    job: Union[FWIOperatorJob, ControlGradientJob],
+) -> Tuple[List[str], int]:
+    """Return a producing job's background checkpoint files and their size.
 
     Paths are relative to the job result directory: each task's manifest, the
     HDF5 files it names (``fs-background-state-2``: the ``shared`` layout's

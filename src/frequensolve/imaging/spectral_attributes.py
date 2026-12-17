@@ -25,13 +25,11 @@ __all__ = ["SpectralAttribute", "SpectralJetLinearization", "ReceiverPool"]
 
 def _rms_floor(values: np.ndarray, groups: np.ndarray, relative: float) -> np.ndarray:
     power = np.sum(abs(values) ** 2, axis=1)
-    result = np.empty(len(values))
-    for group in np.unique(groups):
-        selected = groups == group
-        rms = np.sqrt(np.mean(power[selected]))
-        # A silent observed group is not informative for normalized attributes.
-        result[selected] = relative * max(rms, np.finfo(float).tiny ** 0.25)
-    return result
+    # Each sample enters one sum. Nonconsecutive and string ids work identically.
+    _, index, counts = np.unique(groups, return_inverse=True, return_counts=True)
+    mean = np.bincount(index, weights=power) / counts
+    floor = relative * np.maximum(np.sqrt(mean), np.finfo(float).tiny ** 0.25)
+    return floor[index]
 
 
 def _ratio(
@@ -266,37 +264,34 @@ class SpectralAttribute:
         for coefficients in (self.early_window, self.late_window):
             if coefficients.ndim == 2 and coefficients.shape[0] != len(u):
                 raise ValueError("receiver-dependent window row count differs")
-        eps = _rms_floor(d[:, :1], group, self.relative_floor)
+        scale = _rms_floor(d[:, :1], group, 1.0)
+        eps = self.relative_floor * scale
         confidence_floor = (
             self.relative_floor
             if self.confidence_floor is None
             else self.confidence_floor
         )
-        confidence_eps = _rms_floor(d[:, :1], group, confidence_floor)
+        confidence_eps = confidence_floor * scale
         weights = abs(d[:, 0]) ** 2 / (abs(d[:, 0]) ** 2 + confidence_eps**2)
         if not np.any(weights) and self.kind != "waveform_jet":
             raise ValueError("observed jet has no base-signal energy")
-        scale = np.maximum(eps / self.relative_floor, np.finfo(float).tiny ** 0.25)
-        jet_scale = self.time_scale ** np.arange(u.shape[1])
-        eps_jet = _rms_floor(d / jet_scale, group, self.relative_floor)
-        windows = (
-            (self.early_window, self.late_window)
-            if self.kind == "relative_time"
-            else (self.early_window,)
-        )
-        window_eps = (
-            [
-                _rms_floor(self._window(d, c, 0)[:, None], group, self.relative_floor)
-                for c in windows
-            ]
-            if self.kind in {"relative_time", "windowed_waveform"}
-            else []
-        )
-        if self.kind == "relative_time":
+        if self.kind == "normalized_jet":
+            jet_scale = self.time_scale ** np.arange(u.shape[1])
+            eps_jet = _rms_floor(d / jet_scale, group, self.relative_floor)
+        window_eps = []
+        if self.kind in {"relative_time", "windowed_waveform"}:
+            windows = (
+                (self.early_window, self.late_window)
+                if self.kind == "relative_time"
+                else (self.early_window,)
+            )
             for c in windows:
-                e = _rms_floor(self._window(d, c, 0)[:, None], group, confidence_floor)
-                energy = abs(self._window(d, c, 0)) ** 2
-                weights *= energy / (energy + e**2)
+                signal = self._window(d, c, 0)
+                rms = _rms_floor(signal[:, None], group, 1.0)
+                window_eps.append(self.relative_floor * rms)
+                if self.kind == "relative_time":
+                    energy = abs(signal) ** 2
+                    weights *= energy / (energy + (confidence_floor * rms) ** 2)
         if self.kind in {"waveform", "windowed_waveform", "waveform_jet"}:
             weights = np.ones(len(u))
         if self.kind == "waveform_jet":
@@ -465,15 +460,14 @@ class SpectralAttribute:
     ) -> Any:
         # Pool sample products before division. Each sample is processed once;
         # the CSR map shares it among arrays, and its transpose sums duals.
-        eps2 = pool.apply(_rms_floor(d[:, :1], groups, self.relative_floor) ** 2)
+        power_scale = pool.apply(_rms_floor(d[:, :1], groups, 1.0) ** 2)
+        eps2 = self.relative_floor**2 * power_scale
         confidence_floor = (
             self.relative_floor
             if self.confidence_floor is None
             else self.confidence_floor
         )
-        confidence_eps2 = pool.apply(
-            _rms_floor(d[:, :1], groups, confidence_floor) ** 2
-        )
+        confidence_eps2 = confidence_floor**2 * power_scale
 
         def values(x: Any) -> Any:
             products = np.column_stack(

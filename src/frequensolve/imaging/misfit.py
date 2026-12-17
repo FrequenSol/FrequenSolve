@@ -23,6 +23,7 @@ from typing import (
     Any,
     ClassVar,
     Dict,
+    Iterator,
     List,
     Literal,
     Mapping,
@@ -36,7 +37,17 @@ import numpy as np
 import xarray as xr
 
 from frequensolve.imaging.data import ObservedGroup
-from frequensolve.units import is_quantity, unit_expression, value_and_units_to_fs
+from frequensolve.imaging.time_window import TimeWindow, time_windows
+from frequensolve.units import (
+    UnitInputs,
+    _as_unit_defaults,
+    _is_unitless,
+    _with_units,
+    is_quantity,
+    unit_expression,
+    ureg,
+    value_and_units_to_fs,
+)
 from frequensolve.util.mixins import ExportContext
 
 __all__ = [
@@ -190,6 +201,26 @@ _LOSS_ALIASES = {
 }
 
 
+def _loss_scale(value: Any, name: str) -> Any:
+    """Retain a labelled scale until the objective supplies its metric."""
+    if value is None:
+        return None
+    if isinstance(value, xr.DataArray) and is_quantity(value.data):
+        value = value.data
+    if is_quantity(value) or isinstance(value, (xr.DataArray, Mapping)):
+        number, units = _physical_magnitude(_positive_physical_scalar(value, name))
+        return ureg.Quantity(number, units) if units else number
+    return _positive_float(value, name)
+
+
+def _metric_scale(value: Any, units: str, name: str) -> float:
+    """Convert a positive, explicitly labelled scale into the chosen metric."""
+    try:
+        return float(value.to(units).magnitude)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Loss {name} is incompatible with {units}") from exc
+
+
 @dataclass(frozen=True)
 class Loss:
     """Radial loss applied to each metric-weighted residual sample.
@@ -212,8 +243,8 @@ class Loss:
         if kind is None:
             raise ValueError(f"unsupported loss kind {self.kind!r}")
         object.__setattr__(self, "kind", kind)
-        delta = None if self.delta is None else _positive_float(self.delta, "delta")
-        c2 = None if self.c2 is None else _positive_float(self.c2, "c2")
+        delta = _loss_scale(self.delta, "delta")
+        c2 = _loss_scale(self.c2, "c2")
         nu = None if self.nu is None else _positive_float(self.nu, "nu")
         if kind == "l2" and any(v is not None for v in (delta, c2, nu)):
             raise ValueError("l2 loss takes no parameters")
@@ -259,27 +290,37 @@ class Loss:
         return cls(kind="tukey", delta=delta)
 
     @classmethod
-    def from_value(cls, value: Any) -> "Loss":
-        """Normalize a loss name, mapping, or :class:`Loss`."""
-
+    def from_value(cls, value: Any, *, scale_units: str = "dimensionless") -> "Loss":
+        """Normalize a loss and resolve explicit scales in the objective's units."""
         if value is None:
             return cls.l2()
-        if isinstance(value, cls):
-            return value
         if isinstance(value, str):
             return cls(kind=value)
         if isinstance(value, Mapping):
-            return cls.from_fs(value)
-        raise TypeError("loss must be a Loss, a kind name, or a mapping")
+            value = cls.from_fs(value)
+        if not isinstance(value, cls):
+            raise TypeError("loss must be a Loss, a kind name, or a mapping")
+        if is_quantity(value.delta):
+            return cls(
+                kind=value.kind, delta=_metric_scale(value.delta, scale_units, "delta")
+            )
+        if is_quantity(value.c2):
+            return cls(
+                kind=value.kind,
+                nu=value.nu,
+                c2=_metric_scale(value.c2, f"({scale_units})**2", "c2"),
+            )
+        return value
 
     def to_fs(self) -> Dict[str, Any]:
         """Serialize as ``objective`` in the imaging contract."""
 
+        resolved = Loss.from_value(self)
         payload: Dict[str, Any] = {"kind": self.kind}
         if self.kind in {"huber", "tukey"}:
-            payload["delta"] = self.delta
+            payload["delta"] = resolved.delta
         elif self.kind == "student_t":
-            payload["c2"] = self.c2
+            payload["c2"] = resolved.c2
             payload["nu"] = self.nu
         return payload
 
@@ -331,10 +372,17 @@ class Comparison:
     ``wavenumber`` compares the instantaneous wavenumber along the receiver
     line (see :meth:`wavenumber`); it takes the same observed inputs as
     ``phase_derivative`` and composes with it in one windowed misfit.
+
+    ``wasserstein`` compares time traces of a transient problem by squared
+    one-dimensional optimal transport (see :meth:`Misfit.wasserstein`).
     """
 
     kind: Literal[
-        "waveform", "phase_derivative", "spectral_derivative", "wavenumber"
+        "waveform",
+        "phase_derivative",
+        "spectral_derivative",
+        "wavenumber",
+        "wasserstein",
     ] = "waveform"
     source_derivative: Literal["frozen", "total"] = "frozen"
     relative_amplitude_floor: float = 0.01
@@ -352,10 +400,11 @@ class Comparison:
             "phase_derivative",
             "spectral_derivative",
             "wavenumber",
+            "wasserstein",
         }:
             raise ValueError(
                 "comparison kind must be 'waveform', 'phase_derivative', "
-                "'spectral_derivative', or 'wavenumber'"
+                "'spectral_derivative', 'wavenumber', or 'wasserstein'"
             )
         measure = str(self.measure).strip().lower()
         if measure not in {"wavenumber", "slowness"}:
@@ -587,8 +636,8 @@ class Comparison:
     def to_fs(self) -> Dict[str, Any]:
         """Serialize as ``comparison`` in the imaging contract."""
 
-        if self.kind == "waveform":
-            return {"kind": "waveform"}
+        if self.kind in {"waveform", "wasserstein"}:
+            return {"kind": self.kind}
         if self.kind == "spectral_derivative":
             return {
                 "kind": self.kind,
@@ -1060,6 +1109,56 @@ class ReceiverProjection:
 # ---------------------------------------------------------------------------
 
 
+# Dimensional hook parameters: a bare number is written with the default units
+# of its dimension in effect when the hook is serialized (the simulation's).
+_DIMENSIONAL_HOOK_PARAMS: Dict[str, Dict[str, str]] = {
+    "offset_taper": {"d0": "length", "d1": "length"},
+    "scholte_notch": {"phase_velocity": "velocity", "wavenumber": "wavenumber"},
+    "slow_velocity_mute": {"stop_velocity": "velocity", "pass_velocity": "velocity"},
+    "slow_velocity_pass": {"stop_velocity": "velocity", "pass_velocity": "velocity"},
+}
+
+
+def _dimensional_params(kind: str, params: Mapping[str, Any]) -> Dict[str, str]:
+    """Return ``{parameter: dimension}`` of a hook's dimensional parameters."""
+
+    if kind == "offset_taper" and params.get("scale") == "domain_fraction":
+        return {}
+    return _DIMENSIONAL_HOOK_PARAMS.get(kind, {})
+
+
+def _with_default_units(kind: str, params: Dict[str, Any]) -> None:
+    """Write bare dimensional parameters of a hook with their default units."""
+
+    for key, dimension in _dimensional_params(kind, params).items():
+        value = params.get(key)
+        if value is not None and not isinstance(value, Mapping):
+            params[key] = _with_units(value, dimension)
+
+
+def _ordered_magnitudes(
+    first: Any, second: Any, dimension: str
+) -> Optional[Tuple[float, float]]:
+    """Return two scalars in one unit, or ``None`` when that needs the defaults.
+
+    Bare numbers are read in the simulation's default units only when the hook
+    is serialized, so a bare and a unit-bearing value cannot be compared yet.
+    """
+
+    value_a, units_a = _physical_magnitude(first)
+    value_b, units_b = _physical_magnitude(second)
+    if units_a == units_b:
+        return value_a, value_b
+    if units_a is None or units_b is None:
+        return None
+    from frequensolve.units import Q_
+
+    try:
+        return value_a, float(Q_(value_b, units_b).to(units_a).magnitude)
+    except Exception as exc:
+        raise ValueError(f"values must both be {dimension}s") from exc
+
+
 def _taper_distance(value: Any, name: str, scale: str, units: Any) -> Any:
     if scale == "domain_fraction":
         if is_quantity(value) or isinstance(value, Mapping):
@@ -1079,7 +1178,7 @@ def _stage(stage: str) -> str:
 
 
 @dataclass(frozen=True)
-class Preprocess:
+class Preprocess(UnitInputs):
     """One ``fs-preprocess-hook-1`` object.
 
     Use the classmethods, one per Sauce built-in hook kind, to author hooks
@@ -1102,6 +1201,16 @@ class Preprocess:
     )
 
     _MAX_INLINE_TRACE_WEIGHTS: ClassVar[int] = 256
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        """Yield the bare dimensional parameters, read in the default units."""
+
+        yield from super()._unitless_inputs(defaults)
+        defaults = _as_unit_defaults(defaults)
+        for key, dimension in _dimensional_params(self.kind, self.params).items():
+            value = self.params.get(key)
+            if _is_unitless(value):
+                yield f"params[{key!r}]", defaults.unit_for(dimension), value
 
     def __post_init__(self) -> None:
         kind = str(self.kind).strip()
@@ -1218,9 +1327,11 @@ class Preprocess:
     ) -> "Preprocess":
         """Raised-cosine offset taper between ``d0`` and ``d1``.
 
-        With ``scale="absolute"`` the distances may carry units (Pint
-        quantities or ``units=``); with ``scale="domain_fraction"`` they are
-        fractions of the largest domain extent.
+        With ``scale="absolute"`` the distances are lengths: Pint
+        quantities, numbers in ``units=``, or bare numbers in the
+        simulation's default length (``m`` unless ``Project(units=...)`` says
+        otherwise); with ``scale="domain_fraction"`` they are fractions of the
+        largest domain extent.
         """
 
         mode_text = str(mode).strip().lower()
@@ -1237,9 +1348,8 @@ class Preprocess:
             "d0": _taper_distance(d0, "d0", scale_text, units),
             "d1": _taper_distance(d1, "d1", scale_text, units),
         }
-        d0_value, d0_units = _physical_magnitude(params["d0"])
-        d1_value, d1_units = _physical_magnitude(params["d1"])
-        if d0_units == d1_units and d1_value < d0_value:
+        ordered = _ordered_magnitudes(params["d0"], params["d1"], "length")
+        if ordered is not None and ordered[1] < ordered[0]:
             raise ValueError("offset_taper d1 must not be smaller than d0")
         if max_domain_fraction is not None:
             params["max_domain_fraction"] = _nonnegative_float(
@@ -1496,8 +1606,42 @@ class Preprocess:
 
         ``scale`` and ``frequency_derivative`` hold one broadcast value or one
         value per encoded RHS; complex values become ``[real, imaginary]``.
+        The same ``q`` multiplies the modeled data at every frequency of the
+        job (the derivative only enters spectral-derivative objectives), so
+        this hook cannot carry a per-frequency source spectrum. Put a
+        frequency-dependent source estimate on the acquisition instead, as
+        ``Acquisition(source_signature=...)``: Sauce applies a
+        :class:`~frequensolve.seismic.SourceSignature` frequency by frequency
+        and differentiates it in frequency::
+
+            spectrum = fs.seismic.TabulatedSpectrum(frequencies, q_of_f)
+            signature = fs.seismic.SourceSignature(
+                spectrum, frequencies=frequencies
+            )  # or {source_id: spectrum, ...} per physical source
         """
 
+        for value, label in ((scale, "scale"), (frequency_derivative, "derivative")):
+            array = None if callable(value) else np.asarray(value)
+            per_frequency = (
+                callable(value)
+                or "frequency" in getattr(value, "dims", ())
+                or (
+                    array is not None
+                    and array.ndim >= 2
+                    and not (
+                        array.ndim == 2
+                        and array.shape[-1] == 2
+                        and not np.iscomplexobj(array)
+                    )
+                )
+            )
+            if per_frequency:
+                raise ValueError(
+                    f"source_spectrum_correction takes one {label} value or one per "
+                    "source RHS, applied at every frequency; for a per-frequency "
+                    "source spectrum use fs.seismic.SourceSignature on the "
+                    "acquisition"
+                )
         scale_pairs = _complex_pairs(scale, "scale")
         derivative_pairs = _complex_pairs(frequency_derivative, "frequency_derivative")
         if len(scale_pairs) != len(derivative_pairs):
@@ -1546,7 +1690,8 @@ class Preprocess:
         """Smooth receiver-wavenumber notch around a Scholte ridge.
 
         Supply exactly one of ``phase_velocity`` (ridge at ``2*pi*f/v``) or
-        an angular ``wavenumber``; both may carry units.
+        an angular ``wavenumber``; both may carry units, and bare numbers are
+        in the simulation's default velocity or wavenumber units.
         """
 
         if (phase_velocity is None) == (wavenumber is None):
@@ -1586,15 +1731,18 @@ class Preprocess:
         spectral_derivative: Literal["total", "frozen"] = "total",
         name: Optional[str] = None,
     ) -> "Preprocess":
-        """Smooth apparent-velocity fan mute along a dense cable."""
+        """Smooth apparent-velocity fan mute along a dense cable.
+
+        Velocities may carry units; bare numbers are in the simulation's
+        default velocity (``m/s`` unless ``Project(units=...)`` says otherwise).
+        """
 
         if mode not in {"reject_slow", "keep_slow"}:
             raise ValueError(f"unsupported slow-velocity mute mode {mode!r}")
         stop = _positive_physical_scalar(stop_velocity, "stop_velocity")
         passed = _positive_physical_scalar(pass_velocity, "pass_velocity")
-        stop_value, stop_units = _physical_magnitude(stop)
-        pass_value, pass_units = _physical_magnitude(passed)
-        if stop_units == pass_units and pass_value <= stop_value:
+        ordered = _ordered_magnitudes(stop, passed, "velocity")
+        if ordered is not None and ordered[1] <= ordered[0]:
             raise ValueError("pass_velocity must exceed stop_velocity")
         tolerance = _finite_fraction(spacing_tolerance, "spacing_tolerance")
         if tolerance >= 1.0:
@@ -1632,9 +1780,8 @@ class Preprocess:
 
         stop = _positive_physical_scalar(stop_velocity, "stop_velocity")
         passed = _positive_physical_scalar(pass_velocity, "pass_velocity")
-        stop_value, stop_units = _physical_magnitude(stop)
-        pass_value, pass_units = _physical_magnitude(passed)
-        if stop_units == pass_units and pass_value <= stop_value:
+        ordered = _ordered_magnitudes(stop, passed, "velocity")
+        if ordered is not None and ordered[1] <= ordered[0]:
             raise ValueError("pass_velocity must exceed stop_velocity")
         tolerance = _finite_fraction(spacing_tolerance, "spacing_tolerance")
         if tolerance >= 1.0:
@@ -1664,6 +1811,7 @@ class Preprocess:
         """
 
         params = dict(self.params)
+        _with_default_units(self.kind, params)
         if self.kind == "trace_weight" and self._weight_values is not None:
             store = getattr(ctx, "store", None) if ctx is not None else None
             if store is None:
@@ -1854,7 +2002,7 @@ class ObjectiveTerm:
         )
 
 
-class Misfit:
+class Misfit(UnitInputs):
     """Data misfit: objective terms plus receiver-group and hook settings.
 
     Build one with the constructors :meth:`l2`, :meth:`huber`,
@@ -1876,6 +2024,8 @@ class Misfit:
         group_preprocess: Optional receiver-group-local hooks keyed by group.
         include_default_preprocess: Keep Sauce's legacy default hooks in
             addition to ``preprocess``.
+        windows: :class:`~frequensolve.imaging.TimeWindow` intervals of a
+            time-domain (transient) misfit; ``None`` compares the full record.
     """
 
     def __init__(
@@ -1891,7 +2041,9 @@ class Misfit:
         group_preprocess: Optional[Mapping[str, Any]] = None,
         include_default_preprocess: bool = False,
         noise_std: Any = None,
+        windows: Any = None,
     ) -> None:
+        self.windows: Optional[Tuple[TimeWindow, ...]] = time_windows(windows)
         self.noise_std = noise_std
         if noise_std is not None:
             if terms is not None or normalization is not None or weights is not None:
@@ -1947,6 +2099,14 @@ class Misfit:
             for name, hooks in dict(group_preprocess or {}).items()
         }
 
+    def _unit_children(self) -> Iterator[Tuple[str, Any]]:
+        """Yield the hooks and terms, whose bare dimensional parameters are reported."""
+
+        yield "preprocess", self.preprocess
+        yield "group_preprocess", self.group_preprocess
+        if self._terms is not None:
+            yield "terms", self._terms
+
     @staticmethod
     def _normalize_weights(weights: Any) -> Any:
         if weights is None:
@@ -1982,6 +2142,18 @@ class Misfit:
     def tukey(cls, delta: float, **options: Any) -> "Misfit":
         """Return a bisquare misfit that mutes residuals at the given cutoff."""
         return cls(loss=Loss.tukey(delta), **options)
+
+    @classmethod
+    def wasserstein(cls, windows: Any = None, **options: Any) -> "Misfit":
+        """Return a squared 1D Wasserstein misfit of time traces (transient FWI).
+
+        Each predicted/observed trace pair is scaled by the observed RMS,
+        mapped to positive mass with a softplus and normalized; the misfit is
+        the squared transport distance in seconds squared, summed over traces
+        and ``windows``.
+        """
+
+        return cls(comparison="wasserstein", windows=windows, **options)
 
     @classmethod
     def terms(cls, *terms: ObjectiveTerm, **options: Any) -> "Misfit":

@@ -733,3 +733,18 @@ def test_multiple_frequencies_have_distinct_keys_and_floor_groups(model_planes):
     np.testing.assert_array_equal(
         jets.through_order(2).predicted, jets.predicted[:, :3]
     )
+
+
+def test_group_rms_scattered_ids_and_silent_channel():
+    from frequensolve.imaging.spectral_attributes import _rms_floor
+
+    x = np.array([[1.0, 1j], [4j, 2], [3.0, 0], [0.0, 0]], complex)
+    groups = np.array(["left", "right", "left", "silent"])
+    np.testing.assert_allclose(
+        _rms_floor(x, groups, 0.02),
+        0.02
+        * np.array(
+            [np.sqrt(5.5), np.sqrt(20), np.sqrt(5.5), np.finfo(float).tiny ** 0.25]
+        ),
+        atol=0,
+    )

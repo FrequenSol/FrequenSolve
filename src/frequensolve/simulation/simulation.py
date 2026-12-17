@@ -7,12 +7,13 @@ import logging
 import pickle
 import types
 from dataclasses import dataclass, field
+from numbers import Number
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple, Union
 
 import numpy as np
 
-from frequensolve.geometry.frame import CoordinateSystem
+from frequensolve.geometry.frame import CoordinateSystem, _frames_in_scope
 from frequensolve.mesh.boundary_conditions import (
     BoundaryCondition,
     BoundaryConditions,
@@ -23,10 +24,24 @@ from frequensolve.mesh.mesh_manager import MeshManager
 from frequensolve.model.model import ModelBase
 from frequensolve.seismic.acquisition import Acquisition
 from frequensolve.seismic.receivers import CoordsArray
+from frequensolve.simulation._legacy_units import (
+    is_legacy_simulation_file,
+    legacy_unit_defaults,
+    migrate_legacy_simulation,
+    reading_legacy_input,
+    write_metadata,
+)
 from frequensolve.simulation.config import SimulationConfig
 from frequensolve.simulation.discretization import Discretization
 from frequensolve.simulation.solver import SolverConfig
-from frequensolve.units import UnitConfig
+from frequensolve.units import (
+    UnitConfig,
+    UnitDefaults,
+    UnitReport,
+    check_units,
+    reading_solver_input,
+    using_unit_defaults,
+)
 from frequensolve.util.atomic import atomic_write_json
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.encoders import CustomJSONEncoder
@@ -129,6 +144,22 @@ class BaseSimulation(SimulationConfig):
     discretization: Discretization = field(default_factory=Discretization)
     _project: Optional["Project"] = None
 
+    def __deepcopy__(self, memo: Dict[int, Any]) -> "BaseSimulation":
+        """Copy the simulation; the copy stays in the same project.
+
+        ``_project`` is a back-reference to the owning project, not part of
+        the simulation, so it is shared rather than cloned.
+        """
+
+        clone = self.__class__.__new__(self.__class__)
+        memo[id(self)] = clone
+        project = self.__dict__.get("_project")
+        if project is not None:
+            memo.setdefault(id(project), project)
+        for key, value in self.__dict__.items():
+            clone.__dict__[key] = copy.deepcopy(value, memo)
+        return clone
+
     def __post_init__(self):
         """Normalize member objects supplied as mappings or generators."""
 
@@ -150,6 +181,7 @@ class BaseSimulation(SimulationConfig):
             self.discretization = Discretization.from_fs(self.discretization)
 
     @classmethod
+    @reading_solver_input()
     def from_fs(cls, data: Dict) -> "BaseSimulation":
         """Dispatch a solver simulation payload to its registered Python class.
 
@@ -167,6 +199,7 @@ class BaseSimulation(SimulationConfig):
         raise ValueError(f"Unknown simulation class: {class_name}")
 
     @classmethod
+    @reading_solver_input()
     def load(cls, path: Union[str, Path], **kwargs) -> "SeismicSimulation":
         """Load a simulation JSON file and dispatch by its ``_type`` field.
 
@@ -185,7 +218,15 @@ class BaseSimulation(SimulationConfig):
         class_name = data["_type"]
         if class_name in class_registry:
             sim_class = class_registry[class_name]
-            sim = sim_class.from_fs(data)
+            if is_legacy_simulation_file(path):
+                # Saved before default units: bare numbers keep the units the
+                # SDK and solver read them in then.
+                data = migrate_legacy_simulation(data)
+                with reading_legacy_input():
+                    sim = sim_class.from_fs(data)
+                sim._legacy_unit_defaults = legacy_unit_defaults()
+            else:
+                sim = sim_class.from_fs(data)
             sim._file = path
             project = (
                 Path(project_path).expanduser().resolve()
@@ -220,7 +261,7 @@ class BaseSimulation(SimulationConfig):
             )
             self.mesh = MeshManager(self.mesh)
         ctx = ctx or ExportContext()
-        return {
+        payload = {
             "_type": self.__class__.__name__,
             **super().to_fs(ctx),
             **(
@@ -237,6 +278,30 @@ class BaseSimulation(SimulationConfig):
                 else {}
             ),
         }
+        mesh = payload.get("Mesh")
+        adapt_hp = None
+        if isinstance(mesh, dict) and isinstance(mesh.get("adapt"), dict):
+            adapt_hp = mesh["adapt"].pop("hp", None)
+        if adapt_hp is not None:
+            # Sauce reads adaptive hp p-order rules only from Solver/hp, so
+            # MeshManager.set_adapt(hp=...) is written there.
+            solver = payload.setdefault("Solver", {})
+            if "hp" in solver and solver["hp"] != adapt_hp:
+                raise ValueError(
+                    "hp is set both by mesh.set_adapt(hp=...) and by the solver "
+                    "settings with different values; set it in one place"
+                )
+            solver["hp"] = adapt_hp
+        if mesh is not None and self.model:
+            _resolve_surface_grading_names(mesh.get("adapt"), self.model)
+        if mesh is not None and self.BCs:
+            adapt = mesh["adapt"]
+            if "absorbing_resolution" not in adapt:
+                resolution = self.BCs._preset_absorbing_resolution()
+                if resolution is not None:
+                    adapt["absorbing_resolution"] = resolution
+                    adapt["_pml_preset_resolution"] = True
+        return payload
 
 
 @register_class
@@ -298,6 +363,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             dimension=self.dimension,
         )
         self._validate_azimuthal_mode()
+        self._validate_line_length()
         if self.project_path is None:
             raise ValueError(
                 "When initializing a simulation, you now must either call project.new_simulation() "
@@ -333,6 +399,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         ]
 
     @classmethod
+    @reading_solver_input()
     def from_fs(cls, data: Dict) -> "SeismicSimulation":
         """Build a seismic simulation from an ``fs-simulation-1`` payload.
 
@@ -357,6 +424,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             dimension=dimension,
             axisymmetric=axisymmetric,
             azimuthal_mode=data.pop("azimuthal_mode", None),
+            line_length=data.pop("line_length", None),
             project_path=project_path,
         )
 
@@ -391,6 +459,13 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             sim.mesh = MeshManager.from_fs(data.pop("Mesh"))
         if "BCs" in data:
             sim.BCs = BoundaryConditions.from_fs(data.pop("BCs"))
+        if sim.mesh and sim.mesh.adapt:
+            adapt_extra = sim.mesh.adapt.extra
+            if adapt_extra.pop("_pml_preset_resolution", False) and (
+                adapt_extra.get("absorbing_resolution")
+                == sim.BCs._preset_absorbing_resolution()
+            ):
+                adapt_extra.pop("absorbing_resolution", None)
         if "Solver" in data:
             sim.solver = SolverConfig.from_fs(data.pop("Solver"))
         if "Discretization" in data:
@@ -429,6 +504,9 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         file = self.save()
         sim_copy = self.__class__.load(file)
         sim_copy.name = name
+        # Reloading drops the project binding; the copy stays in this project
+        # so its jobs follow the project's settings, such as missing_units.
+        sim_copy._project = self._project
 
         for key, value in kwargs.items():
             setattr(sim_copy, key, value)
@@ -438,7 +516,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             if grp.coordinates.__class__.__name__ == "CoordsFromFile":
                 coord_ref = grp.coordinates
                 coords = coord_ref.get()
-                units = coord_ref.units or sim_copy.units.defaults.get("length")
+                units = coord_ref.units or sim_copy.unit_defaults().unit_for("length")
                 grp.coordinates = CoordsArray(
                     coordinates=coords,
                     units=units,
@@ -535,8 +613,29 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         )
         return _SimulationSurface(self, system)
 
+    def unit_defaults(self) -> UnitDefaults:
+        """Return the default units bare numbers of this simulation are read in.
+
+        ``units.defaults`` overrides the project's ``Project(units=...)``,
+        which overrides the built-in SI table.
+
+        Returns:
+            :class:`frequensolve.units.UnitDefaults`; ``.table()`` lists every
+            dimension with its units and where they come from.
+        """
+
+        project = getattr(self, "_project", None)
+        return UnitDefaults(
+            simulation=dict(self.units.defaults),
+            project=dict(getattr(project, "units", None) or {}),
+            legacy=dict(getattr(self, "_legacy_unit_defaults", None) or {}),
+        )
+
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
         """Serialize the complete seismic simulation to solver JSON.
+
+        Bare dimensional numbers are written with the units of
+        :meth:`unit_defaults`.
 
         Args:
             ctx: Optional export context.
@@ -545,12 +644,16 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             JSON-compatible ``fs-simulation-1`` payload.
         """
 
+        with using_unit_defaults(self.unit_defaults()), _frames_in_scope(self):
+            return self._to_fs(ctx)
+
+    def _to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
         self._synchronize_gravity_surface_loadings()
         ctx = copy.copy(ctx or self.export_context())
         ctx.physics = self.physics
         ctx.dimension = self.dimension
         if getattr(ctx, "default_length_units", None) is None:
-            ctx.default_length_units = self.units.defaults.get("length")
+            ctx.default_length_units = self.unit_defaults().unit_for("length")
         payload = super().to_fs(ctx)
         payload["schema"] = "fs-simulation-1"
         payload["_type"] = self.__class__.__name__
@@ -679,6 +782,12 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         indent = kwargs.get("indent", 3)
         return json.dumps(self.to_fs(), cls=CustomJSONEncoder, indent=indent, **kwargs)
 
+    def _save_path(self) -> Path:
+        """Return the JSON path :meth:`save` writes in the project layout."""
+
+        file = self.project_path / "simulations" / f"{self.name}" / f"{self.name}"
+        return file.with_suffix(".json").resolve()
+
     def save(self, **json_kwargs) -> Path:
         """Write the simulation JSON file under this simulation's project path.
 
@@ -696,8 +805,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
 
         self.relocate(self.project_path)
 
-        file = self.project_path / "simulations" / f"{self.name}" / f"{self.name}"
-        file = file.with_suffix(".json").resolve()
+        file = self._save_path()
         if not file.parent.exists():
             file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -711,6 +819,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
             file,
             _file_status(file),
         ):
+            write_metadata(file)
             return file
         self._saved_identity = None
         atomic_write_json(
@@ -736,6 +845,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
                     ctx.store.path,
                     reclaimed / (1024**3),
                 )
+        write_metadata(file)
         if identity is not None:
             self._saved_identity = (identity, file, _file_status(file))
         return file
@@ -744,6 +854,17 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         """Return whether the simulation passes SDK validation."""
 
         return self.validate().ok
+
+    def check_units(self) -> UnitReport:
+        """Find dimensional inputs of this simulation given as bare numbers.
+
+        Returns:
+            Report of each input without units, the units assumed for it and
+            where they come from. Print it to see a table.
+        """
+
+        with using_unit_defaults(self.unit_defaults()), _frames_in_scope(self):
+            return check_units(self)
 
     def validate(
         self,
@@ -766,11 +887,12 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
 
         from frequensolve.validation import validate_simulation
 
-        return validate_simulation(
-            self,
-            raise_errors=raise_errors,
-            allow_unverified_remote_files=allow_unverified_remote_files,
-        )
+        with using_unit_defaults(self.unit_defaults()), _frames_in_scope(self):
+            return validate_simulation(
+                self,
+                raise_errors=raise_errors,
+                allow_unverified_remote_files=allow_unverified_remote_files,
+            )
 
     def relocate(
         self,
@@ -838,6 +960,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
                         source_project_path=source_project_path,
                         target_project_path=target_project_path,
                     )
+        _bind_property_project_root(self.model, target_project_path)
 
         if not self.acquisition:
             return
@@ -962,6 +1085,23 @@ class _SimulationSurface:
         return None
 
 
+def _resolve_surface_grading_names(adapt: Any, model: Any) -> None:
+    """Write each surface grading with the surface name the solver registers.
+
+    A borehole surface is graded by its bare name, such as ``"casing_wall"``,
+    when one borehole owns it; the solver knows it as ``<borehole>_<name>``.
+    """
+
+    from frequensolve.model.layered.borehole import resolve_surface_reference
+
+    if not isinstance(adapt, dict):
+        return
+    for grading in adapt.get("surface_gradings") or []:
+        if isinstance(grading, dict) and isinstance(grading.get("surface"), str):
+            resolved, _ = resolve_surface_reference(model, grading["surface"])
+            grading["surface"] = resolved
+
+
 def _model_surface_name(surface: Union[str, int]) -> str:
     if isinstance(surface, int):
         return f"surface_{surface}"
@@ -1045,7 +1185,7 @@ def _relocate_owned_file_references(
     seen = set()
 
     def visit(value: Any) -> None:
-        if value is None or isinstance(value, (str, bytes, Path)):
+        if value is None or isinstance(value, (str, bytes, Path, Number)):
             return
         value_id = id(value)
         if value_id in seen:
@@ -1077,6 +1217,44 @@ def _relocate_owned_file_references(
                     ),
                 )
             elif (not name.startswith("_") or name == "_storage") and name != "extra":
+                visit(item)
+
+    visit(owner)
+
+
+def _bind_property_project_root(owner: Any, project_path: Path) -> None:
+    """Let the model's lazy file properties read project-relative paths.
+
+    Saved gridded properties load as references relative to the project root
+    (``simulations/<name>/<name>.h5``); sampling them, e.g. to plot the model,
+    reads the file from this root without changing their serialization.
+    """
+
+    from frequensolve.model.property import Property
+
+    seen = set()
+
+    def visit(value: Any) -> None:
+        if value is None or isinstance(value, (str, bytes, Path)):
+            return
+        if id(value) in seen:
+            return
+        seen.add(id(value))
+        if isinstance(value, Mapping):
+            for item in value.values():
+                visit(item)
+            return
+        if isinstance(value, (list, tuple, set)):
+            for item in value:
+                visit(item)
+            return
+        if not type(value).__module__.startswith("frequensolve."):
+            return
+        if isinstance(value, Property):
+            value._project_root = project_path
+            value.__dict__.pop("_file_data", None)
+        for name, item in vars(value).items():
+            if not name.startswith("_") and name != "extra":
                 visit(item)
 
     visit(owner)

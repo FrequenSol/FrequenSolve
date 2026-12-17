@@ -24,7 +24,7 @@ def test_center_mode_roundtrip_and_units():
 def test_path_default_unchanged():
     payload = fs.ReceiverFiber(gauge_length=10, points_per_gauge=129).to_fs()
     assert "coordinate_mode" not in payload
-    assert payload["channel_spacing"] == 10
+    assert payload["channel_spacing"] == {"value": 10, "units": "m"}
     assert fs.ReceiverFiber.from_fs(payload).to_fs() == payload
 
 
@@ -39,3 +39,12 @@ def test_centers_reject_conflicting_geometry(extra):
 def test_invalid_mode():
     with pytest.raises(ValueError, match="coordinate_mode"):
         fs.ReceiverFiber(gauge_length=10, coordinate_mode="unknown")
+
+
+@pytest.mark.parametrize(("mode", "count"), [("gauge_centers", 3), ("path", None)])
+def test_receiver_count_is_known_only_for_explicit_channels(mode, count):
+    fiber = fs.ReceiverFiber(gauge_length=10, points_per_gauge=9, coordinate_mode=mode)
+    group = fs.ReceiverGroup("das", fiber, [[0.0, 0.0], [20.0, 0.0], [40.0, 5.0]])
+    acquisition = fs.Acquisition(receiver_groups=[group])
+    assert group.known_output_size == count
+    assert acquisition.known_receiver_count() == count

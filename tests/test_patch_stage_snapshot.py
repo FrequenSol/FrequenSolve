@@ -294,6 +294,44 @@ def test_stage_cannot_recursively_copy_its_own_destination(tmp_path):
     assert not (tmp_path / "stage").exists()
 
 
+def test_full_domain_stage_pins_reference_and_candidate_separately(tmp_path):
+    from frequensolve.imaging.jobs import FWIOperatorJob
+    from frequensolve.simulation.simulation import BaseSimulation
+
+    simulation, _, baseline = _fixture(tmp_path)
+    stage = PatchStageSnapshot.publish(
+        tmp_path / "full", simulation, baseline, None, name="full", frequencies=[3, 7.5]
+    )
+    pinned = BaseSimulation.load(
+        stage.simulation_file, project_path=stage.manifest.parent
+    )
+    candidate = ControlStateFile(
+        {"model.vp": [0.3, 0.4]}, control_spaces=baseline.control_spaces
+    ).write(tmp_path / "candidate.h5")
+    job = FWIOperatorJob(
+        "matched_pml",
+        pinned,
+        [3],
+        action="linearize",
+        active=["model.vp"],
+        state="linearization.json",
+        control_state=candidate,
+        pml_stage=stage,
+    )
+    assert job.pml_stage.identity == stage.identity
+    assert job.control_state != stage.control_state
+    np.testing.assert_array_equal(
+        ControlStateFile.read(stage.control_state).blocks["model.vp"], [0.1, 0.3]
+    )
+    np.testing.assert_array_equal(
+        ControlStateFile.read(job.control_state).blocks["model.vp"], [0.3, 0.4]
+    )
+    with h5py.File(stage.control_state, "r+") as handle:
+        handle["controls/model.vp"][0] = 0.8
+    with pytest.raises(ValueError, match="input changed"):
+        stage.verify()
+
+
 def test_stage_job_roundtrip_and_input_identity(tmp_path):
     from frequensolve.imaging.jobs import FWIOperatorJob
     from tests.test_imaging_jobs import _assert_valid

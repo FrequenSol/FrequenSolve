@@ -16,7 +16,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
-    ClassVar,
     Dict,
     Mapping,
     Optional,
@@ -43,6 +42,14 @@ from frequensolve.simulation.simulation import (
     _file_status,
 )
 from frequensolve.simulation.task_index import TASK_INDEX_VERSION
+from frequensolve.units import (
+    _units_or_default,
+    contract_quantity,
+    contract_value,
+    reading_solver_input,
+    tagged_quantities_enabled,
+    writing_tagged_quantities,
+)
 from frequensolve.util.atomic import atomic_write_json
 from frequensolve.util.class_registry import class_registry
 from frequensolve.util.mixins import ExportContext
@@ -106,12 +113,13 @@ class JobSerializationMixin:
 
         def _project_path(self) -> Path: ...
 
-        frequency_independent: ClassVar[bool]
+        frequency_independent: bool
         _simulation_overrides_payload: Callable[[], dict[str, Any]]
 
         def export_context(self) -> ExportContext: ...
 
     @classmethod
+    @reading_solver_input()
     def load(
         cls,
         path: Union[PathLike[str], str, JobFileSource],
@@ -162,6 +170,7 @@ class JobSerializationMixin:
         return self.__class__.load(self.job_file)
 
     @classmethod
+    @reading_solver_input()
     def from_fs(
         cls,
         d: dict,
@@ -229,7 +238,11 @@ class JobSerializationMixin:
             "project_path": str(self._project_path()),
             "simulation": self._simulation_reference(project_relative=project_relative),
             "workflow": self.workflow,
-            **({"f_list": f_list} if f_list is not None else {}),
+            **(
+                {"f_list": contract_quantity(f_list, "Hz")}
+                if f_list is not None
+                else {}
+            ),
             "Outputs": self.outputs.to_fs(workflow=self.workflow),
         }
         payload.update(self._wavenumber_payload())
@@ -464,7 +477,7 @@ class JobSerializationMixin:
 
     @staticmethod
     def _decode_frequencies(value: Any) -> np.ndarray:
-        array = np.asarray(value)
+        array = np.asarray(contract_value(value, "Hz", "f_list"))
         if array.size == 0:
             raise ValueError("Job f_list must contain at least one frequency")
         if array.ndim == 1:
@@ -487,8 +500,9 @@ class JobSerializationMixin:
             payload["k_list"] = list(self.k_list)
         if self.k_weights is not None:
             payload["k_weights"] = list(self.k_weights)
-        if self.k_units is not None:
-            payload["k_units"] = self.k_units
+        if self.k_list is not None or self.k_units is not None:
+            # Bare wavenumbers use the default wavenumber units (1/m unless set).
+            payload["k_units"] = _units_or_default(self.k_units, "wavenumber")
         return payload
 
     def _simulation_path(self, *, project_relative: bool = False) -> str:
@@ -547,8 +561,12 @@ class JobSerializationMixin:
         """Hash one required file or a deterministic recursive directory tree."""
 
         path = Path(path)
+        from frequensolve.util.input_hashing import file_identity
+
         if path.is_file():
-            return {"kind": "file", "sha256": cls._sha256_file(path)}
+            token = file_identity(path, cls._sha256_file)
+            key = "metadata" if token.startswith("stat:") else "sha256"
+            return {"kind": "file", key: token}
         if path.is_dir():
             digest = hashlib.sha256()
             nfiles = 0
@@ -558,7 +576,7 @@ class JobSerializationMixin:
                     file = Path(root) / name
                     relative = file.relative_to(path).as_posix()
                     record = json.dumps(
-                        [relative, cls._sha256_file(file)],
+                        [relative, file_identity(file, cls._sha256_file)],
                         ensure_ascii=False,
                         separators=(",", ":"),
                     )
@@ -642,9 +660,35 @@ class JobSerializationMixin:
         )
 
     def effective_output_request_fingerprint(self) -> str:
-        """Return the canonical SHA-256 of the live output request."""
+        """Return the canonical SHA-256 of the live output request.
 
-        return self._sha256_payload(self.effective_output_request_payload())
+        A job saved for a solver that reads contract-unit quantities holds
+        them as ``{value, units}``; the same request written either way is the
+        same request, so the form the saved digest was taken in is used.
+        """
+
+        digest = self._sha256_payload(self.effective_output_request_payload())
+        saved = self._saved_output_request_digest()
+        if saved is None or saved == digest:
+            return digest
+        with writing_tagged_quantities(not tagged_quantities_enabled()):
+            other = self._sha256_payload(self.effective_output_request_payload())
+        return other if other == saved else digest
+
+    def _saved_output_request_digest(self) -> Optional[str]:
+        """Return the output-request digest stored in the saved job file."""
+
+        job_file = getattr(self, "_file", None)
+        if job_file is None or not Path(job_file).is_file():
+            return None
+        try:
+            saved = json.loads(Path(job_file).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        digest = (
+            saved.get("artifact_contract", {}).get("output_request", {}).get("digest")
+        )
+        return digest if isinstance(digest, str) else None
 
     def _set_output_request_fingerprint(
         self,

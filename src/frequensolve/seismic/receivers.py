@@ -30,16 +30,34 @@ import h5py
 import numpy as np
 import xarray as xr
 
-from frequensolve.geometry.frame import CoordinateValue, Direction, direction_to_fs
+from frequensolve.geometry.frame import (
+    CoordinateSystem,
+    CoordinateValue,
+    Direction,
+    _bare_coordinate_inputs,
+    _coordinate_frame,
+    _coordinate_units,
+    _frame_of,
+    _same_units,
+    _split_coordinate_quantities,
+    _unit_dimension,
+    direction_to_fs,
+)
 from frequensolve.geometry.grids import CartesianGrid, Grid
 from frequensolve.seismic.convolution import ConvolutionFilters
 from frequensolve.seismic.source_signature import ReceiverTransferFunction
 from frequensolve.seismic.sparse_survey import ReceiverSampling
 from frequensolve.units import (
+    UnitInputs,
+    _as_unit_defaults,
+    _is_unitless,
     _scalar_in_units,
+    _units_or_default,
+    _with_units,
+    default_units,
     is_quantity,
     unit_expression,
-    value_and_units_to_fs,
+    ureg,
 )
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.fields import canonical_field
@@ -198,6 +216,7 @@ class ReceiverComponent:
             Elastic-qualified names and tensor component suffixes are supported.
         direction: Optional measurement direction for vector fields.
         units: Optional output units for this component.
+        time_derivative: Integer power of the time derivative, from -2 to 2.
         weight: Optional constant complex weight applied to the component.
         transfer: Optional ReceiverTransferFunction mapping ideal to measured fields.
         response: Reserved for reciprocal surveys; not used for calibration.
@@ -208,6 +227,7 @@ class ReceiverComponent:
     expression: Optional[Dict[str, Any]] = None
     direction: Optional[Union[List[float], Direction]] = None
     units: Optional[str] = None
+    time_derivative: int = 0
     weight: Optional[Any] = None
     transfer: Optional[Any] = None
     response: Optional[Any] = dataclasses.field(default=None, repr=False)
@@ -217,6 +237,15 @@ class ReceiverComponent:
 
         if not isinstance(self.field, ReceiverExpression):
             self.field = canonical_field(self.field)
+        if (
+            isinstance(self.time_derivative, bool)
+            or not isinstance(self.time_derivative, Integral)
+            or not -2 <= self.time_derivative <= 2
+        ):
+            raise ValueError(
+                "Receiver time_derivative must be an integer between -2 and 2"
+            )
+        self.time_derivative = int(self.time_derivative)
         if self.weight is not None:
             _complex_to_fs(self.weight, label="receiver component weight")
 
@@ -234,7 +263,7 @@ class ReceiverComponent:
             raise ValueError(
                 "Typed receiver components need a simulation or explicit physics dimension"
             )
-        if self.units is not None:
+        if self.units is not None and self.time_derivative == 0:
             expression = expression.to(self.units)
         if self.direction is not None:
             if expression.rank != 1:
@@ -277,6 +306,9 @@ class ReceiverComponent:
                 if expression.rank == 0 or self.direction is not None
                 else f"{self.name}.{component.name}"
             )
+            component.time_derivative = self.time_derivative
+            if self.time_derivative:
+                component.units = self.units
             component.weight = self.weight
             component.transfer = self.transfer
             component.response = self.response
@@ -322,6 +354,11 @@ class ReceiverComponent:
             ),
             **({"units": self.units} if self.units is not None else {}),
             **(
+                {"time_derivative": self.time_derivative}
+                if self.time_derivative
+                else {}
+            ),
+            **(
                 {
                     "weight": _complex_to_fs(
                         self.weight,
@@ -354,16 +391,19 @@ class ReceiverComponent:
         if "direction" in data:
             data["direction"] = Direction.from_fs(data["direction"])
         field = canonical_field(data.get("field", data["name"]))
-        if data.get("time_derivative") == 1 and "expression" not in data:
+        time_derivative = data.get("time_derivative", 0)
+        if time_derivative == 1 and "expression" not in data:
             candidate = field.replace("strain", "strain_rate", 1)
             if _strain_rate_base(candidate) == field:
                 field = candidate
+                time_derivative = 0
         return cls(
             name=data["name"],
             field=field,
             expression=data.get("expression"),
             direction=data.get("direction"),
             units=data.get("units"),
+            time_derivative=time_derivative,
             weight=data.get("weight"),
             transfer=data.get("transfer"),
             response=data.get("response"),
@@ -461,29 +501,22 @@ class ReceiverWeightTable:
         )
 
 
-def _receiver_fiber_angle_degrees(angle: Any) -> float:
-    """Validate a fiber winding angle and return its value in degrees."""
+def _receiver_fiber_angle_quantity(angle: Any) -> Any:
+    """Return a fiber winding angle as a Pint quantity.
 
-    multiplier = 1.0
+    Plain numbers and mappings without ``units`` are in the default angle unit
+    (degrees unless the project or simulation sets another).
+    """
+
     if is_quantity(angle):
-        try:
-            value = angle.to("degree").magnitude
-        except Exception as exc:
-            raise ValueError(
-                "ReceiverFiber angle must be an angular quantity."
-            ) from exc
+        value, units = angle.magnitude, angle.units
     elif isinstance(angle, Mapping):
         if "value" not in angle:
             raise ValueError("ReceiverFiber angle quantity requires a value.")
         value = angle["value"]
-        units = unit_expression(angle.get("units", "deg")).strip()
-        if units in _RECEIVER_FIBER_RADIAN_UNITS:
-            multiplier = 180.0 / np.pi
-        elif units not in _RECEIVER_FIBER_DEGREE_UNITS:
-            raise ValueError("ReceiverFiber angle units must be degrees or radians.")
+        units = angle.get("units") or default_units("angle")
     else:
-        value = angle
-
+        value, units = angle, default_units("angle")
     if isinstance(value, (str, bytes, bool)):
         raise ValueError("ReceiverFiber angle must be a numeric scalar.")
     try:
@@ -492,8 +525,18 @@ def _receiver_fiber_angle_degrees(angle: Any) -> float:
         raise ValueError("ReceiverFiber angle must be a numeric scalar.") from exc
     if scalar.ndim != 0:
         raise ValueError("ReceiverFiber angle must be a numeric scalar.")
+    try:
+        quantity = ureg.Quantity(float(scalar), unit_expression(units))
+        quantity.to("degree")
+    except Exception as exc:
+        raise ValueError("ReceiverFiber angle must be an angular quantity.") from exc
+    return quantity
 
-    degrees = float(scalar) * multiplier
+
+def _receiver_fiber_angle_degrees(angle: Any) -> float:
+    """Validate a fiber winding angle and return its value in degrees."""
+
+    degrees = float(_receiver_fiber_angle_quantity(angle).m_as("degree"))
     if not np.isfinite(degrees) or not 0.0 < degrees < 90.0:
         raise ValueError(
             "ReceiverFiber angle must be strictly between 0 and 90 degrees."
@@ -502,22 +545,27 @@ def _receiver_fiber_angle_degrees(angle: Any) -> float:
 
 
 def _receiver_fiber_angle_to_fs(angle: Any) -> Any:
-    """Serialize a validated fiber winding angle for the solver."""
+    """Serialize a validated fiber winding angle in units the solver reads.
+
+    Degrees and radians keep their authored spelling; other angle units are
+    converted to degrees.
+    """
 
     degrees = _receiver_fiber_angle_degrees(angle)
-    if not is_quantity(angle):
-        return value_and_units_to_fs(angle)
-
-    payload = value_and_units_to_fs(angle)
-    units = str(payload["units"]).strip().lower()
-    if units in _RECEIVER_FIBER_DEGREE_UNITS | _RECEIVER_FIBER_RADIAN_UNITS:
-        return payload
+    quantity = _receiver_fiber_angle_quantity(angle)
+    units = (
+        unit_expression(angle["units"]).strip()
+        if isinstance(angle, Mapping) and angle.get("units")
+        else unit_expression(quantity.units)
+    )
+    if units.lower() in _RECEIVER_FIBER_DEGREE_UNITS | _RECEIVER_FIBER_RADIAN_UNITS:
+        return {"value": float(quantity.magnitude), "units": units}
     return {"value": degrees, "units": "deg"}
 
 
 @register_class
 @dataclass(kw_only=True)
-class ReceiverDevice(TypeTaggedMixin, ABC):
+class ReceiverDevice(UnitInputs, TypeTaggedMixin, ABC):
     """Abstract base class for a receiver device with measured components.
 
     Args:
@@ -532,6 +580,8 @@ class ReceiverDevice(TypeTaggedMixin, ABC):
     components: List[ReceiverComponent] = field(default_factory=list)
     transfer: Optional[ReceiverTransferFunction] = None
     response: Optional[Any] = dataclasses.field(default=None, repr=False)
+    _unit_inputs = {"sampling_interval": "time"}
+
     sampling_interval: float | None = None
 
     def __post_init__(self) -> None:
@@ -550,6 +600,7 @@ class ReceiverDevice(TypeTaggedMixin, ABC):
         direction: Optional[List[float]] = None,
         *,
         units: Optional[str] = None,
+        time_derivative: int = 0,
         weight: Optional[Any] = None,
         transfer: Optional[ReceiverTransferFunction] = None,
     ) -> "ReceiverComponent":
@@ -560,6 +611,7 @@ class ReceiverDevice(TypeTaggedMixin, ABC):
             field: String field name or typed physical field/expression to measure.
             direction: Optional measurement direction for vector fields.
             units: Optional output units.
+            time_derivative: Integer power of the time derivative, from -2 to 2.
             weight: Optional constant complex component weight.
             transfer: Optional transfer function at the physical receiver nodes.
 
@@ -572,6 +624,7 @@ class ReceiverDevice(TypeTaggedMixin, ABC):
             field=field,
             direction=direction,
             units=units,
+            time_derivative=time_derivative,
             weight=weight,
             transfer=transfer,
         )
@@ -625,6 +678,11 @@ class ReceiverDevice(TypeTaggedMixin, ABC):
 
         return int(point_count)
 
+    def known_output_receiver_count(self, point_count: int) -> Optional[int]:
+        """Return ``output_receiver_count``, or ``None`` when only the solver can count rows."""
+
+        return self.output_receiver_count(point_count)
+
     @classmethod
     def from_fs(cls, data: dict) -> "ReceiverDevice":
         """Deserialize a registered receiver-device payload."""
@@ -643,7 +701,8 @@ class ReceiverArray(ReceiverDevice):
 
     Args:
         offsets: Numeric matrix with shape ``(array_node, coordinate)``.
-        offset_units: Optional scalar or per-coordinate length units.
+        offset_units: Optional scalar or per-coordinate length units; bare
+            offsets otherwise use the simulation's default length.
         reduction: ``"mean"`` or ``"sum"`` combines the nodes around each
             coordinate; ``"none"`` retains every expanded node.
     """
@@ -689,6 +748,12 @@ class ReceiverArray(ReceiverDevice):
             raise ValueError("ReceiverArray reduction must be 'none', 'sum', or 'mean'")
         self.offsets = offsets
 
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        defaults = _as_unit_defaults(defaults)
+        yield from super()._unitless_inputs(defaults)
+        if self.offset_units is None and _is_unitless(self.offsets):
+            yield "offsets", defaults.unit_for("length"), self.offsets
+
     @property
     def node_count(self) -> int:
         """Return the number of physical receiver nodes around each coordinate."""
@@ -706,9 +771,11 @@ class ReceiverArray(ReceiverDevice):
 
         offset_units = self.offset_units
         if isinstance(offset_units, (list, tuple)):
-            offset_units = [unit_expression(units) for units in offset_units]
-        elif offset_units is not None:
-            offset_units = unit_expression(offset_units)
+            offset_units = [
+                _units_or_default(units, "length") for units in offset_units
+            ]
+        else:
+            offset_units = _units_or_default(offset_units, "length")
         return {
             "_type": "ReceiverArray",
             **ReceiverDevice.to_fs(self, ctx),
@@ -803,7 +870,10 @@ class EncodedReceiver(ReceiverDevice):
             if self.reduction not in {"sum", "mean"}:
                 raise ValueError("Convolution receivers require sum or mean reduction")
             if self.weights is None and self.weight_table is None:
-                self.weights = np.any(self.filters.taps != 0, axis=-1).astype(float)
+                # Preserve the canonical receiver axis when the aperture has two elements.
+                self.weights = np.any(self.filters.taps != 0, axis=-1).astype(
+                    np.complex64
+                )
         if self.reduction not in {"none", "sum", "mean"}:
             raise ValueError(
                 "EncodedReceiver reduction must be 'none', 'sum', or 'mean'"
@@ -1247,7 +1317,10 @@ class ReceiverFiber(ReceiverDevice):
     response over a length.
 
     The response is integrated over the gauge length using either a reusable
-    sample spacing or a requested number of points per gauge.
+    sample spacing or a requested number of points per gauge. Lengths accept
+    Pint quantities; bare lengths are read in the simulation's default length
+    (metres unless the project or simulation sets another) and a bare
+    ``angle`` in the default angle unit (degrees unless set).
 
     Args:
         name: Optional device name.
@@ -1267,7 +1340,8 @@ class ReceiverFiber(ReceiverDevice):
             ``pitch``.
         pitch: Optional helical-fiber pitch, mutually exclusive with ``angle``.
         angle: Optional helical-fiber winding angle from the cable axis,
-            mutually exclusive with ``pitch``. Plain numbers are degrees;
+            mutually exclusive with ``pitch``. Plain numbers are in the
+            default angle unit (degrees unless set);
             unit-aware angular quantities are also accepted.
         transfer: Optional dimensionless ReceiverTransferFunction (export via a group).
         response: Reserved for reciprocal surveys; not used for calibration.
@@ -1277,6 +1351,16 @@ class ReceiverFiber(ReceiverDevice):
         ValueError: If ``gauge_length`` is omitted or ``points_per_gauge`` is
             not positive, or if the helical-fiber geometry is invalid.
     """
+
+    _unit_inputs = {
+        **ReceiverDevice._unit_inputs,
+        "gauge_length": "length",
+        "channel_spacing": "length",
+        "sample_spacing": "length",
+        "radius": "length",
+        "pitch": "length",
+        "angle": "angle",
+    }
 
     gauge_length: Any = None
     channel_spacing: Optional[Any] = None
@@ -1344,6 +1428,19 @@ class ReceiverFiber(ReceiverDevice):
         self.angle = angle
         self._validate_helical_geometry()
 
+    def known_output_receiver_count(self, point_count: int) -> Optional[int]:
+        """Gauge centers are channels; the solver places path-mode channels on its cable curve."""
+
+        if self.coordinate_mode == "path":
+            return None
+        return super().known_output_receiver_count(point_count)
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        for name, units, value in super()._unitless_inputs(defaults):
+            # The defaulted channel spacing is the gauge length the user gave.
+            if name != "channel_spacing" or value is not self.gauge_length:
+                yield name, units, value
+
     def to_fs(self, ctx: Optional[ExportContext] = None) -> dict:
         """Serialize this fiber receiver device for solver input."""
 
@@ -1351,20 +1448,20 @@ class ReceiverFiber(ReceiverDevice):
         data = {
             "_type": self.__class__.__name__,
             **super().to_fs(ctx),
-            "gauge_length": value_and_units_to_fs(self.gauge_length),
+            "gauge_length": _with_units(self.gauge_length, "length"),
         }
         if self.channel_spacing is not None:
-            data["channel_spacing"] = value_and_units_to_fs(self.channel_spacing)
+            data["channel_spacing"] = _with_units(self.channel_spacing, "length")
         if self.coordinate_mode != "path":
             data["coordinate_mode"] = self.coordinate_mode
         if self.sample_spacing is not None:
-            data["sample_spacing"] = value_and_units_to_fs(self.sample_spacing)
+            data["sample_spacing"] = _with_units(self.sample_spacing, "length")
         if self.points_per_gauge is not None:
             data["points_per_gauge"] = self.points_per_gauge
         if self.radius is not None:
-            data["radius"] = value_and_units_to_fs(self.radius)
+            data["radius"] = _with_units(self.radius, "length")
         if self.pitch is not None:
-            data["pitch"] = value_and_units_to_fs(self.pitch)
+            data["pitch"] = _with_units(self.pitch, "length")
         if self.angle is not None:
             data["angle"] = _receiver_fiber_angle_to_fs(self.angle)
         return data
@@ -1514,7 +1611,7 @@ class ReceiverCoords(TypeTaggedMixin, ABC):
 
 @register_class
 @dataclass(kw_only=True)
-class CoordsFromFile(ReceiverCoords):
+class CoordsFromFile(UnitInputs, ReceiverCoords):
     """Receiver coordinates stored in a file.
 
     Args:
@@ -1522,15 +1619,20 @@ class CoordsFromFile(ReceiverCoords):
             or project context when serialized/read.
         format: Coordinate file format. Currently ``"HDF5"``.
         dset: HDF5 dataset name. Defaults to ``"coords"``.
-        units: Optional coordinate units.
-        system: Optional coordinate-system name.
+        units: Optional coordinate units: one unit, or one per component in a
+            system with angle axes. A ``units`` attribute on the dataset gives
+            them otherwise and must agree when both are set. Bare lengths are
+            in the simulation's default length and bare angles in the system's
+            ``angle_units`` or the default angle (degrees).
+        system: Optional coordinate-system name; the dataset's ``system``
+            attribute gives it otherwise.
         hash: Optional content hash for freshness checks.
     """
 
     file: Path
     format: Literal["HDF5"]
     dset: Optional[str] = None
-    units: Optional[str] = None
+    units: Optional[Any] = None
     system: Optional[str] = None
     hash: Optional[str] = None
 
@@ -1539,7 +1641,7 @@ class CoordsFromFile(ReceiverCoords):
         file: Optional[Union[str, Path]] = None,
         format: Literal["HDF5"] = "HDF5",
         dset: Optional[str] = None,
-        units: Optional[str] = None,
+        units: Optional[Any] = None,
         system: Optional[str] = None,
         hash: Optional[str] = None,
         **kwargs,
@@ -1559,7 +1661,9 @@ class CoordsFromFile(ReceiverCoords):
         self.format = format
         self.dset = dset
         self.units = units
-        self.system = system
+        self.system, frame = _coordinate_frame(system)
+        if frame is not None:
+            self.__dict__["_frame"] = frame
         self.hash = hash
         self._hash_cache: Optional[tuple[tuple[Any, ...], str]] = None
         self._bounds_cache: Optional[
@@ -1658,25 +1762,98 @@ class CoordsFromFile(ReceiverCoords):
             return Path(project_path) / file
         return file
 
-    def _hdf5_metadata(self, ctx=None) -> Tuple[Optional[str], Optional[str]]:
+    def _hdf5_metadata(
+        self, ctx: Optional[ExportContext] = None
+    ) -> Tuple[Optional[Any], Optional[str]]:
+        units, system, _ = self._hdf5_dataset_info(ctx)
+        return units, system
+
+    def _hdf5_dataset_info(
+        self, ctx=None
+    ) -> Tuple[Optional[Any], Optional[str], Optional[int]]:
+        """Return the dataset's ``units`` and ``system`` and its component count."""
+
         if self.format != "HDF5":
-            return None, None
+            return None, None, None
         file = self._local_file(ctx)
         dataset = self.dset or "coords"
         if not file.exists():
-            return None, None
+            return None, None, None
         try:
             with h5py.File(file, "r") as h5:
                 if dataset not in h5:
-                    return None, None
-                attrs = h5[dataset].attrs
-                units = _h5_attr_string(attrs.get("units"))
+                    return None, None, None
+                dset = h5[dataset]
+                attrs = dset.attrs
+                units = _h5_attr_units(attrs.get("units"))
                 system = _h5_attr_string(
                     attrs.get("system", attrs.get("coordinate_system"))
                 )
-                return units, system
+                width = 1 if dset.ndim == 1 else int(dset.shape[-1])
+                return units, system, width
         except OSError:
-            return None, None
+            return None, None, None
+
+    def _payload_units(self, ctx: Optional[ExportContext] = None) -> Any:
+        """Return the units written for the file's coordinates.
+
+        The dataset's ``units`` attribute is written when it has one (the
+        solver requires the two to agree); otherwise the given units, or the
+        default length, expanded to one unit per component in a system with
+        angle axes.
+
+        Raises:
+            ValueError: The given units and the attribute disagree, or one
+                attribute unit leaves the length axes of an angular system
+                without units.
+        """
+
+        file_units, file_system, width = self._hdf5_dataset_info(ctx)
+        system = self.system or file_system
+        stashed = self.__dict__.get("_frame")
+        frame = _frame_of(system, stashed)
+
+        def expand(units: Any) -> Any:
+            return _coordinate_units(
+                system, width, units, what="Receiver coordinate", frame=stashed
+            )
+
+        if file_units is None:
+            return expand(
+                self.units if self.units is not None else _ctx_length_units(ctx)
+            )
+        written = expand(file_units)
+        if isinstance(file_units, str):
+            dims = (
+                None if frame is None or width is None else frame.component_dims(width)
+            )
+            if frame is not None and dims is not None and "angle" in dims:
+                if _unit_dimension(file_units) != "length" and "length" in dims:
+                    raise ValueError(
+                        f"Coordinate units attribute {file_units!r} of "
+                        f"{self._local_file(ctx)} gives the length axes of "
+                        f"coordinate system {frame.name!r} no units; store one "
+                        "unit per component"
+                    )
+            written = unit_expression(file_units)
+        if self.units is not None and not _same_units(
+            expand(self.units), expand(file_units)
+        ):
+            raise ValueError(
+                f"Receiver coordinate units {self.units!r} disagree with the units "
+                f"attribute {file_units!r} of {self._local_file(ctx)}"
+            )
+        return written
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        """Report the file's coordinates when neither they nor ``units`` have units.
+
+        They are then written in the default length (:meth:`_payload_units`),
+        also when the file cannot be read here.
+        """
+
+        if self.units is None and self._hdf5_dataset_info()[0] is None:
+            yield "file", _as_unit_defaults(defaults).unit_for("length"), None
 
     def _fill_metadata_from_file(self, ctx=None) -> None:
         if self.units is not None and self.system is not None:
@@ -1694,6 +1871,8 @@ class CoordsFromFile(ReceiverCoords):
         if not file.exists():
             return None
         dataset = self.dset or "coords"
+        units = self._payload_units(ctx)
+        system = self.system or self._hdf5_metadata(ctx)[1]
         try:
             with h5py.File(file, "r") as h5:
                 if dataset not in h5:
@@ -1705,9 +1884,8 @@ class CoordsFromFile(ReceiverCoords):
                     dataset,
                     dset.shape,
                     str(dset.dtype),
-                    self.units,
-                    self.system,
-                    getattr(ctx, "default_length_units", None),
+                    json.dumps(units),
+                    system,
                 )
                 if self._hash_cache is not None and self._hash_cache[0] == signature:
                     return self._hash_cache[1]
@@ -1720,19 +1898,12 @@ class CoordsFromFile(ReceiverCoords):
                     coordinate = ["x", "y", "z"]
                 else:
                     coordinate = list(range(width))
-                file_units, file_system = self._hdf5_metadata(ctx)
-                units = (
-                    self.units
-                    or file_units
-                    or getattr(ctx, "default_length_units", None)
-                )
-                system = self.system or file_system
                 metadata = {
                     "dtype": str(dset.dtype),
                     "shape": tuple(int(value) for value in dset.shape),
                     "dims": ["receiver", "coordinate"],
                     "coordinate": coordinate,
-                    "units": unit_expression(units) if units is not None else None,
+                    "units": units,
                     "system": system,
                 }
                 hasher = blake3.blake3()
@@ -1841,9 +2012,8 @@ class CoordsFromFile(ReceiverCoords):
         """Serialize file-backed receiver coordinates for solver input."""
 
         rel_path = self._relative_file(ctx)
-        default_units = getattr(ctx, "default_length_units", None)
-        units = self.units if self.units is not None else default_units
-        system = self.system
+        units = self._payload_units(ctx)
+        system = self.system or self._hdf5_metadata(ctx)[1]
 
         if self.format == "HDF5":
             file = str(rel_path)
@@ -1858,7 +2028,7 @@ class CoordsFromFile(ReceiverCoords):
             "dataset": dataset,
             "format": self.format,
             **({"hash": file_hash} if file_hash is not None else {}),
-            **({"units": unit_expression(units)} if units is not None else {}),
+            "units": units,
             **({"system": system} if system is not None else {}),
         }
 
@@ -1870,13 +2040,44 @@ class CoordsGrid(ReceiverCoords):
 
     Args:
         grid: Cartesian grid defining receiver locations.
-        units: Optional coordinate units override.
-        system: Optional coordinate-system name override.
+        units: Optional units for a grid that has none (see
+            :class:`CartesianGrid`); they must agree with the grid's own.
+        system: Optional coordinate-system name for a grid that has none.
     """
 
     grid: CartesianGrid
-    units: Optional[str] = None
+    units: Optional[Any] = None
     system: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        # The solver reads the grid's own units and system.
+        self.grid = self._export_grid()
+
+    def _export_grid(self) -> CartesianGrid:
+        """Return the grid with this object's units and system applied.
+
+        Raises:
+            ValueError: The grid already has other units or another system.
+        """
+
+        grid = self.grid
+        changes: Dict[str, Any] = {}
+        if self.system is not None and self.system != grid.system:
+            if grid.system is not None:
+                raise ValueError(
+                    f"CoordsGrid system {self.system!r} differs from its grid's "
+                    f"system {grid.system!r}"
+                )
+            changes["system"] = self.system
+        if self.units is not None:
+            if grid.units is None:
+                changes["units"] = self.units
+            elif not _same_units(self.units, grid.units):
+                raise ValueError(
+                    f"CoordsGrid units {self.units!r} differ from its grid's units "
+                    f"{grid.units!r}"
+                )
+        return dataclasses.replace(grid, **changes) if changes else grid
 
     @property
     def size(self) -> int:
@@ -1947,11 +2148,12 @@ class CoordsGrid(ReceiverCoords):
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
         """Serialize grid receiver coordinates for solver input."""
 
-        payload = {"_type": self.__class__.__name__, "grid": self.grid.to_fs(ctx)}
-        if self.units is not None:
-            payload["units"] = unit_expression(self.units)
-        if self.system is not None:
-            payload["system"] = self.system
+        grid = self._export_grid().to_fs(ctx)
+        payload = {"_type": self.__class__.__name__, "grid": grid}
+        if grid.get("units") is not None:
+            payload["units"] = copy.deepcopy(grid["units"])
+        if grid.get("system") is not None:
+            payload["system"] = grid["system"]
         return payload
 
     @classmethod
@@ -1965,12 +2167,16 @@ class CoordsGrid(ReceiverCoords):
         )
 
 
-class CoordsSurfaceCarpet(ReceiverCoords):
+class CoordsSurfaceCarpet(UnitInputs, ReceiverCoords):
     """Receiver coordinates on a surface-relative tensor-product carpet.
 
     The carpet is kept in compact axis form until values are explicitly
-    requested or exported to HDF5.
+    requested or exported to HDF5. Quantities set the carpet's ``units``;
+    without any, the bare axes and offset are read in the simulation's
+    default length when exported.
     """
+
+    _unit_inputs = {"x": "length", "y": "length", "offset": "length"}
 
     def __init__(
         self,
@@ -1981,10 +2187,17 @@ class CoordsSurfaceCarpet(ReceiverCoords):
         units: Optional[Any] = None,
         system: Optional[str] = None,
     ) -> None:
+        if units is None:
+            # Quantities set the carpet's units; bare axes stay in the default.
+            units = (
+                _first_quantity_units(x)
+                or _first_quantity_units(y)
+                or _first_quantity_units(offset)
+            )
         self.x = _surface_carpet_axis("x", x, units)
         self.y = None if y is None else _surface_carpet_axis("y", y, units)
-        self.offset = float(offset)
-        self.units = units
+        self.offset = _surface_carpet_scalar("offset", offset, units)
+        self.units = unit_expression(units) if units is not None else None
         self.system = system
 
     @classmethod
@@ -2152,17 +2365,20 @@ class CoordsSurfaceCarpet(ReceiverCoords):
             dtype=dtype,
         )
 
+    def _payload_units(self, ctx: Optional[ExportContext] = None) -> Any:
+        """Return the units written for the carpet coordinates."""
+
+        units = self.units if self.units is not None else _ctx_length_units(ctx)
+        return _coordinate_units(
+            self.system, self.dimension, units, what="Receiver coordinate"
+        )
+
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
         """Serialize inline when no HDF5 export context is available."""
 
-        units = (
-            self.units
-            if self.units is not None
-            else getattr(ctx, "default_length_units", None)
-        )
         return CoordsArray(
             coordinates=self.get(),
-            units=units,
+            units=self._payload_units(ctx),
             system=self.system,
         ).to_fs(ctx)
 
@@ -2188,32 +2404,49 @@ class CoordsSurfaceCarpet(ReceiverCoords):
 
 @register_class
 @dataclass(kw_only=True)
-class CoordsArray(ReceiverCoords):
+class CoordsArray(UnitInputs, ReceiverCoords):
     """Receiver coordinates stored as an xarray/numpy array.
 
     Args:
         coordinates: Coordinate array with shape ``(n_receivers, dimension)``.
-            xarray input may carry ``units`` and ``system`` attributes.
-        units: Optional coordinate units.
-        system: Optional coordinate-system name.
+            xarray input may carry ``units`` and ``system`` attributes. Pint
+            quantities set the units of their components.
+        units: Optional coordinate units: one unit, or one per component in a
+            system with angle axes. One unit applies to the components of its
+            dimension. Bare lengths are in the simulation's default length and
+            bare angles (``theta``, ``lon``, ...) in the system's
+            ``angle_units`` or the default angle (degrees); the units of every
+            component are written.
+        system: Optional coordinate-system name (or the system itself).
 
     Raises:
         ValueError: If a NumPy coordinate array is not two-dimensional with two
             or three coordinate columns.
     """
 
+    _unit_inputs = {"coordinates": "length"}
+
     coordinates: Union[xr.DataArray, np.ndarray]
-    units: Optional[str] = None
+    units: Optional[Any] = None
     system: Optional[str] = None
 
     def __post_init__(self):
+        self.system, frame = _coordinate_frame(self.system)
+        if frame is not None:
+            self.__dict__["_frame"] = frame
         if isinstance(self.coordinates, xr.DataArray):
             if self.units is None:
-                self.units = self.coordinates.attrs.get("units")
+                self.units = _h5_attr_units(self.coordinates.attrs.get("units"))
             if self.system is None:
                 self.system = self.coordinates.attrs.get("system")
             self.coordinates = self.coordinates.astype(np.float64, copy=False)
+        elif _first_quantity_units(self.coordinates) is not None:
+            self.coordinates, self.units = _split_coordinate_quantities(
+                self.coordinates, self.units, self._frame()
+            )
 
+        if isinstance(self.coordinates, (list, tuple)):
+            self.coordinates = np.asarray(self.coordinates, dtype=np.float64)
         if isinstance(self.coordinates, np.ndarray):
             self.coordinates = np.asarray(self.coordinates, dtype=np.float64)
             if self.coordinates.ndim != 2:
@@ -2234,6 +2467,34 @@ class CoordsArray(ReceiverCoords):
                 )
             else:
                 raise ValueError("Coordinates array must have 2 or 3 columns")
+
+    def _frame(self) -> Optional[CoordinateSystem]:
+        return _frame_of(self.system, self.__dict__.get("_frame"))
+
+    def _payload_units(self, ctx: Optional[ExportContext] = None) -> Any:
+        """Return the units written for these coordinates.
+
+        One unit outside systems with angle axes; one per component in them.
+        """
+
+        units = self.units if self.units is not None else _ctx_length_units(ctx)
+        return _coordinate_units(
+            self.system,
+            int(np.shape(self.coordinates)[-1]),
+            units,
+            what="Receiver coordinate",
+            frame=self.__dict__.get("_frame"),
+        )
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        yield from _bare_coordinate_inputs(
+            "coordinates",
+            self.get(),
+            self.units,
+            self.system,
+            defaults,
+            self.__dict__.get("_frame"),
+        )
 
     @property
     def size(self) -> int:
@@ -2294,33 +2555,38 @@ class CoordsArray(ReceiverCoords):
         if not file.parent.exists():
             file.parent.mkdir(parents=True)
 
+        units = self.units
+        if isinstance(units, (list, tuple)) and any(entry is None for entry in units):
+            units = self._payload_units()
         if format == "HDF5":
             with h5py.File(file, "w") as f:
                 dset = f.create_dataset(
                     "coords", data=np.asarray(self.coordinates, dtype=np.float64)
                 )
-                if self.units is not None:
-                    dset.attrs["units"] = unit_expression(self.units)
+                if units is not None:
+                    dset.attrs["units"] = _h5_units_value(units)
                 if self.system is not None:
                     dset.attrs["system"] = self.system
         else:
             raise NotImplementedError(f"Format {format} not implemented")
 
-        return CoordsFromFile(
+        coords = CoordsFromFile(
             file=file,
             dset="coords",
             format=format,
-            units=self.units,
+            units=units,
             system=self.system,
         )
+        if "_frame" in self.__dict__:
+            coords.__dict__["_frame"] = self.__dict__["_frame"]
+        return coords
 
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
         """Serialize inline receiver coordinates for solver input."""
 
         values = np.asarray(self.coordinates, dtype=np.float64).tolist()
         payload = {"_type": self.__class__.__name__, "value": values}
-        if self.units is not None:
-            payload["units"] = unit_expression(self.units)
+        payload["units"] = self._payload_units(ctx)
         if self.system is not None:
             payload["system"] = self.system
         return payload
@@ -2333,6 +2599,13 @@ class CoordsArray(ReceiverCoords):
         return cls(
             coordinates=coords, units=data.get("units"), system=data.get("system")
         )
+
+
+def _ctx_length_units(ctx: Any) -> str:
+    """Return the export's default length units, else the active default."""
+
+    units = getattr(ctx, "default_length_units", None)
+    return unit_expression(units) if units else default_units("length")
 
 
 def _surface_carpet_axis(name: str, values: Any, units: Optional[Any]) -> np.ndarray:
@@ -2416,6 +2689,37 @@ def _strip_coordinate_quantities(value: Any, units: Any) -> Any:
     return value
 
 
+def _h5_attr_units(value: Any) -> Optional[Any]:
+    """Return a coordinate ``units`` attribute: one unit, a list, or ``None``."""
+
+    if value is None:
+        return None
+    if isinstance(value, (bytes, str)):
+        text = value.decode() if isinstance(value, bytes) else value
+        return text.strip() or None
+    entries = np.asarray(value).reshape(-1).tolist()
+    texts = [
+        (entry.decode() if isinstance(entry, bytes) else str(entry)).strip()
+        for entry in entries
+    ]
+    if not any(texts):
+        return None
+    if len(texts) == 1:
+        return texts[0]
+    return [text or None for text in texts]
+
+
+def _h5_units_value(units: Any) -> Any:
+    """Return coordinate units in a form h5py writes as an attribute."""
+
+    if isinstance(units, (list, tuple)):
+        return np.asarray(
+            [unit_expression(entry) for entry in units],
+            dtype=h5py.string_dtype(encoding="utf-8"),
+        )
+    return unit_expression(units)
+
+
 def coordinate_array_metadata(
     coords: Any,
 ) -> Tuple[np.ndarray, Optional[Any], Optional[str]]:
@@ -2423,7 +2727,9 @@ def coordinate_array_metadata(
 
     Pint quantities intentionally become magnitudes here, with their units
     carried on the receiver/source coordinate object instead of being stripped
-    implicitly by NumPy.
+    implicitly by NumPy. In a system with angle axes, or when the quantities
+    of different components differ in dimension, the units are one entry per
+    component (``None`` for bare components).
 
     Args:
         coords: Raw coordinate array, Pint quantity, or ``CoordinateValue``.
@@ -2434,17 +2740,17 @@ def coordinate_array_metadata(
 
     system = None
     explicit_units = None
+    frame = None
     if isinstance(coords, CoordinateValue):
         explicit_units = coords.units
         system = coords.system
+        frame = coords.__dict__.get("_frame")
         coords = coords.value
-
-    quantity_units = _first_quantity_units(coords)
-    units = explicit_units if explicit_units is not None else quantity_units
-    if quantity_units is not None:
-        coords = _strip_coordinate_quantities(coords, units)
-
-    return np.asarray(coords, dtype=np.float64), units, system
+    system, frame = _coordinate_frame(system, frame)
+    values, units = _split_coordinate_quantities(
+        coords, explicit_units, _frame_of(system, frame)
+    )
+    return values, units, system
 
 
 # ----------------------------------------------------------------------
@@ -2497,6 +2803,18 @@ class ReceiverGroup(ExtraFieldsMixin):
         """Return the receiver-row count written by this group's device."""
 
         return self.device.output_receiver_count(self.size)
+
+    @property
+    def known_output_size(self) -> Optional[int]:
+        """Return the solver's logical receiver count, or ``None`` when only it can count them."""
+
+        if self.extra.get("n_avg", 1) != 1:
+            return None
+        sampling = self.extra.get("motion_sampling")
+        if isinstance(sampling, Mapping) and sampling.get("transient"):
+            # Expanded transient motion records one trace per logical receiver.
+            return int(sampling["receiver_count"])
+        return self.device.known_output_receiver_count(self.size)
 
     @property
     def grid(self) -> Optional[CartesianGrid]:
@@ -2671,6 +2989,8 @@ class ReceiverGroup(ExtraFieldsMixin):
         if isinstance(coords, CoordinateValue):
             values, units, system = coordinate_array_metadata(coords)
             out = CoordsArray(coordinates=values, units=units, system=system)
+            if coords.__dict__.get("_frame") is not None:
+                out.__dict__.setdefault("_frame", coords.__dict__["_frame"])
         elif isinstance(coords, ReceiverCoords):
             return coords
         elif isinstance(coords, xr.DataArray):
@@ -2694,6 +3014,58 @@ class ReceiverGroup(ExtraFieldsMixin):
             raise ValueError(f"Unknown coordinates type: {type(coords)}")
         return out
 
+    def _coordinates_file_payload(
+        self,
+        coords: Union["CoordsSurfaceCarpet", "CoordsArray"],
+        ctx: ExportContext,
+    ) -> Dict[str, Any]:
+        """Write large inline coordinates to HDF5 and return the file payload."""
+
+        coordinate_units = coords._payload_units(ctx)
+        attrs: Dict[str, Any] = {
+            "fs_kind": "receiver_coordinates",
+            "units": _h5_units_value(coordinate_units),
+        }
+        if coords.system is not None:
+            attrs["system"] = coords.system
+        store = getattr(ctx, "store", None)
+        if store is not None:
+            dataset = f"inputs/acquisition/receivers/{self.name}/coordinates"
+        else:
+            assert ctx.path is not None
+            file = ctx.path / self.name / "coords.h5"
+            if isinstance(coords, CoordsArray):
+                dump = CoordsArray(
+                    coordinates=coords.coordinates,
+                    units=coordinate_units,
+                    system=coords.system,
+                )
+                dump.__dict__.update(
+                    {k: v for k, v in coords.__dict__.items() if k == "_frame"}
+                )
+                return dump.to_file(file_name=file, format="HDF5").to_fs(ctx)
+            store = SimulationStore(file, project_path=ctx.project_path)
+            dataset = "coords"
+        if isinstance(coords, CoordsSurfaceCarpet):
+            ref = coords.to_hdf5_reference(
+                store, dataset, attrs=attrs, dtype=np.float64
+            )
+        else:
+            assert isinstance(coords.coordinates, xr.DataArray)
+            ref = store.put_dataarray(
+                dataset,
+                coords.coordinates,
+                attrs=attrs,
+                coordinate_dims=(str(coords.coordinates.dims[1]),),
+                dtype=np.float64,
+            )
+        return {
+            "_type": "CoordsFromFile",
+            **ref.to_fs(format="HDF5"),
+            "units": coordinate_units,
+            **({"system": coords.system} if coords.system is not None else {}),
+        }
+
     def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict:
         """Serialize this receiver group for solver input.
 
@@ -2705,121 +3077,14 @@ class ReceiverGroup(ExtraFieldsMixin):
         coords = self.coordinates
         if isinstance(self.device, EncodedReceiver):
             self.device.validate_size(self.size, ctx)
-        if isinstance(coords, CoordsSurfaceCarpet):
-            default_units = getattr(ctx, "default_length_units", None)
-            coordinate_units = (
-                coords.units if coords.units is not None else default_units
-            )
-            if (
-                coords.size > 200
-                and ctx is not None
-                and getattr(ctx, "store", None) is not None
-            ):
-                dataset = f"inputs/acquisition/receivers/{self.name}/coordinates"
-                attrs = {"fs_kind": "receiver_coordinates"}
-                if coordinate_units is not None:
-                    attrs["units"] = unit_expression(coordinate_units)
-                if coords.system is not None:
-                    attrs["system"] = coords.system
-                ref = coords.to_hdf5_reference(
-                    ctx.store,
-                    dataset,
-                    attrs=attrs,
-                    dtype=np.float64,
-                )
-                coords_payload = {
-                    "_type": "CoordsFromFile",
-                    **ref.to_fs(format="HDF5"),
-                    **(
-                        {"units": unit_expression(coordinate_units)}
-                        if coordinate_units is not None
-                        else {}
-                    ),
-                    **({"system": coords.system} if coords.system is not None else {}),
-                }
-            elif coords.size > 200 and ctx is not None and ctx.path is not None:
-                file = ctx.path / self.name / "coords.h5"
-                store = SimulationStore(file, project_path=ctx.project_path)
-                attrs = {"fs_kind": "receiver_coordinates"}
-                if coordinate_units is not None:
-                    attrs["units"] = unit_expression(coordinate_units)
-                if coords.system is not None:
-                    attrs["system"] = coords.system
-                ref = coords.to_hdf5_reference(
-                    store,
-                    "coords",
-                    attrs=attrs,
-                    dtype=np.float64,
-                )
-                coords_payload = {
-                    "_type": "CoordsFromFile",
-                    **ref.to_fs(format="HDF5"),
-                    **(
-                        {"units": unit_expression(coordinate_units)}
-                        if coordinate_units is not None
-                        else {}
-                    ),
-                    **({"system": coords.system} if coords.system is not None else {}),
-                }
-            else:
-                coords_payload = coords.to_fs(ctx)
-                if coordinate_units is not None and "units" not in coords_payload:
-                    if "coords" in coords_payload:
-                        coords_payload["value"] = coords_payload.pop("coords")
-                    coords_payload["units"] = unit_expression(coordinate_units)
-        elif isinstance(coords, CoordsArray):
-            default_units = getattr(ctx, "default_length_units", None)
-            coordinate_units = (
-                coords.units if coords.units is not None else default_units
-            )
-            if (
-                coords.size > 200
-                and ctx is not None
-                and getattr(ctx, "store", None) is not None
-            ):
-                dataset = f"inputs/acquisition/receivers/{self.name}/coordinates"
-                attrs = {"fs_kind": "receiver_coordinates"}
-                if coordinate_units is not None:
-                    attrs["units"] = unit_expression(coordinate_units)
-                if coords.system is not None:
-                    attrs["system"] = coords.system
-                assert isinstance(coords.coordinates, xr.DataArray)
-                coordinate_dim = coords.coordinates.dims[1]
-                assert ctx.store is not None
-                ref = ctx.store.put_dataarray(
-                    dataset,
-                    coords.coordinates,
-                    attrs=attrs,
-                    coordinate_dims=(coordinate_dim,),
-                    dtype=np.float64,
-                )
-                coords_payload = {
-                    "_type": "CoordsFromFile",
-                    **ref.to_fs(format="HDF5"),
-                    **(
-                        {"units": unit_expression(coordinate_units)}
-                        if coordinate_units is not None
-                        else {}
-                    ),
-                    **({"system": coords.system} if coords.system is not None else {}),
-                }
-            elif coords.size > 200 and ctx is not None and ctx.path is not None:
-                coords_for_file = CoordsArray(
-                    coordinates=coords.coordinates,
-                    units=coordinate_units,
-                    system=coords.system,
-                )
-                dump = coords_for_file.to_file(
-                    file_name=ctx.path / self.name / "coords.h5",
-                    format="HDF5",
-                )
-                coords_payload = dump.to_fs(ctx)
-            else:
-                coords_payload = coords.to_fs(ctx)
-                if coordinate_units is not None and "units" not in coords_payload:
-                    if "coords" in coords_payload:
-                        coords_payload["value"] = coords_payload.pop("coords")
-                    coords_payload["units"] = unit_expression(coordinate_units)
+        if isinstance(coords, (CoordsSurfaceCarpet, CoordsArray)) and (
+            coords.size > 200
+            and ctx is not None
+            and (getattr(ctx, "store", None) is not None or ctx.path is not None)
+        ):
+            coords_payload = self._coordinates_file_payload(coords, ctx)
+        elif isinstance(coords, (CoordsSurfaceCarpet, CoordsArray)):
+            coords_payload = coords.to_fs(ctx)
         else:
             coords_payload = self.coordinates.to_fs(ctx)
 

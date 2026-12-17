@@ -66,3 +66,12 @@ def test_invalid_weights(weights):
 
 def test_weighted_objective_public_export():
     assert im.WeightedObjective is WeightedObjective
+
+
+def test_weighted_operators_never_delegate_to_first_component(tmp_path):
+    raw = _problem(tmp_path, FakeImagingSite())
+    objective = WeightedObjective([raw, raw], [0.25, 0.75])
+    for view in (objective, objective.linearize()):
+        for op in ("normal", "jacobian"):
+            with pytest.raises(NotImplementedError, match="first-order"):
+                getattr(view, op)()

@@ -17,9 +17,18 @@ import h5py
 import numpy as np
 from xarray import DataArray
 
-from frequensolve.seismic.spectra import GainDelay, SampledWavelet, TransferFunction
+from frequensolve.seismic.spectra import (
+    GainDelay,
+    TransferFunction,
+)
 from frequensolve.seismic.wavelet import Wavelet
-from frequensolve.simulation.sampling import UniformSweepSampling
+from frequensolve.simulation.sampling import UniformSweepSampling, _sweep_step
+from frequensolve.units import (
+    LEGACY_DEFAULT_UNITS,
+    UnitDefaults,
+    _magnitude_in,
+    using_unit_defaults,
+)
 from frequensolve.util.fft import get_fft_backend
 
 __all__: list[str] = []
@@ -36,6 +45,16 @@ _ROOT_TRACE_METADATA_DATASETS = {
 _TRACE_METADATA_FILE = "trace_metadata.h5"
 _TD_EAGER_MAX_BYTES = 64 * 1024**2
 _TD_LAZY_CHUNK_BYTES = 16 * 1024**2
+
+
+def _packed_chunks(dataset: h5py.Dataset) -> tuple[int, ...]:
+    """Keep small shot blocks together and bound large contiguous reads."""
+    remaining = (16 * 1024**2) // dataset.dtype.itemsize
+    shape = list(dataset.shape)
+    for i in reversed(range(len(shape))):
+        shape[i] = min(shape[i], max(1, remaining))
+        remaining //= max(1, shape[i])
+    return tuple(shape)
 
 
 class _LazyH5Dataset:
@@ -130,6 +149,81 @@ def _dataset_ints(h5, path: str) -> np.ndarray:
     return np.asarray(h5[path][()]).ravel().astype(np.int64)
 
 
+_SOURCE_ID_PATH = "survey/sources/source_id"
+_SOURCE_NAME_PATH = "survey/sources/source_name"
+
+
+@dataclass(frozen=True)
+class _SourceNames:
+    """Source-record names stored with a trace file.
+
+    ``stored`` is false when the solver compressed default names into an
+    integer-suffix encoding instead of writing a name column.
+    """
+
+    by_id: Dict[int, str]
+    stored: bool
+
+    def resolve(self, source: Any, group: str) -> int:
+        """Return the source id selected by a source name or id."""
+
+        if isinstance(source, (bytes, np.bytes_)):
+            source = source.decode("utf-8")
+        if not isinstance(source, str):
+            return source
+        for identifier, name in self.by_id.items():
+            if name == source:
+                return identifier
+        if self.by_id:
+            available = ", ".join(repr(name) for name in self.by_id.values())
+            hint = f"available source names: {available}"
+        else:
+            hint = "the trace file stores no source names; select sources by id"
+        raise KeyError(f"Source {source!r} was not found in group {group!r}; {hint}")
+
+
+def _generated_source_names(dset: Any, ids: np.ndarray) -> Optional[list[str]]:
+    """Expand the solver's integer-suffix encoding of default source names."""
+
+    attrs = dset.attrs
+    if _attr_strings(attrs.get("name_encoding", [])) != ["integer_suffix_v1"]:
+        return None
+    prefix = _attr_strings(attrs.get("name_prefix", [""]))
+    separator = _attr_strings(attrs.get("name_separator", [""]))
+    width = np.asarray(attrs.get("name_integer_width", 0)).reshape(-1)
+    if len(prefix) != 1 or len(separator) != 1 or width.size != 1:
+        return None
+    digits = int(width[0])
+    return [
+        (
+            f"{prefix[0]}{separator[0]}{int(value):0{digits}d}"
+            if value >= 0
+            else f"{prefix[0]}{separator[0]}{int(value)}"
+        )
+        for value in ids
+    ]
+
+
+def _source_names(h5: Any) -> _SourceNames:
+    """Read source-record names keyed by the ids used on the trace source axis."""
+
+    if _SOURCE_ID_PATH not in h5:
+        return _SourceNames(by_id={}, stored=False)
+    ids_dset = h5[_SOURCE_ID_PATH]
+    ids = np.asarray(ids_dset[()]).reshape(-1).astype(np.int64)
+    stored = _SOURCE_NAME_PATH in h5
+    names = (
+        _dataset_strings(h5, _SOURCE_NAME_PATH)
+        if stored
+        else _generated_source_names(ids_dset, ids)
+    )
+    if names is None or len(names) != len(ids):
+        return _SourceNames(by_id={}, stored=False)
+    return _SourceNames(
+        by_id={int(value): name for value, name in zip(ids, names)}, stored=stored
+    )
+
+
 def _source_strength_table(h5: h5py.File) -> Optional[Dict[str, Any]]:
     """Read the physical source strengths the solver recorded, if any."""
 
@@ -181,6 +275,207 @@ def _source_strength_attrs(
     return attrs
 
 
+def _definition_continuous_scale(definition: Mapping[str, Any]) -> Optional[float]:
+    """Recompute ``continuous_scale`` from a stored ``describe()`` definition.
+
+    Used for signature artifacts written before they recorded the scale.
+    Raises ``KeyError`` for definitions it cannot interpret.
+    """
+
+    kind = definition.get("type")
+    if kind == "SampledWavelet":
+        if definition.get("normalization") == "dft":
+            return float(definition["dt_seconds"])
+        return 1.0
+    if kind == "AnalyticWavelet":
+        return 1.0
+    if kind == "AirgunVolumeRate":
+        return _definition_continuous_scale(definition["signature"])
+    if kind == "Product":
+        scales = [
+            scale
+            for scale in (
+                _definition_continuous_scale(definition["left"]),
+                _definition_continuous_scale(definition["right"]),
+            )
+            if scale is not None
+        ]
+        return float(np.prod(scales)) if scales else None
+    if kind in {"GainDelay", "TabulatedSpectrum"}:
+        return None
+    raise KeyError(f"unrecognized signature definition {kind!r}")
+
+
+class _SignatureUnavailable(Exception):
+    """The in-solve source signature behind a trace file cannot be located.
+
+    ``job_helps`` is false when opening the traces from their job would not
+    resolve the clock either.
+    """
+
+    def __init__(self, message: str, *, job_helps: bool = True):
+        super().__init__(message)
+        self.job_helps = job_helps
+
+
+@dataclass(frozen=True)
+class _TraceSignatureScales:
+    """``continuous_scale`` per trace source, as Sauce copied it into the trace file.
+
+    ``scales`` follows ``source_ids`` (NaN: dimensionless or no signature);
+    ``unresolved`` lists encoded sources whose physical sources have
+    signatures on different clocks.
+    """
+
+    scales: np.ndarray
+    source_ids: np.ndarray
+    unresolved: frozenset
+    reason: str
+
+    def for_source(self, source: Any) -> Optional[float]:
+        index = -1
+        if not isinstance(source, (bool, np.bool_)):
+            try:
+                matches = np.flatnonzero(self.source_ids == int(source))
+                index = int(matches[0]) if matches.size == 1 else -1
+            except (TypeError, ValueError):
+                index = -1
+        if index < 0:
+            raise _SignatureUnavailable(
+                f"the trace file records no signature clock for source {source!r}",
+                job_helps=False,
+            )
+        if int(self.source_ids[index]) in self.unresolved:
+            raise _SignatureUnavailable(
+                self.reason
+                or "its physical sources have signatures on different sample clocks",
+                job_helps=False,
+            )
+        value = self.scales[index]
+        return None if np.isnan(value) else float(value)
+
+
+_TRACE_SIGNATURE_SCALE = "survey/source_signature_continuous_scale"
+
+
+def _read_trace_signature_scales(h5: h5py.File) -> Optional[_TraceSignatureScales]:
+    """Read the per-trace-source signature clocks a trace file carries, if any."""
+
+    if _TRACE_SIGNATURE_SCALE not in h5:
+        return None
+    dataset = h5[_TRACE_SIGNATURE_SCALE]
+    scales = np.asarray(dataset[()], dtype=float).ravel()
+    source_ids = _dataset_ints(h5, "survey/sources/source_id")
+    if source_ids.size != scales.size:
+        source_ids = np.arange(1, scales.size + 1, dtype=np.int64)
+    unresolved = dataset.attrs.get("unresolved_sources")
+    reason = dataset.attrs.get("unresolved_reason")
+    return _TraceSignatureScales(
+        scales=scales,
+        source_ids=source_ids,
+        unresolved=frozenset(
+            int(value)
+            for value in np.ravel(unresolved if unresolved is not None else [])
+        ),
+        reason=_attr_strings(reason)[0] if reason is not None else "",
+    )
+
+
+@dataclass(frozen=True)
+class _SignatureScales:
+    """Per-physical-source ``continuous_scale`` of an in-solve signature.
+
+    ``scales`` holds one value per physical source (NaN: dimensionless).
+    ``encoded`` is true when trace sources are encoded fields, which
+    superpose physical sources.
+    """
+
+    scales: np.ndarray
+    encoded: bool
+
+    def for_source(self, source: Any) -> Optional[float]:
+        values = self.scales
+        if np.all(np.isnan(values)):
+            return None
+        if np.allclose(values, values[0], rtol=1e-12, atol=0.0, equal_nan=False):
+            return float(values[0])
+        index = -1
+        if not isinstance(source, (bool, np.bool_)):
+            try:
+                index = int(source) - 1
+            except (TypeError, ValueError):
+                index = -1
+        if self.encoded or not 0 <= index < values.size:
+            raise _SignatureUnavailable(
+                "its physical sources have signatures on different sample "
+                "clocks, and this trace source does not select one of them"
+            )
+        value = values[index]
+        return None if np.isnan(value) else float(value)
+
+
+def _read_signature_scales(
+    simulation: Any, project: Any, expected_hash: str
+) -> _SignatureScales:
+    """Read the in-solve source signature's clocks from the job's simulation."""
+
+    if simulation is None:
+        raise _SignatureUnavailable("the trace store has no simulation file")
+    try:
+        with open(simulation, "r") as handle:
+            payload = json.load(handle)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise _SignatureUnavailable(
+            f"the job's simulation file {simulation} could not be read"
+        ) from exc
+    acquisition = payload.get("Acquisition") if isinstance(payload, Mapping) else None
+    reference = (
+        acquisition.get("source_signature")
+        if isinstance(acquisition, Mapping)
+        else None
+    )
+    if not isinstance(reference, Mapping) or "file" not in reference:
+        raise _SignatureUnavailable(
+            f"the simulation file {simulation} has no source signature"
+        )
+    if reference.get("hash") != expected_hash:
+        raise _SignatureUnavailable(
+            f"the simulation file {simulation} names signature "
+            f"{reference.get('hash')}, the traces were solved with {expected_hash}"
+        )
+    path = Path(reference["file"])
+    if not path.is_absolute():
+        base = Path(project) if project is not None else Path(simulation).parent
+        path = base / path
+    try:
+        with h5py.File(path, "r") as h5:
+            ids = np.asarray(h5["signal_definition_ids"][()], dtype=np.int64)
+            if "signal_continuous_scale" in h5:
+                per_definition = np.asarray(
+                    h5["signal_continuous_scale"][()], dtype=float
+                )
+            else:
+                definitions = _dataset_strings(h5, "signal_definitions")
+                per_definition = np.array(
+                    [
+                        np.nan if scale is None else scale
+                        for scale in (
+                            _definition_continuous_scale(json.loads(text))
+                            for text in definitions
+                        )
+                    ],
+                    dtype=float,
+                )
+    except (OSError, KeyError, ValueError) as exc:
+        raise _SignatureUnavailable(
+            f"the source signature file {path} could not be read ({exc})"
+        ) from exc
+    return _SignatureScales(
+        scales=per_definition[ids - 1],
+        encoded=(acquisition or {}).get("source_encoding") is not None,
+    )
+
+
 def _wavelet_attrs(wavelet: Wavelet | TransferFunction) -> Dict[str, Any]:
     """Describe the dimensionless wavelet multiplied into a gather."""
 
@@ -225,6 +520,114 @@ def _trace_data_dims(dset) -> list[str]:
     return ["frequency", *dims]
 
 
+def _stored_receiver_positions(
+    h5: Any, group: str, n_receiver: int
+) -> Optional[tuple[np.ndarray, list[str], str | list[str]]]:
+    """Read one dense group's receiver positions from the survey catalog.
+
+    Returns ``(positions, axes, units)`` with ``positions`` shaped
+    ``(n_receiver, n_axis)``, or ``None`` when the store has no positions
+    matching the receiver axis.
+    """
+
+    path = f"survey/receiver_groups/{group}/receivers/coordinates"
+    rows: Any = slice(None)
+    if path not in h5:
+        # Fall back to the flat receiver catalog, filtered to this group.
+        catalog = "survey/receiver_groups/_catalog/group_name"
+        path = "survey/receivers/coordinates"
+        member = "survey/receivers/receiver_group"
+        if path not in h5 or member not in h5 or catalog not in h5:
+            return None
+        names = _dataset_strings(h5, catalog)
+        if group not in names:
+            return None
+        rows = _dataset_ints(h5, member) == names.index(group) + 1
+    dset = h5[path]
+    values = np.asarray(dset[()], dtype=float)
+    if values.ndim != 2:
+        return None
+    # Solvers write (receiver, coord) in Fortran order: (coord, receiver) here.
+    values = values.T[rows]
+    axes = _attr_strings(dset.attrs.get("coord", [])) or (
+        ["x", "z"] if values.shape[1] == 2 else ["x", "y", "z"]
+    )
+    if values.shape != (n_receiver, len(axes)):
+        return None
+    units = _attr_strings(dset.attrs.get("units", []))
+    if len(units) == len(axes):
+        return values, axes, units
+    return values, axes, units[0] if len(units) == 1 else ""
+
+
+def _receiver_position_coords(
+    h5: Any,
+    group: str,
+    n_receiver: int,
+    receiver_group: Any = None,
+    defaults: Any = None,
+) -> Dict[str, Any]:
+    """Return ``x``/``y``/``z`` (and DAS ``distance``) receiver coordinates.
+
+    ``defaults`` are the default units of the simulation that defined
+    ``receiver_group``: its bare lengths are read in them.
+    """
+
+    from frequensolve.seismic.trace_geometry import receiver_position_coords
+
+    stored = _stored_receiver_positions(h5, group, n_receiver)
+    if stored is None:
+        return {}
+    values, axes, units = stored
+    with using_unit_defaults(defaults):
+        return receiver_position_coords(
+            values, axes=axes, units=units, receiver_group=receiver_group
+        )
+
+
+def _simulation_file_unit_defaults(simulation: Any) -> Optional[UnitDefaults]:
+    """Return the defaults bare numbers of a saved simulation file are read in.
+
+    A file saved before default units reads them in
+    :data:`~frequensolve.units.LEGACY_DEFAULT_UNITS`; files saved since give
+    their lengths units. ``None`` keeps the defaults in effect.
+    """
+
+    from frequensolve.simulation._legacy_units import is_legacy_simulation_file
+
+    if simulation is None:
+        return None
+    try:
+        legacy = is_legacy_simulation_file(Path(simulation))
+    except (OSError, TypeError, ValueError):
+        return None
+    return UnitDefaults(legacy=LEGACY_DEFAULT_UNITS) if legacy else None
+
+
+def _receiver_group_from_simulation(
+    simulation: Any, group: str, project: Any = None
+) -> Any:
+    """Return a receiver group from a simulation JSON file, or ``None``."""
+
+    from frequensolve.seismic.receivers import ReceiverGroup
+
+    try:
+        with open(simulation, "r") as file:
+            groups = json.load(file)["Acquisition"]["receiver_groups"]
+        payload = next(item for item in groups if item.get("name") == group)
+        coordinates = payload.get("coordinates")
+        if (
+            isinstance(coordinates, dict)
+            and coordinates.get("_type") == "CoordsFromFile"
+            and project is not None
+            and not Path(coordinates["file"]).is_absolute()
+        ):
+            coordinates["file"] = str(Path(project) / coordinates["file"])
+        return ReceiverGroup.from_fs(payload)
+    except Exception:
+        return None
+
+
 def _copy_h5_attrs(source, target) -> None:
     for key, value in source.attrs.items():
         target.attrs[key] = value
@@ -259,6 +662,8 @@ class TraceStore:
     _packed_group_files: Dict[str, Path]
     _packed_segment_entries: List[Dict[str, Any]]
     _physical_value_cache: Dict[Any, Any]
+    _source_name_cache: Dict[Any, _SourceNames]
+    _signature_scale_cache: Dict[Any, Any]
     _consolidated: Optional[Path] = None
     _cache_dir: Optional[Path] = None
 
@@ -281,6 +686,8 @@ class TraceStore:
         self._packed_group_files = {}
         self._packed_segment_entries = []
         self._physical_value_cache = {}
+        self._source_name_cache = {}
+        self._signature_scale_cache = {}
 
     @classmethod
     def from_job(cls, job, upscale: int = 1):
@@ -303,10 +710,7 @@ class TraceStore:
                 f_map[key] = value.real
         f_list = np.sort(list(f_map.values()))
         f_max = f_list[-1]
-        if len(f_list) > 1:
-            df = np.diff(f_list).min()
-        else:
-            df = 1.0
+        df = _sweep_step(f_list)
 
         meta = {
             "project": proj_path,
@@ -463,6 +867,42 @@ class TraceStore:
         """Compatibility alias for ``sources``."""
 
         return self.sources(group)
+
+    def _source_name_table(self, group: str) -> _SourceNames:
+        path = self._trace_file_for_group(group)
+        key = str(path)
+        if key not in self._source_name_cache:
+            with h5py.File(path, "r") as f:
+                self._source_name_cache[key] = _source_names(f)
+        return self._source_name_cache[key]
+
+    def source_names(self, group) -> list[Optional[str]]:
+        """Return source names aligned with ``sources(group)``.
+
+        Entries are ``None`` for sources the trace file does not name.
+        """
+
+        by_id = self._source_name_table(group).by_id
+        return [by_id.get(int(value)) for value in self.sources(group)]
+
+    def resolve_source(self, group: str, source: Any) -> int:
+        """Return the source id selected by a source name or id.
+
+        Args:
+            group: Receiver or wavefield group name.
+            source: Source name given to the acquisition, or a one-based
+                source id. Ids are returned unchanged.
+
+        Returns:
+            Source id used on the trace ``source`` axis.
+
+        Raises:
+            KeyError: If ``source`` is a name the trace file does not store.
+        """
+
+        if not isinstance(source, (str, bytes, np.bytes_)):
+            return source
+        return self._source_name_table(group).resolve(source, group)
 
     def frequencies(self, group) -> np.ndarray:
         """Return frequencies available in a trace group."""
@@ -676,12 +1116,27 @@ class TraceStore:
             shot = self.shots(group)
             comp = self.components(group)
 
+            names = self._source_name_table(group)
+            shot_names = (
+                [names.by_id.get(int(value)) for value in shot] if names.stored else []
+            )
+            if any(name is not None for name in shot_names):
+                labels = [
+                    str(value) if name is None else name
+                    for value, name in zip(shot, shot_names)
+                ]
+                if len(labels) > 4:
+                    labels = [*labels[:2], "...", labels[-1]]
+                shot_label = f" ({', '.join(labels)})"
+            else:
+                shot_label = ""
+
             out += f"{group}\n"
             out += f"  {_gray('Receivers')}\t: {recv[0]} - {recv[-1]}\n"
             if len(shot) > 1:
-                out += f"  {_gray('Shots')}\t\t: {shot[0]} - {shot[-1]}\n"
+                out += f"  {_gray('Shots')}\t\t: {shot[0]} - {shot[-1]}{shot_label}\n"
             else:
-                out += f"  {_gray('Shot')}\t\t: {shot[0]}\n"
+                out += f"  {_gray('Shot')}\t\t: {shot[0]}{shot_label}\n"
             out += f"  {_gray('Components')}\t: {comp}\n"
             if len(freq) > 1:
                 df = freq[1] - freq[0]
@@ -703,16 +1158,13 @@ class TraceStore:
         *,
         colorize: Optional[bool] = None,
         file: Optional[Any] = None,
-    ) -> TraceSummary:
-        """Print and return a trace summary.
+    ) -> None:
+        """Print the trace summary; :attr:`summary` returns it.
 
         Args:
             colorize: Whether to include ANSI color codes. Defaults to terminal
                 detection.
             file: Optional text stream.
-
-        Returns:
-            Printed ``TraceSummary``.
         """
 
         file = sys.stdout if file is None else file
@@ -721,7 +1173,6 @@ class TraceStore:
             colorize = bool(isatty()) if callable(isatty) else False
         summary = self.format_summary(colorize=colorize)
         print(str(summary), end="" if str(summary).endswith("\n") else "\n", file=file)
-        return summary
 
     def __str__(self) -> str:
         return str(self.summary)
@@ -1510,6 +1961,14 @@ class TraceStore:
 
         with h5py.File(self._trace_file_for_group(group), "r") as h5:
             survey = self._read_h5_group(h5["survey"]) if "survey" in h5 else {}
+            position_units = {
+                path: _attr_strings(h5[path].attrs.get("units", []))
+                for path in (
+                    f"survey/receiver_groups/{group}/receivers/coordinates",
+                    "survey/receivers/coordinates",
+                )
+                if path in h5
+            }
         receiver_group = survey.get("receiver_groups", {}).get(group, {})
         trace_table = receiver_group.get("traces", {})
         trace_count = dset.sizes["trace"]
@@ -1558,8 +2017,13 @@ class TraceStore:
         gather = dset.isel(trace=selected).rename({"trace": "receiver"})
 
         receiver_catalog = receiver_group.get("receivers", {})
+        units = position_units.get(
+            f"survey/receiver_groups/{group}/receivers/coordinates", []
+        )
         if "coordinates" not in receiver_catalog:
             receiver_catalog = survey.get("receivers", {})
+            units = position_units.get("survey/receivers/coordinates", [])
+        position_attrs = {"units": units[0]} if len(units) == 1 else {}
         catalog_ids = np.asarray(receiver_catalog.get("receiver_id", []))
         coordinates = np.asarray(receiver_catalog.get("coordinates", []), dtype=float)
         if coordinates.ndim == 2 and coordinates.shape[1] == len(catalog_ids):
@@ -1585,6 +2049,14 @@ class TraceStore:
                         coordinates[rows[int(receiver_ids[index])], axis]
                         for index in selected
                     ],
+                    {
+                        "long_name": name.upper(),
+                        **(
+                            {"units": units[axis]}
+                            if len(units) == coordinates.shape[1]
+                            else position_attrs
+                        ),
+                    },
                 )
                 for axis, name in enumerate(names[: coordinates.shape[1]])
             }
@@ -1607,10 +2079,43 @@ class TraceStore:
             }
         )
 
+    def _receiver_definition(self, group: str) -> Any:
+        """Return the simulation's definition of ``group`` (cached), or ``None``."""
+
+        cache = self.__dict__.setdefault("_receiver_definitions", {})
+        if group not in cache:
+            cache[group] = _receiver_group_from_simulation(
+                self.metadata.get("simulation"), group, self.metadata.get("project")
+            )
+        return cache[group]
+
+    def _with_receiver_positions(self, h5: Any, group: str, fd: DataArray) -> DataArray:
+        if "receiver" not in fd.dims:
+            return fd
+        coords = _receiver_position_coords(
+            h5,
+            group,
+            fd.sizes["receiver"],
+            self._receiver_definition(group),
+            _simulation_file_unit_defaults(self.metadata.get("simulation")),
+        )
+        return fd.assign_coords(coords) if coords else fd
+
     def read_h5(
         self, group: str, *, frequency_chunk_size: int | None = None
     ) -> DataArray:
         """Open a lazy frequency-domain xarray view for one trace group.
+
+        Dense groups have dimensions ``("frequency", "source", "component",
+        "receiver", "complex")`` in current trace stores; ``complex`` holds the ``"real"`` and
+        ``"imag"`` parts. The ``receiver`` dimension is always named
+        ``"receiver"`` and is labelled by one-based receiver ids; the receiver
+        positions are the non-index coordinates ``x`` and ``z`` (and ``y`` in
+        3D), in the stored length units (``units`` attribute). For DAS fibers
+        these are the gauge centres, and ``distance`` is the arc length along
+        the fiber to each centre (see
+        :func:`frequensolve.seismic.trace_geometry.fiber_channel_centres`).
+        Sparse groups have dimensions ``("frequency", "trace", "complex")``.
 
         Args:
             group: Receiver or wavefield group name.
@@ -1684,7 +2189,7 @@ class TraceStore:
                         f"{group!r} do not have a common shape"
                     )
                 arrays.append(
-                    da.from_array(_LazyH5Dataset(h5, item), chunks=item.shape)
+                    da.from_array(_LazyH5Dataset(h5, item), chunks=_packed_chunks(item))
                 )
             data = da.stack(arrays, axis=0)
         else:
@@ -1708,7 +2213,7 @@ class TraceStore:
             if laplace.size == fd.sizes["frequency"]:
                 fd = fd.assign_coords(laplace=("frequency", laplace))
             fd = self._filter_expected_frequency_data(fd)
-        return fd
+        return self._with_receiver_positions(h5, group, fd)
 
     @staticmethod
     def _trace_coordinates(
@@ -1907,6 +2412,7 @@ class TraceStore:
             )
             if laplace.size == frequency.size:
                 fd = fd.assign_coords(laplace=("frequency", laplace))
+            fd = self._with_receiver_positions(h5, group, fd)
             fd.attrs.update(
                 self._trace_array_attrs(
                     group,
@@ -1956,6 +2462,7 @@ class TraceStore:
         """Build one lazy array from explicitly indexed immutable segments."""
 
         handles: Dict[Path, h5py.File] = {}
+        by_number: dict[Path, dict[int, list[dict]]] = {}
         arrays = []
         frequencies = []
         laplace = []
@@ -1969,11 +2476,11 @@ class TraceStore:
                 h5 = h5py.File(path, "r")
                 handles[path] = h5
                 self._open_files[id(h5)] = h5
-            rows = [
-                row
-                for row in self._indexed_trace_rows(h5, group)
-                if row["dataset_number"] == entry["dataset_number"]
-            ]
+                index: dict[int, list[dict]] = {}
+                for row in self._indexed_trace_rows(h5, group):
+                    index.setdefault(row["dataset_number"], []).append(row)
+                by_number[path] = index
+            rows = by_number[path].get(entry["dataset_number"], [])
             if len(rows) != 1:
                 raise ValueError(
                     f"Packed trace segment {path} contains {len(rows)} datasets "
@@ -1988,7 +2495,9 @@ class TraceStore:
                 raise ValueError(
                     "Packed trace segment datasets do not have a common shape"
                 )
-            arrays.append(da.from_array(_LazyH5Dataset(h5, item), chunks=item.shape))
+            arrays.append(
+                da.from_array(_LazyH5Dataset(h5, item), chunks=_packed_chunks(item))
+            )
             frequencies.append(float(entry["frequency"]))
             laplace.append(float(entry["laplace"]))
 
@@ -2051,13 +2560,14 @@ class TraceStore:
         result = result.assign_coords(
             laplace=("frequency", np.asarray(laplace, dtype=float))
         )
+        result = self._with_receiver_positions(template_h5, group, result)
         return self._filter_expected_frequency_data(result)
 
     def read_FD(
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
         *,
         fill_missing: bool = True,
@@ -2069,7 +2579,7 @@ class TraceStore:
         Args:
             group: Receiver group name.
             component: Component name.
-            source: One-based source id.
+            source: Source name or one-based source id.
             wavelet: Optional wavelet used to scale frequency samples.
             fill_missing: Replace absent samples with zero (legacy behavior).
             frequency_chunk_size: Frequency rows per lazy chunk for consolidated data.
@@ -2079,6 +2589,7 @@ class TraceStore:
             Complex ``xarray.DataArray`` indexed by frequency and receiver axes.
         """
 
+        source = self.resolve_source(group, source)
         dset = self.read_h5(group, frequency_chunk_size=frequency_chunk_size)
         gather = self._select_gather(dset, group, component, source)
         fd = gather.sel(complex="real") + 1j * gather.sel(complex="imag")
@@ -2108,6 +2619,7 @@ class TraceStore:
     ) -> Dict[str, Any]:
         attrs: Dict[str, Any] = {
             "source_id": source,
+            **self._source_name_attr(group, source),
             "receiver_group": group,
             "project_path": str(self.metadata["project"]),
             "simulation": str(self.metadata["simulation"]),
@@ -2124,6 +2636,17 @@ class TraceStore:
                 attrs["wavefield_path"] = wavefield["path"]
         attrs.update(self._physical_value_attrs(group, component, source))
         return attrs
+
+    def _source_name_attr(self, group: str, source: Any) -> Dict[str, str]:
+        if isinstance(source, (bool, np.bool_)) or not isinstance(
+            source, (int, np.integer)
+        ):
+            return {}
+        try:
+            name = self._source_name_table(group).by_id.get(int(source))
+        except (FileNotFoundError, KeyError, OSError):
+            return {}
+        return {} if name is None else {"source_name": name}
 
     def _physical_value_attrs(
         self, group: str, component: str, source: Any
@@ -2164,6 +2687,93 @@ class TraceStore:
             attrs["source_signature_hash"] = signature_hash
             attrs["source_signature_applied"] = True
         return attrs
+
+    def _signature_continuous_scale(
+        self, group: str, signature_hash: str, source: Any
+    ) -> Optional[float]:
+        """Return ``continuous_scale`` of the signature the solver applied.
+
+        The trace file's own per-source record, written by the solver beside
+        ``survey/source_signature_hash``, is authoritative and needs no
+        project. Files without it fall back to the job's source-signature
+        artifact, found through the simulation file the traces were solved
+        with. ``None`` means a dimensionless signature, or one that cannot be
+        located; the latter warns once, since its time gathers cannot be put
+        on the synthesis clock.
+        """
+
+        cache = self._signature_scale_cache
+        try:
+            path = self._trace_file_for_group(group)
+        except (FileNotFoundError, KeyError):
+            path = None
+        file_key = ("trace_file", str(path))
+        if path is not None and file_key not in cache:
+            with h5py.File(path, "r") as h5:
+                cache[file_key] = _read_trace_signature_scales(h5)
+        table = cache.get(file_key)
+        if table is None:
+            if signature_hash not in cache:
+                try:
+                    cache[signature_hash] = _read_signature_scales(
+                        self.metadata.get("simulation"),
+                        self.metadata.get("project"),
+                        signature_hash,
+                    )
+                except _SignatureUnavailable as exc:
+                    cache[signature_hash] = exc
+            table = cache[signature_hash]
+        try:
+            if isinstance(table, _SignatureUnavailable):
+                raise table
+            return table.for_source(source)
+        except _SignatureUnavailable as exc:
+            key = (signature_hash, str(exc))
+            if key not in cache:
+                cache[key] = True
+                advice = (
+                    " Open the traces from their job (result.traces() or "
+                    "TraceDataset.from_job(job)) to convert it."
+                    if exc.job_helps
+                    else ""
+                )
+                warnings.warn(
+                    "These traces were solved with an in-solve source signature "
+                    f"({signature_hash}), but {exc}. Time gathers are synthesized "
+                    "without converting the signature to the synthesis clock, so "
+                    "their amplitudes are correct only if a 'dft' signature was "
+                    f"sampled at 1 / (2 f_max).{advice}",
+                    UserWarning,
+                    stacklevel=4,
+                )
+            return None
+
+    def _td_clock_scale(
+        self, group: str, component: str, source: Any, wavelet: Any, dt: float
+    ) -> float:
+        """Factor that puts the gather's signal spectra on the synthesis clock.
+
+        Time synthesis treats the spectrum as a DFT on the clock ``dt``: the
+        continuous transform divided by ``dt``. The signal in the spectrum is
+        the in-solve source signature, the read-time wavelet, or their
+        convolution; each contributes its ``continuous_scale`` (a bare
+        analytical wavelet is sampled on the clock itself, so ``dt``), and the
+        product is divided by ``dt`` once. Dimensionless responses add none.
+        """
+
+        scales = []
+        attrs = self._physical_value_attrs(group, component, source)
+        if attrs.get("source_signature_applied"):
+            scale = self._signature_continuous_scale(
+                group, attrs["source_signature_hash"], source
+            )
+            if scale is not None:
+                scales.append(scale)
+        if isinstance(wavelet, Wavelet):
+            scales.append(dt)
+        elif getattr(wavelet, "continuous_scale", None) is not None:
+            scales.append(float(wavelet.continuous_scale))
+        return float(np.prod(scales)) / dt if scales else 1.0
 
     @staticmethod
     def _receiver_response_applied(h5: h5py.File, group: str) -> bool:
@@ -2317,16 +2927,18 @@ class TraceStore:
             raise ValueError(
                 "Trace filtering requires a dimensionless spectral response"
             )
-        if isinstance(response, SampledWavelet):
-            frequencies = np.asarray(frequencies)
-            in_band = frequencies <= 0.5 / response.dt
-            values = np.zeros(frequencies.shape, dtype=np.complex128)
-            if np.any(in_band):
-                values[in_band] = response.at_frequencies(
-                    frequencies[in_band], laplace=laplace
-                )
-            return values
-        return response.at_frequencies(frequencies, laplace=laplace)
+        # A sampled signal, alone or inside a product, is zero above its
+        # Nyquist frequency on the oversampled continuation grid.
+        frequencies = np.asarray(frequencies)
+        in_band = frequencies <= response.nyquist
+        if np.all(in_band):
+            return response.at_frequencies(frequencies, laplace=laplace)
+        values = np.zeros(frequencies.shape, dtype=np.complex128)
+        if np.any(in_band):
+            values[in_band] = response.at_frequencies(
+                frequencies[in_band], laplace=laplace
+            )
+        return values
 
     def _read_raw_selected_fd(
         self,
@@ -2391,9 +3003,18 @@ class TraceStore:
                 max_bytes=max_bytes,
             )
         except (KeyError, ValueError) as exc:
+            option, fallback = (
+                ("high_frequency_taper", "without high_frequency_taper")
+                if reconstruction == "standard"
+                else ("Hermite", "with reconstruction='standard'")
+            )
             raise ValueError(
-                "Derivative-assisted time reconstruction requires the packed "
-                f"frequency-derivative trace group {derivative_group!r}"
+                f"{option} time reconstruction requires the packed "
+                f"frequency-derivative trace group {derivative_group!r}, which "
+                "this run did not write. Request the derivatives when creating "
+                "the job, with TimeDomainJob(..., high_frequency_taper=True), "
+                "reconstruction='hermite' or phase_derivatives>=1, and rerun it; "
+                f"or read the traces {fallback}."
             ) from exc
 
         base_frequency = np.asarray(base.coords["frequency"].values, dtype=float)
@@ -2687,7 +3308,7 @@ class TraceStore:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
         upscale: int = 1,
         T_max: Optional[float] = None,
@@ -2703,10 +3324,25 @@ class TraceStore:
         Args:
             group: Receiver group name.
             component: Component name.
-            source: One-based source id.
-            wavelet: Wavelet used for inverse transformation.
+            source: Source name or one-based source id.
+            wavelet: Wavelet used for inverse transformation. Signals are
+                treated as continuous: trace amplitudes do not depend on a
+                ``SampledWavelet``'s ``dt`` or ``normalization``, and the same
+                holds for responses built from one (an airgun
+                ``volume_rate()``) and for products such as
+                ``RickerWavelet(10) * GainDelay(delay=0.1)``. A bare
+                analytical wavelet's gather times are shifted by its
+                ``center``, so a zero-phase wavelet peaks at the event time;
+                a ``SampledWavelet`` keeps its own clock, so an event arrives
+                at its recorded peak time. Traces solved with an in-solve
+                ``SourceSignature`` are converted the same way, using the
+                clock scale the solver recorded in the trace file (or, for
+                older files, the signature recorded with the job); an older
+                store opened without its job warns that it cannot.
             upscale: Time-sampling refinement factor; preserves trace amplitudes.
-            T_max: Optional maximum time to return.
+            T_max: Optional maximum time to return, in seconds or as a time
+                quantity. ``target_df``, ``high_frequency_taper`` (a width)
+                and ``interpolation_time_shift`` likewise accept quantities.
             laplace_compensation: ``"auto"``, ``"on"``, ``"off"``, or boolean
                 compatibility value controlling Laplace damping compensation.
             reconstruction: ``"standard"`` or derivative-assisted ``"hermite"``.
@@ -2725,6 +3361,15 @@ class TraceStore:
             Time-domain ``xarray.DataArray``.
         """
 
+        source = self.resolve_source(group, source)
+        T_max = _magnitude_in(T_max, "s", "T_max")
+        target_df = _magnitude_in(target_df, "Hz", "target_df")
+        high_frequency_taper = _magnitude_in(
+            high_frequency_taper, "Hz", "high_frequency_taper"
+        )
+        interpolation_time_shift = _magnitude_in(
+            interpolation_time_shift, "s", "interpolation_time_shift"
+        )
         self._check_source_filter(
             self._physical_value_attrs(group, component, source),
             wavelet,
@@ -2821,6 +3466,16 @@ class TraceStore:
                     fd = self.read_FD(group, component, source, wavelet, **kwargs)
                     fd = self._coalesce_td_chunks(fd)
         laplace = self._uniform_laplace(fd)
+        # Both reconstructions keep the wavelet DFT on the base clock of the
+        # solved band, whatever the upscale or high-frequency continuation.
+        solved_f_max = (
+            fd.attrs["solved_f_max"] if derivative_assisted else self.metadata["f_max"]
+        )
+        clock_scale = self._td_clock_scale(
+            group, component, source, wavelet, 0.5 / float(solved_f_max)
+        )
+        if clock_scale != 1.0:
+            fd = fd.copy(data=fd.data * clock_scale)
 
         if reconstruction == "standard":
             fd = fd.interp(frequency=sampling.F_list, kwargs={"fill_value": 0})
@@ -2908,7 +3563,7 @@ class TraceStore:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Optional[Wavelet | TransferFunction] = None,
         upscale: int = 1,
         T_max: Optional[float] = None,
@@ -2938,9 +3593,15 @@ class TraceStore:
             tf: End time of the flat window.
             taper: Taper duration on each side.
 
+        Times are seconds, or time quantities.
+
         Returns:
             Window ``DataArray`` indexed by time.
         """
+
+        t0 = _magnitude_in(t0, "s", "t0")
+        tf = _magnitude_in(tf, "s", "tf")
+        taper = _magnitude_in(taper, "s", "taper")
 
         sampling = UniformSweepSampling(
             f_min=0.0,
@@ -2974,7 +3635,7 @@ class TraceStore:
         self,
         group: str,
         component: str,
-        source: int,
+        source: Union[int, str],
         wavelet: Wavelet | TransferFunction,
         window: DataArray,
         N_window: int,
@@ -2987,7 +3648,7 @@ class TraceStore:
         Args:
             group: Receiver group name.
             component: Component name.
-            source: One-based source id.
+            source: Source name or one-based source id.
             wavelet: Wavelet used for inverse transformation.
             window: Time-domain window.
             N_window: Number of frequency bins on each side of the window
@@ -3000,6 +3661,8 @@ class TraceStore:
             Windowed time-domain ``xarray.DataArray``.
         """
 
+        source = self.resolve_source(group, source)
+        T_max = _magnitude_in(T_max, "s", "T_max")
         sampling = UniformSweepSampling(
             f_min=0.0,
             f_max=self.metadata["f_max"],
@@ -3007,6 +3670,11 @@ class TraceStore:
             upscale=upscale,
         )
         fd = self.read_FD(group, component, source, wavelet, **kwargs)
+        clock_scale = self._td_clock_scale(
+            group, component, source, wavelet, 0.5 / float(self.metadata["f_max"])
+        )
+        if clock_scale != 1.0:
+            fd = fd.copy(data=fd.data * clock_scale)
 
         fd = fd.interp(frequency=sampling.F_list, kwargs={"fill_value": 0})
 

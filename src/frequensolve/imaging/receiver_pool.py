@@ -189,16 +189,30 @@ class ReceiverPool:
             points = coordinates[indices]
             signature = points.shape, points.tobytes()
             if signature not in geometries:
-                neighbors = cKDTree(points).query_ball_point(points, float(radius))
-                r = np.repeat(np.arange(len(points)), [len(a) for a in neighbors])
+                # Include boundary receivers rounded through float32 coordinates.
+                # Cap the allowance by the nearest distinct channel, as in Sauce.
+                pad = np.finfo(np.float32).eps * (
+                    2 * np.linalg.norm(points, axis=1) + radius
+                )
+                neighbors = cKDTree(points).query_ball_point(
+                    points, radius + np.minimum(pad, 0.005 * radius)
+                )
+                counts = np.array([len(a) for a in neighbors])
+                r = np.repeat(np.arange(len(points)), counts)
                 c = np.concatenate(neighbors).astype(np.intp)
-                a = np.ones(len(c))
+                distance = np.linalg.norm(points[r] - points[c], axis=1)
+                spacing = np.minimum.reduceat(
+                    np.where(distance > 0, distance, radius), np.cumsum(counts) - counts
+                )
+                tolerance = np.minimum(pad, 0.005 * spacing)
+                keep = distance <= radius + np.minimum(tolerance[r], tolerance[c])
+                r, c, distance = r[keep], c[keep], distance[keep]
                 if taper == "hann":
-                    distance = np.linalg.norm(points[r] - points[c], axis=1) / radius
-                    a = 0.5 * (1 + np.cos(np.pi * np.minimum(distance, 1)))
+                    a = 0.5 * (1 + np.cos(np.pi * np.minimum(distance / radius, 1)))
                 elif taper == "gaussian":
-                    distance = np.linalg.norm(points[r] - points[c], axis=1)
                     a = np.exp(-0.5 * (distance / sigma) ** 2)
+                else:
+                    a = np.ones(len(c))
                 geometries[signature] = r, c, a
             r, c, a = geometries[signature]
             rows.append(indices[r])

@@ -27,7 +27,13 @@ import numpy as np
 import xarray as xr
 from scipy.sparse import csr_matrix, hstack
 
-from .controls import ControlSpace, ControlState, ControlVector, _BindContext
+from .controls import (
+    ControlSpace,
+    ControlState,
+    ControlVector,
+    _BindContext,
+    _supported_sampling,
+)
 from .curvature import CurvatureResult, _finite, _integer
 from .regularization import BoundRegularization, Regularization, _SymmetricModelOperator
 
@@ -210,8 +216,13 @@ def mesh_descriptor(space: ControlSpace, block: Any) -> dict:
     )
 
 
-def mesh_grid_sampling(native: Any, descriptor: dict, grid: Any, block: Any) -> tuple:
-    """Ask Sauce for a hanging-node-aware field projection on a labelled grid."""
+def mesh_grid_sampling(
+    native: Any, descriptor: dict, grid: Any, block: Any, simulation: Any = None
+) -> tuple:
+    """Ask Sauce for a hanging-node-aware field projection on a labelled grid.
+
+    A grid without units is in ``simulation``'s default length.
+    """
     from frequensolve.geometry.grids import CartesianGrid
     from frequensolve.units import ureg
 
@@ -226,16 +237,19 @@ def mesh_grid_sampling(native: Any, descriptor: dict, grid: Any, block: Any) -> 
         for i, dim in enumerate(grid.dims)
     }
     field = xr.DataArray(np.zeros(grid.shape), dims=grid.dims[::-1], coords=coords)
-    factor = float((1 * ureg(grid.units or "m")).to("m").magnitude)
+    units = grid._units_by_axis(simulation)
+    factors = {
+        dim: ureg.Quantity(1, unit).to("m").magnitude for dim, unit in units.items()
+    }
     order = ["x", "z"] if len(grid.dims) == 2 else ["x", "y", "z"]
     points = np.column_stack(
         [
-            field.coords[dim].broadcast_like(field).values.ravel() * factor
+            field.coords[dim].broadcast_like(field).values.ravel() * factors[dim]
             for dim in order
         ]
     )
     for dim in grid.dims:
-        field.coords[dim].attrs["units"] = grid.units or "m"
+        field.coords[dim].attrs["units"] = units[dim]
     sampling, valid = native.mesh_sampling(descriptor, points)
     return field, sampling, valid.reshape(field.shape)
 
@@ -323,9 +337,14 @@ class BoundGaussianPrior(BoundRegularization):
                     "A Gaussian prior with frozen controls needs the full stage state"
                 )
             full_baseline = baseline.vector(space.without_support()).values
+        source_space = specification.reference.space.without_support()
+        target_space = space.without_support()
+        reference_slices = source_space.full_slices
+        active_slices = space.slices
+        full_slices = space.full_slices
         for name in space.blocks:
             block = space.block(name)
-            unit = material_units(space, block)
+            unit = block.value_units or material_units(space, block)
             self.units[name] = unit
             value = specification.std
             if isinstance(value, Mapping):
@@ -336,19 +355,11 @@ class BoundGaussianPrior(BoundRegularization):
                     )
                 key = keys[0]
                 value = value[key]
-            if hasattr(value, "to"):
-                if unit is None:
-                    raise ValueError(
-                        f"Property units are required for {block.address!r}"
-                    )
-                value = value.to(unit).magnitude
+            source = source_space.block(name)
+            value = source_space._block_array(source, value, units=unit, broadcast=True)
             if np.iscomplexobj(value):
                 raise ValueError("Gaussian prior scale must be real")
-            source_space = specification.reference.space.without_support()
-            source = source_space.block(name)
-            source_values = specification.reference.values[
-                source_space.full_slices[name]
-            ]
+            source_values = specification.reference.values[reference_slices[name]]
             array = (
                 np.broadcast_to(np.asarray(value, dtype=float), source.shape)
                 .ravel(order="F")
@@ -369,14 +380,12 @@ class BoundGaussianPrior(BoundRegularization):
                 if specification.mesh_measure == "coefficients":
                     scale = scale * np.sqrt(measure)
                 self.measure_weights[name] = measure
-            elif source_space.restrict(name).equivalent(
-                space.without_support().restrict(name)
-            ):
+            elif source_space.restrict(name).equivalent(target_space.restrict(name)):
                 mean, scale = source_values, array
             else:
                 # Basis fields are transferred, never covariance marginals.
                 old = source_space.restrict(name)
-                new = space.without_support().restrict(name)
+                new = target_space.restrict(name)
                 mean = old.transfer_to(new, ControlVector(source_values, old)).values
                 scale = old.transfer_to(new, ControlVector(array, old)).values
                 if np.any(scale <= 0):
@@ -384,11 +393,11 @@ class BoundGaussianPrior(BoundRegularization):
                         "Transferred Gaussian scale is not positive; declare a prior on the target basis"
                     )
             active = space._mask_of(block)
-            self.reference[space.slices[name]] = mean[active]
-            self.std[space.slices[name]] = scale[active]
+            self.reference[active_slices[name]] = mean[active]
+            self.std[active_slices[name]] = scale[active]
             if not active.all():
                 assert full_baseline is not None
-                frozen_points.append(full_baseline[space.full_slices[name]][~active])
+                frozen_points.append(full_baseline[full_slices[name]][~active])
                 frozen_means.append(mean[~active])
                 frozen_scales.append(scale[~active])
         if isinstance(specification.std, Mapping):
@@ -448,7 +457,7 @@ class BoundGaussianPrior(BoundRegularization):
         return self.frozen_value + self._terms(v)[0]
 
     def gradient(self, v: Any) -> ControlVector:
-        return self._wrap(self._terms(v)[1])
+        return self._wrap(self._terms(v)[1])._as_gradient(dimensionless=True)
 
     def curvature_diagonal(self, v: Any = None) -> np.ndarray:
         if v is not None and not np.isfinite(self._values(v)).all():
@@ -557,21 +566,27 @@ class UncertaintyResult:
             field = xr.DataArray(
                 values.reshape(block.shape, order="F"), dims=dims, coords=coords
             )
-            for dim in block.dims:
-                if block.units:
-                    field.coords[dim].attrs["units"] = block.units
+            for dim, axis_unit in self.space._axis_units(block).items():
+                field.coords[dim].attrs["units"] = axis_unit
         else:
             if block.kind == "mesh":
                 field, sampling, valid = mesh_grid_sampling(
-                    self._native(), self.meshes[block.name], grid, block
+                    self._native(),
+                    self.meshes[block.name],
+                    grid,
+                    block,
+                    getattr(self.space, "simulation", None),
                 )
+                valid &= (
+                    np.asarray(abs(sampling[:, ~mask]).sum(axis=1)).reshape(field.shape)
+                    == 0
+                )
+                active = sampling[:, mask]
             else:
+                # Frozen lattice gaps are interpolated from supported coefficients.
                 field, sampling, valid = self.point._grid_sampling(grid, key)
-            valid &= (
-                np.asarray(abs(sampling[:, ~mask]).sum(axis=1)).reshape(field.shape)
-                == 0
-            )
-            active = sampling[:, mask]
+                active, supported = _supported_sampling(sampling, mask, block.shape)
+                valid &= supported.reshape(field.shape)
             projection = hstack(
                 (
                     csr_matrix((active.shape[0], section.start)),

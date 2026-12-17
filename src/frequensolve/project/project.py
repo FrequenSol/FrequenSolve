@@ -23,7 +23,14 @@ import frequensolve as _fs
 from frequensolve._version import get_versions
 from frequensolve.project_identity import COPY_RECOVERY, ProjectIdentity, local_identity
 from frequensolve.simulation.simulation import BaseSimulation, SeismicSimulation
-from frequensolve.units import UnitConfig
+from frequensolve.units import (
+    MISSING_UNITS_DEFAULT,
+    MissingUnits,
+    UnitConfig,
+    UnitDefaults,
+    default_units_mapping,
+    missing_units_policy,
+)
 from frequensolve.util.atomic import atomic_write_json
 from frequensolve.util.encoders import CustomJSONEncoder
 from frequensolve.util.named_list import NamedList
@@ -67,6 +74,21 @@ class Project:
         path: Project root directory. ``~`` is expanded and the result is
             resolved during initialization.
         version: FrequenSolve SDK version that saved the project.
+        missing_units: What submitting a job does with bare numbers whose
+            units nothing declared, read in the built-in SI table because
+            neither ``units`` here nor the simulation's ``units.defaults``
+            covers their dimension: ``"warn"`` (default) warns with a table of
+            those inputs and the units they are read in, ``"error"`` raises
+            ``MissingUnitsError`` with the table, and ``"assume"`` accepts the
+            built-in units. Bare numbers in a declared default, times and
+            frequencies are not checked.
+        units: Default units for bare numbers in every simulation of the
+            project, by dimension, e.g. ``{"length": "km", "velocity":
+            "km/s", "density": "g/cm^3", "pressure": "GPa"}``. Values may be
+            strings or Pint units. Dimensions left out use
+            :data:`frequensolve.units.BUILTIN_DEFAULT_UNITS`, SI with angles in
+            degrees; a simulation's ``units.defaults`` overrides the project's.
+            Time and frequency stay s and Hz.
         log_level: FrequenSolve logger level.
         log_file: Optional file path for FrequenSolve logs.
         log_to_console: Whether to emit FrequenSolve logs to the console.
@@ -84,6 +106,8 @@ class Project:
     pretty_name: Optional[str] = None
     path: Union[str, Path]
     version: str = field(default_factory=_current_sdk_version)
+    missing_units: MissingUnits = MISSING_UNITS_DEFAULT
+    units: Optional[Mapping[str, Any]] = None
     log_level: Union[int, str] = logging.INFO
     log_file: Optional[Union[str, Path]] = None
     log_to_console: bool = False
@@ -97,13 +121,20 @@ class Project:
     def __post_init__(self) -> None:
         self.path = Path(self.path).expanduser().resolve()
         self.version = str(self.version)
+        self.missing_units = missing_units_policy(self.missing_units)
+        self.units = default_units_mapping(self.units, "Project units")
         logging_options = self._logging_options()
 
         if self.load_if_exists:
             project_file = self._project_file(self.path, self.name)
             if project_file.exists():
+                missing_units = self.missing_units
+                units = self.units
                 loaded = type(self).load(project_file)
                 self.__dict__.update(loaded.__dict__)
+                self.missing_units = missing_units
+                if units:
+                    self.units = units
                 self._restore_logging_options(logging_options)
                 self._configure_logging()
                 return
@@ -176,6 +207,8 @@ class Project:
                 project_id=data.get("project_id"),
                 path=project_file.parent,
                 version=str(version),
+                missing_units=data.get("missing_units", MISSING_UNITS_DEFAULT),
+                units=data.get("units"),
                 log_level=logging_config.get("level", logging.INFO),
                 log_file=logging_config.get("file"),
                 log_to_console=logging_config.get("console", False),
@@ -257,6 +290,8 @@ class Project:
                 pretty_name=kwargs.get("pretty_name", source.pretty_name),
                 path=dest,
                 version=kwargs.get("version", source.version),
+                missing_units=kwargs.get("missing_units", source.missing_units),
+                units=kwargs.get("units", source.units),
                 log_level=kwargs.get("log_level", source.log_level),
                 log_file=kwargs.get("log_file", source.log_file),
                 log_to_console=kwargs.get("log_to_console", source.log_to_console),
@@ -306,6 +341,10 @@ class Project:
             **({"pretty_name": self.pretty_name} if self.pretty_name else {}),
             "version": str(self.version),
         }
+        if self.missing_units != MISSING_UNITS_DEFAULT:
+            payload["missing_units"] = self.missing_units
+        if self.units:
+            payload["units"] = dict(self.units)
         logging_payload = self._logging_payload()
         if logging_payload:
             payload["logging"] = logging_payload
@@ -316,6 +355,18 @@ class Project:
         indent = json_kwargs.pop("indent", 3)
         self._write_json_file(project_file, payload, indent=indent, **json_kwargs)
         return project_file
+
+    def _save_for_submission(self) -> None:
+        """Write the project JSON a saved or submitted job needs to be reloaded.
+
+        The default ``<name>.json`` is written, or rewritten so it lists every
+        attached simulation. A project saved under another file name is left as
+        it is, so submitting never adds a second project file.
+        """
+
+        default = self._project_local_path(f"{self.name}.json")
+        if default.exists() or not any(self.path.glob("*.json")):
+            self.save()
 
     def as_json(self, **kwargs) -> str:
         """Return the project payload as formatted JSON.
@@ -349,6 +400,15 @@ class Project:
             ],
         }
 
+    def unit_defaults(self) -> UnitDefaults:
+        """Return the default units of this project's simulations.
+
+        Returns:
+            :class:`frequensolve.units.UnitDefaults` holding ``units``.
+        """
+
+        return UnitDefaults(project=dict(self.units or {}))
+
     def check_version(self) -> None:
         """Warn when a project was saved by a different SDK version."""
 
@@ -374,9 +434,11 @@ class Project:
             dimension (int | float | str): The simulation dimension, accepting
                 2D, 2.5D, and 3D forms.
             **kwargs: Simulation options. Recognized keys include
-                ``axisymmetric``, ``azimuthal_mode``, ``units``, ``unit_config``, and
-                ``default_units``; remaining keys are passed through as
-                simulation ``extra`` fields.
+                ``axisymmetric``, ``azimuthal_mode``, ``line_length``, ``units``,
+                ``unit_config``, and ``default_units``; remaining keys are passed
+                through as simulation ``extra`` fields. ``line_length`` is the
+                out-of-plane length L of a plain 2D simulation (default 1 km):
+                each 2D point source of strength A loads the line density A/L.
 
         Returns:
             Newly created and project-bound ``SeismicSimulation``.
@@ -442,6 +504,7 @@ class Project:
             dimension=dimension,
             axisymmetric=options["axisymmetric"],
             azimuthal_mode=options["azimuthal_mode"],
+            line_length=options["line_length"],
             project_path=self.path,
             extra=options["extra"],
         )
@@ -1122,6 +1185,7 @@ class Project:
         extra = dict(options.pop("extra", {}) or {})
         axisymmetric = options.pop("axisymmetric", False)
         azimuthal_mode = options.pop("azimuthal_mode", None)
+        line_length = options.pop("line_length", None)
         default_units = options.pop("default_units", None)
         units = options.pop("units", None)
         unit_config = options.pop("unit_config", None)
@@ -1140,6 +1204,7 @@ class Project:
         return {
             "axisymmetric": axisymmetric,
             "azimuthal_mode": azimuthal_mode,
+            "line_length": line_length,
             "default_units": default_units,
             "unit_config": unit_config,
             "extra": extra,

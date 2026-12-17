@@ -8,10 +8,36 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from numpy.typing import NDArray
 
+from frequensolve.units import _magnitude_in
+
 if TYPE_CHECKING:
     from frequensolve.seismic.acquisition import Acquisition
     from frequensolve.simulation.source_motion import SourceMotion
     from frequensolve.simulation.time import TimeFunction
+
+
+def bare_template_angles(acquisition: Acquisition) -> list[tuple[str, str, Any]]:
+    """Return ``(name, "angle", value)`` for the moving source's bare angles.
+
+    :func:`frequency_acquisition` serializes the source's mechanism when
+    called, so its bare angles are read in the default angle then.
+    """
+    from frequensolve.seismic.sources import _bare_mechanism_angles
+
+    geometry = getattr(acquisition, "source_geometry", None)
+    if geometry is None or geometry.geometry_type != "Inline":
+        return []
+    mechanisms = [
+        ("source_geometry.defaults.mechanism", geometry.defaults.get("mechanism"))
+    ]
+    if geometry.point_count:
+        point = geometry.point(0)
+        mechanisms.append(("source_geometry.sources[0].mechanism", point.mechanism))
+    return [
+        (name, "angle", value)
+        for path, mechanism in mechanisms
+        for name, _, value in _bare_mechanism_angles(path, mechanism, None)
+    ]
 
 
 def frequency_acquisition(
@@ -89,7 +115,13 @@ def frequency_acquisition(
         support and (support.get("type") != "gaussian" or support.get("surface"))
     ):
         raise ValueError("Motion requires a point or volume Gaussian source")
-    f = None if frequencies is None else np.asarray(frequencies, dtype=np.complex128)
+    f = (
+        None
+        if frequencies is None
+        else np.asarray(
+            _magnitude_in(frequencies, "Hz", "frequencies"), dtype=np.complex128
+        )
+    )
     if f is not None and (
         f.ndim != 1
         or not f.size

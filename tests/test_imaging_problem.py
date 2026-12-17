@@ -23,6 +23,7 @@ from frequensolve.imaging._artifacts import (
     ControlVectorSetFile,
 )
 from frequensolve.model.parameterization import ParameterizedProperty
+from frequensolve.units import ureg as u
 from tests.imaging_fakes import FakeImagingSite, layered_simulation
 
 pytestmark = pytest.mark.unit
@@ -69,6 +70,33 @@ def _surrogate(fake, lin):
 # ---------------------------------------------------------------------------
 # construction
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("frequencies", "has_units"),
+    [
+        ([4, 6] * u.Hz, True),
+        ([4 * u.Hz, 6000 * u.mHz], True),
+        (np.array([4.0, 6.0]), False),
+    ],
+    ids=["array", "list", "bare"],
+)
+def test_problem_frequencies_accept_quantities(tmp_path, fake, frequencies, has_units):
+    _, problem = _problem(tmp_path, fake, frequencies=frequencies)
+
+    assert problem.frequencies == pytest.approx(FREQUENCIES)
+    assert problem.restrict(frequencies=[6 * u.Hz]).frequencies == [6.0]
+    job = problem._linearize_job(problem.space, None, gradient=True)
+    assert job.f_list == pytest.approx(FREQUENCIES)
+    assert ("f_list" in [m.path for m in job.check_units()]) is not has_units
+
+
+def test_problem_complex_frequencies_accept_quantities(tmp_path, fake):
+    _, problem = _problem(tmp_path, fake, frequencies=[4 + 0.1j, 6 + 0.1j] * u.Hz)
+
+    assert problem.frequencies == [4 - 0.1j, 6 - 0.1j]
+    job = problem._linearize_job(problem.space, None, gradient=True)
+    assert "f_list" not in [m.path for m in job.check_units()]
 
 
 def test_control_gradient_outputs_follow_gradient_jobs_and_views(tmp_path, fake):
@@ -1238,9 +1266,25 @@ def test_simulation_at_installs_mechanisms_from_reference_coordinates(tmp_path):
     assert point.amplitude["value"] == pytest.approx(3.0 * s_ref)
 
 
-def test_source_positions_convert_between_metres_and_authored_km(tmp_path):
+def test_source_metres_per_unit_reads_bare_points_in_the_default_length(tmp_path):
+    import frequensolve as fs
+    from frequensolve.imaging.controls import source_metres_per_unit
+
+    sim = layered_simulation(tmp_path / "bare", source_units=None, save=False)
+    np.testing.assert_array_equal(source_metres_per_unit(sim), [1.0, 1.0])
+
+    # the simulation's own default, then its project's
+    sim.units.defaults = {"length": "km"}
+    np.testing.assert_array_equal(source_metres_per_unit(sim), [1000.0, 1000.0])
+    project = fs.Project(name="p", path=tmp_path / "p", units={"length": "ft"})
+    sim = project.new_simulation(name="s", physics="acoustic", dimension=2)
+    sim.acquisition.add_sources(kind="scalar", coords=[[1.0, 2.0]])
+    np.testing.assert_allclose(source_metres_per_unit(sim), [0.3048])
+
+
+def test_source_positions_convert_between_metres_and_bare_default_lengths(tmp_path):
     fake = FakeImagingSite(seed=7)
-    sim = layered_simulation(tmp_path / "km", source_units=None)  # Sauce: km
+    sim = layered_simulation(tmp_path / "km", source_units=None)  # default: m
     problem = ImagingProblem(
         sim,
         controls=ControlSpace(
@@ -1257,23 +1301,23 @@ def test_source_positions_convert_between_metres_and_authored_km(tmp_path):
 
     # Sauce's export (and so the state) is in metres
     state = problem.state
-    np.testing.assert_allclose(state["source.2.position"], [2.0e6, 1.0e4])
+    np.testing.assert_allclose(state["source.2.position"], [2000.0, 10.0])
     assert problem.simulation_at().acquisition.to_fs() == sim.acquisition.to_fs()
 
-    # move source 2 by (+100 m, +5 m): the authored km coordinate follows
+    # move source 2 by (+100 m, +5 m): the bare (metre) coordinate follows
     values = problem.vector().values.copy()
     sl = problem.space.full_slices["source.2.position"]
     values[sl] += [100.0, 5.0]
     moved = problem.simulation_at(values)
     np.testing.assert_allclose(
-        _source_coordinates(moved), [[1000.0, 10.0], [2000.1, 10.005]]
+        _source_coordinates(moved), [[1000.0, 10.0], [2100.0, 15.0]]
     )
-    assert moved.acquisition.source_geometry.units is None  # still km by default
+    assert moved.acquisition.source_geometry.units is None  # still the default
 
     # the staged controls.state carries metres
     lin = problem.linearize(values, gradient=False)
     staged = ControlStateFile.read(lin.job.control_state)
-    np.testing.assert_allclose(staged["source.2.position"], [2.0001e6, 1.0005e4])
+    np.testing.assert_allclose(staged["source.2.position"], [2100.0, 15.0])
 
     # explicitly authored units are honoured as well
     metres = layered_simulation(tmp_path / "m", source_units="m")
@@ -1465,3 +1509,35 @@ def test_invalid_windowed_phase_selection(tmp_path, fake, selection, message):
             observed=observed,
             kernel_derivative=selection,
         )
+
+
+@pytest.mark.parametrize("policy", ["assume", "error"])
+def test_imaging_jobs_follow_the_project_missing_units_policy(tmp_path, fake, policy):
+    import warnings
+
+    import frequensolve as fs
+    from frequensolve.units import MissingUnitsError, MissingUnitsWarning
+
+    project = fs.Project(name="p", path=tmp_path / "project", missing_units=policy)
+    sim = layered_simulation(project.path, save=False)
+    project += sim
+    problem = ImagingProblem(
+        sim,
+        controls=_space(),
+        observed={"surface": tmp_path / "observed.h5"},
+        frequencies=[4, 6] * u.Hz,
+        site=fake,
+        name="fwi",
+    )
+    # The working copy stays in the caller's project instead of cloning it.
+    assert problem._shared.simulation._project is project
+    job = problem._linearize_job(problem.space, None, gradient=True)
+    assert "f_list" not in [m.path for m in job.check_units()]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", MissingUnitsWarning)
+        if policy == "error":
+            # The fixture's model values are bare numbers.
+            with pytest.raises(MissingUnitsError):
+                problem.linearize()
+        else:
+            problem.linearize()

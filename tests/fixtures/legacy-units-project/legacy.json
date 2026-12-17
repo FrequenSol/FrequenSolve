@@ -1,0 +1,9 @@
+{
+   "name": "legacy",
+   "path": "/legacy-project-root",
+   "version": "0.7.2rc2+108.gbb3dfe95",
+   "simulations": [
+      "simulations/sim/sim.json",
+      "simulations/well/well.json"
+   ]
+}

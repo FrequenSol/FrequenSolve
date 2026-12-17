@@ -3,13 +3,436 @@
 Notable changes to FrequenSolve should be documented here when a release is
 prepared.
 
-## Unreleased
+## 0.9.2 (unreleased)
 
+- **More inputs follow the default units and reach the solver in them.**
+  **Breaking for bare numbers** that relied on these per-input conventions:
+  - `MeshManager.set_adapt(hmax=, hmin=, geometry_error=)` lengths are
+    written with units; bare values were read as km.
+  - Property expressions: a plain-number result carries the property's
+    units, literals added to, compared with or selected against property
+    values carry matching units, and coordinate symbols carry the axis
+    default. Bare values were read in the solver's registered units
+    (km/s, g/cm^3, GPa) or in nondimensional coordinates.
+  - `ParameterizedProperty` with a bare reference: identity and inverse
+    control coefficients are in the reference's units and converted with
+    it. They were written unconverted, so 2000 m/s with `[100]` reached the
+    solver as 102 km/s. Imaging installs its block values accordingly.
+  - `RadialModel` lengths resolve in the simulation's default length at
+    export instead of metres fixed at construction, and
+    `add_inclusion(properties=)` values follow the property defaults.
+    Bare `ModelSubdomain(fields=)` that an expression uses as a property's
+    value are written in that property's units.
+  - `reconstruct_azimuthal_pressure` and `read(delta_theta=)` read bare
+    angles in the default angle (degrees) instead of radians; quantities
+    keep their units instead of being stripped.
+  - DAS gauge centres read bare fiber paths in the default length (were km);
+    source and receiver coordinate files without units get the default length.
+  - Source mechanism angles from `add_sources(mechanism=, defaults=)` and
+    `SourceGeometry.points(mechanism=)` are read at export, in the
+    simulation's default angle.
+  - `SmoothingConfig(reference_wavelength=)` is a length in the default
+    units and accepts quantities (bare values were km).
+  - `NativeRegularization(fractional_scales=)` and
+    `ReceiverBlockDiagonal(scales=)` read bare scales in the property's
+    default units (the reciprocal for inverse blocks), accept quantities and
+    convert to the block's units; bare scales were in the registered units.
+  - `MeshParameters(limits=)` converts its bounds like other material bounds,
+    `MeshAdaptationJob(smoothing_length=)` and illumination half-widths use
+    the default length, and `HVAttribute` gains a unit-neutral `sigma`.
+  - Lengths with units combined with bare depths in `SimpleSurface.perturb`,
+    `Layer.perturb` and `sampling_grid`, and bare `Motion.frequency_acquisition`
+    inputs, raise when exported under another default length instead of
+    being silently rescaled.
+- **`check_units` reaches more inputs.** It now reports bare receiver-carpet
+  axes, coordinate files without units, encoded-source reference
+  coordinates, VTK output grids and planes, `horizontal_spacing` mappings,
+  transducer start angles, implicit-surface shapes, imaging control spaces
+  (block spacing, limits, displacement and feasibility bands), misfit
+  preprocessing, gradient tapers and windows, extensions, transfer and stage
+  smoothing lengths, HV scales, illumination widths and HV-attribute
+  coordinates. `ImagingProblem.check_units()` reports a problem's inputs.
+- **Mesh generator bounds are global.** The solver meshes `l_bound`/`u_bound`
+  as a box in the global frame and ignores a generator `system`, so a
+  generator `system` other than `"global"` is now a validation and export
+  error instead of being treated as that system's coordinates by the SDK.
+- **Angles in cylindrical, spherical and geographic systems always carry
+  units.** Every angular `CoordinateSystem` now writes `angle_units` (the
+  default angle, degrees unless the project or simulation changes it, or the
+  new `angle_units=` argument). Points, receivers, sources, grids, xarray
+  property coordinates, wavefield output grids and planes, VTK grid targets,
+  surface loadings, borehole radius profiles, source mechanisms and fiber
+  angles write the unit of each component: a shared unit applies only to the
+  axes of its dimension, a Pint quantity keeps its own unit, and a unit of the
+  wrong dimension (`"m"` on `theta`, `"deg"` on `z`) raises naming the axis.
+  The frame is taken from the coordinate system object, not its name, so
+  renamed systems and reduced 2-D points work. `check_units` reports bare
+  angle components under the default angle. Systems loaded from saved input
+  without `angle_units` keep radians. Borehole radius profiles are written
+  with `theta` and `z` dimensions (`azimuth`/`angle` and `depth` are renamed),
+  `CartesianGrid` stores one unit per axis when axes differ in dimension and
+  round-trips units and system through `as_xarray`/`from_xarray`, frame
+  previews read angles in their units, and mesh generators reject angular
+  systems, whose bounds the solver reads as lengths.
+- **Jobs check that the solver reads per-axis units.** Before a run, a job
+  whose inputs use an angular coordinate system needs a solver listing
+  `units.tagged_quantities`, and a job with a `tensor_hat` units list or
+  per-axis `tensor_bspline` units needs one listing
+  `physics.control_map.axis_units`. Older solvers ignore those units, so the
+  job now fails with `SolverFeatureError` instead of running with misplaced
+  angles.
+- **Material controls on angle axes write their units.** Hat, B-spline and
+  tensor controls on `theta`, `phi`, `lon`, `lat` and the other angle axes
+  now write an angle unit, so bare positions there are degrees (the default
+  angle) instead of being read by the solver as radians. Each axis takes units
+  of its own dimension and a mismatch such as `units="m"` on `theta` raises.
+  Tensor controls that mix angle and length axes take one unit per axis
+  (`units=("m", "deg")`) or Pint quantities per axis, and `axis_units` lists
+  them. Controls loaded from files keep radians where their angle positions
+  had no units. `check_units` reports bare angle positions under the default
+  angle. Per-axis tensor units need a solver with the same change.
+- **Model mesh bounds follow the simulation's default length.** Bounds from
+  `LayeredModel.hex_mesh_generator()` and `tet_mesh_generator()` are re-read
+  from the model's limits and depths when the simulation is exported or
+  validated. A model that mixed bare and unit-tagged limits and depths under
+  `Project(units={"length": "km"})` got a box with its bare values read in
+  metres; it now meshes the box it serializes. Bounds you assign or edit are
+  kept. A bare depth no longer takes the units of tagged depths, `z_limits`
+  no longer mixes units, and `sampling_grid` counts samples correctly when an
+  axis and the spacing use different units.
+- **Receiver `strain_rate` validates wherever `strain` does.** Transient and
+  frequency-domain jobs accept `strain_rate` and its component suffixes for
+  every physics with strain receivers, as the solver samples them on the
+  strain plan, so transient elastic DAS strain-rate jobs validate. Transient
+  poroelastic jobs accept `strain`, and transient `anisotropic_acoustic` jobs
+  accept `normal_stress`, `pressure_horizontal`, `pressure_axial` and
+  `pressure` receivers.
+- **Transient control sensitivities: focusing misfit and per-receiver
+  windows.** `control_sensitivities["misfit"]` accepts
+  `comparison="focusing"` with `focus_half_width` (seconds around zero lag),
+  and time windows may name one-based `receiver_ids` with start and end
+  vectors shared by all shots, or source-by-receiver matrices. The IDs list
+  every acquisition receiver once, in any order; the job checks them against
+  the acquisition's receiver count and the matrix rows against its source
+  count when it is saved (fibers whose channels the solver places along the
+  cable path are checked by the solver). Wasserstein comparison takes
+  `transport_density="softplus"` (default) or `"signed_energy"`. Sites with
+  a known solver catalog reject focusing, Wasserstein and `signed_energy`
+  misfits that the solver does not list before the run.
+- **Receiver components take `time_derivative`.** `ReceiverComponent` and
+  `add_component` accept an integer power of the time derivative from -2 to
+  2, which the solver already reads; the component's `units` then describe the
+  differentiated measurement. Galerkin elastic and coupled receivers validate
+  `strain`, and tensor fields validate their `_all` (all components) selector.
+- Removed the `examples/` directory (`mixed_parameterizations_2d.py`,
+  `meshed_controls_2d.py`); the tutorials are the runnable examples.
+- **Default units are SI, set per project, and always written out.** A bare
+  number for a dimensional input is read in the default unit for its
+  dimension, from one table: `simulation.units.defaults`, else the new
+  `fs.Project(units={"length": "km", "velocity": "km/s", ...})`, else SI
+  (`fs.units.BUILTIN_DEFAULT_UNITS`: m, m/s, kg/m^3, Pa, ...; time and
+  frequency are fixed at s and Hz). Angles are the one exception to SI: bare
+  angles are degrees, and `Project(units={"angle": "rad"})` or
+  `sim.units.defaults["angle"]` changes that. The project setting is saved with
+  the project and reaches loaded and copied simulations;
+  `sim.unit_defaults().table()` shows what is in effect. The SDK writes every
+  resolved value into the solver input with its units, so the solver's own
+  km / registered-unit fallbacks no longer decide anything. `check_units` and
+  `MissingUnitsWarning` name the assumed unit and where it came from.
+  **Breaking for bare numbers:** inputs that used to read bare values in km
+  (model limits, depths, mesh bounds and sizes, gradings, source and receiver
+  coordinates, fiber lengths, receiver-array offsets, borehole radii, RBF
+  surfaces, coordinate-system origins, output planes and grids), in the
+  solver's property units (`vp` km/s, `rho` g/cm^3, moduli GPa, viscosity cP,
+  `kappa` darcy, `sp` s/km) now read them in SI. Bare angles keep their old
+  meaning, degrees (dips, strikes, fiber `angle`, borehole sector and crack
+  angles, transducer `start_angle`); bare anisotropy angles `phi` and `theta`
+  and `Motion(rotation_angles=...)`, which were radians, are now degrees too.
+  Bare borehole `add_sector`/`add_radial_crack` angles and `Motion`
+  `rotation_angles` are kept and read in the simulation's default angle at
+  export, like bare lengths; bare sector and crack angles are checked
+  against the quadrant seeds then rather than when added.
+  `dipping_plane_2d`/`_3d` dip and strike and
+  `CircularTransducerArray.acquisition()` build geometry when called, so they
+  read bare angles in the defaults in scope then: wrap the call in the new
+  `with fs.using_unit_defaults(project):` to use a project's. Exporting such
+  geometry under a different default angle raises `ValueError`. Pass `Project(units={"length": "km", "velocity": "km/s", "density":
+  "g/cm^3", "pressure": "GPa"})` to keep km-based scripts, or give the values
+  Pint units. Inputs given as quantities are unchanged. Simulations saved
+  before this change load with their old meaning automatically: a simulation
+  file without the SDK's new `<name>.fsmeta` metadata reads its
+  bare numbers in `fs.units.LEGACY_DEFAULT_UNITS` (lengths km, velocities
+  km/s, densities g/cm^3, pressures GPa, angles deg) ahead of any project or
+  simulation default, bare material properties in the solver's registered
+  units (`phi`/`theta` radians), and the fields that were SI then
+  (coordinate-system origins, borehole fluid interfaces, linear-slip
+  stiffnesses, borehole wall sizes) in SI. Receiver coordinates written in the
+  then `units.defaults["length"]` keep those units, saved `Motion` paths stay
+  metres and radians, and saved output requests pass to the solver as
+  written. Bare coordinates in an angular coordinate system raise
+  `LegacyUnitsError`, since their lengths and angles cannot be told apart.
+  Saving such a simulation writes every value with its units and the
+  metadata, so it loads as a current file afterwards; until it is reopened,
+  bare numbers added to it read in the legacy table too (`check_units()`
+  reports them with source `"legacy"`). A property with a material control is written
+  in the solver's property units (km/s, g/cm^3, GPa): its bare reference is
+  read in the default units and converted, and its control coefficients are
+  read in those solver units, until the solver optimizes controls in authored
+  units.
+- **Imaging inputs follow the default units too.** Bare lengths in imaging
+  controls and workflows are read in the simulation's default length (m unless
+  `Project(units=...)` says otherwise) instead of km or a fixed metre:
+  `DepthProfile`/`GridParameters` spacings and extents, interface
+  displacements, source-position controls, `ControlVector.to_grid` grids
+  without units, `SourceAperture` offsets and bounds, half-offset and
+  `Extension(offset_scale=...)` values, `Transfer`/mesh smoothing lengths,
+  source tapers and spatial windows, mesh exports, HV coordinates and HV
+  `scale` (pressure), and the distances and velocities of `Preprocess`
+  hooks (`offset_taper` `d0`/`d1`, `scholte_notch`, `slow_velocity_mute` and
+  `slow_velocity_pass`), which are now written with their units. Material
+  control `limits=` are converted into the block's units: a bare limit is in
+  the property's default units, a quantity keeps its own, and the block is in
+  the reference's own units or, for a bare reference, the solver's registered
+  units (km/s, g/cm^3, GPa). Limits given in different units than the
+  reference were compared as raw numbers before.
+- **Solver inputs carry their units for every dimensional value.** When the
+  solver's capability catalog lists `units.tagged_quantities`, the SDK writes
+  the values Sauce used to read in fixed units as `{"value", "units"}`: mesh
+  adaptation frequencies, PML `cfs_frequency`, job `f_list`, transient start,
+  end, time step, alignment, mass damping, PML sizing frequency, `f_0`,
+  `fit_band`, output intervals and times, time-function delay, frequency,
+  width, `dt` and `t0`, point-source `f_max`, source and receiver motion
+  times, positions and rotation angles, surface-pressure frequencies, time
+  origin and step, convolution-filter `dt`, fracture and borehole fluid
+  constitutive values, linear-slip stiffnesses, borehole sector and crack
+  angles and attenuation frequencies. Bare numbers in an angular coordinate
+  system are written with one unit per axis. Older solvers get the same values
+  as bare numbers in the units they read.
+- **Explicit regularization weights on finely-authored blocks change
+  meaning.** The solver now keeps material control vectors in the units their
+  property is authored in, not always in its registered km/s, g/cm^3 or GPa.
+  For a block authored in finer units (m/s, kg/m^3, Pa), whose values are
+  larger by a factor `r` (1000 for m/s against km/s), an explicit Tikhonov
+  `alpha` therefore acts `r**2` more strongly and an explicit TV or TGV
+  weight `r` more strongly. Divide explicit weights by `r**2` (Tikhonov) or
+  `r` (TV/TGV) to keep a tuned regularization.
+  `NativeRegularization(fractional_scales=...)` and `ReceiverBlockDiagonal`
+  `scales` are likewise in the block's units: a kg/m^3 density block needs
+  `{"rho": 2000.0}`, a bare-authored one (written in g/cm^3) `{"rho": 2.0}`.
+- Plain 2D simulations have one out-of-plane line length L for every source
+  kind: `project.new_simulation(..., dimension=2, line_length=100 * u.m)`,
+  default 1 km. A 2D point source of strength A loads the line density A/L,
+  so a 2D trace is the 3D response to a line of length L. 2.5D, axisymmetric
+  and 3D simulations reject `line_length`. Before, acoustic `volume_injection`
+  and `pressure_monopole` (acoustic `scalar`) sources used a fixed 1 m and
+  forces and moments 1 km; with the default L those acoustic 2D traces are now
+  1000 times smaller, while force and moment traces are unchanged.
+  `line_length=1 * u.m` reproduces the former acoustic traces (and makes force
+  and moment traces 1000 times larger). `AirgunSignature.acquisition`
+  now emits the total volume rate; a plain 2D simulation spreads it over its
+  `line_length`. Requires a solver with
+  the matching change; older solvers ignore `line_length` and keep the former
+  per-kind thicknesses.
+- Wavefield reconstruction inversion runs through the ordinary imaging
+  workflows: `problem.wri(penalty=1, scale=None, curvature=None,
+  formulation="centered", data_scale="auto")` returns an
+  `imaging.WRIProblem` that `im.FWI` and `im.Stage` accept like the problem
+  itself. `penalty` is the dimensionless weight of wave-equation violations
+  relative to the data misfit: `1` makes the two terms equal at the starting
+  model, larger values move towards FWI, so continuation increases it
+  (`Stage.bands(..., penalty=[0.1, 1, 10])`; `None` keeps the previous
+  stage's). The scale behind `penalty=1` (Sauce's data weight, which is
+  `scale / penalty`) is calibrated once per problem with a few
+  objective-only jobs at the starting model, shared by all stages, stored with
+  the observed energies and recorded in FWI checkpoints; `wri.calibration`
+  reports its cost and `scale=` skips it. `lin = wri.linearize()` gives
+  `lin.value`, `lin.gradient`, `lin.report` (PDE/data split, relative data
+  residual, per-frequency values), `lin.normal` (a SciPy `LinearOperator`) and
+  `lin.diagonal()`; each action is one job over all frequencies.
+  `wri.balance([0.1, 1, 10])` reports the PDE/data split per penalty at the
+  current model. Unsupported misfits, controls, preprocessing and receivers
+  are rejected before any job runs.
+- `FWIOperatorJob` (and with it every `ImagingProblem` gradient, JVP, VJP and
+  normal action) requests `sensitivity_quadrature="wavefield"` by default, so
+  `J.H` is the exact transpose of `J` for every control basis. Under `"auto"`
+  the solver also keeps native quadrature for every `fwi_operator` action;
+  unweighted nodal tensor sampling is for RTM images, or explicit
+  `"tensor_points"`.
+- `diff_gathers(..., stack="vertical")` labels the shared receiver axis once
+  under the bottom panel and the time axis on every panel, and defaults to a
+  (10, 9) figure, so each panel is as wide as side by side. `plot_gather` and
+  `diff_gathers` take `receiver_coord=` and `time_units=`.
+- `plot_vtu` frames part of a model with `bounds=` (in the file's coordinate
+  units, metres, or as Pint quantities; cells reaching into the window are
+  kept whole) and stretches depth with `vertical_exaggeration=`; it overlays
+  labelled `points=` and a panel `title=`, sets `clim_percentile=` colour
+  limits by area (`fs.vtu_clim` shares them across panels), keeps field
+  keyword arguments off the `show_edges` overlay (`edge_kwargs=`), and never
+  closes a `plotter=` passed in. `read_vtu`/`plot_vtu` read `.pvtu`, `.vtr`
+  and `.pvtr` files; 2D grids are shown in the x-depth view whichever plane
+  the file uses.
+- Extension (FWIME) inner fits scale their damping automatically.
+  `Extension(...)` defaults to `damping="auto"`: at the start of each stage the
+  solver estimates the largest eigenvalue `rho` of the inner normal `B^H W B`
+  (a Lanczos iteration of at most 20 normal products) and sets
+  `lambda = relative_damping * rho` with `relative_damping=1e-3`. `lambda` is
+  frozen for the stage, stored under `<workdir>/extension/` and in FWI
+  checkpoints, and reported by `.inner_damping`. Default tolerances are now
+  `1e-3` relative (extension fits and Schur responses) with at most 200 CG
+  iterations (was 100); `require_convergence=False` warns and returns the
+  fixed-coefficient gradient instead of raising. Auto damping needs the solver
+  capability `imaging.inner_fit.relative_damping`; pass a number for older
+  solvers.
+- **Breaking:** a numeric `Extension(damping=...)` is now `lambda` in
+  `B^H B + lambda I` (objective `+ lambda/2 ||x||^2`). It used to be an
+  amplitude that entered squared; pass the old value squared (`damping=0.1`
+  becomes `damping=0.01`). `ExtensionSolveReport.damping` reports `lambda` as
+  well.
+- Time-domain FWI uses the frequency-domain vocabulary. `im.ImagingProblem`
+  with time-domain observed data (a `TransientJob`, or a trace store with
+  `time=` and `source=`) builds a `TransientImagingProblem`;
+  `ImagingProblem.from_forward(job, ...)` is the explicit form. Stages select
+  a trace passband with `Stage(band=(2, 8) * u.Hz)`, `Stage.passbands(...)`
+  or `problem.restrict(band=...)`. `im.Misfit.wasserstein()` and
+  `windows=[im.TimeWindow(...)]` (on every misfit) select the trace
+  comparison and time intervals. Unsupported settings raise before any job
+  runs. Line-search trials skip the adjoint only on solvers that advertise
+  `imaging.transient.waveform`. `TransientJob(control_sensitivities=...)`
+  accepts elastic physics. On solvers that advertise
+  `imaging.transient.regularization`, transient FWI accepts Tikhonov
+  `regularization=` (FWI and stages) and `smoothing=` (problem and stages):
+  Sauce adds the native regularization inside each job, with the stage
+  context of the frequency route, and the history records data and
+  regularization separately. `problem.regularized(...)` returns the
+  regularized view; `TransientJob.control_objective_terms` reads the parts.
+  Older solvers raise naming the needed build. On solvers that also advertise
+  `imaging.transient.proximal_regularization`, TV/TGV take proximal gradient
+  steps whose energy and constrained proximal maps Sauce solves in `--smooth`
+  regularization jobs on the transient job, as in the frequency domain;
+  `RegularizationJob` accepts a `TransientJob` source with an explicit input
+  vector. `capabilities()` reports boundaries the transient adjoints reject
+  before any job runs. Observed traces on a CFL-chosen clock whose end is not
+  a step multiple are checked against the solver's whole-step count instead
+  of a rounded one.
+- Transient FWI takes coupled acoustic-elastic physics and `pml:fixed` layers
+  on solvers that advertise `imaging.transient.fwi.<route>.<physics>` and its
+  `.pml` entry (route `implicit` or `explicit`; physics `acoustic`, `elastic`
+  or `coupled`): explicit `central_difference` and `rk4`
+  (coupled: `central_difference` only), implicit `newmark` and
+  `generalized_alpha` with `rho_infinity=1`, and acoustic `gauss`/`radau`.
+  `imex4`, sponges and impedance terminations stay rejected. Solvers without
+  these entries keep the earlier limits (acoustic or elastic; a PML only on
+  implicit acoustic Newmark, Gauss or Radau). `capabilities()` and sites with
+  a known catalog raise before any job runs, naming the missing entry and what
+  works instead; `TransientJob(control_sensitivities=...)` accepts coupled
+  physics.
+- Submitting a job reports dimensional inputs given as bare numbers whose
+  units nothing declared, such as a material density or a source position
+  in a dimension the project and simulation set no default for, with the
+  built-in units the solver will read each one in. Bare numbers read in a
+  declared default (`Project(units=...)`, `simulation.units.defaults`) and
+  times and frequencies (always s and Hz) are not flagged, so a project that
+  declares its units needs no `"assume"` and still hears about a dimension
+  it left out. Material values that are implausible in SI (wave speeds
+  below 20 m/s, densities below 25 kg/m^3 and the like) make the table name
+  the km, km/s, g/cm^3 units bare numbers had before 0.9.2 and the
+  `Project(units=...)` that declares them. `Project(missing_units=...)` picks
+  what happens: `"warn"` (default) issues a `MissingUnitsWarning` with the
+  table, `"error"` raises `MissingUnitsError` before anything is saved, and
+  `"assume"` accepts the built-in units. `simulation.check_units()` and
+  `job.check_units()` list every bare input ahead of time;
+  `report.undeclared` holds the ones the setting applies to. The setting is
+  saved with the project only when it is not the default; solver inputs and
+  task fingerprints are unchanged.
+- Model authoring takes tabulated depths with units directly:
+  `model.add_surface(name="dome", x=x, depth=depth)` with Pint arrays, or
+  `fs.depth_curve(x, depth)` for any depth or aperture `DataArray` (also
+  fracture `depth=`/`gap=`). `model.sampling_grid(10 * u.m)` returns the
+  zero grid that `layer.perturb(..., grid=...)` needs for a constant property,
+  which now raises a clear error without one.
+- `MeshManager.set_adapt` names its guided-wave sizing options: `scholte=True`
+  and `gravity_surface=True` (or mappings with `enabled`, `lower_bound`,
+  `normal`, `tangential`), and `krauklis=` / `stoneley=` grading mappings,
+  sent as `Mesh/adapt/<name>` and checked against the keys the solver reads.
+- `TimeFunction.as_wavelet()` turns a Ricker, Gaussian or sampled source
+  function into a wavelet for `time_domain(wavelet=...)`; Ricker and Gaussian
+  spectra are evaluated exactly at real and damped frequencies.
+  `TimeIntegration.dt_quantity` gives the step as a Pint quantity, and a step
+  chosen from `period_error`/`window_error` is no longer reported as a bare
+  input by `check_units`, so `dt=gauss.dt` can be passed on as is.
+- An `InterfaceParameters` block takes its id from its `ControlSpace` key like
+  every other block: `ControlSpace(salt=InterfaceParameters("salt_boundary"))`
+  is `model.salt` in `space.sizes`, not `model.salt_boundary` (an explicit
+  `id=` or a control id already on the surface still wins).
+- `ReflectivityField` takes the layer by name and the chart axis by
+  coordinate name, inferring it from the field name:
+  `ReflectivityField("ip", layer="sediment", basis="vp")`. Integer indices
+  keep working.
+- Solver warnings reach Python. When a run finishes, every site (local, SLURM,
+  cloud) reads the warning files the solver writes under `results/_fs_run` and
+  emits each distinct message once as the new `fs.SolverWarning` category,
+  with its count and the tasks or operations that reported it, e.g.
+  `... in layer: sediment (8 times in tasks 1-8)`. The same objects are kept
+  as `RunResult.solver_warnings` (`message`, `code`, `count`, `sources`).
+  Warnings left by an earlier attempt of a task are ignored; skipped and
+  timed-out runs report none; failed runs report theirs before
+  `RunFailedError`. Task fingerprints and output reuse are unchanged.
+- Extension time lags are symmetric half lags, matching `HalfOffsets`:
+  `HalfLags(control, count, origin, spacing)` correlates the incident field at
+  `t - tau` with the adjoint field at `t + tau`, so each tap delays the
+  scattering source by `2 * tau`. `HalfLags` replaces `Lags` (full source
+  delay `lag = 2 * tau`); `Lags(...)` now raises with the migration.
+  `HalfLags(c, n, origin / 2, spacing / 2)` gives the same taps as
+  `Lags(c, n, origin, spacing)`; halve `lag_scale` too when `lag_penalty` is
+  set. `ExtensionVector.to_xarray` names the lag dimension `tau` (seconds).
+  Requests carry `half_lags`; solvers without the
+  `imaging.extension.half_lags` capability (FS_v0.9.0 and older) receive the
+  equivalent full-delay `lags` request until they are retired.
+- SLURM jobs and `frequensolve site check` no longer fall back to the site
+  `modules` when a solver installation's `runtime/env.sh` exists but cannot be
+  read, or when the installation's `FS_seismic` cannot be reached: a shared
+  file system that has dropped off a compute node used to start the solver
+  under modules it was not built for (for example, a missing
+  `libmkl_intel_lp64.so.3`). They now look again for up to 30 s and then stop
+  with `FrequenSolve: cannot read the solver runtime ...` or `cannot reach the
+  solver ... on <node>`. Installations that ship no runtime script still use
+  the modules.
 - Native transient shards (`fs-time-step-1`, `fs-time-steps-1`) from current
   solvers store real float32 samples without the real/imaginary axis and say so
   with `/value_kind = "real"`, halving their size. `TransientDataset.read`
   follows `/value_kind` and still reads older shards with a zero imaginary
   plane; results are unchanged.
+- `traces.td(..., wavelet)` with a `SampledWavelet` treats the recording as
+  a continuous signal and moves its spectrum onto the synthesis clock
+  `1/(2*f_max)`, so trace amplitudes no longer depend on the wavelet's `dt`
+  or `normalization`. Before, a `"dft"` wavelet sampled at `dt` gave traces
+  `1/(2*f_max*dt)` times too large and an `"integral"` wavelet `2*f_max`
+  times too small. Drop hand-applied corrections such as multiplying by
+  `2*f_max*dt` (for example the `2*f_max*1e-3` factor for a 1 ms recording).
+  Analytical wavelets such as `RickerWavelet`, `GainDelay`, `traces.fd` and
+  exported source signatures are unchanged, as is a `"dft"` wavelet already
+  sampled at `1/(2*f_max)`.
+- `TimeFunction.sampled(wavelet, ..., taper=True)` tapers a recording whose
+  first or last sample exceeds `1e-4` of its peak magnitude and warns which
+  samples it changed; `taper=False` keeps the recording unchanged. The new
+  `SampledWavelet.tapered()` applies the same taper explicitly: the shortest
+  half-cosine ramp whose own slope and curvature stay within the
+  recording's, setting the end sample to exactly zero. Acoustic volume
+  injection and isotropic moments, which load the source's derivatives,
+  accept end samples within `1e-4` of the peak instead of requiring exact
+  zeros. Solvers without the matching change still require exact zeros, so
+  such a nearly quiet end fails there.
+- `LayeredModel` reads gridded surface and property coordinates that have no
+  `units` attribute in the model's units for that axis. Plots in other axes
+  units (kilometres by default) and `sample_uniform(axes_units=...)` place
+  them correctly; before, they were compared by value. The 3D surface and
+  borehole overlays also honour surface coordinates that carry units.
+- `LayeredModel.plot(acquisition=...)` draws sources and receivers in the
+  plot's `axes_units`, with surface-carpet receivers on their surface.
+- Gridded properties hold their edge values outside the data span in any
+  number of dimensions, as the solver does, so a 2D property in a
+  surface-relative coordinate system no longer fails in `sample_uniform` and
+  `plot`.
 - `MeshManager.blending_rate` (default `None`, a number in `[0, 1]`) writes
   the solver's opt-in `Mesh/blending_rate`: the modal extension of curved
   element edges and faces, which lets their relief die out inside the element
@@ -220,8 +643,11 @@ prepared.
   bounds retained checkpoint bytes. `minimize_proximal_gradient` gains
   `initial_step`, `relative_tolerance` and `curvature_steps`. FWI requests
   receiver probes for `Diagonal(probes="receiver")`; patch FWI rejects them.
-- Deferred the experimental HV and AWI objectives; removed their Python
-  configurations and `ImagingProblem` adapters.
+- Replaced the first experimental HV and AWI objective configurations and
+  their `ImagingProblem` adapters. Both objectives are available again as
+  experimental views: `problem.awi(im.AWI(...))` (band-coupled adaptive
+  waveform inversion) and `problem.hv(im.HV(...))` (native receiver-line HV,
+  with `FS_ENABLE_HV=1` solvers); see the imaging guide.
 - Receiver linearization, JVP and VJP cover multiple groups sharing the same
   PDE solves; group adjoint loads are combined before solving.
 
@@ -291,6 +717,23 @@ prepared.
 - Versioned the customer Cloud readiness contract to `2.0.0`; readiness now
   reports authoritative Solver Compute Unit availability and usage instead of
   the retired legacy compute-credit balance.
+- FrequenSolve no longer uses Gmsh, and the `meshing` optional dependency group
+  is removed. `RadialModel.mesh(path)` writes only the native curved seed
+  (`sectors`, `core`, `core_radius`; four sectors by default) and leaves the
+  resolution to adaptive refinement; `element_size` and `curvature_points` are
+  gone. The seed covers 2D models with concentric circular layers. For a 3D
+  pipe or elliptical layers, attach a mesh made elsewhere with
+  `MeshManager(file=...)`; `RadialModel.mesh` raises with that advice.
+- `RadialModel.add_inclusion` no longer takes `fitted` or `physics`. An
+  inclusion changes its host layer's properties inside the disk or sphere,
+  keeps the host's physics and adds no mesh entities.
+- `EikonalJob` and `EikonalConfig` accept an optional `mesh` section with
+  `aspect_limit` and `speed_variation`, the frequency-independent sizing Sauce
+  applies before an Eikonal solve.
+- RWI (`ImagingProblem.rwi`) is disabled for now: calling it raises
+  `NotImplementedError`, and `RWIProblem`/`RWILinearization` are no longer
+  exported from `frequensolve.imaging`. It will return after its inner fit
+  is reworked.
 
 ## 0.0.1
 

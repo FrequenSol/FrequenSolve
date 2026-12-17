@@ -6,7 +6,7 @@ import pytest
 from frequensolve.imaging._rwi import _ReflectivitySystem
 from frequensolve.inversion._krylov import _preconditioned_cg
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("rwi_enabled")]
 
 
 @pytest.mark.parametrize("weights", [[0.3, 2.0, 0.0], [1.0, 1.0, 1.0]])
@@ -105,8 +105,11 @@ def test_response_failure_and_absolute_tolerance():
         damping=0.1,
         solver=options,
     )
-    with pytest.raises(RuntimeError, match="did not converge"):
+    with pytest.raises(RuntimeError, match="did not converge") as failure:
         system.reduced_normal([1.0])
+    assert "after 0 iterations" in str(failure.value)
+    assert "1 relative" in str(failure.value)
+    assert "raise relative_damping, damping" in str(failure.value)
     response, report = system.solve([1e-10])
     np.testing.assert_array_equal(response, 0)
     assert report["converged"]
@@ -279,19 +282,30 @@ def test_recomputed_stationarity_is_required(tmp_path, monkeypatch):
 
     fake = FakeImagingSite(block_sizes={"reflectivity.ip": 5}, seed=3)
     _, problem = _problem(tmp_path, fake)
-    rwi = problem.rwi(damping=0.2, require_convergence=False)
+    rwi = problem.rwi(damping=0.2)
     linearize = type(problem)._linearize_state
 
+    noise = np.random.default_rng(8)
+
     def inconsistent(self, state, **kwargs):
+        # Fresh noise per recomputation: correction solves cannot remove it.
         result = linearize(self, state, **kwargs)
         if result.gradient is not None and np.any(result.state["refl"]):
-            result.gradient = result.gradient + 0.1
+            result.gradient = result.gradient + 0.1 * noise.standard_normal(
+                result.gradient.size
+            )
         return result
 
     monkeypatch.setattr(type(problem), "_linearize_state", inconsistent)
     with pytest.raises(RuntimeError, match="not stationary"):
         rwi.linearize()
     assert not rwi._fits and rwi._warm is None
+    # require_convergence=False keeps the fit and its fixed-reflectivity gradient.
+    lenient = problem.rwi(damping=0.2, require_convergence=False)
+    with pytest.warns(RuntimeWarning, match="fixed-reflectivity gradient"):
+        fit = lenient.linearize()
+    assert fit.reports[0]["gradient_kind"] == "fixed_reflectivity"
+    assert np.all(np.isfinite(fit.gradient.values))
 
 
 def test_warm_start_keeps_the_same_absolute_stationarity_target():
@@ -418,3 +432,32 @@ def test_elastic_sdk_fits_all_coordinates_and_reduces_joint_normal(tmp_path, cha
     assert all(job.reflectivity["parameterization"] == chart for job in fake.jobs)
     with pytest.raises(ValueError, match="use execution='sdk'"):
         problem.rwi(execution="native")
+
+
+def test_recomputed_stationarity_miss_is_refined(tmp_path, monkeypatch):
+    from tests.imaging_fakes import FakeImagingSite
+    from tests.test_imaging_reflectivity import _problem
+
+    fake = FakeImagingSite(block_sizes={"reflectivity.ip": 5}, seed=3)
+    _, problem = _problem(tmp_path, fake)
+    rwi = problem.rwi(damping=0.2)
+    linearize = type(problem)._linearize_state
+    calls = []
+
+    def noisy_once(self, state, **kwargs):
+        # The first recomputed gradient carries a wave-solve-like error; the
+        # correction from it, then one from the clean gradient, restore
+        # stationarity.
+        result = linearize(self, state, **kwargs)
+        if result.gradient is not None and np.any(result.state["refl"]):
+            calls.append(1)
+            if len(calls) == 1:
+                result.gradient = result.gradient + 0.05
+        return result
+
+    monkeypatch.setattr(type(problem), "_linearize_state", noisy_once)
+    fit = rwi.linearize()
+    report = fit.reports[0]
+    assert report["gradient_kind"] == "reduced"
+    assert report["stationarity_refinements"] == 2
+    assert report["stationarity_norm"] <= report["tolerance"]

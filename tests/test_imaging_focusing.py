@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from frequensolve import imaging as im
 from frequensolve.imaging.focusing import (
@@ -59,6 +60,77 @@ def test_coherent_focus_ratio_is_bounded_and_its_dual_matches_finite_differences
         - coherent_focus(d - h * dd, o, rows, kernel)[0]
     ) / (2 * h)
     assert np.real(np.vdot(G, dd)) == pytest.approx(fd, rel=1e-7)
+
+
+@pytest.mark.parametrize("window", [0.0, 0.075])
+def test_tapered_focus_uses_one_measure_for_both_energies_and_dual(window):
+    rng = np.random.default_rng(12)
+    d, o, rows = _data(rng)
+    kernel = lag_kernel([1.0, 1.5, 2.5], window)
+    if window == 0:
+        assert kernel.strides == (0, 0)
+    weights = [0.25, 1.5, 0.5]
+    root = np.zeros_like(d.real)
+    for (idx, _), w in zip(rows, weights):
+        root[idx] = np.sqrt(w)
+    value, g, ratios = coherent_focus(d, o, rows, kernel, frequency_weights=weights)
+    reference, grad, r = coherent_focus(d * root, o * root, rows, kernel.copy())
+    np.testing.assert_allclose([value], [reference])
+    np.testing.assert_allclose(ratios, r)
+    np.testing.assert_allclose(g, grad * root)
+    dd = rng.normal(size=d.size) + 1j * rng.normal(size=d.size)
+
+    def loss(step):
+        return coherent_focus(
+            d + step * dd, o, rows, kernel, frequency_weights=weights
+        )[0]
+
+    assert np.real(np.vdot(g, dd)) == pytest.approx(
+        (loss(1e-6) - loss(-1e-6)) / 2e-6, abs=1e-9
+    )
+
+
+@pytest.mark.parametrize("strategy", ["point", "linear", "pointwise"])
+def test_focusing_views_use_frequency_taper(tmp_path, strategy):
+    _, problem = _problem(tmp_path, FakeImagingSite(seed=7))
+    config = (
+        im.Focusing(0.05)
+        if strategy == "point"
+        else im.Focusing(0.05, aperture=im.SourceAperture(0.3, 0.1), strategy=strategy)
+    )
+    focus = problem.focus(config)
+    x = _moved(focus, np.random.default_rng(23))
+    a = focus.restrict(weights=[1.0, 0.0]).linearize(x)
+    if strategy == "point":
+        # Auxiliary simulations have band-specific names, which also seed the fake solver.
+        b = focus.restrict(frequencies=[4.0]).linearize(x)
+        assert a.value == pytest.approx(b.value)
+        np.testing.assert_allclose(a.gradient.values, b.gradient.values, atol=1e-10)
+    tapered = focus.restrict(weights=[0.25, 1.0])
+    lin = tapered.linearize(x)
+    assert lin.value != pytest.approx(a.value)
+    dx = np.random.default_rng(124).normal(size=x.size)
+    h = 1e-6
+    fd = (tapered.value(x + h * dx) - tapered.value(x - h * dx)) / (2 * h)
+    assert lin.gradient.values @ dx == pytest.approx(fd, rel=1e-6, abs=1e-9)
+
+
+def test_gradient_export_separates_objective_and_coefficient_units(tmp_path):
+    fake = FakeImagingSite(seed=7)
+    _, problem = _problem(tmp_path, fake, misfit=unit_misfit(["surface"]))
+    lin = problem.linearize()
+    units = lin.point.to_xarray("vp").attrs["units"]
+    unknown = lin.gradient.to_xarray("vp")
+    assert unknown.attrs["coefficient_units"] == units
+    assert "units" not in unknown.attrs
+    grad = problem.focus(im.Focusing(window=0.1)).gradient(
+        np.linspace(0.1, 0.8, problem.space.size)
+    )
+    for vector in (grad, grad.copy(), -grad, grad + grad):
+        attrs = vector.to_xarray("vp").attrs
+        assert attrs["coefficient_units"] == units
+        assert attrs["units"] == {"m/s": "s/m", "km/s": "s/km"}[units]
+    assert lin.point.to_xarray("vp").attrs["units"] == units
 
 
 def test_linearization_exposes_modeled_and_observed_rows(tmp_path):
@@ -406,7 +478,9 @@ def test_aperture_encodings_store_only_nonzero_entries(
     assert sum(len(field.terms) for field in encoding.fields) == sources * nodes
 
 
-@pytest.mark.parametrize("default_units,expected", [({}, "km"), ({"length": "m"}, "m")])
+@pytest.mark.parametrize(
+    "default_units,expected", [({}, "m"), ({"length": "km"}, "km")]
+)
 def test_aperture_preserves_implicit_source_length_units(
     tmp_path, default_units, expected
 ):
@@ -435,7 +509,7 @@ def test_aperture_normalizes_inline_coordinate_metadata(tmp_path):
         sources=[
             PointSource("a", np.array([1000.0, 10.0]) * ureg.m),
             PointSource("b", CoordinateValue([2.0, 0.01], units="km")),
-            PointSource("c", [3.0, 0.01]),  # implicit simulation units: km
+            PointSource("c", [3000.0, 10.0]),  # bare: the default length, m
         ],
     )
     simulation.acquisition.set_sources(geometry)
@@ -619,3 +693,99 @@ def test_focusing_cache_is_bounded_and_recomputes_evicted_results(tmp_path):
     assert recomputed is not first
     assert recomputed.value == pytest.approx(first.value)
     np.testing.assert_allclose(recomputed.gradient.values, first.gradient.values)
+
+
+def test_labelled_focusing_window_and_aperture_lengths():
+    labelled = xr.DataArray(50.0, attrs={"units": "ms"})
+    assert im.Focusing(window=labelled).window == pytest.approx(0.05)
+    km = xr.DataArray(0.15, attrs={"units": "km"})
+    m = xr.DataArray(100.0, attrs={"units": "m"})
+    aperture = im.SourceAperture(km, m, bounds=[(None, km), (None, None)])
+    offsets, _, _ = aperture.nodes(np.array([[100.0, 100.0]]), "m")
+    assert offsets.shape == (6, 2)
+    with pytest.raises(ValueError):
+        im.Focusing(window=m)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_aperture_count_is_stable_at_a_half_cell(dtype):
+    from frequensolve.units import Q_
+
+    ap = im.SourceAperture(Q_(150, "m"), Q_(100, "m"))
+    offsets, weights = ap.offsets(2, "m")
+    assert offsets.shape == (9, 2)
+    for other in (ap, im.SourceAperture(Q_(dtype(0.15), "km"), Q_(dtype(0.1), "km"))):
+        points, taper = other.offsets(2, "km")
+        np.testing.assert_allclose(points * 1000, offsets, rtol=2e-7)
+        np.testing.assert_allclose(taper, weights)
+    assert len(im.SourceAperture(149.99, 100.0).offsets(2, "m")[0]) == 1
+    assert len(im.SourceAperture(150.01, 100.0).offsets(2, "m")[0]) == 9
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_aperture_closed_bounds_in_physical_units(dtype):
+    from frequensolve.units import Q_
+
+    aperture = im.SourceAperture(
+        Q_(80, "m"), Q_(40, "m"), bounds=[(Q_(280, "m"), Q_(720, "m")), (None, None)]
+    )
+    expected = np.asarray([[320, 120], [680, 120]])
+    a, w, coarse = aperture.nodes(expected, "m")
+    x = (expected / 1000).astype(dtype)
+    b, u, c = aperture.nodes(x, "km")
+    assert a.shape == (9, 2)
+    np.testing.assert_allclose(a, b * 1000)
+    np.testing.assert_allclose(w, u)
+    np.testing.assert_allclose(coarse, c * 1000)
+    x[1, 0] += 0.00001
+    assert aperture.nodes(x, "km")[0].shape == (6, 2)
+
+
+@pytest.mark.parametrize("velocity,density", [("km/s", "g/cm^3"), ("m/s", "kg/m^3")])
+def test_aperture_retains_reference_and_source_units(tmp_path, velocity, density):
+    from frequensolve.seismic.sources import SourceGeometry
+    from frequensolve.units import Q_
+
+    sim, initial = _problem(tmp_path, FakeImagingSite())
+    geom = SourceGeometry.points(
+        kind="pressure_monopole",
+        coords=Q_([[1.0, 0.01], [2.0, 0.01]], "km"),
+        amplitude=Q_(2.0, "m**3/s**2"),
+    )
+    geom.sources[1].amplitude = Q_(3.0, "m**3/s**2")
+    sim.acquisition.set_sources(geom)
+    layer = sim.model.layers["sediment"]
+    layer.set_property("vp", Q_(1900, "m/s").to(velocity))
+    layer.set_property("rho", Q_(2000, "kg/m^3").to(density))
+    problem = im.ImagingProblem(
+        sim,
+        controls=im.ControlSpace(**initial.full_space.specs),
+        observed={"surface": tmp_path / "observed.h5"},
+        frequencies=[4, 6],
+        site=FakeImagingSite(),
+        name="units",
+    )
+    focus = problem.focus(
+        im.Focusing(aperture=im.SourceAperture(Q_(4, "m"), Q_(2, "m")))
+    )
+    g = focus._geometry()
+    nodes = (g["points"][:, None, :] + g["offsets"][None]).reshape(-1, 2)
+    aux = focus._aux_problem("extended", nodes, None)
+    for prop in ("vp", "rho"):
+        base = problem.simulation.model.layers["sediment"].properties[prop]
+        other = aux.simulation.model.layers["sediment"].properties[prop]
+        assert other.to_fs() == base.to_fs()
+        assert (
+            aux.space.block("model." + prop).value_units
+            == problem.space.block("model." + prop).value_units
+        )
+    state = problem.state
+    moved = im.ControlState.from_blocks(
+        problem.full_space, {k: v + 0.017 for k, v in state.blocks().items()}
+    )
+    for key, values in focus._aux_state(aux, moved).blocks().items():
+        np.testing.assert_array_equal(values, moved.blocks()[key])
+    actual = aux.simulation.acquisition.source_geometry.to_fs()
+    assert actual["kind"] == "pressure_monopole"
+    assert actual["defaults"]["amplitude"] == geom.to_fs()["defaults"]["amplitude"]
+    assert actual["sources"][-1]["amplitude"] == geom.to_fs()["sources"][1]["amplitude"]

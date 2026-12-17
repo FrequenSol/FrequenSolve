@@ -29,7 +29,16 @@ from .geometry import (
 )
 from .report import ValidationReport
 
-_ADVANCED_FIELD_PREFIXES = {"acoustic", "elastic", "poroelastic", "em", "EM"}
+# "expression" fields are typed receiver expressions (frequensolve.physics);
+# an expression-aware Sauce backend resolves them.
+_ADVANCED_FIELD_PREFIXES = {
+    "acoustic",
+    "elastic",
+    "poroelastic",
+    "em",
+    "EM",
+    "expression",
+}
 _FIELD_SELECTOR_SUFFIXES = {
     "x",
     "y",
@@ -48,6 +57,7 @@ _FIELD_SELECTOR_SUFFIXES = {
     "tt",
     "div",
     "curl",
+    "all",
 }
 
 
@@ -243,8 +253,7 @@ def _validate_model_surface_name(
     if name.lower() not in names:
         available_names = sorted(names.values(), key=str.lower)
         hint = (
-            f"Available solver surface references are: "
-            f"{', '.join(available_names)}."
+            f"Available solver surface references are: {', '.join(available_names)}."
             if names
             else "Attach a model with named surfaces or remove this selection."
         )
@@ -373,7 +382,9 @@ def _validate_wavefield_output(
     _validate_xarray_grid_payload(output.grid, f"{path}.grid", ctx)
 
 
-def _validate_field(field: Any, path: str, ctx: _ValidationContext) -> None:
+def _validate_field(
+    field: Any, path: str, ctx: _ValidationContext, *, receiver: bool = False
+) -> None:
     if field is None:
         ctx.report.error(
             "field.missing",
@@ -386,6 +397,9 @@ def _validate_field(field: Any, path: str, ctx: _ValidationContext) -> None:
         return
     if _is_advanced_field(value):
         return
+    # Sauce samples strain_rate on the strain plan, in either domain.
+    if value == "strain_rate" or value.startswith("strain_rate_"):
+        value = "strain" + value.removeprefix("strain_rate")
     try:
         registry = components_for_physics(str(ctx.simulation.physics))
     except Exception:
@@ -398,27 +412,38 @@ def _validate_field(field: Any, path: str, ctx: _ValidationContext) -> None:
         if physics in {"acoustic", "acoustic_axisym"}:
             allowed &= {"pressure", "velocity", "p_velocity", "s_velocity"}
         elif physics in {"elastic", "elastic_axisym"}:
-            allowed &= {"velocity", "p_velocity", "s_velocity"}
+            allowed &= {"velocity", "p_velocity", "s_velocity", "strain"}
         elif physics in {"coupled", "coupled_axisym"}:
-            allowed &= {"pressure", "velocity", "p_velocity", "s_velocity"}
+            allowed &= {"pressure", "velocity", "p_velocity", "s_velocity", "strain"}
+    # A receiver can recover solid motion from harmonic velocity. The
+    # global field list also serves volume writers with different support.
+    if receiver and ctx.simulation.physics in {"elastic", "coupled"}:
+        allowed.add("displacement")
     if ctx.workflow == "transient":
         # Velocity samples the Newmark rate (solids) or the accumulated
         # pressure integral (fluids); harmonic recovery is not used.
         physics = str(ctx.simulation.physics).removesuffix("_axisym")
-        poroelastic = {
+        biot = {
             "displacement",
             "velocity",
             "stress",
+            "strain",
             "pressure",
             "fluid_displacement",
             "fluid_flux",
         }
         allowed = {
             "acoustic": {"pressure", "velocity"},
+            "anisotropic_acoustic": {
+                "normal_stress",
+                "pressure_horizontal",
+                "pressure_axial",
+                "pressure",
+            },
             "elastic": {"displacement", "velocity", "stress", "strain"},
             "coupled": {"pressure", "displacement", "velocity", "stress", "strain"},
-            "poroelastic": poroelastic,
-            "coupled_aep": poroelastic | {"strain"},
+            "poroelastic": biot,
+            "coupled_aep": biot,
         }.get(physics, set())
         if physics in {"acoustic", "elastic", "coupled"}:
             # Sauce enables velocity decomposition from the requested names.
@@ -428,11 +453,12 @@ def _validate_field(field: Any, path: str, ctx: _ValidationContext) -> None:
             if projection.get("enabled", False) or projection.get("parts"):
                 projected = projection.get("field", "displacement")
                 allowed |= {projected, f"p_{projected}", f"s_{projected}"}
+    if "strain" in allowed:
+        allowed |= {"strain_rate", "strain_rate_all"}
     if value not in allowed and not _is_component_selector(value, allowed):
         ctx.report.error(
             "field.unsupported",
-            f"Field {field!r} is not supported by physics "
-            f"{ctx.simulation.physics!r}.",
+            f"Field {field!r} is not supported by physics {ctx.simulation.physics!r}.",
             path=path,
             hint=f"Allowed fields are: {', '.join(sorted(allowed))}.",
         )
@@ -446,11 +472,8 @@ def _is_advanced_field(value: str) -> bool:
 
 
 def _is_component_selector(value: str, allowed: set[str]) -> bool:
-    for field in allowed:
-        prefix = f"{field}_"
-        if value.startswith(prefix):
-            return value.removeprefix(prefix) in _FIELD_SELECTOR_SUFFIXES
-    return False
+    field, separator, selector = value.rpartition("_")
+    return bool(separator and field in allowed and selector in _FIELD_SELECTOR_SUFFIXES)
 
 
 def _validate_requested_properties(
@@ -542,10 +565,15 @@ def _validate_frequencies(
                 f"Frequency {value!r} is not finite.",
                 path=f"f_list[{index}]",
             )
-        if frequency.real <= 0.0:
+        # A damped zero-frequency sample f = -i*sigma is a regular solve with a
+        # real Laplace variable; it carries the trace mean of damped
+        # reconstructions. An undamped (or anti-damped) zero frequency is not.
+        damped_zero = frequency.real == 0.0 and frequency.imag < 0.0
+        if frequency.real < 0.0 or (frequency.real == 0.0 and not damped_zero):
             report.error(
                 "job.frequency.nonpositive",
-                f"Frequency real part must be positive, got {frequency.real:g}.",
+                "Frequency real part must be positive, or zero with negative "
+                f"imaginary (Laplace damping) part; got {frequency:g}.",
                 path=f"f_list[{index}]",
             )
 

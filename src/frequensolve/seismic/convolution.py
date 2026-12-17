@@ -10,6 +10,8 @@ from typing import Any, Mapping
 import h5py
 import numpy as np
 
+from frequensolve.units import contract_quantity, contract_value, is_quantity
+from frequensolve.util.input_hashing import _version
 from frequensolve.util.mixins import ExportContext
 
 __all__ = ["ConvolutionFilters"]
@@ -26,8 +28,14 @@ class ConvolutionFilters:
 
     dt: float
     shape: tuple[int, ...]
+    _loaded_version: tuple | None = None
 
-    def __init__(self, taps: Any, *, dt: float) -> None:
+    def __init__(self, taps: Any, *, dt: Any) -> None:
+        if is_quantity(dt):
+            try:
+                dt = float(dt.to("s").magnitude)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Convolution filter dt must be a time") from exc
         if (
             not isinstance(dt, Real)
             or isinstance(dt, (bool, np.bool_))
@@ -57,7 +65,10 @@ class ConvolutionFilters:
 
     @property
     def taps(self) -> np.ndarray:
-        if self._taps is None:
+        # Reuse the array only while the external bank still has the same
+        # file version. This is a stat check, independent of content hashing.
+        version = _version(Path(self.file)) if self.file is not None else None
+        if self._taps is None or self._loaded_version != version:
             with h5py.File(self.file, "r") as h5:
                 dataset = h5[self.dataset]
                 expected = (int(np.prod(self.shape[:-2])), *self.shape[-2:])
@@ -67,6 +78,7 @@ class ConvolutionFilters:
                     )
                 loaded = type(self)(dataset[()].reshape(self.shape), dt=self.dt)
             self._taps = loaded.taps
+            self._loaded_version = version
         return self._taps
 
     def to_fs(
@@ -75,11 +87,17 @@ class ConvolutionFilters:
         *,
         path: str = "inputs/acquisition/convolution",
     ) -> dict[str, Any]:
-        values = self.taps
-        # Flatten encoding/component together for the native bank.
-        native = values.reshape((-1, *values.shape[-2:]))
-        payload: dict[str, Any] = {"dt": self.dt, "shape": list(values.shape)}
+        payload: dict[str, Any] = {
+            "dt": contract_quantity(self.dt, "s"),
+            "shape": list(self.shape),
+        }
         store = getattr(ctx, "store", None)
+        if store is None and self.file is not None:
+            # Keep references lazy in simulation descriptors. Exporting to a
+            # job store still materializes the current bank below.
+            return {**payload, "file": str(self.file), "dataset": self.dataset}
+        # Flatten encoding/component together for the native bank.
+        native = self.taps.reshape((-1, *self.shape[-2:]))
         if store is None:
             payload["taps"] = native.ravel().tolist()
         else:
@@ -97,7 +115,7 @@ class ConvolutionFilters:
     @classmethod
     def from_fs(cls, data: Mapping[str, Any]) -> ConvolutionFilters:
         shape = tuple(data["shape"])
-        dt = data["dt"]
+        dt = contract_value(data["dt"], "s", "dt")
         if (
             len(shape) not in (3, 4)
             or any(
@@ -111,9 +129,9 @@ class ConvolutionFilters:
         ):
             raise ValueError("Invalid convolution filter metadata")
         if "taps" in data:
-            return cls(np.asarray(data["taps"]).reshape(data["shape"]), dt=data["dt"])
+            return cls(np.asarray(data["taps"]).reshape(data["shape"]), dt=dt)
         result = cls.__new__(cls)
-        result.dt = float(data["dt"])
+        result.dt = float(dt)
         result.shape = tuple(data["shape"])
         result.file, result.dataset = data["file"], data["dataset"]
         result._taps = None

@@ -14,15 +14,22 @@ from __future__ import annotations
 
 import shutil
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, NoReturn
-
-if TYPE_CHECKING:
-    from .problem import ImagingProblem
 from uuid import uuid4
 
 import numpy as np
+import xarray as xr
+
+from frequensolve.seismic.trace_conversion import (
+    _axis,
+    _constant_laplace,
+    _frequency_indices,
+    _ordered_weights,
+    _spectral_coordinates,
+)
+from frequensolve.units import _frequencies_in_hz, is_quantity
 
 from ._artifacts import ControlVectorFile
 from ._backend import fingerprint
@@ -32,7 +39,51 @@ from .jobs import FWIOperatorJob
 from .misfit import Loss, Misfit, Normalization
 from .problem import _observed_descriptor, _vector_from_file
 
+if TYPE_CHECKING:
+    from .problem import ImagingProblem
+
 __all__ = ["AWI", "AWIProblem", "AWILinearization"]
+
+
+# Target workspace for a trace batch, excluding the shared basis and outputs.
+_FILTER_WORKSPACE_BYTES = 16 * 1024**2
+
+
+def _filter_batch_size(basis: np.ndarray) -> int:
+    """Budget the complex weighted basis, normal matrices and solve workspace."""
+    frequencies, lags = basis.shape
+    # einsum contracts the two shared factors first for a large batch.
+    # A smaller batch instead carries one weighted basis per trace.
+    capacity = _FILTER_WORKSPACE_BYTES // basis.itemsize
+    entries = 2 * lags**2 + 6 * frequencies + 4 * lags
+    if frequencies * lags**2 > capacity // 4:
+        entries += frequencies * lags
+    return max(1, min(512, capacity // entries))
+
+
+def _filter_normal(power: np.ndarray, basis: np.ndarray) -> np.ndarray:
+    """Keep the fast shared contraction for short filters, even for many traces."""
+    return np.einsum("nf,fi,fj->nij", power, basis.conj(), basis, optimize=True)
+
+
+def _band(values: Any) -> np.ndarray:
+    """Read positive-frequency samples without discarding their Laplace line."""
+    if isinstance(values, xr.DataArray) and "laplace" in values.coords:
+        if values.dims != ("frequency",):
+            raise ValueError("AWI Laplace labels require a frequency axis")
+        # Use the supplied axis values, even when they have no explicit index.
+        return _spectral_coordinates(values.assign_coords(frequency=values.variable))
+    if isinstance(values, (tuple, list)) and any(is_quantity(v) for v in values):
+        values = _frequencies_in_hz(values)
+    return _axis(values, "frequency").astype(complex, copy=False)
+
+
+def _same_band(requested: Any, canonical: Any) -> bool:
+    """Accept rounded representations only for a unique, ordered bin match."""
+    axis = _band(canonical)
+    return np.array_equal(
+        _frequency_indices(axis, _band(requested)), np.arange(len(axis))
+    )
 
 
 @dataclass(frozen=True)
@@ -41,7 +92,8 @@ class AWI:
 
     ``frequencies`` are strictly increasing positive real Hz, optionally on
     one constant, nonpositive imaginary-frequency line. ``quadrature_weights``
-    are positive integration weights (not ordinary FWI task weights).
+    are positive integration weights, dimensionless or in frequency units.
+    Labelled weights are aligned by frequency and damping.
     ``relative_floor`` is a positive fraction of each observed trace's
     quadrature-mean power: ``lambda = relative_floor * mean_q(|d|²)``.
     It is fixed with respect to both model and frequency within that trace.
@@ -61,8 +113,10 @@ class AWI:
     deconvolution diagnostic; it has known identity bias and notch sensitivity.
     ``minimum_filter_energy`` is a positive threshold on filter energy:
     a degenerate matching filter raises an error rather than returning a
-    spurious zero objective. Zero-observation traces must be explicitly masked
-    with zero ``trace_weights``. Remaining weights are normalized globally
+    spurious zero objective. Mask zero-power observations with zero
+    ``trace_weights``. For pooled AWI these weights select array centers.
+    A masked center may still contribute to a neighboring array.
+    Remaining weights are normalized globally
     across all groups. ``source_derivative`` is explicitly 'total' or 'frozen'.
     """
 
@@ -78,7 +132,7 @@ class AWI:
     regularization: str = "identity"
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "loss", Loss.from_value(self.loss))
+        object.__setattr__(self, "loss", Loss.from_value(self.loss, scale_units="s"))
         if self.filter_kind not in {"real", "complex"}:
             raise ValueError("AWI filter_kind must be real or complex")
         if self.regularization not in {"identity", "gain_invariant"}:
@@ -89,18 +143,22 @@ class AWI:
             raise ValueError("AWI filter options require finite_filter")
         if self.formulation != "finite_filter" and self.loss.kind != "l2":
             raise ValueError("robust AWI losses require finite_filter")
-        f = np.asarray(self.frequencies, dtype=complex)
-        q = np.asarray(self.quadrature_weights, dtype=float)
+        f = _band(self.frequencies)
+        q = np.asarray(
+            _ordered_weights(self.quadrature_weights, tuple(f), quadrature=True),
+            dtype=np.float64,
+        )
         if f.ndim != 1 or len(f) < 2 or not np.isfinite(f).all():
             raise ValueError("AWI requires at least two finite frequency samples")
         if np.any(f.real <= 0) or np.any(np.diff(f.real) <= 0):
             raise ValueError(
                 "AWI frequencies must have strictly increasing positive real parts"
             )
-        if np.any(f.imag > 0) or not np.all(f.imag == f.imag[0]):
+        if not _constant_laplace(f):
             raise ValueError(
                 "AWI requires one constant nonpositive imaginary frequency"
             )
+        f = f.real + 1j * f.imag[0]
         if q.shape != f.shape or not np.isfinite(q).all() or np.any(q <= 0):
             raise ValueError(
                 "AWI quadrature_weights must be positive and match the band"
@@ -121,7 +179,24 @@ class AWI:
         if self.formulation == "spectral_moment" and self.filter_lags is not None:
             raise ValueError("spectral_moment does not use filter_lags")
         if self.filter_lags is not None:
-            lags = np.asarray(self.filter_lags, dtype=float)
+            try:
+                lags = _axis(self.filter_lags, "time")
+            except ValueError as exc:
+                raise ValueError(f"Invalid AWI filter_lags: {exc}") from exc
+            # A symmetric arange can accumulate roundoff at its central tap.
+            # Snap only an unambiguous zero, well inside its neighboring cell.
+            if lags.size >= 3 and not np.any(lags == 0):
+                center = int(np.argmin(np.abs(lags)))
+                if 0 < center < lags.size - 1:
+                    gap = min(
+                        lags[center] - lags[center - 1], lags[center + 1] - lags[center]
+                    )
+                    pad = min(
+                        0.001 * gap, 4 * np.finfo(np.float32).eps * np.max(np.abs(lags))
+                    )
+                    if abs(lags[center]) <= pad:
+                        lags = lags.copy()
+                        lags[center] = 0.0
             if (
                 lags.ndim != 1
                 or len(lags) < 3
@@ -324,13 +399,12 @@ class AWI:
         dual = np.empty_like(u)
         value = 0.0
         # Bound temporary storage independently of the number of receivers.
-        for first in range(0, len(u), 512):
-            sl = slice(first, first + 512)
+        batch = _filter_batch_size(basis)
+        for first in range(0, len(u), batch):
+            sl = slice(first, first + batch)
             scale = np.sqrt(power[sl, None])
             a, b = u[sl] / scale, d[sl] / scale
-            normal = np.einsum(
-                "nf,fi,fj->nij", q * abs(a) ** 2, basis.conj(), basis, optimize=True
-            )
+            normal = _filter_normal(q * abs(a) ** 2, basis)
             rhs = (q * a.conj() * (b - a)) @ basis.conj()
             if self.filter_kind == "real":
                 normal, rhs = normal.real, rhs.real
@@ -355,6 +429,7 @@ class AWI:
                 / energy[:, None]
             )
             p = np.linalg.solve(normal, gw[..., None])[..., 0]
+            del normal  # Release the complex backing array before building the next batch.
             spectrum, adjoint = w @ basis.T, p @ basis.T
             residual = b - a * spectrum
             dual[sl] = (
@@ -394,12 +469,11 @@ class AWI:
         gcross = np.zeros_like(cross)
         value = 0.0
         indices = np.flatnonzero(selected)
-        for first in range(0, len(indices), 512):
-            idx = indices[first : first + 512]
+        batch = _filter_batch_size(basis)
+        for first in range(0, len(indices), batch):
+            idx = indices[first : first + batch]
             pu, c = up[idx] / power[idx, None], cross[idx] / power[idx, None]
-            normal = np.einsum(
-                "nf,fi,fj->nij", q * pu, basis.conj(), basis, optimize=True
-            )
+            normal = _filter_normal(q * pu, basis)
             rhs = (q * (c - pu)) @ basis.conj()
             if self.filter_kind == "real":
                 normal, rhs = normal.real, rhs.real
@@ -423,6 +497,7 @@ class AWI:
                 * w
             )
             p = np.linalg.solve(normal, gw[..., None])[..., 0]
+            del normal  # Release the complex backing array before building the next batch.
             spectrum, adjoint = w @ basis.T, p @ basis.T
             gcross[idx] = q * adjoint / power[idx, None]
             gpower[idx] = -q * (adjoint.conj() * spectrum).real / power[idx, None]
@@ -557,8 +632,11 @@ class AWIProblem:
                 "AWI df derived from a time-domain observed store requires "
                 "source_derivative='total'"
             )
-        if tuple(map(complex, problem.frequencies)) != config.frequencies:
-            raise ValueError("AWI band must exactly match the problem frequencies")
+        if not _same_band(config.frequencies, problem.frequencies):
+            raise ValueError("AWI band must match the problem frequencies in order")
+        canonical = tuple(map(complex, problem.frequencies))
+        if config.frequencies != canonical:
+            config = replace(config, frequencies=canonical)
         if problem.weights is not None:
             raise ValueError(
                 "put AWI band weights in quadrature_weights, not FWI task weights"
@@ -683,9 +761,8 @@ class AWIProblem:
             raise ValueError(
                 "AWI stages retain their objective and explicit quadrature; no misfit/weights/smoothing overrides"
             )
-        if (
-            frequencies is not None
-            and tuple(map(complex, frequencies)) != self.config.frequencies
+        if frequencies is not None and not _same_band(
+            frequencies, self.config.frequencies
         ):
             raise ValueError(
                 "create a new AWI configuration to change the integration band"
@@ -886,7 +963,7 @@ class AWIProblem:
             # Every task uses the identical authored or frozen mesh coefficient basis; runtime
             # registry fingerprints can differ with the frequency-specific mesh.
             total += _vector_from_file(part, lin.space).values
-        lin.gradient = ControlVector(total, lin.space)
+        lin.gradient = ControlVector(total, lin.space)._as_gradient()
         lin.vjp_job = job
 
     def value(self, v: Any = None) -> float:

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, cast
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -12,7 +13,13 @@ from numpy.typing import NDArray
 from frequensolve.model.implicit_geometry import ImplicitSurface
 from frequensolve.model.model import ModelBase, ModelSubdomain
 from frequensolve.model.property import Property, PropertyExpression, coord, var
-from frequensolve.units import Q_, is_quantity
+from frequensolve.units import (
+    Q_,
+    _as_unit_defaults,
+    _is_unitless,
+    default_units,
+    is_quantity,
+)
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import ExportContext
 
@@ -29,11 +36,24 @@ def _length(value: Any, units: Any) -> NDArray[np.float64]:
     if is_quantity(value):
         value = value.to(units).magnitude
     elif isinstance(value, Mapping):
-        value = Q_(value["value"], value.get("units", units)).to(units).magnitude
+        if value.get("units") is None:
+            value = value["value"]
+        else:
+            value = Q_(value["value"], value["units"]).to(units).magnitude
     result = np.asarray(value, dtype=float)
     if not np.all(np.isfinite(result)):
         raise ValueError("Geometry lengths must be finite")
     return result
+
+
+def _has_units(value: Any) -> bool:
+    return is_quantity(value) or (
+        isinstance(value, Mapping) and value.get("units") is not None
+    )
+
+
+def _same_units(left: str, right: str) -> bool:
+    return bool(np.isclose(float(Q_(1.0, left).to(right).magnitude), 1.0))
 
 
 @register_class
@@ -43,12 +63,18 @@ class RadialModel(ModelBase):
     Layers are added from the centre out, using cumulative ``radius`` or a
     pair of ellipse semiaxes. ``thickness`` expands both preceding semiaxes.
     Coordinates are (x,z) in 2D and (x,y,z) in 3D; a 2D section is **not** an
-    axisymmetric model. Bare lengths use ``units`` (default metres).
+    axisymmetric model. Bare lengths are in ``units``; without ``units`` they
+    are in the default length where the model is exported (metres unless the
+    project or simulation sets another), and
+    :func:`~frequensolve.units.check_units` reports them. Without ``units``,
+    give every length units or none: lengths with units are then kept in
+    metres. :attr:`units` is the unit the model's lengths are in where it is
+    read, and the model's payload always states it.
 
     Material properties and per-layer ``physics`` follow ``LayeredModel``.
-    ``add_inclusion`` places disjoint disks (2D) or spheres (3D) within a named
-    layer. ``mesh`` creates a conforming GMP mesh with optional Gmsh, used only
-    during authoring; execution and adaptive refinement remain native.
+    ``add_inclusion`` changes a layer's properties inside disjoint disks (2D)
+    or spheres (3D). ``mesh`` writes a coarse curved seed for a 2D model of
+    circular layers; native adaptive refinement supplies the resolution.
     """
 
     dimension: int
@@ -60,17 +86,29 @@ class RadialModel(ModelBase):
         dimension: int = 2,
         center: Any = (0, 0),
         z_limits: Any = None,
-        units: Any = "m",
+        units: Any = None,
         attenuation_model: str | None = None,
     ) -> None:
         if dimension not in (2, 3):
             raise ValueError("RadialModel dimension must be 2 or 3")
-        Q_(1, units).to("m")
-        self.units = str(units)
-        self.center = _length(center, units)
+        if units is not None:
+            Q_(1, units).to("m")
+            units = str(units)
+        # Declared units, or metres once lengths with units fix them; None
+        # while lengths are bare and read in the default length.
+        self._units: str | None = units
+        self._declared_units = units is not None
+        self._bare_lengths = False
+        self._assumed_units: tuple[tuple[str, str, Any], ...] = ()
+        # Default length that call-time products (mesh, PML) of a model with
+        # bare lengths were written in.
+        self._products_units: str | None = None
+        self.center = self._lengths(center, "center")
         if self.center.shape != (2,):
             raise ValueError("center must contain two cross-section coordinates")
-        self.z_limits = None if z_limits is None else _length(z_limits, units)
+        self.z_limits = (
+            None if z_limits is None else self._lengths(z_limits, "z_limits")
+        )
         if dimension == 3:
             if (
                 self.z_limits is None
@@ -85,6 +123,76 @@ class RadialModel(ModelBase):
         super().__init__(
             name=name, dimension=dimension, attenuation_model=attenuation_model
         )
+
+    @property
+    def units(self) -> str:
+        """Units of the model's lengths: ``units=``, else the default length."""
+
+        return self._units or default_units("length")
+
+    @units.setter
+    def units(self, value: Any) -> None:
+        Q_(1, value).to("m")
+        self._units = str(value)
+        self._declared_units = True
+
+    def _lengths(self, value: Any, what: str) -> NDArray[np.float64]:
+        """Return lengths in the model's units, recording bare ones."""
+
+        if self._declared_units:
+            return _length(value, self._units)
+        if _has_units(value):
+            if self._bare_lengths:
+                raise ValueError(
+                    f"RadialModel {what} has units while other lengths have none; "
+                    "give every length units or pass units="
+                )
+            self._units = self._units or "m"
+            return _length(value, self._units)
+        bare = value["value"] if isinstance(value, Mapping) else value
+        if _is_unitless(bare):
+            if self._units is not None:
+                raise ValueError(
+                    f"RadialModel {what} has no units while other lengths do; "
+                    "give every length units or pass units="
+                )
+            self._bare_lengths = True
+            self._assumed_units += ((what, "length", bare),)
+        return _length(bare, "m")
+
+    def _product_units(self) -> str:
+        """Return the length units of a call-time product such as a mesh."""
+
+        units = self.units
+        if self._units is None:
+            if self._products_units and not _same_units(self._products_units, units):
+                raise ValueError(
+                    f"RadialModel products were written with bare lengths in "
+                    f"{self._products_units} and in {units}; give the model units="
+                )
+            self._products_units = units
+        return units
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[tuple[str, str, Any]]:
+        defaults = _as_unit_defaults(defaults)
+        for name, dimension in self._unit_inputs.items():
+            value = getattr(self, name, None)
+            if _is_unitless(value):
+                yield name, defaults.unit_for(dimension), value
+        if self._units is None:
+            for name, dimension, value in self._assumed_units:
+                yield name, defaults.unit_for(dimension), value
+
+    @contextmanager
+    def _length_state(self) -> Iterator[None]:
+        """Undo the length bookkeeping of a failed ``add_*`` call."""
+
+        before = (self._units, self._bare_lengths, self._assumed_units)
+        try:
+            yield
+        except BaseException:
+            self._units, self._bare_lengths, self._assumed_units = before
+            raise
 
     def _material(
         self, name: str, properties: Mapping[str, Any] | None, physics: str | None
@@ -111,21 +219,29 @@ class RadialModel(ModelBase):
         """Append a disk or annular layer; return its material subdomain."""
         if (radius is None) == (thickness is None):
             raise ValueError("Specify exactly one of radius or thickness")
-        previous = np.asarray(self.layers[-1]["radii"] if self.layers else [0, 0])
-        radii = _length(radius if radius is not None else thickness, self.units)
-        if radii.ndim == 0:
-            radii = np.repeat(radii, 2)
-        if radii.shape != (2,):
-            raise ValueError("radius must be a scalar or two ellipse semiaxes")
-        if thickness is not None:
-            radii = previous + radii
-        if np.any(radii <= previous):
-            raise ValueError("Each layer must strictly enclose the previous layer")
-        material = self._material(name, properties, physics)
-        self.layers.append(
-            dict(name=name, radii=radii.tolist(), mesh_block_id=material.mesh_block_id)
-        )
-        self.add_subdomain(material)
+        with self._length_state():
+            previous = np.asarray(self.layers[-1]["radii"] if self.layers else [0, 0])
+            given = "radius" if radius is not None else "thickness"
+            radii = self._lengths(
+                radius if radius is not None else thickness, f"layers[{name!r}].{given}"
+            )
+            if radii.ndim == 0:
+                radii = np.repeat(radii, 2)
+            if radii.shape != (2,):
+                raise ValueError("radius must be a scalar or two ellipse semiaxes")
+            if thickness is not None:
+                radii = previous + radii
+            if np.any(radii <= previous):
+                raise ValueError("Each layer must strictly enclose the previous layer")
+            material = self._material(name, properties, physics)
+            self.layers.append(
+                dict(
+                    name=name,
+                    radii=radii.tolist(),
+                    mesh_block_id=material.mesh_block_id,
+                )
+            )
+            self.add_subdomain(material)
         return material
 
     def add_inclusion(
@@ -136,80 +252,79 @@ class RadialModel(ModelBase):
         radius: Any,
         host: str,
         properties: Mapping[str, Any] | None,
-        physics: str | None = None,
-        fitted: bool = True,
     ) -> ModelSubdomain:
-        """Add a disk/sphere strictly inside a host, rejecting touching regions.
+        """Change a layer's properties inside a disk (2D) or sphere (3D).
 
-        The containment test is conservative for ellipses: it requires the
-        sphere's circumscribed radial margin to fit the host ellipse. The
-        inclusion name also identifies its implicit circle/sphere surface for
-        ``mesh.add_surface_grading(name, ...)``. With ``fitted=False``, the
-        inclusion changes the host material properties through coordinate
-        expressions without adding mesh entities or changing its physics.
+        The inclusion keeps the host layer's physics and may set only
+        properties the host already has. Its properties are coordinate
+        expressions on the host, so it adds no mesh entities and
+        ``RadialModel.mesh`` seeds the model unchanged. It must lie strictly
+        inside its host and must not touch another inclusion; the containment
+        test is conservative for ellipses (the sphere's circumscribed radial
+        margin must fit the host ellipse). The inclusion name also identifies
+        its implicit circle/sphere surface for
+        ``mesh.add_surface_grading(name, ...)``. Returns the host subdomain.
         """
-        if not isinstance(fitted, bool):
-            raise TypeError("fitted must be a boolean")
-        c = _length(center, self.units)
-        radius_value = _length(radius, self.units)
-        if c.shape != (self.dimension,) or radius_value.ndim != 0 or radius_value <= 0:
-            raise ValueError(
-                "Inclusion needs dimension-sized center and positive radius"
-            )
-        r = float(radius_value)
-        index = next(
-            (i for i, layer in enumerate(self.layers) if layer["name"] == host), None
-        )
-        if index is None:
-            raise ValueError(f"Unknown host layer {host!r}")
-        delta = c[:2] - self.center
-        axes = np.array(self.layers[index]["radii"])
-        if np.linalg.norm(delta / axes) + r / min(axes) >= 1:
-            raise ValueError("Inclusion must lie strictly inside its host boundary")
-        if index:
-            inner = np.array(self.layers[index - 1]["radii"])
-            if np.linalg.norm(delta / inner) - r / min(inner) <= 1:
-                raise ValueError("Inclusion intersects the inner host boundary")
-        if self.z_limits is not None and (
-            c[2] - r <= self.z_limits[0] or c[2] + r >= self.z_limits[1]
-        ):
-            raise ValueError("Inclusion intersects a pipe end")
-        for other in self.inclusions:
-            if np.linalg.norm(c - other["center"]) <= r + other["radius"]:
-                raise ValueError("Inclusions must not touch or overlap")
-        if name in self._reserved_surface_names():
-            raise ValueError(f"Surface name {name!r} is already used")
-        material = self._material(name, properties, physics)
-        host_material = next(s for s in self.subdomains if s.name == host)
-        if not fitted:
-            if physics is not None and physics != host_material.physics:
-                raise ValueError("Material-only inclusions must use the host physics")
-            if host_material.physics == "acoustic" and "Vs" in material.properties:
+        with self._length_state():
+            c = self._lengths(center, f"inclusions[{name!r}].center")
+            radius_value = self._lengths(radius, f"inclusions[{name!r}].radius")
+            if (
+                c.shape != (self.dimension,)
+                or radius_value.ndim != 0
+                or radius_value <= 0
+            ):
                 raise ValueError(
-                    "Acoustic material-only inclusions cannot have shear stiffness"
+                    "Inclusion needs dimension-sized center and positive radius"
+                )
+            r = float(radius_value)
+            index = next(
+                (i for i, layer in enumerate(self.layers) if layer["name"] == host),
+                None,
+            )
+            if index is None:
+                raise ValueError(f"Unknown host layer {host!r}")
+            delta = c[:2] - self.center
+            axes = np.array(self.layers[index]["radii"])
+            if np.linalg.norm(delta / axes) + r / min(axes) >= 1:
+                raise ValueError("Inclusion must lie strictly inside its host boundary")
+            if index:
+                inner = np.array(self.layers[index - 1]["radii"])
+                if np.linalg.norm(delta / inner) - r / min(inner) <= 1:
+                    raise ValueError("Inclusion intersects the inner host boundary")
+            if self.z_limits is not None and (
+                c[2] - r <= self.z_limits[0] or c[2] + r >= self.z_limits[1]
+            ):
+                raise ValueError("Inclusion intersects a pipe end")
+            for other in self.inclusions:
+                if np.linalg.norm(c - other["center"]) <= r + other["radius"]:
+                    raise ValueError("Inclusions must not touch or overlap")
+            if name in self._reserved_surface_names():
+                raise ValueError(f"Surface name {name!r} is already used")
+            host_material = next(s for s in self.subdomains if s.name == host)
+            material = self._material(name, properties, host_material.physics)
+            shear = any(key.lower() == "vs" for key in material.properties)
+            if host_material.physics == "acoustic" and shear:
+                raise ValueError(
+                    f"Inclusion {name!r} sets Vs inside acoustic host {host!r}; an "
+                    f"inclusion keeps its host's physics"
                 )
             for key in material.properties:
                 if key not in host_material.properties:
-                    raise ValueError(f"Host has no background property {key!r}")
-        self.add_implicit_surface(
-            ImplicitSurface(name, "sphere", c=c.tolist(), r=r, units=self.units)
-        )
-        self.inclusions.append(
-            dict(
-                name=name,
-                center=c.tolist(),
-                radius=r,
-                host=host,
-                mesh_block_id=(
-                    material.mesh_block_id if fitted else host_material.mesh_block_id
-                ),
-                fitted=fitted,
+                    raise ValueError(
+                        f"Host {host!r} has no background property {key!r} for "
+                        f"inclusion {name!r}"
+                    )
+            units: dict[str, Any] = (
+                {} if self._units is None else {"units": self._units}
             )
-        )
-        if fitted:
-            self.add_subdomain(material)
-            return material
-        self._add_material_inclusion(host_material, material, c, r)
+            surface = ImplicitSurface(name, "sphere", c=c.tolist(), r=r, **units)
+            # Its bare lengths are reported as the inclusion's.
+            surface._assumed_units = ()
+            self.add_implicit_surface(surface)
+            self.inclusions.append(
+                dict(name=name, center=c.tolist(), radius=r, host=host)
+            )
+            self._add_material_inclusion(host_material, material, c, r)
         return host_material
 
     def _add_material_inclusion(
@@ -221,7 +336,9 @@ class RadialModel(ModelBase):
     ) -> None:
         """Overlay a disk/sphere using existing property expressions and named fields."""
         axes = ("x", "z") if self.dimension == 2 else ("x", "y", "z")
-        symbols = {f"radial_{a}": coord("global", a, units=self.units) for a in axes}
+        # Without units the coordinates take the default length on export,
+        # with the model's bare lengths.
+        symbols = {f"radial_{a}": coord("global", a, units=self._units) for a in axes}
         distance2 = sum(
             (var(f"radial_{a}") - float(c)) ** 2 for a, c in zip(axes, center)
         )
@@ -237,6 +354,8 @@ class RadialModel(ModelBase):
                     "else": {"field": background},
                 }
                 host.properties[key] = Property.expr(expression, symbols=symbols)
+                # The model reports its bare lengths; the coordinates follow them.
+                host.properties[key]._derived_symbols = frozenset(symbols)
             host.fields[field] = copy.deepcopy(value)
             property_expression = host.properties[key].expression
             assert property_expression is not None
@@ -245,11 +364,30 @@ class RadialModel(ModelBase):
             )
 
     def to_fs(self, ctx: ExportContext | None = None) -> dict[str, Any]:
-        """Export standard material domains plus round-trip authoring geometry."""
+        """Export standard material domains plus round-trip authoring geometry.
+
+        Bare lengths are written in the default length in effect here.
+
+        Raises:
+            ValueError: ``mesh`` or ``pml`` wrote this model's bare lengths in
+                another default length.
+        """
+        units = self.units
+        if self._products_units and not _same_units(self._products_units, units):
+            raise ValueError(
+                f"RadialModel {self.name!r} wrote its mesh or PML with bare "
+                f"lengths in {self._products_units}, but this simulation reads "
+                f"bare lengths in {units}. Give the model units=, or build the "
+                "mesh and PML inside fs.using_unit_defaults(project)."
+            )
         payload = super().to_fs(ctx)
         payload.setdefault("surfaces", [])
+        names = {item["name"] for item in self.inclusions}
+        for surface in payload["surfaces"]:
+            if surface.get("name") in names and surface.get("units") is None:
+                surface["units"] = units
         payload["radial_geometry"] = dict(
-            units=self.units,
+            units=units,
             center=self.center.tolist(),
             z_limits=None if self.z_limits is None else self.z_limits.tolist(),
             layers=copy.deepcopy(self.layers),
@@ -280,55 +418,34 @@ class RadialModel(ModelBase):
         self,
         path: str | Path,
         *,
-        element_size: Any = None,
-        curvature_points: int = 16,
-        sectors: int | None = None,
+        sectors: int = 4,
         core: str = "triangles",
         core_radius: Any = None,
     ) -> MeshManager:
-        """Write a conforming GMP mesh and return its ``MeshManager``.
+        """Write a coarse curved seed mesh (GMP) and return its ``MeshManager``.
 
-        ``sectors=4`` creates four curved triangles in the central disk and
-        four curved quads per annulus, independently of material-only inclusions.
-        ``core_radius`` optionally confines those triangles inside a mesh-only
-        circular ring, with same-material quads outside it; it creates no layer.
-        ``core="ogrid"`` instead uses a central diamond and four surrounding
-        quads (requires four sectors). This circular 2D seed needs no Gmsh; native adaptivity supplies resolution.
-        Otherwise requires ``frequensolve[meshing]``. Circular 2D edges retain exact arcs;
-        elliptical edges and 3D surfaces are faceted. Increase curvature_points
-        and reduce element_size to converge that geometric approximation.
-        Boundary labels are ``radial_outer`` and, in 3D, ``z_min``/``z_max``.
-        Use ``model.pml()`` to request native automatic radial extrusion and
-        stretching for frequency-domain and transient jobs.
+        The seed has ``sectors`` curved triangles in the central disk and
+        ``sectors`` curved quads per annulus; every circular interface is an
+        exact arc. Native adaptive refinement supplies the resolution, so the
+        seed only captures the topology. ``core_radius`` confines the
+        triangles inside a mesh-only circular ring, with same-material quads
+        outside it; it creates no layer. ``core="ogrid"`` instead uses a
+        central diamond and four surrounding quads (four sectors only).
+
+        The seed needs a 2D model with concentric circular layers; inclusions
+        need no mesh entities. For a 3D pipe or elliptical layers, author the
+        mesh elsewhere and attach it with ``MeshManager(file=...)``. The outer
+        boundary is labelled ``radial_outer``; use ``model.pml()`` to request
+        native automatic radial extrusion and stretching for frequency-domain
+        and transient jobs.
         """
         from frequensolve.mesh.mesh_manager import MeshManager
-        from frequensolve.mesh.radial import build_radial_mesh, build_sector_mesh
+        from frequensolve.mesh.radial import build_sector_mesh
 
-        if sectors is not None:
-            if element_size is not None:
-                raise ValueError("Specify sectors or element_size, not both")
-            destination = Path(path).expanduser().resolve()
-            radius = None if core_radius is None else _length(core_radius, self.units)
-            build_sector_mesh(self, destination, sectors, core=core, core_radius=radius)
-            return MeshManager(file=destination, format="gmp")
-        if core != "triangles" or core_radius is not None:
-            raise ValueError("core and core_radius require a sector seed")
-        if element_size is None:
-            raise ValueError("Specify element_size or sectors")
-
-        size = _length(element_size, self.units)
-        if size.ndim != 0 or size <= 0:
-            raise ValueError("element_size must be a positive scalar length")
-        if (
-            isinstance(curvature_points, bool)
-            or int(curvature_points) != curvature_points
-            or curvature_points < 12
-        ):
-            raise ValueError("curvature_points must be an integer >= 12")
-        if not self.layers:
-            raise ValueError("Add at least one layer before meshing")
         destination = Path(path).expanduser().resolve()
-        build_radial_mesh(self, destination, float(size), int(curvature_points))
+        units = self._product_units()
+        radius = None if core_radius is None else _length(core_radius, units)
+        build_sector_mesh(self, destination, sectors, core=core, core_radius=radius)
         return MeshManager(file=destination, format="gmp")
 
     def pml(self, **kwargs: Any) -> BoundaryCondition:
@@ -348,8 +465,9 @@ class RadialModel(ModelBase):
             raise ValueError(
                 "Radial PML requires a circular exterior; add a circular bath around elliptical layers"
             )
+        units = self._product_units()
         radial = {
-            key: {"value": float(value), "units": self.units}
+            key: {"value": float(value), "units": units}
             for key, value in zip(("radius", "center_x", "center_y"), (a, *self.center))
         }
         return BoundaryCondition(

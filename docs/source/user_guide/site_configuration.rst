@@ -628,7 +628,13 @@ available budget are rejected before workers start. Container detection follows
 the installed Dask/distributed version; unusual scheduler or cgroup layouts may
 still require explicit worker settings.
 
-A task submitted with ``procs_per_job`` greater than one runs under
+Local and SLURM sites accept ``ranks_per_task`` on both ``site.run`` and
+``site.submit``. Existing calls using ``procs_per_job`` or ``procs_per_task``
+continue to work. Workflows that submit a series of jobs forward these same
+keywords from ``submit_options``. Omit the rank count to use the site's
+default. Managed Cloud chooses its own task placement.
+
+Locally the default is one rank. A task with multiple ranks runs under
 ``mpirun`` with ``-nthreads`` set to its share of the worker thread budget.
 Open MPI would bind each rank, and all of its threads, to a single core, and
 concurrent tasks to the same cores, so local multi-rank launches set
@@ -895,9 +901,13 @@ The generated profile is equivalent to this minimal configuration:
    * - ``ranks_per_node`` / ``ranks_per_task``
      - MPI rank layout for solver runs. ``procs_per_node`` and
        ``procs_per_task`` remain compatibility aliases. Batch jobs and
-       persistent sessions size each task's ranks from its memory estimate;
-       ``ranks_per_task`` passed to ``session.submit`` sets each task's
-       minimum. Tasks that read a linearization's saved inputs
+       persistent sessions size frequency tasks from their memory estimates.
+       In a persistent session, ``ranks_per_task`` sets the minimum for
+       frequency tasks and the requested count for transient trajectories.
+       A transient SLURM batch job uses the full available rank allowance
+       even if ``ranks_per_task`` is smaller, so a single trajectory keeps
+       the allocation busy. Job limits and partition bindings still apply.
+       Tasks that read a linearization's saved inputs
        run on the rank count that wrote them; a job whose tasks all do so
        skips sizing (see `Partitioned Solver Inputs`_).
    * - ``notify_on`` / ``notify_email``
@@ -1020,6 +1030,12 @@ keep using the modules. The site and partition ``environment`` tables apply
 either way. ``frequensolve site check`` reports which runtime the configured
 installation selects. Set ``solver_runtime = false`` to always use
 ``modules``.
+
+A job never swaps the modules in for a runtime script it cannot read. When
+``runtime/env.sh`` exists but is unreadable, or ``FS_seismic`` itself cannot
+be reached, the file system holding the installation is unavailable on that
+node: the job looks again for up to 30 seconds, then stops with a message
+naming the file and the node.
 
 The common resource settings can be passed directly when constructing a
 profile-based HPC site, without creating a ``SlurmRunConfig``:
@@ -1264,8 +1280,11 @@ rates and run minimum, and the original charge remains unchanged. Older runs
 without verified retry receipts require a full rerun. To explicitly recompute
 all frequencies, use ``site.submit(job, force=True)``.
 Changed scientific inputs or solver versions also require a full rerun.
-Local and Slurm sites also accept ``retry=True``; they already reuse completed
-task outputs by default, so the flag makes that intent explicit there.
+Local and Slurm sites also accept ``retry=True``. They already reuse completed
+task outputs by default, so the flag mainly makes that intent explicit; a local
+site also requires an earlier run of the job (its run record in the result
+directory) and raises ``ValueError`` when there is none or when ``reuse=False``
+is passed with it.
 
 Saved frequency plans (experimental)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -53,6 +53,9 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.linalg import lsqr
 
 from frequensolve._optional import optional_dependency_error
+from frequensolve._property_names import PROPERTY_UNITS, property_default_units
+from frequensolve.geometry.frame import _axis_dimension
+from frequensolve.geometry.grids import _uniform_step
 from frequensolve.imaging._artifacts import (
     WORKSPACE_DEPRECATION,
     ControlRegistryManifest,
@@ -80,7 +83,16 @@ from frequensolve.model.representation import (
     EvaluationContext,
     TensorControlRepresentation,
 )
-from frequensolve.units import is_quantity, unit_expression
+from frequensolve.units import (
+    Q_,
+    UnitDefaults,
+    UnitInputs,
+    _as_unit_defaults,
+    _is_unitless,
+    is_quantity,
+    simulation_unit_defaults,
+    unit_expression,
+)
 
 __all__ = [
     "BoundControlSpace",
@@ -106,7 +118,13 @@ _SOURCE_QUANTITIES: Tuple[str, ...] = (
     "signature_df",
 )
 _REFLECTIVITY_PARAMETERIZATIONS = ("vp_ip", "vp_vs_ip", "ip_is_rho")
-_DEFAULT_LENGTH_UNITS = "km"  # Sauce's default model coordinate unit
+# Coordinates of each reflectivity chart, in Sauce's axis order
+# (wave_coordinates_m): ip = vp * rho and is = vs * rho are impedances.
+_REFLECTIVITY_AXES = {
+    "vp_ip": ("vp", "ip"),
+    "vp_vs_ip": ("vp", "vs", "ip"),
+    "ip_is_rho": ("ip", "is", "rho"),
+}
 # Lateral samples per axis (2D, 3D) and depth samples used to evaluate a
 # varying reference property along the iso-lines of profile nodes.
 _LATERAL_SAMPLES = {2: 33, 3: 9}
@@ -121,20 +139,23 @@ def source_metres_per_unit(simulation: Any) -> Optional[np.ndarray]:
     """Return metres per authored coordinate unit of every inline source point.
 
     Sauce's ``source.<i>.position`` coordinates are metres; the inline source
-    geometry is authored in its declared units (a point's coordinate units,
-    else the simulation's default length units, else Sauce's default ``km``).
+    geometry is authored in its declared units: a point's coordinate units,
+    else the geometry's, else the simulation's default length
+    (:func:`~frequensolve.units.simulation_default_units`: ``m`` unless
+    ``Project(units=...)`` or ``units.defaults`` say otherwise).
     Returns ``None`` when the physical sources are not known locally.
     """
 
-    from frequensolve.units import ureg
+    from frequensolve.units import simulation_default_units, ureg
 
     acquisition = getattr(simulation, "acquisition", None)
     geometry = getattr(acquisition, "source_geometry", None)
     if geometry is None or getattr(geometry, "geometry_type", None) != "Inline":
         return None
     count = int(getattr(geometry, "point_count", 0) or 0)
-    defaults = getattr(getattr(simulation, "units", None), "defaults", {}) or {}
-    fallback = defaults.get("length") if isinstance(defaults, Mapping) else None
+    fallback = getattr(geometry, "units", None) or simulation_default_units(
+        simulation, "length"
+    )
     factors = np.ones(count, dtype=np.float64)
     cache: Dict[str, float] = {}
     for index in range(count):
@@ -142,7 +163,7 @@ def source_metres_per_unit(simulation: Any) -> Optional[np.ndarray]:
         units = getattr(coordinates, "units", None)
         if units is None and is_quantity(getattr(coordinates, "value", None)):
             units = coordinates.value.units
-        expression = unit_expression(units or fallback or _DEFAULT_LENGTH_UNITS)
+        expression = unit_expression(units or fallback)
         if expression not in cache:
             try:
                 cache[expression] = float(
@@ -169,6 +190,108 @@ def _hdf5_safe_id(value: Any, label: str) -> str:
     if not text or "/" in text or "." in text or text in {".", ".."}:
         raise ValueError(f"{label} must be a non-empty HDF5-safe name without '.'")
     return text
+
+
+def _gap_interpolation(shape: Sequence[int], mask: np.ndarray) -> csr_matrix:
+    """Map supported coefficients to all coefficients of a lattice block.
+
+    Supported coefficients map to themselves. A frozen coefficient between
+    supported ones (see :func:`interior_frozen_coefficients`) is the mean,
+    over the axes where it lies in such a gap, of the linear interpolation
+    between the nearest supported coefficients of that lattice line. Other
+    frozen coefficients get an empty row.
+    """
+
+    mask = np.asarray(mask, dtype=bool).reshape(-1)
+    n = mask.size
+    column = np.full(n, -1)
+    column[mask] = np.arange(int(mask.sum()))
+    index = np.arange(n).reshape(tuple(shape), order="F")
+    supported = mask.reshape(tuple(shape), order="F")
+    rows, cols, vals = [np.flatnonzero(mask)], [column[mask]], [np.ones(mask.sum())]
+    weights: Dict[Tuple[int, int], float] = {}
+    hits = np.zeros(n)
+    for axis in range(supported.ndim):
+        lines = np.moveaxis(index, axis, -1).reshape(-1, supported.shape[axis])
+        for line in lines:
+            known = np.flatnonzero(mask[line])
+            if known.size < 2:
+                continue
+            for k in range(known[0] + 1, known[-1]):
+                if mask[line[k]]:
+                    continue
+                right = known[np.searchsorted(known, k)]
+                left = known[np.searchsorted(known, k) - 1]
+                t = (k - left) / (right - left)
+                target = int(line[k])
+                hits[target] += 1
+                for source, w in ((line[left], 1.0 - t), (line[right], t)):
+                    key = (target, int(column[source]))
+                    weights[key] = weights.get(key, 0.0) + w
+    if weights:
+        keys = np.array(list(weights))
+        rows.append(keys[:, 0])
+        cols.append(keys[:, 1])
+        vals.append(np.array(list(weights.values())) / hits[keys[:, 0]])
+    return csr_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(n, int(mask.sum())),
+    )
+
+
+def _supported_sampling(
+    sampling: Any, mask: np.ndarray, shape: Optional[Sequence[int]] = None
+) -> Tuple[csr_matrix, np.ndarray]:
+    """Return ``(map from supported coefficients to samples, valid samples)``.
+
+    On a lattice (``shape``) frozen coefficients between supported ones are
+    interpolated (:func:`_gap_interpolation`); samples touched by any other
+    frozen coefficient are invalid.
+    """
+
+    sampling = csr_matrix(sampling)
+    mask = np.asarray(mask, dtype=bool).reshape(-1)
+    if shape is not None and int(np.prod(shape)) == mask.size:
+        fill = _gap_interpolation(shape, mask)
+    else:
+        fill = csr_matrix(
+            (np.ones(mask.sum()), (np.flatnonzero(mask), np.arange(mask.sum()))),
+            shape=(mask.size, int(mask.sum())),
+        )
+    unfilled = np.asarray(fill.sum(axis=1)).reshape(-1) == 0
+    valid = np.asarray(abs(sampling[:, unfilled]).sum(axis=1)).reshape(-1) == 0
+    return csr_matrix(sampling @ fill), valid
+
+
+def interior_frozen_coefficients(
+    shape: Sequence[int], mask: np.ndarray
+) -> Tuple[int, Tuple[int, ...]]:
+    """Count frozen coefficients lying between supported ones of a lattice.
+
+    ``mask`` is in the block's storage order (first axis fastest). A frozen
+    coefficient counts when some axis has supported coefficients on both of
+    its sides; such gaps come from basis functions finer than the solver's
+    quadrature, not from the edge of the material. Also returns, per axis,
+    the longest run of those frozen coefficients.
+    """
+
+    supported = np.asarray(mask, dtype=bool).reshape(tuple(shape), order="F")
+    interior = np.zeros_like(supported)
+    runs = []
+    for axis in range(supported.ndim):
+        moved = np.moveaxis(supported, axis, -1)
+        before = np.maximum.accumulate(moved, axis=-1)
+        after = np.flip(np.maximum.accumulate(np.flip(moved, -1), axis=-1), -1)
+        gap = ~moved & before & after
+        interior |= np.moveaxis(gap, -1, axis)
+        longest = 0
+        for line in gap.reshape(-1, gap.shape[-1]):
+            run = 0
+            for flag in line:
+                run = run + 1 if flag else 0
+                longest = max(longest, run)
+        runs.append(longest)
+    return int(interior.sum()), tuple(runs)
 
 
 def _validate_transform(transform: str) -> str:
@@ -218,8 +341,15 @@ def _validate_limits(limits: Any) -> Optional[Tuple[Any, Any]]:
     if len(limits) != 2:
         raise ValueError("limits must be a (lower, upper) pair")
     lower, upper = limits
-    low = _limit_value(lower, None)
-    high = _limit_value(upper, None)
+    if is_quantity(lower) and is_quantity(upper):
+        low = _limit_value(lower, None)
+        high = _limit_value(upper, unit_expression(lower.units))
+    elif is_quantity(lower) or is_quantity(upper):
+        # A bare limit is in the property's default units, known at bind.
+        return (lower, upper)
+    else:
+        low = _limit_value(lower, None)
+        high = _limit_value(upper, None)
     if low is not None and high is not None and not low < high:
         raise ValueError("limits must satisfy lower < upper")
     return (lower, upper)
@@ -424,6 +554,16 @@ def _mechanism_components(kind: str, dimension: int) -> int:
     raise ValueError(f"unsupported source kind {kind!r} for mechanism controls")
 
 
+def _coordinate_units(control: Any) -> Optional[str]:
+    """Return the one coordinate unit of a control's positions, if it has one.
+
+    A lattice mixing angle and length axes has none.
+    """
+
+    units = getattr(control, "units", None)
+    return units if isinstance(units, str) else None
+
+
 def _axis_names(dimension: int) -> Tuple[str, ...]:
     return ("x", "z") if int(dimension) == 2 else ("x", "y", "z")
 
@@ -457,15 +597,26 @@ def _material_bounds(
 
     A constant reference gives scalar bounds; a varying one gives one bound
     per coefficient from the reference at the coefficient's node
-    (:meth:`_BindContext.reference_extrema`, :func:`_node_bounds`).
+    (:meth:`_BindContext.reference_extrema`, :func:`_node_bounds`).  The
+    reference and the limits are converted to the block's property units
+    (:func:`_block_property_units`) first; bare limits are in the
+    simulation's default units of the property.
     """
 
     if limits is None:
         return -math.inf, math.inf
-    units = reference.units
+    reference_units, units = (None, None)
+    if transform != "logit":  # logit properties are fractions
+        reference_units, units = _block_property_units(ctx, prop, reference)
+    defaults = ctx.unit_defaults
+    limits = (
+        _limit_in(limits[0], units, prop, defaults),
+        _limit_in(limits[1], units, prop, defaults),
+    )
+    factor = _unit_factor(reference_units, units)
     constant = _constant_value(reference)
     if constant is not None:
-        return _optimizer_bounds(transform, limits, constant, units)
+        return _optimizer_bounds(transform, limits, constant * factor, units)
     try:
         extrema = ctx.reference_extrema(subdomain, prop, reference, control)
     except Exception as exc:
@@ -474,7 +625,171 @@ def _material_bounds(
             f"{subdomain!r} at the control nodes, but it cannot be evaluated "
             f"there: {exc}"
         ) from exc
+    low, high = extrema
+    extrema = (
+        np.asarray(low, dtype=np.float64) * factor,
+        np.asarray(high, dtype=np.float64) * factor,
+    )
     return _node_bounds(block, transform, limits, extrema, units)
+
+
+def _block_property_units(
+    ctx: "_BindContext", prop: str, reference: Any
+) -> Tuple[Optional[str], Optional[str]]:
+    """Return ``(reference units, block units)`` of a material block.
+
+    The reference's values are in its own units, else (bare) the simulation's
+    default units of ``prop``. The block, its coefficients and its limits are
+    in the units the property is written in: the reference's own units, else
+    the solver's registered units (km/s, g/cm^3, GPa), in which a bare
+    controlled property is written and Sauce keeps its states and covectors.
+    Both are ``None`` for dimensionless and unregistered properties.
+    """
+
+    return _property_units(prop, reference, ctx.unit_defaults)
+
+
+def _property_units(
+    prop: str, reference: Any, defaults: UnitDefaults
+) -> Tuple[Optional[str], Optional[str]]:
+    """:func:`_block_property_units` with explicit default units."""
+
+    own = getattr(reference, "units", None)
+    data = getattr(reference, "darr", None)
+    if not own and data is not None and hasattr(data, "attrs"):
+        own = data.attrs.get("units")
+    if own:
+        text = unit_expression(own)
+        return text, text
+    registered = PROPERTY_UNITS.get(canonical_property_name(prop))
+    if registered is None:
+        return None, None
+    return property_default_units(prop, defaults), registered
+
+
+def _model_coefficient_factor(
+    prop: str, reference: Any, transform: str, defaults: UnitDefaults
+) -> float:
+    """Return the factor taking block coefficients to a model's coefficients.
+
+    A block holds a bare controlled property's coefficients in the registered
+    units the property is written in (:func:`_block_property_units`), like
+    Sauce's states. The model reads bare coefficients in the property's
+    default units (their reciprocal for ``inverse``) and converts them with
+    the reference on export
+    (:meth:`~frequensolve.model.parameterization.ParameterizedProperty.with_coefficients`).
+    So identity coefficients are divided by the default-to-registered factor
+    and inverse ones multiplied by it; log and logit coefficients, and those
+    of properties with units, are the same in both.
+
+    Args:
+        prop: Property name.
+        reference: The parameterized property's reference.
+        transform: The control transform.
+        defaults: The simulation's default units.
+    """
+
+    if transform not in ("identity", "inverse"):
+        return 1.0
+    default, units = _property_units(prop, reference, defaults)
+    factor = _unit_factor(default, units)
+    return 1.0 / factor if transform == "identity" else factor
+
+
+def _unit_factor(source: Optional[str], target: Optional[str]) -> float:
+    """Return the factor converting values in ``source`` to ``target``."""
+
+    if not source or not target or source == target:
+        return 1.0
+    return float(Q_(1.0, source).to(target).magnitude)
+
+
+def _block_magnitudes(
+    values: Any, declared: Optional[str], target: Optional[str]
+) -> np.ndarray:
+    """Preserve unlabelled magnitudes, converting explicit labels before NumPy can strip them."""
+    if is_quantity(values):
+        if not target:
+            raise ValueError("A target unit is required for quantity-valued controls")
+        return np.asarray(values.to(target).magnitude)
+    array = np.asarray(values)
+    if not declared or declared == target:
+        return array
+    if not target:
+        raise ValueError(
+            f"Cannot resolve units {declared!r} for a block with unknown units"
+        )
+    return array * _unit_factor(declared, target)
+
+
+def _coordinate_order(
+    axis: np.ndarray, expected: np.ndarray, dim: str
+) -> Optional[np.ndarray]:
+    """Match labelled nodes one-to-one, allowing float32 roundoff below a fraction of the local spacing."""
+    expected = np.asarray(expected)
+    if np.array_equal(axis, expected):
+        return None
+    if axis.shape != expected.shape:
+        raise ValueError(f"Coordinate {dim!r} has the wrong length for this control")
+    src = np.argsort(axis, kind="stable")
+    dst = np.argsort(expected, kind="stable")
+    actual = axis[src]
+    target = expected[dst]
+    if not np.array_equal(actual, target):
+        if not (
+            np.issubdtype(actual.dtype, np.number)
+            and np.issubdtype(target.dtype, np.number)
+        ):
+            raise ValueError(f"Coordinate {dim!r} does not match the control nodes")
+        target = target.astype(float)
+        tolerance = 2 * np.finfo(np.float32).eps * np.maximum(1.0, np.abs(target))
+        gaps = 0.25 * np.diff(target)
+        tolerance[:-1] = np.minimum(tolerance[:-1], gaps)
+        tolerance[1:] = np.minimum(tolerance[1:], gaps)
+        if not np.all(np.abs(actual - target) <= tolerance):
+            raise ValueError(f"Coordinate {dim!r} does not match the control nodes")
+    if np.array_equal(src, dst):
+        return None
+    order = np.empty_like(src)
+    order[dst] = src
+    return order
+
+
+def _limit_in(
+    value: Any, units: Optional[str], prop: str, defaults: UnitDefaults
+) -> Optional[float]:
+    """Return one limit in the block's ``units``; bare ones use the default."""
+
+    if value is None or units is None or is_quantity(value):
+        return _limit_value(value, units)
+    source = property_default_units(prop, defaults)
+    limit = _limit_value(value, None)
+    return None if limit is None else limit * _unit_factor(source, units)
+
+
+def _coefficient_units(
+    ctx: "_BindContext", prop: str, reference: Property, transform: str
+) -> Optional[str]:
+    """Return the units of a material block's coefficients.
+
+    Identity coefficients are added to the property in the block's units
+    (:func:`_block_property_units`: the reference's own units, else the
+    solver's registered units of a bare controlled property), inverse ones to
+    its reciprocal; log and logit coefficients are dimensionless. ``None``
+    when the property declares no units.
+    """
+
+    if transform in ("log", "logit"):
+        return "dimensionless"
+    units = _block_property_units(ctx, prop, reference)[1]
+    if not units:
+        return None
+    if transform != "inverse":
+        return units
+    try:
+        return unit_expression(Q_(1.0, units).units ** -1)
+    except Exception:
+        return None
 
 
 def _pin_bounds(
@@ -518,6 +833,11 @@ class ResolvedBlock:
         dims: xarray dimension names for lattice-like blocks.
         coords: xarray coordinates per dimension.
         units: Coordinate units of ``coords`` when known.
+        value_units: Units of the coefficient values when known: the
+            property's units for ``identity`` material blocks, their
+            reciprocal for ``inverse``, ``"dimensionless"`` for ``log`` and
+            ``logit``, and the model length units for interface
+            displacements.
         coordinate_system: Coordinate system of ``coords``.
         baseline: Authored coefficient values in the Sauce layout, when known.
         source_id: One-based physical source id for source blocks.
@@ -553,6 +873,7 @@ class ResolvedBlock:
     axis_label: Optional[str] = None
     downward: bool = True
     basis_identity: str = ""
+    value_units: Optional[str] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", qualified_block_name(self.name))
@@ -642,8 +963,18 @@ class _BindContext:
         return isinstance(self.model, LayeredModel)
 
     @property
-    def length_units(self) -> Optional[str]:
-        """Return the declared model length units when any."""
+    def unit_defaults(self) -> UnitDefaults:
+        """Return the default units of the simulation being bound."""
+
+        return simulation_unit_defaults(self.simulation)
+
+    @property
+    def length_units(self) -> str:
+        """Return the model length units: declared ones, else the default length.
+
+        The default is the simulation's (``units.defaults``, then
+        ``Project(units=...)``, then ``m``).
+        """
 
         units = getattr(self.model, "_x_units", None)
         if units:
@@ -652,21 +983,41 @@ class _BindContext:
             depth_units = getattr(getattr(surface, "depth", None), "units", None)
             if depth_units:
                 return unit_expression(depth_units)
-        defaults = getattr(getattr(self.simulation, "units", None), "defaults", {})
-        if isinstance(defaults, Mapping) and defaults.get("length"):
-            return unit_expression(defaults["length"])
-        return None
+        return self.unit_defaults.unit_for("length")
 
-    def length(self, value: Any) -> Tuple[float, Optional[str]]:
-        """Return ``(magnitude, units)`` of a length in model coordinate units."""
+    def length(self, value: Any) -> Tuple[float, str]:
+        """Return ``(magnitude, units)`` of a length in the model length units.
 
-        if is_quantity(value):
-            units = self.length_units or _DEFAULT_LENGTH_UNITS
-            try:
-                return float(value.to(units).magnitude), units
-            except Exception as exc:
-                raise ValueError(f"{value!r} is not a length") from exc
-        return float(value), None
+        Quantities are converted; bare numbers are read in the simulation's
+        default length (:attr:`unit_defaults`) and converted when the model
+        declares other units, so extents, spacings and nodes share one unit.
+        """
+
+        units = self.length_units
+        if not is_quantity(value):
+            default = self.unit_defaults.unit_for("length")
+            if default == units:
+                return float(value), units
+            value = Q_(float(value), default)
+        try:
+            return float(value.to(units).magnitude), units
+        except Exception as exc:
+            raise ValueError(f"{value!r} is not a length") from exc
+
+    def default_length(self, value: Any, units: Optional[str] = None) -> float:
+        """Return a length in ``units`` (default: the default length).
+
+        For coordinates of objects authored without units (bare control nodes,
+        RBF surfaces), which are in the simulation's default length.
+        """
+
+        default = self.unit_defaults.unit_for("length")
+        target = units or default
+        quantity = value if is_quantity(value) else Q_(float(value), default)
+        try:
+            return float(quantity.to(target).magnitude)
+        except Exception as exc:
+            raise ValueError(f"{value!r} is not a length") from exc
 
     def subdomain(self, name: str) -> Any:
         for subdomain in self.model.subdomains:
@@ -885,7 +1236,12 @@ class _BindContext:
                     f"property {prop!r} of {subdomain!r} is already parameterized "
                     f"as {existing.id!r}"
                 )
-            existing = existing.reference
+            # Serialized controls carry their unit once, on the wrapper. Preserve
+            # it when rebuilding a block from the nested reference.
+            reference = copy.copy(existing.reference)
+            if reference.units is None:
+                reference.units = existing.units
+            existing = reference
         for other in self.model.subdomains:
             for name, candidate in other.properties.items():
                 if isinstance(candidate, ParameterizedProperty) and (
@@ -1262,6 +1618,15 @@ class _BindContext:
         names = [s.name for s in self.model.implicit_surfaces]
         raise KeyError(f"model has no implicit surface {surface!r}; known: {names}")
 
+    def surface_control_id(self, surface: str, default: str) -> str:
+        """Return the control id already on ``surface``, else ``default``."""
+
+        for candidate in self.model.implicit_surfaces:
+            if candidate.name == surface:
+                existing = getattr(candidate, "control", None)
+                return existing.id if existing is not None else default
+        return default
+
     def register_property_space(self, name: str, space: MeshPropertySpace) -> None:
         if name in self.model.property_spaces or name in self.property_spaces:
             raise ValueError(f"property space {name!r} is already declared")
@@ -1342,10 +1707,37 @@ class _BindContext:
 # ---------------------------------------------------------------------------
 
 
-class _BlockSpec:
-    """Common behaviour of the frozen block dataclasses."""
+class _BlockSpec(UnitInputs):
+    """Common behaviour of the frozen block dataclasses.
+
+    Bare lengths (``_unit_inputs``) and bare ``limits`` are read in the bound
+    simulation's default units, so :func:`~frequensolve.units.check_units`
+    reports them here: a bare limit in the default units of its property.
+    """
 
     id: Optional[str]
+
+    def _limit_properties(self) -> Tuple[str, ...]:
+        """Return the properties whose values ``limits`` bound."""
+
+        prop = getattr(self, "prop", None)
+        return (prop,) if prop else tuple(getattr(self, "props", ()) or ())
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        yield from super()._unitless_inputs(defaults)
+        limits = getattr(self, "limits", None)
+        if limits is None or getattr(self, "transform", None) == "logit":
+            return  # logit limits are fractions
+        bare = [v for v in limits if v is not None and not is_quantity(v)]
+        if not _is_unitless(bare):
+            return
+        defaults = _as_unit_defaults(defaults)
+        seen = set()
+        for prop in self._limit_properties():
+            units = property_default_units(prop, defaults)
+            if units and units not in seen:
+                seen.add(units)
+                yield "limits", units, bare
 
     def default_key(self) -> str:  # pragma: no cover - overridden
         raise NotImplementedError
@@ -1419,6 +1811,9 @@ class DepthProfile(_BlockSpec):
     id: Optional[str] = None
     extrapolate: str = "zero"
 
+    # Bare nodes are reported on the bound control, which keeps them bare.
+    _unit_inputs = {"spacing": "length"}
+
     def __post_init__(self) -> None:
         object.__setattr__(self, "prop", str(self.prop).strip())
         object.__setattr__(self, "subdomain", str(self.subdomain).strip())
@@ -1489,7 +1884,7 @@ class DepthProfile(_BlockSpec):
             magnitudes = [ctx.length(v)[0] for v in nodes]
             return (
                 np.asarray(magnitudes, dtype=np.float64),
-                ctx.length_units or _DEFAULT_LENGTH_UNITS,
+                ctx.length_units,
             )
         return np.asarray(nodes, dtype=np.float64), None
 
@@ -1514,12 +1909,15 @@ class DepthProfile(_BlockSpec):
             datum = self._datum(ctx)
             extent = (float(nodes[0]), float(nodes[-1]))
             if self.degree is None:
-                spacing = np.diff(nodes)
-                if not np.allclose(spacing, spacing[0], rtol=1e-9, atol=0.0):
-                    raise ValueError("hat profiles require uniformly spaced nodes")
+                try:
+                    spacing = _uniform_step(nodes, "hat profile nodes")
+                except ValueError as exc:
+                    raise ValueError(
+                        "hat profiles require uniformly spaced nodes"
+                    ) from exc
                 control: Union[HatControl, BSplineControl] = HatControl(
                     axis=datum.axis,
-                    spacing=float(spacing[0]),
+                    spacing=spacing,
                     origin=float(nodes[0]),
                     coefficients=np.zeros(nodes.size),
                     coordinate_system=datum.system,
@@ -1548,13 +1946,14 @@ class DepthProfile(_BlockSpec):
             )
         datum = self._datum(ctx)
         extent = ctx.profile_extent(self.subdomain, datum)
+        units = ctx.length_units  # of the extent, and so of the control
         length = extent[1] - extent[0]
         if length <= 0.0:
             raise ValueError(
                 f"subdomain {self.subdomain!r} has no extent along {datum.label!r}"
             )
         if self.spacing is not None:
-            spacing, units = ctx.length(self.spacing)
+            spacing = ctx.length(self.spacing)[0]
             if self.degree is None:
                 count, spacing = _fit_uniform(extent, spacing)
             else:
@@ -1594,6 +1993,7 @@ class DepthProfile(_BlockSpec):
             )
         lower: Any = -math.inf
         upper: Any = math.inf
+        value_units = None
         if ctx is not None:
             existing = ctx.install_property(
                 self.subdomain, self.prop, block_id, control, self.transform
@@ -1608,6 +2008,7 @@ class DepthProfile(_BlockSpec):
                 self.limits,
                 control,
             )
+            value_units = _coefficient_units(ctx, self.prop, existing, self.transform)
         coordinates = np.asarray(control.coordinates, dtype=np.float64)
         return [
             ResolvedBlock(
@@ -1629,6 +2030,7 @@ class DepthProfile(_BlockSpec):
                 subdomain=self.subdomain,
                 axis_label=datum.label,
                 downward=datum.downward,
+                value_units=value_units,
             )
         ]
 
@@ -1683,6 +2085,21 @@ def _axis_coordinates(values: Any, label: str, *, breakpoints: bool) -> Any:
 
         return Q_(array, values.units)
     return tuple(float(v) for v in array)
+
+
+def _lattice_frame(ctx: Optional[_BindContext], system: str) -> Any:
+    """Return the simulation's coordinate system ``system`` names, if any.
+
+    ``None`` for the global system, without a simulation, or for a name the
+    simulation does not register (reported where the lattice is bound).
+    """
+
+    if ctx is None or system == "global" or ctx.is_global(system):
+        return None
+    try:
+        return ctx.coordinate_system(system)
+    except KeyError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -1745,9 +2162,10 @@ class GridParameters(_BlockSpec):
             edges without extra nodes.
         nodes: Mapping of axis name to strictly increasing breakpoints (at
             least two) in ``coordinate_system``, as numbers in the model's
-            coordinate units or Pint lengths; the mapping order is the
-            coefficient storage order.  Exclusive with ``spacing``, ``shape``
-            and ``grid``.
+            coordinate units or Pint lengths; angle axes (``theta``, ``lon``,
+            ...) take bare angles in the default angle or Pint angles. The
+            mapping order is the coefficient storage order.  Exclusive with
+            ``spacing``, ``shape`` and ``grid``.
         degree: B-spline degree of every axis, or a mapping of axis name to
             degree (missing axes default to 1); 1 to 7.
         coordinate_system: Frame of the ``nodes`` axes (default
@@ -1755,8 +2173,9 @@ class GridParameters(_BlockSpec):
             axis ``x`` and the depth ``z`` below a seabed.  Only meaningful
             with ``nodes``; a ``grid`` carries its own system.
         pin_zero: Mapping of axis name to node coordinates (in the control's
-            coordinate units, or Pint lengths) whose coefficients are fixed at
-            zero.  A value that is not a node coordinate of that axis raises.
+            coordinate units, or Pint lengths and angles) whose coefficients
+            are fixed at zero.  A value that is not a node coordinate of that
+            axis raises.
     """
 
     props: Any
@@ -1772,6 +2191,10 @@ class GridParameters(_BlockSpec):
     degree: Any = 1
     coordinate_system: Optional[str] = None
     pin_zero: Any = None
+
+    # Spacing lattices cover the global (length) axes. Bare nodes are
+    # reported on the bound control, which keeps them bare.
+    _unit_inputs = {"spacing": "length"}
 
     def __post_init__(self) -> None:
         props = self.props
@@ -1930,16 +2353,19 @@ class GridParameters(_BlockSpec):
 
         system = self.coordinate_system or "global"
         axes = tuple(self.nodes)
-        breakpoints: List[np.ndarray] = []
-        units: Optional[str] = None
-        for axis in axes:
+        frame = _lattice_frame(ctx, system)
+        angles = [_axis_dimension(frame or system, axis) == "angle" for axis in axes]
+        breakpoints: List[Any] = []
+        units: List[Optional[str]] = [None] * len(axes)
+        for k, axis in enumerate(axes):
             values = self.nodes[axis]
-            if is_quantity(values):
+            # Angle nodes keep their own units; lengths share the model's.
+            if is_quantity(values) and not angles[k]:
                 if ctx is None:
                     raise UnresolvedControlError("unit-bearing nodes need a simulation")
                 values = [ctx.length(value)[0] for value in values]
-                units = ctx.length_units or _DEFAULT_LENGTH_UNITS
-            breakpoints.append(np.asarray(values, dtype=np.float64))
+                units = [None if angle else ctx.length_units for angle in angles]
+            breakpoints.append(values)
         if ctx is not None:
             if system == "global":
                 physical = _axis_names(ctx.dimension)
@@ -1986,14 +2412,27 @@ class GridParameters(_BlockSpec):
                 )
             k = axes.index(axis)
             if is_quantity(values):
-                if control.units is not None:
-                    values = values.to(control.units).magnitude
+                system = control.coordinate_system or "global"
+                frame = _lattice_frame(ctx, system)
+                if control.axis_units[k] is not None:
+                    values = values.to(control.axis_units[k]).magnitude
+                elif _axis_dimension(frame or system, axis) == "angle":
+                    # Bare lattice angles are in the system's angle_units,
+                    # else the default angle.
+                    simulation = None if ctx is None else ctx.simulation
+                    angle = (
+                        frame.angle_units
+                        if frame is not None and frame.angle_units
+                        else simulation_unit_defaults(simulation).unit_for("angle")
+                    )
+                    values = values.to(angle).magnitude
                 elif ctx is None:
                     raise UnresolvedControlError(
                         "unit-bearing pin_zero coordinates need a simulation"
                     )
                 else:
-                    values = [ctx.length(value)[0] for value in values]
+                    # Bare lattice nodes are in the default length.
+                    values = [ctx.default_length(value) for value in values]
             coordinates = np.asarray(nodes[k], dtype=np.float64)
             tolerance = 1e-9 * float(coordinates[-1] - coordinates[0])
             for value in np.atleast_1d(np.asarray(values, dtype=np.float64)):
@@ -2020,7 +2459,7 @@ class GridParameters(_BlockSpec):
                 spacing=[float(v) for v in grid.dx],
                 coefficients=np.zeros(int(np.prod(grid.n))),
                 coordinate_system=grid.system or "global",
-                units=unit_expression(grid.units) if grid.units else None,
+                units=grid.units or None,
                 extrapolate=self.extrapolate,
             )
         if ctx is None:
@@ -2029,7 +2468,7 @@ class GridParameters(_BlockSpec):
             )
         box = ctx.bounding_box(self.subdomain)
         axes = _axis_names(ctx.dimension)
-        units: Optional[str] = None
+        units = ctx.length_units  # of the bounding box, and so of the lattice
         shape: List[int] = []
         spacing: List[float] = []
         origin: List[float] = []
@@ -2048,8 +2487,7 @@ class GridParameters(_BlockSpec):
             if len(values) != len(axes):
                 raise ValueError(f"GridParameters spacing needs {len(axes)} values")
             for axis, value in zip(axes, values):
-                magnitude, unit = ctx.length(value)
-                units = units or unit
+                magnitude = ctx.length(value)[0]
                 lo, hi = box[axis]
                 count, fitted = _fit_uniform((lo, hi), magnitude)
                 shape.append(count)
@@ -2082,6 +2520,7 @@ class GridParameters(_BlockSpec):
         for prop, block_id in ids.items():
             lower: Any = -math.inf
             upper: Any = math.inf
+            value_units = None
             if ctx is not None:
                 targets = (
                     [ctx.subdomain(self.subdomain)]
@@ -2122,6 +2561,7 @@ class GridParameters(_BlockSpec):
                     self.limits,
                     control,
                 )
+                value_units = _coefficient_units(ctx, prop, existing, self.transform)
             if pinned is not None:
                 lower, upper = _pin_bounds(lower, upper, pinned, control.size)
             blocks.append(
@@ -2137,11 +2577,12 @@ class GridParameters(_BlockSpec):
                     upper=upper,
                     dims=tuple(control.axes),
                     coords=coords,
-                    units=control.units,
+                    units=_coordinate_units(control),
                     coordinate_system=control.coordinate_system,
                     baseline=np.zeros(control.size),
                     prop=prop,
                     subdomain=self.subdomain,
+                    value_units=value_units,
                 )
             )
         return blocks
@@ -2214,14 +2655,22 @@ class MeshParameters(_BlockSpec):
         )
         lower, upper = (-math.inf, math.inf)
         if self.limits is not None:
-            reference = _constant_value(existing)
-            if reference is None:
+            if _constant_value(existing) is None:
                 raise ValueError(
                     f"limits of mesh block 'model.{block_id}' need a constant "
                     "reference property: mesh nodes are only known to Sauce"
                 )
-            lower, upper = _optimizer_bounds(
-                self.transform, self.limits, reference, existing.units
+            # Limits and reference in the block's units, as for every other
+            # material block; bare limits use the property's default units.
+            lower, upper = _material_bounds(
+                ctx,
+                f"model.{block_id}",
+                self.subdomain,
+                self.prop,
+                existing,
+                self.transform,
+                self.limits,
+                control,
             )
         # Size unknown until Sauce writes the artifact; ``ControlSpace`` keeps
         # the block pending and ``with_manifest`` fills it in.
@@ -2238,6 +2687,9 @@ class MeshParameters(_BlockSpec):
                 upper=upper,
                 prop=self.prop,
                 subdomain=self.subdomain,
+                value_units=_coefficient_units(
+                    ctx, self.prop, existing, self.transform
+                ),
             )
         ]
 
@@ -2248,18 +2700,23 @@ class InterfaceParameters(_BlockSpec):
 
     Args:
         surface: Name of the rbf surface on the model.
-        maximum_displacement: Step limiter, in model length units (Sauce
-            defaults to 0.25 x support radius).
-        feasibility_band: Feasibility band (Sauce defaults to the support
+        maximum_displacement: Step limiter, a length quantity or a number in
+            the simulation's default length (Sauce defaults to 0.25 x support
             radius).
+        feasibility_band: Feasibility band, a length like
+            ``maximum_displacement`` (Sauce defaults to the support radius).
         id: Control id (``model.<id>``); defaults to the surface's existing
-            control id, else the surface name.
+            control id, else the space key, as for every other block:
+            ``ControlSpace(salt=InterfaceParameters("salt_boundary"))`` names
+            the block ``model.salt``.
     """
 
     surface: str
     maximum_displacement: Any = None
     feasibility_band: Any = None
     id: Optional[str] = None
+
+    _unit_inputs = {"maximum_displacement": "length", "feasibility_band": "length"}
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "surface", str(self.surface).strip())
@@ -2279,27 +2736,41 @@ class InterfaceParameters(_BlockSpec):
         return self.id or self.surface
 
     def block_id(self, key: str) -> str:
-        return self.id or self.surface
+        return self.id or key
 
     def resolve(self, key: str, ctx: Optional[_BindContext]) -> List[ResolvedBlock]:
+        if self.id is None and ctx is not None:
+            # Name the block, like every other, by its space key.
+            spec = replace(self, id=ctx.surface_control_id(self.surface, key))
+            return spec.resolve(key, ctx)
         if ctx is None:
             raise UnresolvedControlError("InterfaceParameters needs a simulation")
-        displacement = (
-            None
-            if self.maximum_displacement is None
-            else ctx.length(self.maximum_displacement)[0]
+        # Control lengths are in the surface's units: its own, else (bare
+        # centers and coefficients) the simulation's default length.
+        surface_units = next(
+            (
+                getattr(candidate, "units", None)
+                for candidate in getattr(ctx.model, "implicit_surfaces", None) or ()
+                if candidate.name == self.surface
+            ),
+            None,
         )
-        band = (
-            None
-            if self.feasibility_band is None
-            else ctx.length(self.feasibility_band)[0]
-        )
+
+        def surface_length(value: Any) -> Optional[float]:
+            if value is None:
+                return None
+            return ctx.default_length(value, surface_units)
+
+        displacement = surface_length(self.maximum_displacement)
+        band = surface_length(self.feasibility_band)
         surface = ctx.install_surface_control(self.surface, self.id, displacement, band)
         control_id = surface.control.id
         centers = np.asarray(surface.centers, dtype=np.float64)
         coords = {"center": np.arange(centers.shape[0])}
         for k, axis in enumerate(_axis_names(centers.shape[1])):
             coords[axis] = centers[:, k]
+        # Centres and displacement coefficients share the surface's length.
+        units = surface.units or ctx.unit_defaults.unit_for("length")
         return [
             ResolvedBlock(
                 name=f"model.{control_id}",
@@ -2310,7 +2781,8 @@ class InterfaceParameters(_BlockSpec):
                 control=surface,
                 dims=("center",),
                 coords=coords,
-                units=ctx.length_units,
+                units=units,
+                value_units=units,
                 coordinate_system="global",
                 baseline=np.asarray(surface.coefficients, dtype=np.float64),
             )
@@ -2429,17 +2901,25 @@ class SourceParameters(_BlockSpec):
 class ReflectivityField:
     """One ``fwi_operator.reflectivity.fields[]`` entry.
 
+    ``ReflectivityField("ip", layer="sediment", basis="vp")`` is a contrast in
+    the ``ip`` coordinate of the chart, in the layer named ``sediment``, on the
+    spatial basis of the ``vp`` block.
+
     Args:
         name: Field name, registered as ``reflectivity.<name>``.
-        layer: One-based material layer index.
-        axis: One-based axis of the parameterization chart.
+        layer: Material layer (model subdomain) name, or its one-based index.
+        axis: Chart coordinate the field perturbs, by name or one-based
+            index: ``vp``/``ip`` for ``vp_ip``, ``vp``/``vs``/``ip`` for
+            ``vp_vs_ip`` and ``ip``/``is``/``rho`` for ``ip_is_rho`` (``ip``
+            and ``is`` are the P and S impedances). Defaults to ``name`` when
+            that is a chart coordinate.
         basis: Borrow the spatial basis of this material block id.
         control: Independent hat or B-spline control (or its mapping).
     """
 
     name: str
-    layer: int
-    axis: int
+    layer: Union[int, str]
+    axis: Union[int, str, None] = None
     basis: Optional[str] = None
     control: Any = None
 
@@ -2448,12 +2928,26 @@ class ReflectivityField:
         if not name or not (name[0].isalpha() and name.replace("_", "").isalnum()):
             raise ValueError("reflectivity field name must match [A-Za-z][A-Za-z0-9_]*")
         object.__setattr__(self, "name", name)
-        layer = int(self.layer)
-        axis = int(self.axis)
-        if layer < 1:
-            raise ValueError("reflectivity layer is one-based and positive")
-        if not 1 <= axis <= 3:
-            raise ValueError("reflectivity axis must be between 1 and 3")
+        if isinstance(self.layer, str):
+            layer: Union[int, str] = self.layer.strip()
+            if not layer:
+                raise ValueError("reflectivity layer name must not be empty")
+        else:
+            layer = int(self.layer)
+            if layer < 1:
+                raise ValueError("reflectivity layer is one-based and positive")
+        axis: Union[int, str, None] = self.axis
+        if isinstance(axis, str):
+            axis = axis.strip().lower()
+            if axis not in {a for axes in _REFLECTIVITY_AXES.values() for a in axes}:
+                raise ValueError(
+                    f"reflectivity axis {self.axis!r} is not a chart coordinate; "
+                    "use vp, vs, ip, is or rho"
+                )
+        elif axis is not None:
+            axis = int(axis)
+            if not 1 <= axis <= 3:
+                raise ValueError("reflectivity axis must be between 1 and 3")
         object.__setattr__(self, "layer", layer)
         object.__setattr__(self, "axis", axis)
         if (self.basis is None) == (self.control is None):
@@ -2496,6 +2990,18 @@ class ReflectivityField:
                 )
             object.__setattr__(self, "control", control)
 
+    def layer_index(self, ctx: Optional[_BindContext] = None) -> int:
+        """Return the one-based model subdomain index of the field's layer."""
+
+        if isinstance(self.layer, int):
+            return self.layer
+        if ctx is None:
+            raise UnresolvedControlError(
+                f"reflectivity field {self.name!r} names layer {self.layer!r}; "
+                "bind the space to a simulation to resolve it"
+            )
+        return ctx.layer_index(self.layer)
+
     def resolve_control(
         self, ctx: Optional[_BindContext]
     ) -> Union[HatControl, BSplineControl]:
@@ -2511,10 +3017,10 @@ class ReflectivityField:
         if isinstance(control, DepthProfile):
             if ctx is not None and ctx.is_layered:
                 index = ctx.layer_index(control.subdomain)
-                if index != self.layer:
+                if index != self.layer_index(ctx):
                     raise ValueError(
                         f"reflectivity field {self.name!r} applies to layer "
-                        f"{self.layer} but its DepthProfile lives in "
+                        f"{self.layer!r} but its DepthProfile lives in "
                         f"{control.subdomain!r} (layer {index})"
                     )
             resolved, _datum, _extent = control.build_control(ctx)
@@ -2528,9 +3034,14 @@ class ReflectivityField:
         id and an own :class:`DepthProfile` map to its hat/B-spline map.
         """
 
+        if not isinstance(self.axis, int):
+            raise ValueError(
+                f"reflectivity field {self.name!r} resolves its axis "
+                f"{self.axis!r} in ReflectivityParameters"
+            )
         payload: Dict[str, Any] = {
             "name": self.name,
-            "layer": self.layer,
+            "layer": self.layer_index(ctx),
             "axis": self.axis,
         }
         if self.basis is not None:
@@ -2540,6 +3051,32 @@ class ReflectivityField:
         else:
             payload["control"] = self.resolve_control(ctx).to_fs()
         return payload
+
+
+def _chart_axis(field: ReflectivityField, parameterization: str) -> ReflectivityField:
+    """Return ``field`` with its axis as the chart's one-based index."""
+
+    axes = _REFLECTIVITY_AXES[parameterization]
+    axis = field.axis
+    if axis is None:
+        if field.name.lower() not in axes:
+            raise ValueError(
+                f"reflectivity field {field.name!r} needs axis=, one of "
+                f"{', '.join(axes)} for {parameterization}"
+            )
+        axis = field.name.lower()
+    if isinstance(axis, str):
+        if axis not in axes:
+            raise ValueError(
+                f"reflectivity axis {axis!r} is not a coordinate of "
+                f"{parameterization}; use one of {', '.join(axes)}"
+            )
+        axis = axes.index(axis) + 1
+    if axis > len(axes):
+        raise ValueError(
+            f"reflectivity axis must be <= {len(axes)} for {parameterization}"
+        )
+    return field if axis == field.axis else replace(field, axis=axis)
 
 
 @dataclass(frozen=True)
@@ -2575,12 +3112,7 @@ class ReflectivityParameters(_BlockSpec):
         names = [f.name for f in fields]
         if len(set(names)) != len(names):
             raise ValueError("reflectivity field names must be unique")
-        max_axis = 2 if parameterization == "vp_ip" else 3
-        for f in fields:
-            if f.axis > max_axis:
-                raise ValueError(
-                    f"reflectivity axis must be <= {max_axis} for {parameterization}"
-                )
+        fields = tuple(_chart_axis(f, parameterization) for f in fields)
         object.__setattr__(self, "fields", fields)
         if self.workspace_mb is not None:
             warnings.warn(WORKSPACE_DEPRECATION, DeprecationWarning, stacklevel=3)
@@ -2658,7 +3190,7 @@ class ReflectivityParameters(_BlockSpec):
                     control=control,
                     dims=dims,
                     coords=coords,
-                    units=getattr(control, "units", None),
+                    units=_coordinate_units(control),
                     coordinate_system=getattr(control, "coordinate_system", None),
                     baseline=np.zeros(size),
                     subdomain=subdomains.get(f.name),
@@ -2755,15 +3287,21 @@ class SupportMask(Mapping[str, np.ndarray]):
 # ---------------------------------------------------------------------------
 
 
-class ControlSpace:
+class ControlSpace(UnitInputs):
     """Ordered collection of control blocks defining an optimizer vector space.
 
     Construct from keyword blocks (``ControlSpace(vp=DepthProfile(...))``),
     a single positional block, or :meth:`from_manifest`.  Layout-dependent
     members (``size``, ``slices``, ``zeros`` ...) require every block to be
     resolved; blocks that depend on a simulation resolve through
-    :meth:`bind`.
+    :meth:`bind`. :func:`~frequensolve.units.check_units` reports the bare
+    lengths and limits of its blocks under their keys.
     """
+
+    def _unit_children(self) -> Iterator[Tuple[str, Any]]:
+        """Yield ``(key, block spec)``; the bare inputs live on the specs."""
+
+        return iter(dict(getattr(self, "_specs", None) or {}).items())
 
     def __init__(self, *blocks: Any, **named: Any):
         specs: Dict[str, Any] = {}
@@ -3169,9 +3707,64 @@ class ControlSpace:
             raise ValueError(f"vector has {array.size} entries; expected {self.size}")
         return array
 
+    def _block_array(
+        self,
+        block: ResolvedBlock,
+        values: Any,
+        *,
+        units: Optional[str],
+        broadcast: bool = False,
+    ) -> np.ndarray:
+        """Resolve physical labels before a block is flattened or broadcast."""
+        if not isinstance(values, xr.DataArray):
+            return _block_magnitudes(values, None, units)
+        data = values
+        # Combined exports qualify dimensions only where blocks use different grids.
+        aliases = {
+            dim: data.coords[dim].attrs["control_axis"]
+            for dim in data.dims
+            if dim in data.coords
+            and data.coords[dim].attrs.get("control_axis") in block.dims
+        }
+        if aliases:
+            data = data.rename(aliases)
+        if block.coords and data.ndim:
+            dims = [d for d in block.dims if d in data.dims]
+            if len(dims) != data.ndim:
+                # Unlabelled positional arrays keep the existing layout convention.
+                if not data.coords and not dims:
+                    return _block_magnitudes(data.data, data.attrs.get("units"), units)
+                raise ValueError(
+                    f"block {block.name!r} expects axes {block.dims}, got {data.dims}"
+                )
+            data = data.transpose(*dims)
+            axis_units = self._axis_units(block)
+            for dim in dims:
+                if dim not in data.coords:
+                    if data.sizes[dim] != len(block.coords[dim]) and not (
+                        broadcast and data.sizes[dim] == 1
+                    ):
+                        raise ValueError(
+                            f"Axis {dim!r} has the wrong length for block {block.name!r}"
+                        )
+                    continue
+                coord = data.coords[dim]
+                axis = _block_magnitudes(
+                    coord.data, coord.attrs.get("units"), axis_units.get(dim)
+                )
+                order = _coordinate_order(axis, block.coords[dim], dim)
+                if order is not None:
+                    data = data.isel({dim: order})
+        array = _block_magnitudes(data.data, data.attrs.get("units"), units)
+        if broadcast and block.coords:
+            return array.reshape(tuple(data.sizes.get(d, 1) for d in block.dims))
+        return array if broadcast else array.ravel(order="F")
+
     def pack(self, values: Mapping[str, Any]) -> "ControlVector":
         """Pack per-block arrays (Sauce layout, complex allowed) into a vector.
 
+        Labelled xarray blocks are aligned by dimension and coordinate and
+        converted to coefficient units. Plain arrays use Sauce layout.
         Keys may be user keys, addresses or qualified names; every block must
         be given exactly once.  Missing blocks default to zero when ``values``
         covers a strict subset only if they are entirely frozen.
@@ -3182,25 +3775,35 @@ class ControlSpace:
         full = np.zeros(self.full_size, dtype=np.float64)
         seen: set = set()
         slices = self.full_slices
+        # A typical round trip supplies one qualified key for every source.
+        # Build the index once, retaining the normal selector for aliases.
+        by_name = {block.name: block for block in self._resolved()}
         for name, block_values in values.items():
-            blocks = self._select(name)
-            if len(blocks) > 1:
-                if not isinstance(block_values, Mapping):
-                    raise ValueError(
-                        f"{name!r} addresses {len(blocks)} blocks; pass a mapping"
-                    )
-                for sub_name, sub_values in block_values.items():
-                    sub_blocks = [
-                        b
-                        for b in blocks
-                        if sub_name in {b.name, b.address, b.address.split(".", 1)[-1]}
-                    ]
-                    if len(sub_blocks) != 1:
-                        raise KeyError(f"{name}.{sub_name} does not address one block")
-                    self._assign_block(full, slices, sub_blocks[0], sub_values, seen)
+            if name in by_name:
+                self._assign_block(full, slices, by_name[name], block_values, seen)
                 continue
-            self._assign_block(full, slices, blocks[0], block_values, seen)
-        missing = [b.name for b in self._resolved() if b.name not in seen]
+            blocks = self._select(name)
+            if len(blocks) == 1:
+                self._assign_block(full, slices, blocks[0], block_values, seen)
+                continue
+            if not isinstance(block_values, Mapping):
+                raise ValueError(
+                    f"{name!r} addresses {len(blocks)} blocks; pass a mapping"
+                )
+            members: Dict[str, Optional[ResolvedBlock]] = {}
+            for block in blocks:
+                for alias in {
+                    block.name,
+                    block.address,
+                    block.address.split(".", 1)[-1],
+                }:
+                    members[alias] = None if alias in members else block
+            for sub_name, sub_values in block_values.items():
+                member = members.get(sub_name)
+                if member is None:
+                    raise KeyError(f"{name}.{sub_name} does not address one block")
+                self._assign_block(full, slices, member, sub_values, seen)
+        missing = [name for name in by_name if name not in seen]
         if missing:
             raise ValueError(f"pack is missing block(s) {missing}")
         return self.from_sauce_vector(full)
@@ -3216,7 +3819,7 @@ class ControlSpace:
         if block.name in seen:
             raise ValueError(f"block {block.name!r} given twice")
         seen.add(block.name)
-        array = np.asarray(values)
+        array = self._block_array(block, values, units=block.value_units)
         if np.iscomplexobj(array):
             if not block.complex:
                 raise ValueError(f"block {block.name!r} is real; got complex values")
@@ -3364,6 +3967,30 @@ class ControlSpace:
 
     # -- transfer -------------------------------------------------------------
 
+    def _axis_units(self, block: ResolvedBlock) -> Dict[str, str]:
+        """Resolve the physical unit of each coefficient axis, including bare nodes."""
+        control = block.control
+        if not isinstance(control, (HatControl, BSplineControl, *_TENSOR_CONTROLS)):
+            return {dim: block.units for dim in block.dims if block.units}
+        simulation = getattr(self, "simulation", None)
+        defaults = simulation_unit_defaults(simulation)
+        axes = (
+            control.axes if isinstance(control, _TENSOR_CONTROLS) else (control.axis,)
+        )
+        system = control.coordinate_system or "global"
+        frame = None
+        if simulation is not None and system != "global" and None in control.axis_units:
+            frame = _lattice_frame(_BindContext(simulation), system)
+        units = {}
+        for dim, axis, unit in zip(block.dims, axes, control.axis_units):
+            if unit is None:
+                dimension = _axis_dimension(frame or system, axis)
+                if dimension == "angle" and frame is not None:
+                    unit = frame.angle_units
+                unit = unit or defaults.unit_for(dimension)
+            units[dim] = unit
+        return units
+
     def transfer_to(self, other: "ControlSpace", vector: Any) -> "ControlVector":
         """Transfer a vector to another resolution of the same blocks.
 
@@ -3391,13 +4018,8 @@ class ControlSpace:
             if source is None:
                 raise ValueError(f"source space has no block matching {target.name!r}")
             values = full[my_slices[source.name]]
-            if (
-                source.size == target.size
-                and source.complex == target.complex
-                and _same_basis(source, target)
-            ):
-                out[their_slices[target.name]] = values
-                continue
+            src_units = self._axis_units(source)
+            dst_units = other._axis_units(target)
             if (source.transform, source.prop, source.subdomain) != (
                 target.transform,
                 target.prop,
@@ -3407,6 +4029,24 @@ class ControlSpace:
                     f"cannot transfer block {source.name!r} to {target.name!r} "
                     "with a different transform, property or subdomain"
                 )
+            if source.kind in {"profile", "reflectivity", "grid"}:
+                factor = _unit_factor(source.value_units, target.value_units)
+                if factor != 1.0:
+                    values = values * factor
+            if (
+                src_units == dst_units
+                and source.size == target.size
+                and source.complex == target.complex
+                and _same_basis(source, target)
+            ):
+                out[their_slices[target.name]] = values
+                continue
+            if (
+                src_units != dst_units
+                and source.kind in {"profile", "reflectivity", "grid"}
+                and source.dims == target.dims
+            ):
+                source = _in_axis_units(source, src_units, dst_units)
             if source.kind in {"profile", "reflectivity"} and target.kind in {
                 "profile",
                 "reflectivity",
@@ -3444,25 +4084,68 @@ def _check_artifact_basis(file: Any, space: ControlSpace) -> None:
             raise ValueError(f"block {block.name!r} has a different control basis")
 
 
+_BASIS_FIELDS = (
+    "kind",
+    "transform",
+    "dims",
+    "units",
+    "coordinate_system",
+    "source_id",
+    "quantity",
+    "components",
+    "prop",
+    "subdomain",
+)
+
+
+def _basis_control(
+    block: ResolvedBlock, *, for_digest: bool = False
+) -> Optional[Dict[str, Any]]:
+    control = block.control
+    if control is None:
+        return None
+    if for_digest and isinstance(
+        control, (HatControl, BSplineControl, TensorHatControl, TensorBSplineControl)
+    ):
+        # The material exporter expands the entire coefficient grid to a
+        # Python list. Hash the defining parameters directly at checkpoint time.
+        return {
+            item.name: getattr(control, item.name)
+            for item in fields(control)
+            if item.name != "coefficients"
+        }
+    payload = dict(control.to_fs())
+    payload.pop("coefficients", None)
+    # RBF displacement limits constrain optimization, not the map.
+    payload.pop("control", None)
+    return payload
+
+
+def _model_bases(space: ControlSpace) -> Dict[str, str]:
+    """Describe the meaning of saved coefficients independently of the survey."""
+    from ._backend import fingerprint
+
+    return {
+        block.name: fingerprint(
+            **{field: getattr(block, field) for field in _BASIS_FIELDS},
+            size=block.size,
+            complex=block.complex,
+            value_units=block.value_units,
+            coords=block.coords or {},
+            control=_basis_control(block, for_digest=True),
+            basis=block.basis_identity,
+        )
+        for block in space.resolved_blocks
+    }
+
+
 def _same_basis(a: ResolvedBlock, b: ResolvedBlock) -> bool:
     """Compare coefficient meaning independently of authored values/bounds."""
 
     if a.basis_identity and b.basis_identity and a.basis_identity != b.basis_identity:
         return False
 
-    fields = (
-        "kind",
-        "transform",
-        "dims",
-        "units",
-        "coordinate_system",
-        "source_id",
-        "quantity",
-        "components",
-        "prop",
-        "subdomain",
-    )
-    if any(getattr(a, field) != getattr(b, field) for field in fields):
+    if any(getattr(a, field) != getattr(b, field) for field in _BASIS_FIELDS):
         return False
     ac, bc = a.coords or {}, b.coords or {}
     if ac.keys() != bc.keys() or any(
@@ -3472,14 +4155,46 @@ def _same_basis(a: ResolvedBlock, b: ResolvedBlock) -> bool:
     if a.control is None or b.control is None:
         return a.control is None and b.control is None
     try:
-        left, right = dict(a.control.to_fs()), dict(b.control.to_fs())
-        for payload in (left, right):
-            payload.pop("coefficients", None)
-            # RBF displacement limits constrain optimization, not the map.
-            payload.pop("control", None)
-        return left == right
+        return _basis_control(a) == _basis_control(b)
     except Exception:
         return False
+
+
+def _in_axis_units(
+    block: ResolvedBlock, source: Mapping[str, str], target: Mapping[str, str]
+) -> ResolvedBlock:
+    """Express the sampling basis in target coordinates before intersecting extents."""
+    control = block.control
+    units = tuple(target[dim] for dim in block.dims)
+    scales = np.array([_unit_factor(source[d], target[d]) for d in block.dims])
+    converted: Union[HatControl, BSplineControl, TensorHatControl, TensorBSplineControl]
+    if isinstance(control, HatControl):
+        converted = replace(
+            control,
+            units=units[0],
+            origin=control.origin * scales[0],
+            spacing=control.spacing * scales[0],
+        )
+    elif isinstance(control, BSplineControl):
+        converted = replace(
+            control, units=units[0], knots=np.asarray(control.knots) * scales[0]
+        )
+    elif isinstance(control, TensorHatControl):
+        converted = replace(
+            control,
+            units=units,
+            origin=np.asarray(control.origin) * scales,
+            spacing=np.asarray(control.spacing) * scales,
+        )
+    elif isinstance(control, TensorBSplineControl):
+        converted = replace(
+            control,
+            units=units,
+            knots=tuple(np.asarray(k) * s for k, s in zip(control.knots, scales)),
+        )
+    else:
+        raise ValueError("coordinate conversion requires a profile or lattice")
+    return replace(block, control=converted)
 
 
 def _transfer_profile(
@@ -3883,7 +4598,7 @@ def _plot_mesh_block(
         kwargs.pop("mesh", None),
         block.address,
         material=kwargs.pop("material", None),
-        units=kwargs.pop("units", "m"),
+        units=kwargs.pop("units", None),
     )
     plotter = kwargs.pop("plotter", None) or pv.Plotter(
         window_size=kwargs.pop("window_size", None),
@@ -3942,6 +4657,22 @@ def _axis_label(name: str, block: ResolvedBlock) -> str:
     return f"{name} [{block.units}]" if block.units else name
 
 
+def _value_label(block: ResolvedBlock, vector: Optional["ControlVector"] = None) -> str:
+    """Label for a block's coefficient values: its address and their units.
+
+    ``block.units`` are the units of the coordinates. The coefficient units
+    come from ``value_units`` when the binding records them; log and logit
+    coefficients are dimensionless whatever the property.
+    """
+
+    units = getattr(block, "value_units", None)
+    if not units and block.transform in ("log", "logit"):
+        units = "dimensionless"
+    if vector is not None and vector._gradient_of is not None:
+        units = vector._value_attrs(block).get("units")
+    return f"{block.address} [{units}]" if units else block.address
+
+
 def _draw_block_group(
     vector: "ControlVector",
     ax: Any,
@@ -3964,19 +4695,19 @@ def _draw_block_group(
             # coordinate down (larger depth lower when it grows downwards).
             (line,) = ax.plot(values, coords, **kwargs)
             ax.set_ylabel(_axis_label(block.axis_label or axis, block))
-            ax.set_xlabel(block.address)
+            ax.set_xlabel(_value_label(block, vector))
             if block.downward and not ax.yaxis_inverted():
                 ax.invert_yaxis()
         else:
             (line,) = ax.plot(coords, values, **kwargs)
             ax.set_xlabel(_axis_label(axis, block))
-            ax.set_ylabel(block.address)
+            ax.set_ylabel(_value_label(block, vector))
         ax.set_title(block.name)
         return line
     kwargs.setdefault("marker", "o")
     (line,) = ax.plot(np.arange(values.size), values, **kwargs)
     ax.set_xlabel("center" if block.kind == "interface" else "coefficient")
-    ax.set_ylabel(block.address)
+    ax.set_ylabel(_value_label(block, vector))
     ax.set_title(block.name)
     return line
 
@@ -4018,7 +4749,7 @@ def _draw_lattice(
     if vertical in _VERTICAL_AXES and not ax.yaxis_inverted():
         ax.invert_yaxis()
     ax.set_title(block.name)
-    ax.figure.colorbar(mesh, ax=ax, label=block.address)
+    ax.figure.colorbar(mesh, ax=ax, label=_value_label(block, vector))
     return mesh
 
 
@@ -4061,6 +4792,31 @@ def _draw_source_bars(
 # ---------------------------------------------------------------------------
 
 
+def _control_dataset(arrays: Dict[str, xr.DataArray]) -> xr.Dataset:
+    """Share identical grids and keep incompatible dimensions and their labels together."""
+    axes: Dict[str, xr.Variable] = {}
+    for name, array in arrays.items():
+        separate = set()
+        for key, coord in array.coords.items():
+            previous = axes.get(str(key))
+            if previous is not None and not previous.identical(coord.variable):
+                # Equal integer indexes may label different physical offset tables.
+                separate.update(coord.dims)
+                separate.add(key)
+        if separate:
+            rename = {
+                str(key): f"{name}__{key}"
+                for key, coord in array.coords.items()
+                if key in separate or separate.intersection(coord.dims)
+            }
+            array = array.rename(rename)
+            for original, unique in rename.items():
+                array.coords[unique].attrs["control_axis"] = original
+            arrays[name] = array
+        axes.update({str(k): v.variable for k, v in array.coords.items()})
+    return xr.Dataset(arrays)
+
+
 class ControlVector:
     """Real optimizer-layout vector bound to a :class:`ControlSpace`.
 
@@ -4084,6 +4840,25 @@ class ControlVector:
         self._values = array
         self.space = space
         self._field_factory: Optional[Callable[..., Any]] = None
+        self._gradient_of: Optional[str] = None
+
+    def _as_gradient(self, *, dimensionless: bool = False) -> "ControlVector":
+        """Mark an objective derivative without copying its potentially large coefficient buffer."""
+        result = copy.copy(self)
+        result._gradient_of = "dimensionless" if dimensionless else "unknown"
+        return result
+
+    def _value_attrs(self, block: ResolvedBlock) -> Dict[str, str]:
+        """Separate the optimizer coordinate unit from the unit of an objective derivative."""
+        unit = block.value_units
+        if self._gradient_of is None:
+            return {"units": unit} if unit else {}
+        attrs = {"quantity": "gradient"}
+        if unit:
+            attrs["coefficient_units"] = unit
+            if self._gradient_of == "dimensionless":
+                attrs["units"] = unit_expression(Q_(1, unit).units ** -1)
+        return attrs
 
     # -- ndarray protocol -----------------------------------------------------
 
@@ -4113,8 +4888,8 @@ class ControlVector:
     def copy(self) -> "ControlVector":
         """Return a deep copy of the values on the same space."""
 
-        result = ControlVector(np.array(self._values, copy=True), self.space)
-        result._field_factory = self._field_factory
+        result = copy.copy(self)
+        result._values = self._values.copy()
         return result
 
     def _other(self, other: Any) -> Any:
@@ -4131,6 +4906,8 @@ class ControlVector:
 
     def __add__(self, other: Any) -> "ControlVector":
         result = ControlVector(self._values + self._other(other), self.space)
+        if isinstance(other, ControlVector) and self._gradient_of == other._gradient_of:
+            result._gradient_of = self._gradient_of
         if (
             isinstance(other, ControlVector)
             and self._field_factory == other._field_factory
@@ -4142,6 +4919,8 @@ class ControlVector:
 
     def __sub__(self, other: Any) -> "ControlVector":
         result = ControlVector(self._values - self._other(other), self.space)
+        if isinstance(other, ControlVector) and self._gradient_of == other._gradient_of:
+            result._gradient_of = self._gradient_of
         if (
             isinstance(other, ControlVector)
             and self._field_factory == other._field_factory
@@ -4155,6 +4934,7 @@ class ControlVector:
     def __mul__(self, other: Any) -> "ControlVector":
         result = ControlVector(self._values * self._other(other), self.space)
         if np.ndim(other) == 0:
+            result._gradient_of = self._gradient_of
             result._field_factory = self._field_factory
         return result
 
@@ -4163,6 +4943,7 @@ class ControlVector:
     def __truediv__(self, other: Any) -> "ControlVector":
         result = ControlVector(self._values / self._other(other), self.space)
         if np.ndim(other) == 0:
+            result._gradient_of = self._gradient_of
             result._field_factory = self._field_factory
         return result
 
@@ -4229,48 +5010,121 @@ class ControlVector:
         return table
 
     def to_xarray(self, key: Optional[str] = None, *, frozen: Any = np.nan) -> Any:
-        """Render material blocks as xarray objects.
+        """Render blocks as xarray objects.
 
-        A single-block address returns a :class:`xarray.DataArray` with the
-        block's coordinates; ``None`` returns a :class:`xarray.Dataset` of
-        every representable block.  Frozen DOFs are filled with ``frozen``.
-        Mesh blocks are not representable and raise.
+        Material blocks carry their lattice or profile coordinates. Source
+        blocks of one address (``"src.signature"``: one block per source)
+        form one array over ``source`` and ``<quantity>_component``;
+        complex quantities stay complex. ``key`` selects as
+        :meth:`ControlSpace.block` does; when it addresses one block or one
+        source quantity the result is a :class:`xarray.DataArray`, otherwise
+        (``None``, or a key such as ``"src"`` holding several quantities) an
+        :class:`xarray.Dataset` named by address. Frozen DOFs are filled with
+        ``frozen``. Mesh blocks have no lattice (use :meth:`to_mesh`): a key
+        naming one raises and ``None`` leaves them out. The ``units`` attribute
+        is that of the coefficients (``km/s`` for an identity ``vp`` in km/s,
+        ``s/km`` for its inverse, ``dimensionless`` for log and logit; absent
+        when unknown) and the coordinates carry the length units. For gradients
+        the coefficient unit is in ``coefficient_units``. A dimensionless loss
+        has reciprocal gradient units. Unknown loss units leave ``units`` unset.
         """
 
-        if key is not None:
-            block = self.space.block(key)
-            return self._block_to_xarray(block, frozen)
-        representable = [
-            block
-            for block in self.space.resolved_blocks
-            if block.kind in {"profile", "grid", "reflectivity", "interface"}
-            and block.coords
-        ]
-        addresses = [block.address for block in representable]
-        unique = len(set(addresses)) == len(addresses)
-        arrays = {
-            (block.address if unique else block.name): self._block_to_xarray(
-                block, frozen
-            )
-            for block in representable
-        }
+        if key is None:
+            blocks = list(self.space.resolved_blocks)
+        else:
+            try:
+                blocks = self.space._select(key)
+            except KeyError:
+                names = ", ".join(dict.fromkeys(self._xarray_names()))
+                raise KeyError(
+                    f"control space has no block {key!r}; blocks: {names}"
+                ) from None
+        arrays = self._xarray_arrays(blocks, frozen, skip_mesh=key is None)
         if not arrays:
             raise ValueError("the space has no xarray-representable blocks")
-        return xr.Dataset(arrays)
+        if key is not None and len(arrays) == 1:
+            return next(iter(arrays.values()))
+        return _control_dataset(arrays)
 
-    def _block_to_xarray(self, block: ResolvedBlock, frozen: Any) -> xr.DataArray:
+    def _xarray_names(self) -> List[str]:
+        """Return the addresses :meth:`to_xarray` accepts, one per array."""
+
+        names = []
+        for block in self.space.resolved_blocks:
+            names.append(block.address)
+            if block.kind == "source" and block.source_id is not None:
+                names.append(f"{block.key}.{block.source_id}.{block.quantity}")
+        return names
+
+    def _xarray_arrays(
+        self, blocks: Sequence[ResolvedBlock], frozen: Any, *, skip_mesh: bool
+    ) -> Dict[str, xr.DataArray]:
+        """Return one array per material block and per source quantity."""
+
+        sources: Dict[str, List[ResolvedBlock]] = {}
+        materials: List[ResolvedBlock] = []
+        order: List[Tuple[str, Any]] = []
+        for block in blocks:
+            if block.kind == "source":
+                if block.address not in sources:
+                    sources[block.address] = []
+                    order.append(("source", block.address))
+                sources[block.address].append(block)
+            elif not (skip_mesh and (block.kind == "mesh" or not block.coords)):
+                materials.append(block)
+                order.append(("material", block))
+        addresses = [block.address for block in materials]
+        unique = len(set(addresses)) == len(addresses) and not set(addresses) & set(
+            sources
+        )
+        arrays: Dict[str, xr.DataArray] = {}
+        slices = self.space.slices
+        for kind, item in order:
+            if kind == "source":
+                arrays[item] = self._sources_to_xarray(sources[item], frozen, slices)
+            else:
+                name = item.address if unique else item.name
+                arrays[name] = self._block_to_xarray(item, frozen, slices)
+        return arrays
+
+    def _sources_to_xarray(
+        self, blocks: Sequence[ResolvedBlock], frozen: Any, slices: Mapping[str, slice]
+    ) -> xr.DataArray:
+        """Render one source quantity, one row per source."""
+
+        quantity = blocks[0].quantity or "value"
+        rows = []
+        for block in blocks:
+            values = self._block_values(block, frozen, slices=slices)
+            rows.append(_deinterleave(values) if block.complex else values)
+        width = len(rows[0])
+        if any(len(row) != width for row in rows):
+            raise ValueError(f"source blocks of {blocks[0].address!r} differ in size")
+        dim = f"{quantity}_component"
+        coords: Dict[str, Any] = {"source": [int(b.source_id or 0) for b in blocks]}
+        components = tuple(blocks[0].components or ())
+        if len(components) == width and all(
+            tuple(b.components or ()) == components for b in blocks
+        ):
+            coords[dim] = list(components)
+        return xr.DataArray(
+            np.vstack(rows),
+            dims=("source", dim),
+            coords=coords,
+            name=blocks[0].address,
+            attrs={"quantity": quantity, "transform": blocks[0].transform},
+        )
+
+    def _block_to_xarray(
+        self, block: ResolvedBlock, frozen: Any, slices: Mapping[str, slice]
+    ) -> xr.DataArray:
         if block.kind == "mesh":
             raise NotImplementedError(
                 f"mesh block {block.name!r} has no lattice; use ControlVector.to_mesh"
             )
-        if block.kind == "source":
-            raise ValueError(f"source block {block.name!r}: use per_source()")
         if not block.coords:
             raise ValueError(f"block {block.name!r} carries no coordinates")
-        full = self.space.to_sauce_vector(self)
-        values = np.array(full[self.space.full_slices[block.name]], copy=True)
-        mask = self.space._mask_of(block)
-        values[~mask] = frozen
+        values = self._block_values(block, frozen, slices=slices)
         if block.complex:
             values = _deinterleave(values)
         data = values.reshape(block.shape, order="F")
@@ -4281,24 +5135,41 @@ class ControlVector:
             if name not in block.dims and len(block.dims) == 1
         }
         attrs: Dict[str, Any] = {"block": block.name, "transform": block.transform}
-        if block.units:
-            attrs["units"] = block.units
+        attrs.update(self._value_attrs(block))
         if block.coordinate_system:
             attrs["coordinate_system"] = block.coordinate_system
-        return xr.DataArray(
+        result = xr.DataArray(
             data,
             dims=block.dims,
             coords={**coords, **extra_coords},
             name=block.address,
             attrs=attrs,
         )
+        for dim, unit in self.space._axis_units(block).items():
+            if dim in result.coords:
+                result.coords[dim].attrs["units"] = unit
+        if block.units and block.kind == "interface":
+            # Coordinates are positions; an interface's ``center`` is an index.
+            for name in result.coords:
+                if name != "center":
+                    result.coords[name].attrs["units"] = block.units
+        return result
 
-    def _block_values(self, block: ResolvedBlock, frozen: Any = np.nan) -> np.ndarray:
-        """Return one block in the Sauce layout with frozen DOFs set to ``frozen``."""
-
-        full = self.space.to_sauce_vector(self)
-        values = np.array(full[self.space.full_slices[block.name]], copy=True)
-        values[~self.space._mask_of(block)] = frozen
+    def _block_values(
+        self,
+        block: ResolvedBlock,
+        frozen: Any = np.nan,
+        *,
+        slices: Optional[Mapping[str, slice]] = None,
+    ) -> np.ndarray:
+        """Expand just this block, sharing one slice map across a multi-block export."""
+        if slices is None:
+            slices = self.space.slices
+        active = self._values[slices[block.name]]
+        if active.size == block.size:
+            return active.copy()
+        values = np.full(block.size, frozen, dtype=self._values.dtype)
+        values[self.space._mask_of(block)] = active
         return values
 
     def _grid_sampling(
@@ -4338,21 +5209,24 @@ class ControlVector:
         )
         simulation = getattr(self.space, "simulation", None)
         binding = None if simulation is None else _BindContext(simulation)
-        units = block.units or (binding.length_units if binding else None)
-        factor = 1.0
-        if grid.units and units:
-            factor = float((1.0 * ureg(grid.units)).to(units).magnitude)
-        samples = result.assign_coords(
-            {dim: values * factor for dim, values in coords.items()}
-        )
-        for dim in dims:
-            if grid.units or units:
-                result.coords[dim].attrs["units"] = grid.units or units
-            if units:
-                samples.coords[dim].attrs["units"] = units
+        # Bare grid and control coordinates are in the default length.
+        default = simulation_unit_defaults(simulation).unit_for("length")
         axes = (
             control.axes if isinstance(control, _TENSOR_CONTROLS) else (control.axis,)
         )
+        grid_units = grid._units_by_axis(simulation)
+        targets = dict(zip(axes, getattr(control, "axis_units", ()) or ()))
+        samples = result.copy(deep=False)
+        for dim, values in coords.items():
+            source = grid_units[dim]
+            target = targets.get(dim) or block.units or default
+            result.coords[dim].attrs["units"] = source
+            if context is None:
+                samples = samples.assign_coords(
+                    {dim: ureg.Quantity(values, source).to(target).magnitude}
+                )
+                samples.coords[dim].attrs["units"] = target
+
         system_name = control.coordinate_system
         if context is None:
             if (grid.system or "global") != "global":
@@ -4440,8 +5314,11 @@ class ControlVector:
         to convert an independently loaded mesh covector explicitly.
 
         Coordinates, units and material masks follow the bound simulation.
-        Values precede the material reference/transform. Samples outside the
-        block or influenced by frozen coefficients receive ``frozen``.
+        Values precede the material reference/transform. A frozen coefficient
+        between supported ones of a lattice is interpolated from them (no
+        stripes where the control is finer than the solver's quadrature);
+        samples outside the block or touched by other frozen coefficients
+        receive ``frozen``.
         """
 
         if self._field_factory is not None and self.space.block(key).kind == "mesh":
@@ -4451,17 +5328,18 @@ class ControlVector:
         result, operator, valid = self._grid_sampling(grid, key, context=context)
         block = self.space.block(key)
         mask = self.space._mask_of(block)
+        values = self._block_values(block, frozen=0.0)
         if not mask.all():
-            valid &= (
-                np.asarray(abs(operator[:, ~mask]).sum(axis=1)).reshape(grid.shape) == 0
-            )
-        values = self.space.to_sauce_vector(self)[self.space.full_slices[block.name]]
+            operator, supported = _supported_sampling(operator, mask, block.shape)
+            valid &= supported.reshape(grid.shape)
+            values = values[mask]
         sampled = np.asarray(operator @ values).reshape(grid.shape)
         result.data = np.where(valid, sampled, frozen)
         result.attrs.update(
             block=block.name,
             transform=block.transform,
             representation="sampled_control_coefficients",
+            **self._value_attrs(block),
         )
         return result
 
@@ -4471,7 +5349,7 @@ class ControlVector:
         key: Optional[str] = None,
         *,
         material: Optional[int] = None,
-        units: str = "m",
+        units: Optional[str] = None,
     ) -> Any:
         """Render mesh blocks as point data on a PyVista dataset.
 
@@ -4483,7 +5361,9 @@ class ControlVector:
         artifact to reconstruct adapted leaf cells and apply hanging-node
         constraints. ``material`` is a one-based material group; when omitted
         it is inferred from the bound block's subdomain. ``units`` selects the
-        displayed geometry units for this artifact path.
+        displayed geometry units for this artifact path (default: the bound
+        simulation's default length, ``m`` unless ``Project(units=...)`` says
+        otherwise).
 
         For an explicitly supplied PyVista dataset, node geometry comes from outside
         the vector: ``mesh`` is a PyVista dataset (or a path PyVista can read)
@@ -4504,6 +5384,10 @@ class ControlVector:
             A deep copy of ``mesh`` with one point array per block; frozen
             DOFs are ``NaN``.
         """
+        if units is None:
+            units = simulation_unit_defaults(
+                getattr(self.space, "simulation", None)
+            ).unit_for("length")
 
         if self._field_factory is not None:
             return self._field_factory(self).to_mesh(
@@ -4810,6 +5694,17 @@ class ControlState:
 
     def _scales(self) -> Dict[str, Any]:
         return {"scaling": self.scaling, "scaling_units": self.scaling_units}
+
+    def copy(self) -> "ControlState":
+        """Return an independent copy, for example of ``problem.state`` before
+        :meth:`FWI.run <frequensolve.imaging.FWI.run>` advances it::
+
+            start = problem.state.copy()
+            result = fwi.run()
+            problem.state = start  # back to the starting model
+        """
+
+        return ControlState(self.space, self._values.copy(), **self._scales())
 
     @property
     def values(self) -> np.ndarray:

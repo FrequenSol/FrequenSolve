@@ -51,41 +51,10 @@ workflows.
 Learning Path
 -------------
 
-Read the sections in order when learning the package for the first time:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 20 40 40
-
-   * - Stage
-     - What you learn
-     - Why it comes here
-   * - Modeling basics
-     - Projects, simulations, material properties, mesh sizing, acquisition,
-       jobs, traces, and :term:`ParaView` QC.
-     - This is the vocabulary every later tutorial reuses.
-   * - Sites
-     - Local, cloud, and :term:`HPC` execution plus saved project/job loading.
-     - Once a job is well-authored, execution location and later reuse should
-       be site/file choices.
-   * - Velocity models
-     - Units, coordinate systems, topography, and layered geometry.
-     - Larger models need explicit coordinates and inspectable property data.
-   * - Meshing
-     - Generated meshes, adaptivity fields, and gradings.
-     - Mesh controls connect model geometry, sources, receivers, and cost.
-   * - Surveys
-     - :term:`Receiver devices <receiver device>`, :term:`DAS`, source
-       mechanisms, batching, and sparse layouts.
-     - Production data volume is controlled by acquisition design.
-   * - Outputs
-     - Trace stores, :term:`xarray` reads, :term:`SEG-Y` export,
-       :term:`ParaView`/:term:`VTK` products, and imaging outputs.
-     - Results need to be reusable after the solver run completes.
-   * - Performance
-     - :term:`Frequency-domain` QC, :term:`time-domain` sweep timing,
-       :term:`source batching`, receiver sampling, and imaging cost.
-     - Production runs need measurable diagnostics before they get expensive.
+Read Section 1 first; after that, the sections can be read in any order. Notebooks
+in an ``advanced/`` folder assume the rest of their section. Section 0
+(``tutorials/00_getting_started``) is the minimal first-run script described in
+:doc:`../acoustic_starter`.
 
 Modeling Basics
 ---------------
@@ -98,37 +67,29 @@ Modeling Basics
      - Focus
      - Requirements
      - File
-   * - Acoustic
-     - Project layout, layered models, mesh order, :term:`EPW`, traces, and
-       :term:`ParaView`.
+   * - 1.1 Your First Simulation
+     - Project layout, layered models, adapted meshes, sources, receivers, traces, and VTK output.
      - ``visual`` plus a configured site for solver cells.
      - :download:`01_acoustic.ipynb <../../../tutorials/01_modeling_basics/01_acoustic.ipynb>`
-   * - Elastic
-     - Elastic layers, receivers, :term:`attenuation` through ``Qp``/``Qs``,
-       and :term:`VTK` QC.
+   * - 1.2 Elastic Waves
+     - S and Rayleigh waves, and :term:`attenuation` through ``Qp``/``Qs``.
      - ``visual`` plus a configured site.
      - :download:`02_elastic.ipynb <../../../tutorials/01_modeling_basics/02_elastic.ipynb>`
-   * - Poroelastic
-     - Elastic-frame properties plus pore-fluid properties, traces, and
-       :term:`VTK` QC.
+   * - 1.3 Poroelastic Waves
+     - :term:`Poroelastic <poroelastic>` layers, pore pressure, and the slow P wave.
      - ``visual`` plus a configured site.
      - :download:`03_poroelastic.ipynb <../../../tutorials/01_modeling_basics/03_poroelastic.ipynb>`
-   * - Coupled
-     - Mixed material domains with domain-specific receivers and VTK QC.
+   * - 1.4 Coupled Media
+     - Water, elastic rock, and a porous reservoir in one model, with domain-specific receivers.
      - ``visual`` plus a configured site.
      - :download:`04_coupled.ipynb <../../../tutorials/01_modeling_basics/04_coupled.ipynb>`
-   * - 2.5D, 3D, Axisymmetric
-     - Acoustic model dimensionality and cylindrical axisymmetric setup.
+   * - 1.5 Dimensions
+     - 2D, 2.5D, 3D, and axisymmetric acoustic models and their cost.
      - ``visual`` plus a configured site.
-     - :download:`05_acoustic_25d_3d_axisymmetric.ipynb <../../../tutorials/01_modeling_basics/05_acoustic_25d_3d_axisymmetric.ipynb>`
-   * - Laplace and Time-Domain
-     - :term:`Laplace-domain` damping, compensated :term:`time-domain` reads,
-       and wrap-around control.
-     - ``visual`` plus a configured site.
-     - :download:`06_laplace_time_domain.ipynb <../../../tutorials/01_modeling_basics/06_laplace_time_domain.ipynb>`
+     - :download:`05_dimensions.ipynb <../../../tutorials/01_modeling_basics/05_dimensions.ipynb>`
 
-Site Tutorials
---------------
+Sites
+-----
 
 .. list-table::
    :header-rows: 1
@@ -138,27 +99,25 @@ Site Tutorials
      - Focus
      - Requirements
      - File
-   * - AWS Site
-     - Cloud authentication, separate trace/QC jobs, storage, and result fetching.
+   * - 2.1 Running On FrequenSol Cloud
+     - Cloud authentication, submission, storage, and result download.
      - ``cloud``, account, license, and network access.
      - :download:`01_aws_site.ipynb <../../../tutorials/02_sites/01_aws_site.ipynb>`
-   * - HPC Sites
-     - :term:`SLURM` run configuration, remote paths, trace jobs, and QC output
-       jobs.
-     - ``hpc``, :term:`SSH`/:term:`SLURM` credentials, allocation, and cluster
-       solver.
+   * - 2.2 Running On HPC Clusters
+     - :term:`SLURM` run configuration, remote paths, and result download.
+     - ``hpc``, :term:`SSH`/:term:`SLURM` credentials, allocation, and cluster solver.
      - :download:`02_hpc_sites.ipynb <../../../tutorials/02_sites/02_hpc_sites.ipynb>`
-   * - Local Site
-     - Local :term:`Dask`-backed trace/QC execution with an installed solver.
+   * - 2.3 Running On This Computer
+     - Local :term:`Dask`-backed execution with an installed solver.
      - ``parallel`` and a local solver configured in ``site.toml``.
      - :download:`03_local_site.ipynb <../../../tutorials/02_sites/03_local_site.ipynb>`
-   * - Save and Load Projects
-     - Persisting and reopening projects, simulations, and job JSON files.
+   * - 2.4 Saving And Loading Projects And Jobs
+     - Reopening projects, simulations, jobs, and finished results.
      - Configured site only for rerun cells.
      - :download:`04_save_load_projects_jobs.ipynb <../../../tutorials/02_sites/04_save_load_projects_jobs.ipynb>`
 
-Velocity Model Building
------------------------
+Models and Materials
+--------------------
 
 .. list-table::
    :header-rows: 1
@@ -168,20 +127,22 @@ Velocity Model Building
      - Focus
      - Requirements
      - File
-   * - Variable Properties and Units
-     - :term:`xarray` material properties, :term:`Pint` quantities, and unit
-       metadata.
+   * - 3.1 Units
+     - :term:`Pint` quantities, unit metadata, and the missing-units policy.
      - ``visual`` plus a configured site.
-     - :download:`01_variable_properties_units.ipynb <../../../tutorials/03_velocity_model_building/01_variable_properties_units.ipynb>`
-   * - Coordinate Systems
-     - Topography, surface-relative properties, and ``surface.below()`` points.
+     - :download:`01_units.ipynb <../../../tutorials/03_models_and_materials/01_units.ipynb>`
+   * - 3.2 Material Parameterizations
+     - Accepted property sets for each physics and how the solver chooses among them.
      - ``visual`` plus a configured site.
-     - :download:`02_coordinate_systems.ipynb <../../../tutorials/03_velocity_model_building/02_coordinate_systems.ipynb>`
-   * - Layered Models
-     - Non-interface surfaces, :term:`borehole` subdomains, and uniform
-       sampling.
+     - :download:`02_material_parameterizations.ipynb <../../../tutorials/03_models_and_materials/02_material_parameterizations.ipynb>`
+   * - 3.3 Building Models
+     - Surfaces, variable properties, random heterogeneity, embedded bodies, and gridded models.
      - ``visual`` plus a configured site.
-     - :download:`03_layered_models.ipynb <../../../tutorials/03_velocity_model_building/03_layered_models.ipynb>`
+     - :download:`03_building_models.ipynb <../../../tutorials/03_models_and_materials/03_building_models.ipynb>`
+   * - 3.4 Coordinate Systems
+     - Topography, surface-relative coordinates, and surface-normal components.
+     - ``visual`` plus a configured site.
+     - :download:`04_coordinate_systems.ipynb <../../../tutorials/03_models_and_materials/04_coordinate_systems.ipynb>`
 
 Meshing
 -------
@@ -194,79 +155,24 @@ Meshing
      - Focus
      - Requirements
      - File
-   * - Meshes versus Generators
-     - Generated meshes, supplied meshes, :term:`GMP`, and :term:`PyVista`
-       screenshots.
-     - ``visual`` plus a configured site for solver cells.
-     - :download:`01_mesh_vs_generators.ipynb <../../../tutorials/04_meshing/01_mesh_vs_generators.ipynb>`
-   * - Adaptivity Fields
-     - ``vadapt``, ``epw_mult``, ``hmin``, and ``hmax``.
+   * - 4.1 Adaptive Meshing
+     - Coarse starting meshes, wavelength adaptation, and polynomial order.
      - ``visual`` plus a configured site.
-     - :download:`02_adaptivity_fields.ipynb <../../../tutorials/04_meshing/02_adaptivity_fields.ipynb>`
-   * - Gradings
-     - :term:`Source <source grading>`, :term:`receiver <receiver grading>`,
-       and model-:term:`surface grading` controls.
+     - :download:`01_adaptive_meshing.ipynb <../../../tutorials/04_meshing/01_adaptive_meshing.ipynb>`
+   * - 4.2 Coastal Wedge
+     - A water layer that thins to zero thickness at a shoreline.
+     - ``visual`` plus a configured site.
+     - :download:`02_coastal_wedge.ipynb <../../../tutorials/04_meshing/02_coastal_wedge.ipynb>`
+   * - 4.3 Mesh Gradings
+     - :term:`Source <source grading>`, :term:`receiver <receiver grading>`, and :term:`surface <surface grading>` gradings.
      - ``visual`` plus a configured site.
      - :download:`03_gradings.ipynb <../../../tutorials/04_meshing/03_gradings.ipynb>`
-
-Survey Tutorials
-----------------
-
-.. list-table::
-   :header-rows: 1
-   :widths: 24 40 20 16
-
-   * - Notebook
-     - Focus
-     - Requirements
-     - File
-   * - Receivers
-     - Multi-component devices and :term:`dense survey` receiver groups.
+   * - 4.4 Borehole Mesh
+     - An axisymmetric cased and cemented :term:`borehole`.
      - ``visual`` plus a configured site.
-     - :download:`01_receivers.ipynb <../../../tutorials/05_surveys/01_receivers.ipynb>`
-   * - DAS
-     - Straight and helical DAS plus pointwise strain.
-     - ``visual`` plus a configured site.
-     - :download:`02_das.ipynb <../../../tutorials/05_surveys/02_das.ipynb>`
-   * - Sources
-     - Physical point geometry, named distributed :term:`source fields <source field>`, and :term:`source batching`.
-     - ``visual`` plus a configured site.
-     - :download:`03_sources.ipynb <../../../tutorials/05_surveys/03_sources.ipynb>`
-   * - Sparse Surveys
-     - Offset-domain and explicit :term:`sparse survey` source-receiver
-       layouts.
-     - ``visual`` plus a configured site.
-     - :download:`04_sparse_surveys.ipynb <../../../tutorials/05_surveys/04_sparse_surveys.ipynb>`
+     - :download:`04_borehole_mesh.ipynb <../../../tutorials/04_meshing/04_borehole_mesh.ipynb>`
 
-Output Tutorials
-----------------
-
-.. list-table::
-   :header-rows: 1
-   :widths: 24 40 20 16
-
-   * - Notebook
-     - Focus
-     - Requirements
-     - File
-   * - Traces
-     - :term:`TraceDataset <trace dataset>`, :term:`HDF5` traces,
-       :term:`xarray` reads, and :term:`SEG-Y` export.
-     - ``seismic-io`` for :term:`SEG-Y` plus a configured site.
-     - :download:`01_traces.ipynb <../../../tutorials/06_outputs/01_traces.ipynb>`
-   * - ParaView and VTK
-     - Volume, surface, plane, field, property, source, and :term:`PML` output
-       controls.
-     - ``visual`` plus a configured site.
-     - :download:`02_paraview_vtk.ipynb <../../../tutorials/06_outputs/02_paraview_vtk.ipynb>`
-   * - Imaging
-     - :term:`Control blocks <control block>`, observed data, misfit,
-       ``ImagingProblem`` linearizations and operators, :term:`RTM`,
-       sensitivity kernels, and a staged :term:`FWI` with checkpoints.
-     - Configured site; cloud or HPC recommended for larger runs.
-     - :download:`03_imaging.ipynb <../../../tutorials/06_outputs/03_imaging.ipynb>`
-
-Performance Tutorials
+Acquisition tutorials
 ---------------------
 
 .. list-table::
@@ -277,12 +183,158 @@ Performance Tutorials
      - Focus
      - Requirements
      - File
-   * - Performance
-     - :term:`Frequency-domain` QC, :term:`time-domain` phase timings,
-       :term:`source batching`, receiver sampling cost, and imaging assembly
-       reuse.
-     - Configured site; cloud or HPC recommended.
-     - :download:`01_performance.ipynb <../../../tutorials/07_performance/01_performance.ipynb>`
+   * - 5.1 Receivers And DAS
+     - :term:`Receiver devices <receiver device>`, receiver groups, and :term:`DAS` cables.
+     - ``visual`` plus a configured site.
+     - :download:`01_receivers_and_das.ipynb <../../../tutorials/05_acquisition/01_receivers_and_das.ipynb>`
+   * - 5.2 Sources And Mechanisms
+     - Point forces, moment tensors, and radiation patterns.
+     - ``visual`` plus a configured site.
+     - :download:`02_sources_and_mechanisms.ipynb <../../../tutorials/05_acquisition/02_sources_and_mechanisms.ipynb>`
+   * - 5.3 Moving Acquisition
+     - Moving sources and receivers, Doppler shift, and towed streamers.
+     - ``visual`` plus a configured site.
+     - :download:`03_moving_acquisition.ipynb <../../../tutorials/05_acquisition/03_moving_acquisition.ipynb>`
+
+Time Domain
+-----------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 40 20 16
+
+   * - Notebook
+     - Focus
+     - Requirements
+     - File
+   * - 6.1 Frequency-Domain And Transient Modeling
+     - ``TimeDomainJob`` versus ``TransientJob``, and :term:`PML` truncation.
+     - ``visual`` plus a configured site.
+     - :download:`01_frequency_vs_transient.ipynb <../../../tutorials/06_time_domain/01_frequency_vs_transient.ipynb>`
+   * - 6.2 Time Integration Methods
+     - Implicit and explicit schemes, time-step selection, and amplification factors.
+     - ``visual`` plus a configured site.
+     - :download:`02_time_integration.ipynb <../../../tutorials/06_time_domain/02_time_integration.ipynb>`
+   * - 6.3 Explicit Vs Implicit Cost
+     - Step size and cost of explicit and implicit stepping on two coastal meshes.
+     - ``visual`` plus a configured site.
+     - :download:`03_explicit_vs_implicit_cost.ipynb <../../../tutorials/06_time_domain/03_explicit_vs_implicit_cost.ipynb>`
+   * - 6.4 Local Time Stepping
+     - Global versus local time stepping on a model with a thin, fast layer.
+     - ``visual`` plus a configured site.
+     - :download:`04_local_time_stepping.ipynb <../../../tutorials/06_time_domain/04_local_time_stepping.ipynb>`
+   * - 6.A1 Spectral Derivatives And Smooth Time Windows
+     - Frequency derivatives of the wavefield as smooth time windows.
+     - ``visual`` plus a configured site.
+     - :download:`01_spectral_derivatives_windowing.ipynb <../../../tutorials/06_time_domain/advanced/01_spectral_derivatives_windowing.ipynb>`
+
+Interfaces and Boreholes
+------------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 40 20 16
+
+   * - Notebook
+     - Focus
+     - Requirements
+     - File
+   * - 7.1 Gravity Surfaces And Wetted Surfaces
+     - Sea-surface gravity waves and the coupled water-rock seabed.
+     - ``visual`` plus a configured site.
+     - :download:`01_gravity_and_wetted_surfaces.ipynb <../../../tutorials/07_interfaces_and_boreholes/01_gravity_and_wetted_surfaces.ipynb>`
+   * - 7.2 Fractures
+     - Reduced fracture laws: linear slip and a lower-dimensional fluid.
+     - ``visual`` plus a configured site.
+     - :download:`02_fractures.ipynb <../../../tutorials/07_interfaces_and_boreholes/02_fractures.ipynb>`
+   * - 7.3 Cased Borehole
+     - Sonic array waveforms and the Stoneley wave in a cased, cemented borehole.
+     - ``visual`` plus a configured site.
+     - :download:`03_cased_borehole.ipynb <../../../tutorials/07_interfaces_and_boreholes/03_cased_borehole.ipynb>`
+
+Output tutorials
+----------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 40 20 16
+
+   * - Notebook
+     - Focus
+     - Requirements
+     - File
+   * - 8.1 Traces
+     - :term:`TraceDataset <trace dataset>`, :term:`xarray` reads, wavelets, and :term:`SEG-Y` export.
+     - ``seismic-io`` for :term:`SEG-Y` plus a configured site.
+     - :download:`01_traces.ipynb <../../../tutorials/08_outputs/01_traces.ipynb>`
+   * - 8.2 VTK Outputs For ParaView
+     - Domain, surface, plane, and grid :term:`VTK` outputs of fields and properties.
+     - ``visual`` plus a configured site.
+     - :download:`02_vtk_outputs.ipynb <../../../tutorials/08_outputs/02_vtk_outputs.ipynb>`
+   * - 8.3 Wave-Mode Decomposition
+     - P and S parts of the particle velocity in VTU and trace outputs.
+     - ``visual`` plus a configured site.
+     - :download:`03_wave_mode_decomposition.ipynb <../../../tutorials/08_outputs/03_wave_mode_decomposition.ipynb>`
+
+Imaging
+-------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 40 20 16
+
+   * - Notebook
+     - Focus
+     - Requirements
+     - File
+   * - 9.1 Objectives And Gradients
+     - ``ImagingProblem``, misfits, and gradients.
+     - Configured site.
+     - :download:`01_objectives_and_gradients.ipynb <../../../tutorials/09_imaging/01_objectives_and_gradients.ipynb>`
+   * - 9.2 RTM And LSRTM
+     - :term:`RTM` and least-squares RTM on a Marmousi-like model.
+     - Configured site.
+     - :download:`02_rtm_and_lsrtm.ipynb <../../../tutorials/09_imaging/02_rtm_and_lsrtm.ipynb>`
+   * - 9.3 Full-Waveform Inversion
+     - Multi-stage :term:`FWI` from a smooth starting model.
+     - Configured site.
+     - :download:`03_fwi.ipynb <../../../tutorials/09_imaging/03_fwi.ipynb>`
+   * - 9.4 Control Types
+     - Control families and what each one can express.
+     - Configured site.
+     - :download:`04_controls.ipynb <../../../tutorials/09_imaging/04_controls.ipynb>`
+   * - 9.5 Imaging Parameterizations
+     - Elastic parameter charts, cross-talk, and mixed control spaces.
+     - Configured site.
+     - :download:`05_imaging_parameterizations.ipynb <../../../tutorials/09_imaging/05_imaging_parameterizations.ipynb>`
+   * - 9.7 Cartesian Extended Images
+     - Compare Vp and Vs gathers from one coupled migration and filter along half-offset.
+     - Configured site with extended FWI imaging and Matplotlib.
+     - :download:`07_cartesian_extended_images.ipynb <../../../tutorials/09_imaging/07_cartesian_extended_images.ipynb>`
+   * - 9.A1 Misfit Functions
+     - Misfits against cycle skipping and outliers.
+     - Configured site.
+     - :download:`01_misfits.ipynb <../../../tutorials/09_imaging/advanced/01_misfits.ipynb>`
+   * - 9.A2 Extended Imaging
+     - Time-lag and subsurface-offset extended images.
+     - Configured site.
+     - :download:`02_extended_imaging.ipynb <../../../tutorials/09_imaging/advanced/02_extended_imaging.ipynb>`
+
+Performance
+-----------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 40 20 16
+
+   * - Notebook
+     - Focus
+     - Requirements
+     - File
+   * - 10.1 Performance
+     - Run timings, resources, problem size, and source and receiver grouping.
+     - Configured site.
+     - :download:`01_performance.ipynb <../../../tutorials/10_performance/01_performance.ipynb>`
 
 Related User Guide Pages
 ------------------------
