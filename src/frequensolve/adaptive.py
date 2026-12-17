@@ -133,6 +133,7 @@ def render_allocation(
     Transport adapters stage the inputs and supply launchers. Defaults match the
     direct SSH sweep: single-frequency sizing skip, 1.5 memory cushion, boosting
     up to eightfold, and up to four failed frequencies before aborting the sweep.
+    Imaging requires every selected task to succeed before smoothing and packing.
     """
     import json
     import shlex
@@ -184,6 +185,7 @@ def render_allocation(
         "mem_cushion": 1.5,
         "boost_max_factor": 8.0,
         "failure_tolerance": 4,
+        "require_all_tasks": bool(imaging),
         "sizing_json": sizing,
         "launch_delay_seconds": 0.25,
     }
@@ -210,7 +212,7 @@ def render_allocation(
         scheduler_config_shell=shlex.quote(json.dumps(config, indent=2)),
         scheduler_runner=shlex.quote(str(scheduler_source())),
         smooth_only=False,
-        imaging_job=imaging,
+        postprocess_job=imaging,
         pack_job=pack,
         mpi_health_check_timeout=health_check_timeout,
         mpi_health_check_timeout_shell=shlex.quote(health_check_timeout or ""),

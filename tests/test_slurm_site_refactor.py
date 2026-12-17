@@ -1313,10 +1313,7 @@ def _fake_slurm_allocation(monkeypatch, tmp_path, ranks):
     monkeypatch.delenv("SLURM_JOB_CPUS_PER_NODE", raising=False)
 
 
-def _run_adaptive_sweep(
-    monkeypatch, tmp_path, *, fail_step, postprocess_job, n_tasks=1, sizing_json=None
-):
-    monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
+def _prepare_adaptive_sweep(monkeypatch, tmp_path, fail_step):
     _fake_slurm_allocation(monkeypatch, tmp_path, 1)
     solver = tmp_path / "fake-solver"
     solver.write_text(_SWEEP_SOLVER.format(python=sys.executable), encoding="utf-8")
@@ -1336,6 +1333,63 @@ def _run_adaptive_sweep(
     monkeypatch.setenv("FAKE_SOLVER", str(solver))
     monkeypatch.setenv("FAKE_FAIL_STEP", fail_step)
     monkeypatch.setenv("FAKE_REASON", "observed data missing")
+    return solver, launcher, job_file
+
+
+@pytest.mark.parametrize(
+    "imaging,pack,fail_step,exit_code,final_steps",
+    [
+        (True, True, "", 0, ["--smooth", "--pack"]),
+        (True, False, "", 0, ["--smooth"]),
+        (True, True, "task", 1, []),
+        (True, True, "smooth", 1, ["--smooth"]),
+        (False, True, "", 0, ["--pack"]),
+        (False, True, "task", 0, ["--pack"]),
+    ],
+)
+def test_render_allocation_postprocessing(
+    monkeypatch, tmp_path, imaging, pack, fail_step, exit_code, final_steps
+):
+    from frequensolve.adaptive import AdaptivePool, render_allocation
+
+    solver, launcher, job_file = _prepare_adaptive_sweep(
+        monkeypatch, tmp_path, fail_step
+    )
+    output = tmp_path / "logs"
+    script = render_allocation(
+        pool=AdaptivePool(1, 1, 1, 2048, 60, "cpu-single"),
+        job_file=str(job_file),
+        run_path=str(tmp_path),
+        output=str(output),
+        executable=str(solver),
+        mpi=str(launcher),
+        mpi_args=[],
+        task_count=1,
+        imaging=imaging,
+        pack=pack,
+    )
+    completed = subprocess.run(
+        ["bash"], input=script, cwd=tmp_path, capture_output=True, text=True, timeout=60
+    )
+    assert completed.returncode == exit_code, completed.stderr
+    launches = [
+        json.loads(line)
+        for line in (tmp_path / "launches.jsonl").read_text().splitlines()
+    ]
+    expected = ["--init-no-size", "--task", *final_steps]
+    for step, args in zip(expected, launches, strict=True):
+        assert step in args
+    status = json.loads((output / "scheduler_status.json").read_text())
+    assert status["state"] == ("failed" if fail_step else "complete")
+
+
+def _run_adaptive_sweep(
+    monkeypatch, tmp_path, *, fail_step, postprocess_job, n_tasks=1, sizing_json=None
+):
+    monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
+    solver, launcher, job_file = _prepare_adaptive_sweep(
+        monkeypatch, tmp_path, fail_step
+    )
     config = SlurmSiteConfig(
         hostname="login.example.edu",
         queue="debug",
