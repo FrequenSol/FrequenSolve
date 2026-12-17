@@ -213,3 +213,51 @@ def test_dense_station_shard(tmp_path):
         h5["field"].attrs["value_convention_roles"] = np.array(["dual"] * 6, "S")
     with pytest.raises(ValueError, match="primal"):
         em.read_fields(path, frequency_hz=2)
+
+
+@pytest.mark.parametrize("covariance", [True, False])
+def test_weighted_transfer_linearization(covariance):
+    rng = np.random.default_rng(517)
+
+    def sample(shape):
+        return rng.normal(size=shape) + 1j * rng.normal(size=shape)
+
+    fields = sample((4, 6, 2))
+    fields[:, 3:] *= em.MU0
+    direction = fields * sample(fields.shape)
+    observed = sample((4, 3, 2))
+    mask = rng.random(observed.shape) > 0.25
+    mask[-1] = False
+    observed[~mask] = np.nan
+    matrix = rng.normal(size=(4, 12, 12))
+    errors = (
+        dict(covariance=matrix @ matrix.swapaxes(-2, -1) + np.eye(12))
+        if covariance
+        else dict(floor=np.array([0.2, 0.3, 0.4])[:, None], relative=0.02)
+    )
+    obj = em.MTObjective(observed, mask=mask, frequency_hz=5.0, dimension=3, **errors)
+    point = obj.linearize(fields)
+    dual = sample(observed.shape)
+    tangent = point.jvp(direction)
+    assert np.all(tangent[~mask] == 0)
+    assert np.all(point.field_gradient[-1] == 0)
+    assert np.vdot(tangent, dual).real == pytest.approx(
+        np.vdot(direction, point.vjp(dual)).real
+    )
+    assert np.vdot(tangent, tangent).real == pytest.approx(
+        np.vdot(direction, point.normal(direction)).real
+    )
+    h = 1e-6
+    diff = (
+        obj.linearize(fields + h * direction).loss
+        - obj.linearize(fields - h * direction).loss
+    )
+    assert diff / (2 * h) == pytest.approx(
+        np.vdot(direction, point.field_gradient).real, rel=1e-7
+    )
+    with pytest.raises(ValueError):
+        point.vjp(dual.reshape(4, 6))
+    with pytest.raises(ValueError):
+        obj.linearize(fields[1:])
+    with pytest.raises(ValueError):
+        em.MTObjective(observed[:, 0], dimension=3, frequency_hz=5.0, floor=1)

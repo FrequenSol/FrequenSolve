@@ -75,6 +75,36 @@ gradient.
        rtol=1e-10, atol=1e-12,
    )
 
+For noisy observations use a fixed ``MTObjective``. This example uses
+a standard error per real and imaginary part, with an absolute floor of
+0.45 milliohm for each impedance and 0.003 for each tipper. It adds two
+percent of the observed amplitude in quadrature. A boolean mask selects
+the measurements used in the objective.
+
+.. code-block:: python
+
+   objective = em.MTObjective(
+       observed, frequency_hz=4.0, dimension=3,
+       floor=np.array([4.5e-4, 4.5e-4, 0.003])[:, None],
+       relative=0.02, mask=used_stations[:, None, None],
+   )
+   point = objective.linearize(fields_3d)
+   loss = point.loss
+   gradient = field_adjoint(point.field_gradient)
+   normal_direction = field_adjoint(point.normal(field_born(direction)))
+
+Here ``field_born`` and ``field_adjoint`` are the forward field Jacobian and
+its real transpose in SI units on the same mesh. Account for the minus sign
+when adapting a native observed-minus-computed waveform operator. The
+receiver normal includes both the transfer derivative and uncertainty
+weights. The native waveform normal alone does not include them.
+
+For correlated errors supply ``covariance`` instead of ``floor`` and
+``relative``. Use one real 12 by 12 matrix per station, with real then
+imaginary entries for each of Zxx, Zxy, Zyx, Zyy, Tx and Ty in order.
+Masked rows and columns are removed before whitening. Reuse the same
+observations, weights and station order for every model trial.
+
 The small example builds a real Jacobian from the real and imaginary parts
 of six Born columns and solves a damped least-squares problem. This makes
 each sensitivity inspectable. For a larger control space, first validate

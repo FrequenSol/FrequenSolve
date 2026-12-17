@@ -389,3 +389,92 @@ class MTResponse:
         result[..., :3, :] = self._rotation.T @ result[..., :3, :]
         result[..., 3:, :] = self._rotation.T @ result[..., 3:, :] / MU0
         return result
+
+
+class MTObjective:
+    """Fixed, uncertainty-weighted observations of impedance and tipper.
+
+    Supply SI transfers (..., 3, 2) as returned by MTResponse.transfer.
+    Errors and masks broadcast to that shape. Covariances are per station
+    (..., 12, 12) in row-major transfer order with real/imaginary pairs.
+    The objective is half the sum of squared whitened real components.
+    """
+
+    def __init__(
+        self,
+        observed: Any,
+        *,
+        frequency_hz: float,
+        dimension: int,
+        floor: Any = None,
+        relative: Any = None,
+        covariance: Any = None,
+        mask: Any = True,
+    ):
+        self.observed = np.array(observed, dtype=complex, copy=True)
+        if self.observed.shape[-2:] != (3, 2):
+            raise ValueError("Expected observations with trailing shape (3, 2)")
+        self.observed.flags.writeable = False
+        self.frequency_hz = frequency_hz
+        self.dimension = dimension
+
+        def channels(values):
+            if values is None:
+                return None
+            return np.broadcast_to(values, self.observed.shape).reshape(
+                self.observed.shape[:-2] + (6,)
+            )
+
+        self.weights = DataWhitening(
+            channels(self.observed),
+            mask=channels(mask),
+            floor=channels(floor),
+            relative=channels(relative),
+            covariance=covariance,
+        )
+
+    def linearize(self, fields: Any) -> MTLinearization:
+        """Freeze the transfer Jacobian at the supplied pair of SI wavefields."""
+        response = MTResponse(
+            fields, frequency_hz=self.frequency_hz, dimension=self.dimension
+        )
+        if response.transfer.shape != self.observed.shape:
+            raise ValueError("Incompatible station dimensions")
+        return MTLinearization(response, self.observed, self.weights)
+
+
+class MTLinearization:
+    """Whitened transfer residual and real-adjoint actions on receiver fields."""
+
+    def __init__(
+        self, response: MTResponse, observed: np.ndarray, weights: DataWhitening
+    ):
+        self.response = response
+        self._shape = observed.shape
+        self._weights = weights
+        self.residual = self._apply(response.transfer - observed)
+        self.loss = float(0.5 * np.vdot(self.residual, self.residual).real)
+
+    def _apply(self, values):
+        flat = values.reshape(self._shape[:-2] + (6,))
+        return self._weights.apply(flat).reshape(self._shape)
+
+    def jvp(self, field_direction: Any) -> np.ndarray:
+        """Apply W times the transfer derivative to a Born wavefield."""
+        return self._apply(self.response.jvp(field_direction))
+
+    def vjp(self, dual: Any) -> np.ndarray:
+        """Pull a whitened transfer dual back to SI receiver channels."""
+        if np.shape(dual) != self._shape:
+            raise ValueError("Expected a dual matching the MT transfers")
+        flat = np.asarray(dual).reshape(self._shape[:-2] + (6,))
+        return self.response.vjp(self._weights.adjoint(flat).reshape(self._shape))
+
+    @property
+    def field_gradient(self) -> np.ndarray:
+        """Data derivative for injection into the field adjoint."""
+        return self.vjp(self.residual)
+
+    def normal(self, field_direction: Any) -> np.ndarray:
+        """Receiver part of Gauss–Newton, between the Born and adjoint solves."""
+        return self.vjp(self.jvp(field_direction))
