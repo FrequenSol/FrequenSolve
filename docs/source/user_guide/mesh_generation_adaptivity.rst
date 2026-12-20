@@ -337,3 +337,37 @@ Set the multigrid traversal with ``cycle`` and the smoothing sweeps with
 ``sim.solver``. Additional keywords such as ``grids`` and
 ``relaxed_assembly`` are passed to the solver unchanged and are available
 in ``sim.solver.extra``.
+
+Coarsening an adapted mesh
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To choose multigrid levels independently of the order in which the mesh
+was refined, set ``hierarchy="tree"``. For example, to try up to five grids
+on the same fine mesh, use
+
+.. code-block:: python
+
+   sim += fs.SolverConfig(hierarchy="tree", grids=5)
+
+FS_MG groups complete sibling families from the refinement tree. The
+``grids`` budget includes the finest grid and defaults to three (range
+1 to 30). A shallow or locally refined mesh may yield fewer levels.
+Changing this budget leaves the fine mesh unchanged. Control its resolution
+with mesh adaptivity and omit ``refinements`` from the solver settings.
+
+Tree coarsening requires a backend that supports ``Solver/hierarchy`` and an
+implicit iterative solve. Frequency-domain ``auto`` selects GMRES. On CPU
+you can use ``coarse_solver="mumps"``. With only one grid, MUMPS factors the
+full system on frequency jobs. Iterative transient jobs require at least
+two levels with MUMPS. Use an iterative coarse solver if the refinement tree
+may have only one level. Tree setup supports MPI with replicated mesh
+topology and requires the full domain without recorded carrier snapshots.
+
+When comparing grid budgets, keep the simulation's discretization, mesh
+adaptivity and solver tolerance fixed. Check the final element count,
+convergence, receiver agreement and total runtime for each budget.
+
+The default ``hierarchy="live"`` builds levels as the solver refines the mesh.
+Use ``hierarchy="recorded"`` to reconstruct those same stages on the finished
+mesh. Existing jobs using ``late_hierarchy`` can keep that setting if they
+omit ``hierarchy``.

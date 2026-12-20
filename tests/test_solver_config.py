@@ -8,6 +8,49 @@ import pytest
 from frequensolve import SolverConfig, SuperPatch
 
 
+@pytest.mark.parametrize("hierarchy", ["tree", "live", "recorded"])
+def test_hierarchy_roundtrip(hierarchy):
+    config = SolverConfig(hierarchy=hierarchy, grids=5)
+    payload = {"precision": "single", "hierarchy": hierarchy, "grids": 5}
+    assert config.to_fs() == payload
+    parsed = SolverConfig.from_fs(payload)
+    assert parsed.hierarchy == hierarchy
+    assert parsed.extra == {"grids": 5}
+    assert parsed.to_fs() == payload
+
+
+def test_hierarchy_default_and_legacy_roundtrip():
+    assert "hierarchy" not in SolverConfig().to_fs()
+    payload = {"precision": "double", "late_hierarchy": True, "refinements": ["hp"]}
+    assert SolverConfig.from_fs(payload).to_fs() == payload
+    tree = SolverConfig(hierarchy="tree", coarse_solver="mumps")
+    assert tree.to_fs()["coarse_solver"] == "mumps"
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"hierarchy": "trees"},
+        {"hierarchy": "recorded", "late_hierarchy": False},
+        {"hierarchy": "tree", "solver": "mumps"},
+        {"hierarchy": "tree", "refinements": []},
+        *({"hierarchy": "tree", "grids": n} for n in (0, 31, False, 2.4)),
+    ],
+)
+def test_invalid_hierarchy_settings(settings):
+    with pytest.raises(ValueError):
+        SolverConfig(**settings)
+    with pytest.raises(ValueError):
+        SolverConfig.from_fs(settings)
+
+
+def test_hierarchy_rechecked_after_update():
+    config = SolverConfig(refinements=["hh"])
+    config.hierarchy = "tree"
+    with pytest.raises(ValueError, match="refinements"):
+        config.to_fs()
+
+
 @pytest.mark.parametrize(
     "selector",
     ["mumps", "pcg", "gmres", "gmres(1)", "gmres(30)", "shifted_laplace", "mr"],

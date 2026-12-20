@@ -4,9 +4,43 @@ import json
 
 import pytest
 
+from frequensolve import SolverConfig
 from frequensolve.simulation.artifact_contract import TaskResult
 from frequensolve.simulation.jobs.forward import FrequencyDomainJob
 from tests.test_task_result_currentness import _saved_job, _write_task_result
+
+
+def test_retry_identity_tracks_hierarchy_and_solver_grid_class():
+    def digest(**settings):
+        return FrequencyDomainJob._compatibility_hash_payloads({}, {"Solver": settings})
+
+    tree = digest(hierarchy="tree", grids=3)
+    assert tree != digest(hierarchy="live", grids=3)
+    assert tree != digest(hierarchy="recorded", grids=3)
+    assert tree != digest(hierarchy="tree", grids=2)
+    assert digest(late_hierarchy=True) != digest(late_hierarchy=False)
+    assert digest(solver="gmres") == digest(solver="gmres(7)")
+    assert digest(solver="gmres") != digest(solver="mumps")
+    assert digest() == digest(solver="auto")
+
+
+def test_tree_solver_reaches_local_and_staged_jobs(tmp_path):
+    job = _saved_job(tmp_path, [2.0])
+    simulation = job.simulation
+    simulation += SolverConfig(hierarchy="tree", grids=5)
+    job.preserve_task_outputs = True
+    job.save()
+    local = json.loads(simulation._file.read_text())["Solver"]
+    assert local["hierarchy"] == "tree" and local["grids"] == 5
+    assert "refinements" not in local
+    job.save_for_remote("test", "/remote/project")
+    staged, _ = job.save_simulation_for_remote("test", "/remote/project")
+    assert json.loads(staged.read_text())["Solver"] == local
+
+    digest = job._retry_compatibility_hash()
+    simulation.solver.hierarchy = "live"
+    job.save()
+    assert job._retry_compatibility_hash() != digest
 
 
 def test_retry_policy_defaults_false_and_roundtrips(tmp_path):

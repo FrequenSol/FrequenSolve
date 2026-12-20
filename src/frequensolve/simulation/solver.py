@@ -194,6 +194,11 @@ class SolverConfig(ExtraFieldsMixin):
         max_iter: Maximum iterations. None uses the backend default.
         precision: Floating-point precision used by the solver executable;
             always serialized.
+        hierarchy: FS_MG level construction. ``"tree"`` coarsens the
+            adapted mesh, with ``grids`` as a level budget (default 3).
+            ``"live"`` builds levels during refinement. ``"recorded"``
+            reconstructs the refinement stages afterwards. None preserves
+            the backend default and legacy ``late_hierarchy`` inputs.
         cycle: Multigrid traversal or custom visits/anchor/coarse schedule.
         pre_smooth: Smoothing sweeps before descending to the coarser grid.
         post_smooth: Smoothing sweeps after applying the coarse correction.
@@ -216,6 +221,7 @@ class SolverConfig(ExtraFieldsMixin):
     tolerance: Optional[float] = None
     max_iter: Optional[int] = None
     precision: Literal["single", "double"] = "single"
+    hierarchy: Optional[Literal["live", "recorded", "tree"]] = None
     cycle: Union[str, int, Mapping[str, Any]] = "auto"
     pre_smooth: int = 1
     post_smooth: int = 1
@@ -231,6 +237,7 @@ class SolverConfig(ExtraFieldsMixin):
         tolerance: Optional[float] = None,
         max_iter: Optional[int] = None,
         precision: Literal["single", "double"] = "single",
+        hierarchy: Optional[Literal["live", "recorded", "tree"]] = None,
         cycle: Union[str, int, Mapping[str, Any]] = "auto",
         pre_smooth: int = 1,
         post_smooth: int = 1,
@@ -259,19 +266,39 @@ class SolverConfig(ExtraFieldsMixin):
         self.tolerance = tolerance
         self.max_iter = max_iter
         self.precision = precision
+        self.hierarchy = hierarchy
         self.cycle = copy.deepcopy(dict(cycle)) if isinstance(cycle, Mapping) else cycle
         self.pre_smooth = pre_smooth
         self.post_smooth = post_smooth
         self.execution = execution.lower() if isinstance(execution, str) else execution
         self.acceptance_residual = acceptance_residual
+        self._init_extra(None, **kwargs)
         self._validate()
         self._multigrid_fields()
-        self._init_extra(None, **kwargs)
 
     def _validate(self) -> None:
-        """Validate the named fields; extras are opaque to the SDK."""
+        """Validate named fields and combinations that affect mesh construction."""
 
         _validate_solver_selector(self.solver)
+        if self.hierarchy is not None:
+            if self.hierarchy not in ("live", "recorded", "tree"):
+                raise ValueError("hierarchy must be live, recorded or tree")
+            if "late_hierarchy" in self.extra:
+                raise ValueError("Choose hierarchy or legacy late_hierarchy")
+        if "hierarchy" in self.extra:
+            raise ValueError("Set hierarchy on SolverConfig directly")
+        if self.hierarchy == "tree":
+            if self.solver == "mumps":
+                raise ValueError("Tree coarsening requires an iterative solver")
+            if "refinements" in self.extra:
+                raise ValueError("Tree coarsening uses grids and excludes refinements")
+            budget = self.extra.get("grids", 3)
+            if (
+                isinstance(budget, bool)
+                or not isinstance(budget, Integral)
+                or not 1 <= budget <= 30
+            ):
+                raise ValueError("Tree hierarchy grids must be an integer from 1 to 30")
         if self.mode is not None and self.mode not in _SOLVER_MODES:
             raise ValueError(
                 "SolverConfig mode must be None, 'fast', 'robust' or 'memory'; "
@@ -330,6 +357,7 @@ class SolverConfig(ExtraFieldsMixin):
             tolerance=payload.pop("tolerance", None),
             max_iter=payload.pop("max_iter", None),
             precision=payload.pop("precision", "single"),
+            hierarchy=payload.pop("hierarchy", None),
             cycle=payload.pop("cycle", "auto"),
             pre_smooth=payload.pop("pre_smooth", 1),
             post_smooth=payload.pop("post_smooth", 1),
@@ -337,6 +365,7 @@ class SolverConfig(ExtraFieldsMixin):
             acceptance_residual=payload.pop("acceptance_residual", None),
         )
         obj._init_extra(payload)
+        obj._validate()
         return obj
 
     def __iadd__(self, other: SuperPatch) -> "SolverConfig":
@@ -380,6 +409,8 @@ class SolverConfig(ExtraFieldsMixin):
         if self.max_iter is not None:
             payload["max_iter"] = int(self.max_iter)
         payload["precision"] = self.precision
+        if self.hierarchy is not None:
+            payload["hierarchy"] = self.hierarchy
         if self.execution != "auto":
             payload["execution"] = self.execution
         if self.acceptance_residual is not None:

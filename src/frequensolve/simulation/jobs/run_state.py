@@ -770,12 +770,10 @@ class JobRunStateMixin:
         job["preserve_task_outputs"] = None
         job.setdefault("artifact_contract", {})["output_request"] = None
         identity = {"job": job, "simulation": simulation}
-        # Solver keys that change the assembled operators or mesh hierarchy;
-        # the shifted-Laplace extras alter the assembled preconditioner.
+        # Match Sauce task_compatibility_hash, including the effective solver grid class.
         protected = (
-            "solver",
-            "laplace_shift",
-            "fine_system",
+            "hierarchy",
+            "late_hierarchy",
             "grids",
             "refinements",
             "refinement_flags",
@@ -788,6 +786,9 @@ class JobRunStateMixin:
             for key, value in simulation.get("Solver", {}).items()
             if key in protected
         }
+        algorithm = simulation.get("Solver", {}).get("solver", "auto")
+        if algorithm != "auto":
+            structure["solver"] = "one_grid" if algorithm == "mumps" else "multigrid"
         if structure:
             identity["solver_structure"] = structure
         simulation["Solver"] = None
