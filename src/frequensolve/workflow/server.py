@@ -30,6 +30,7 @@ from .client import (
 from .notebook_attempt import NotebookAttemptIncomplete
 from .notebooks import create_notebook, replay_notebook
 from .presentation import Chapter, present, present_saved_plans, render_content
+from .publication import Publication, observe_publication
 from .results import download_results, public_results, snapshot_from_bundle
 from .storage import PrivateStore, canonical, directory
 
@@ -1241,10 +1242,24 @@ def build_server(
         if not observed.ok:
             return PresentationReply(**observed.model_dump())
 
+        view = json.loads(observed.payload)
+        publication = Publication()
+        if request.chapter == "progress":
+            # The optional read must not suppress existing progress on timeout.
+            with anyio.move_on_after(30) as deadline:
+                publication = await anyio.to_thread.run_sync(
+                    observe_publication,
+                    view,
+                    lambda arguments: client.call("plan_results", arguments),
+                    limiter=limiter,
+                    abandon_on_cancel=True,
+                )
+            if deadline.cancel_called:
+                publication = Publication.unconfirmed()
+
         def presentation() -> Any:
             from .notebook_recovery import recover
 
-            view = json.loads(observed.payload)
             if request.chapter == "reproduce":
                 allowed = root(request.root_id)
                 view["notebook"] = recover(
@@ -1256,7 +1271,11 @@ def build_server(
                     lambda arguments: client.call("plan_results", arguments),
                 )
             return present(
-                view, request.chapter, request.frequency_indices, request.figures
+                view,
+                request.chapter,
+                request.frequency_indices,
+                request.figures,
+                publication=publication,
             )
 
         try:
