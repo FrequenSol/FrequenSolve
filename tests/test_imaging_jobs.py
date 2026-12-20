@@ -95,6 +95,43 @@ def _saved_simulation(tmp_path, name="controlled"):
     return simulation
 
 
+@pytest.mark.parametrize("tagged", [False, True])
+def test_control_job_writes_numeric_reference_wavelength(tmp_path, tagged):
+    from frequensolve.imaging.jobs import RegularizationJob
+    from frequensolve.units import Q_, writing_tagged_quantities
+
+    source = FWIOperatorJob(
+        "native",
+        _saved_simulation(tmp_path),
+        [4.0],
+        action="linearize",
+        active=["model.vp"],
+        state="s.json",
+        covector="g.h5",
+    )
+    config = SmoothingConfig(kind="tv", reference_wavelength=Q_(400, "m"))
+    vector = ControlVectorFile({"model.vp": [1.0, 2.0]})
+    prepare = RegularizationJob(
+        source, smoothing=config, input_vector=vector, operation="prepare"
+    )
+    with writing_tagged_quantities(tagged):
+        for job, key in (
+            (SmoothJob(source, smoothing=config), "Smoothing"),
+            (prepare, "Regularization"),
+        ):
+            payload = job.to_fs()
+            wavelength = payload["control_sensitivities"][key]["reference_wavelength"]
+            assert wavelength == pytest.approx(0.4)
+            assert payload["f_list"] == (
+                {"value": [4.0], "units": "Hz"} if tagged else [4.0]
+            )
+        if tagged:
+            assert config.to_control_fs()["reference_wavelength"] == {
+                "value": pytest.approx(0.4),
+                "units": "km",
+            }
+
+
 def test_background_checkpoint_roundtrip_and_recursive_staging(tmp_path):
     sim = _saved_simulation(tmp_path)
     linearize = FWIOperatorJob(
@@ -2415,6 +2452,38 @@ def test_image_kernel_project_relative_export_and_zero_data(tmp_path):
     }
 
 
+@pytest.mark.parametrize(
+    "site,custom", [("AWSSite", False), ("AWSSite", True), ("SlurmSite", False)]
+)
+def test_image_staging_keeps_custom_paths_and_follows_run_default(
+    tmp_path, site, custom
+):
+    sim = _elastic_simulation(tmp_path)
+    job = ImageKernelJob(
+        "kernel",
+        sim,
+        [5.0],
+        grid=CartesianGrid(n=[3, 2], x0=[0.0, 0.0], x1=[1.0, 1.0]),
+        images={"vp": ("fwi:elastic", "vp")},
+    )
+    if custom:
+        job.save_path = job._result_path / "chosen"
+    staged, _ = job.save_for_remote(site, "project", include_job_id=False)
+    job.save_simulation_for_remote(site, "project")
+    original = json.loads(job.job_file.read_text())["Imaging"]["save_path"]
+    remote = json.loads(staged.read_text())["Imaging"]
+    if site == "AWSSite" and not custom:
+        assert "save_path" not in remote
+    else:
+        assert remote["save_path"] == original
+    assert original.endswith("/chosen" if custom else "/imaging")
+    assert job.downloaded_task_fingerprints()
+    payload = json.loads(job.job_file.read_text())
+    payload["f_list"] = [9.0]
+    job.job_file.write_text(json.dumps(payload))
+    assert not job.downloaded_task_fingerprints()
+
+
 def test_image_kernel_born_and_lsrtm_workflows(tmp_path):
     sim = _elastic_simulation(tmp_path)
     grid = CartesianGrid(n=[3, 2], x0=[0.0, 0.0], x1=[1.0, 1.0])
@@ -2476,6 +2545,7 @@ def test_image_kernel_born_and_lsrtm_workflows(tmp_path):
         direction=direction,
         born_traces_only=True,
     )
+    assert not traces_only.requires_postprocess()
     assert _assert_valid(traces_only.to_fs())["Imaging"]["born_traces_only"] is True
 
 

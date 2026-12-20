@@ -62,6 +62,22 @@ def _executable() -> Path:
     )
 
 
+@pytest.fixture(autouse=True)
+def _identified_solver():
+    with native_candidate_solver(_executable()):
+        yield
+
+
+def _project(tmp_path: Path, name: str) -> Project:
+    """Use the fixture's km, km/s and g/cm³ values throughout the simulation."""
+    return Project(
+        name=name,
+        path=tmp_path / "project",
+        load_if_exists=False,
+        units={"length": "km", "velocity": "km/s", "density": "g/cm^3"},
+    )
+
+
 def _simulation(
     project: Project,
     name: str,
@@ -124,7 +140,7 @@ def test_imaging_problem_linearizes_against_sauce(tmp_path):
     from frequensolve.orchestrator.sites.local import LocalSite
 
     site = LocalSite(solver=_executable(), n_workers=1)
-    project = Project(name="imaging", path=tmp_path / "project", load_if_exists=False)
+    project = _project(tmp_path, "imaging")
     truth = _simulation(project, "truth", TRUTH_VP)
     initial = _simulation(project, "initial", START_VP)
 
@@ -182,7 +198,7 @@ def test_degree_one_grid_pullbacks_are_the_transpose_of_the_jvp(tmp_path):
     from frequensolve.orchestrator.sites.local import LocalSite
 
     site = LocalSite(solver=_executable(), n_workers=1)
-    project = Project(name="lattice", path=tmp_path / "project", load_if_exists=False)
+    project = _project(tmp_path, "lattice")
     truth = _simulation(project, "truth", TRUTH_VP)
     initial = _simulation(project, "initial", START_VP)
     observed_job = FrequencyDomainJob("observed", truth, [FREQUENCY])
@@ -214,7 +230,7 @@ def _multi_frequency_source_problem(
 
     solver = _executable()
     site = LocalSite(solver=solver, n_workers=1, threads_per_worker=2)
-    project = Project(name="multi", path=tmp_path / "project", load_if_exists=False)
+    project = _project(tmp_path, "multi")
     truth = _simulation(
         project,
         "truth",
@@ -236,8 +252,7 @@ def _multi_frequency_source_problem(
     frequencies = [FREQUENCY - 1.0, FREQUENCY]
 
     observed_job = FrequencyDomainJob("observed", truth, frequencies)
-    with native_candidate_solver(solver):
-        assert site.run(observed_job, check=True).successful
+    assert site.run(observed_job, check=True).successful
 
     return ImagingProblem(
         initial,
@@ -344,7 +359,7 @@ def test_source_positions_are_metres_in_sauce_and_km_in_the_simulation(tmp_path)
     from frequensolve.orchestrator.sites.local import LocalSite
 
     site = LocalSite(solver=_executable(), n_workers=1)
-    project = Project(name="units", path=tmp_path / "project", load_if_exists=False)
+    project = _project(tmp_path, "units")
     truth = _simulation(project, "truth", TRUTH_VP)
     initial = _simulation(project, "initial", START_VP)
     observed_job = FrequencyDomainJob("observed", truth, [FREQUENCY])
@@ -421,7 +436,7 @@ def test_extended_problem_solves_against_sauce(tmp_path):
     from frequensolve.orchestrator.sites.local import LocalSite
 
     site = LocalSite(solver=_executable(), n_workers=1, threads_per_worker=2)
-    project = Project(name="fwime", path=tmp_path / "project", load_if_exists=False)
+    project = _project(tmp_path, "fwime")
     truth = _extension_simulation(project, "truth", TRUTH_VP)
     initial = _extension_simulation(project, "initial", START_VP, wave_tolerance=1.0e-6)
 
@@ -510,7 +525,7 @@ def test_named_terms_and_normalized_residual_on_two_mpi_ranks(tmp_path):
     if shutil.which("mpirun") is None:
         pytest.skip("MPI launcher unavailable")
     site = LocalSite(solver=_executable(), n_workers=1)
-    project = Project(name="terms", path=tmp_path / "project", load_if_exists=False)
+    project = _project(tmp_path, "terms")
     truth = _simulation(project, "truth", TRUTH_VP)
     initial = _simulation(project, "initial", START_VP)
     observed = FrequencyDomainJob("observed", truth, [FREQUENCY])

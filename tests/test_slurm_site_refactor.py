@@ -1305,6 +1305,7 @@ def test_adaptive_slurm_mpi_health_failure_is_typed_and_stops_before_sizing(
 
 _SWEEP_SOLVER = """\
 #!{python}
+import hashlib
 import json
 import os
 import sys
@@ -1326,6 +1327,29 @@ elif "--pack" in args:
     step, run_dir = "pack", run_root / "operations" / "pack"
 else:
     step, run_dir = "init", run_root / "operations" / "init"
+if "--sizing" in args and job.get("count"):
+    Path(args[args.index("--sizing") + 1]).write_text(
+        json.dumps({{"task": [{{"memory": "1 GB"}}] * job["count"]}})
+    )
+if step == "task" and os.environ["FAKE_FAIL_STEP"] not in ("task", "missing"):
+    run_dir.mkdir(parents=True, exist_ok=True)
+    failed = os.environ["FAKE_FAIL_STEP"] == "numerical"
+    digest = hashlib.sha256(Path(args[args.index("--job") + 1]).read_bytes()).hexdigest()
+    if os.environ["FAKE_FAIL_STEP"] == "stale":
+        digest = "0" * 64
+    artifact = run_root.parent / ("image-" + run_dir.name)
+    artifact.write_bytes(b"data")
+    artifacts = [{{"role": "image", "retention": "durable", "path": artifact.name,
+                  "bytes": 5 if os.environ["FAKE_FAIL_STEP"] == "truncated" else 4}}]
+    (run_dir / "result.json").write_text(json.dumps({{
+        "schema": "fs-task-result-2",
+        "partition": {{"task": int(args[args.index("--task") + 1]), "task_count": job.get("count", 1)}},
+        "artifacts": [] if os.environ["FAKE_FAIL_STEP"] == "uncatalogued" else artifacts,
+        "fingerprints": {{"job": "sha256:" + digest}},
+        "status": {{"state": "failed" if failed else "success", "code": 2 if failed else 0}},
+        "solver": {{"convergence": {{"converged": not failed, "failure_count": int(failed),
+                                   "status": "failed" if failed else "converged"}}}},
+    }}))
 if step != os.environ["FAKE_FAIL_STEP"]:
     sys.exit(0)
 run_dir.mkdir(parents=True, exist_ok=True)
@@ -1378,6 +1402,12 @@ def _prepare_adaptive_sweep(monkeypatch, tmp_path, fail_step):
         (True, True, "", 0, ["--smooth", "--pack"]),
         (True, False, "", 0, ["--smooth"]),
         (True, True, "task", 1, []),
+        (True, True, "numerical", 1, []),
+        (True, True, "missing", 1, []),
+        (True, True, "stale", 1, []),
+        (True, True, "truncated", 1, []),
+        (True, True, "uncatalogued", 1, []),
+        (True, True, "pack", 1, ["--smooth", "--pack"]),
         (True, True, "smooth", 1, ["--smooth"]),
         (False, True, "", 0, ["--pack"]),
         (False, True, "task", 0, ["--pack"]),
@@ -1391,6 +1421,16 @@ def test_render_allocation_postprocessing(
     solver, launcher, job_file = _prepare_adaptive_sweep(
         monkeypatch, tmp_path, fail_step
     )
+    if imaging:
+        job_file.write_text(
+            json.dumps(
+                {
+                    **json.loads(job_file.read_text()),
+                    "_type": "ImageKernelJob",
+                    "Imaging": {},
+                }
+            )
+        )
     output = tmp_path / "logs"
     script = render_allocation(
         pool=AdaptivePool(1, 1, 1, 2048, 60, "cpu-single"),
@@ -1417,6 +1457,89 @@ def test_render_allocation_postprocessing(
         assert step in args
     status = json.loads((output / "scheduler_status.json").read_text())
     assert status["state"] == ("failed" if fail_step else "complete")
+
+
+@pytest.mark.parametrize(
+    "restored", ["ok", "wrong_partition", "missing_image", "unconverged"]
+)
+def test_partial_imaging_retry_checks_preserved_task(monkeypatch, tmp_path, restored):
+    from frequensolve.adaptive import AdaptivePool, render_allocation
+
+    solver, launcher, job_file = _prepare_adaptive_sweep(monkeypatch, tmp_path, "")
+    job_file.write_text(
+        json.dumps(
+            {
+                **json.loads(job_file.read_text()),
+                "count": 2,
+                "preserve_task_outputs": True,
+                "_type": "ImageKernelJob",
+                "Imaging": {},
+            }
+        )
+    )
+    root = tmp_path / "results"
+    folder = root / "_fs_run/tasks/task_000001"
+    folder.mkdir(parents=True)
+    if restored != "missing_image":
+        (root / "restored").write_bytes(b"data")
+    (folder / "result.json").write_text(
+        json.dumps(
+            {
+                "schema": "fs-task-result-2",
+                "partition": {
+                    "task": 2 if restored == "wrong_partition" else 1,
+                    "task_count": 2,
+                },
+                "fingerprints": {"job": "sha256:" + "1" * 64},
+                "status": {"state": "success", "code": 0},
+                "solver": {
+                    "convergence": {
+                        "converged": True,
+                        "status": "converged",
+                        "failure_count": int(restored == "unconverged"),
+                    }
+                },
+                "artifacts": [
+                    {
+                        "role": "image",
+                        "retention": "durable",
+                        "path": "restored",
+                        "bytes": 4,
+                    }
+                ],
+            }
+        )
+    )
+    script = render_allocation(
+        pool=AdaptivePool(1, 1, 1, 2048, 60, "cpu-single"),
+        job_file=str(job_file),
+        run_path=str(tmp_path),
+        output=str(tmp_path / "logs"),
+        executable=str(solver),
+        mpi=str(launcher),
+        mpi_args=[],
+        task_count=2,
+        task_indices=[2],
+        imaging=True,
+        pack=True,
+        fresh=False,
+    )
+    result = subprocess.run(
+        ["bash"], input=script, cwd=tmp_path, capture_output=True, text=True, timeout=60
+    )
+    launches = [
+        json.loads(line)
+        for line in (tmp_path / "launches.jsonl").read_text().splitlines()
+    ]
+    if restored == "ok":
+        assert result.returncode == 0, result.stderr
+        assert len(launches) == 4
+        assert launches[1][launches[1].index("--task") + 1] == "2"
+        assert "--smooth" in launches[2] and "--pack" in launches[3]
+    else:
+        assert result.returncode != 0
+        assert len(launches) == 1
+        assert "Restored task 1" in result.stdout + result.stderr
 
 
 def _run_adaptive_sweep(
