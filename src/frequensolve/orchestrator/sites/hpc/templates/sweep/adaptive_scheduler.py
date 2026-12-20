@@ -217,6 +217,7 @@ def _task_result_error(
     task_count: int,
     job_digest: Optional[str],
     require_image: bool,
+    retry_identities: set[str],
 ) -> Optional[str]:
     """A normal process exit can still publish a failed numerical solve."""
     folder = root / "_fs_run" / "tasks" / f"task_{task:06d}"
@@ -232,6 +233,17 @@ def _task_result_error(
             return "task result belongs to a different partition"
         if job_digest and receipt["fingerprints"]["job"] != job_digest:
             return "task result belongs to a different job"
+        if job_digest is None:
+            # A retry may legitimately change solver controls. Every restored
+            # and newly solved frequency must still share the physical inputs.
+            identity = receipt["fingerprints"]["compatibility"]
+            if not isinstance(identity, str) or not re.fullmatch(
+                "sha256:[0-9a-f]{64}", identity
+            ):
+                return "invalid task compatibility fingerprint"
+            if retry_identities and identity not in retry_identities:
+                return "incompatible task inputs across frequencies"
+            retry_identities.add(identity)
         convergence = receipt["solver"]["convergence"]
         if (
             convergence["converged"] is not True
@@ -964,6 +976,7 @@ class AdaptiveScheduler:
         result_root = None
         job_digest = None
         require_image = False
+        retry_identities: set[str] = set()
         if self.require_all_tasks:
             result_root = _job_result_path(self.job_file)
             if result_root is None:
@@ -987,7 +1000,12 @@ class AdaptiveScheduler:
                 if task in submitted:
                     continue
                 error = _task_result_error(
-                    result_root, task, self.job_task_count, job_digest, require_image
+                    result_root,
+                    task,
+                    self.job_task_count,
+                    job_digest,
+                    require_image,
+                    retry_identities,
                 )
                 if error:
                     self._abort(f"Restored task {task}: {error}")
@@ -1068,6 +1086,7 @@ class AdaptiveScheduler:
                                 self.job_task_count,
                                 job_digest,
                                 require_image,
+                                retry_identities,
                             )
                             if result_root is not None
                             else None

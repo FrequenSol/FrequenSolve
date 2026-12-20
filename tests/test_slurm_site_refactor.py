@@ -1345,7 +1345,7 @@ if step == "task" and os.environ["FAKE_FAIL_STEP"] not in ("task", "missing"):
         "schema": "fs-task-result-2",
         "partition": {{"task": int(args[args.index("--task") + 1]), "task_count": job.get("count", 1)}},
         "artifacts": [] if os.environ["FAKE_FAIL_STEP"] == "uncatalogued" else artifacts,
-        "fingerprints": {{"job": "sha256:" + digest}},
+        "fingerprints": {{"job": "sha256:" + digest, "compatibility": "sha256:" + "2"*64}},
         "status": {{"state": "failed" if failed else "success", "code": 2 if failed else 0}},
         "solver": {{"convergence": {{"converged": not failed, "failure_count": int(failed),
                                    "status": "failed" if failed else "converged"}}}},
@@ -1460,7 +1460,8 @@ def test_render_allocation_postprocessing(
 
 
 @pytest.mark.parametrize(
-    "restored", ["ok", "wrong_partition", "missing_image", "unconverged"]
+    "restored",
+    ["ok", "wrong_partition", "missing_image", "unconverged", "incompatible"],
 )
 def test_partial_imaging_retry_checks_preserved_task(monkeypatch, tmp_path, restored):
     from frequensolve.adaptive import AdaptivePool, render_allocation
@@ -1490,7 +1491,11 @@ def test_partial_imaging_retry_checks_preserved_task(monkeypatch, tmp_path, rest
                     "task": 2 if restored == "wrong_partition" else 1,
                     "task_count": 2,
                 },
-                "fingerprints": {"job": "sha256:" + "1" * 64},
+                "fingerprints": {
+                    "job": "sha256:" + "1" * 64,
+                    "compatibility": "sha256:"
+                    + ("3" if restored == "incompatible" else "2") * 64,
+                },
                 "status": {"state": "success", "code": 0},
                 "solver": {
                     "convergence": {
@@ -1536,6 +1541,10 @@ def test_partial_imaging_retry_checks_preserved_task(monkeypatch, tmp_path, rest
         assert len(launches) == 4
         assert launches[1][launches[1].index("--task") + 1] == "2"
         assert "--smooth" in launches[2] and "--pack" in launches[3]
+    elif restored == "incompatible":
+        assert result.returncode != 0
+        assert len(launches) == 2
+        assert "incompatible task inputs" in result.stdout + result.stderr
     else:
         assert result.returncode != 0
         assert len(launches) == 1
