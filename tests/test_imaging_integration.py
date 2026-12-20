@@ -25,6 +25,7 @@ from frequensolve.imaging import (
     DepthProfile,
     GridParameters,
     ImagingProblem,
+    MeshParameters,
     ObservedData,
     SourceParameters,
 )
@@ -191,10 +192,22 @@ def test_imaging_problem_linearizes_against_sauce(tmp_path):
     assert np.isfinite(moved) and moved != lin.value
 
 
-def test_degree_one_grid_pullbacks_are_the_transpose_of_the_jvp(tmp_path):
+def test_degree_one_grid_pullbacks_are_the_transpose_of_the_jvp(tmp_path, monkeypatch):
     # Degree-one lattices finer than the wave mesh: the gradient and VJP must
     # integrate on the JVP's quadrature (Sauce's nodal "auto" pullback misses
-    # the dot test by O(1) here).
+    # the dot test by O(1) here). Exercise the internal basis in this test only.
+    monkeypatch.setenv("FS_INTERNAL_GRID_CONTROLS", "1")
+    _check_pullback(tmp_path, GridParameters("vp", "layer_2", spacing=0.1, degree=1))
+
+
+def test_mesh_pullbacks_are_the_transpose_of_the_jvp(tmp_path):
+    """Check the public mesh control with the same adjoint and gradient limits."""
+    _check_pullback(
+        tmp_path, MeshParameters("vp", "layer_2", frequency=FREQUENCY, epw=2.0)
+    )
+
+
+def _check_pullback(tmp_path, controls):
     from frequensolve.orchestrator.sites.local import LocalSite
 
     site = LocalSite(solver=_executable(), n_workers=1)
@@ -205,7 +218,7 @@ def test_degree_one_grid_pullbacks_are_the_transpose_of_the_jvp(tmp_path):
     site.run(observed_job, check=True)
     problem = ImagingProblem(
         initial,
-        controls=GridParameters("vp", "layer_2", spacing=0.1, degree=1),
+        controls=controls,
         observed=ObservedData(observed_job),
         site=site,
         name="lattice",
