@@ -95,6 +95,11 @@ class FrequencyDomainJob(BaseJob):
             from zero (the default) through four. A positive value selects the
             solver's ``forward_df`` workflow and includes every derivative from
             first order through the requested order.
+        point_source: Use automatic Gaussian widths for Cartesian seismic
+            point loads in ordinary forward solves. Pass ``"dirac"`` to retain
+            singular loads. Explicit source supports always take precedence.
+        gaussian_amplitude_ratio: Nominal amplitude at the shortest wavelength
+            for an unbounded Gaussian. The compact taper reduces attenuation.
         source_derivative: Include source frequency dependence (``"total"``,
             default), or hold the source load fixed (``"frozen"``). Use the
             same policy as the imaging comparison for synthetic observations.
@@ -116,6 +121,8 @@ class FrequencyDomainJob(BaseJob):
         phase_derivatives: int = 0,
         *,
         source_derivative: Literal["total", "frozen"] = "total",
+        point_source: Literal["auto", "dirac"] = "auto",
+        gaussian_amplitude_ratio: float = 0.99,
         preserve_task_outputs: bool = False,
         patches: PatchSet | None = None,
         simulation_overrides: Mapping[str, Any] | None = None,
@@ -144,6 +151,9 @@ class FrequencyDomainJob(BaseJob):
         if source_derivative not in {"total", "frozen"}:
             raise ValueError("source_derivative must be total or frozen")
         self.source_derivative = source_derivative
+        self.point_source = point_source
+        self.gaussian_amplitude_ratio = gaussian_amplitude_ratio
+        self._validate_point_source()
         phase_derivatives = _phase_derivative_order(phase_derivatives)
         if patches is not None:
             from frequensolve.mesh.patches import PatchSet
@@ -335,12 +345,47 @@ class FrequencyDomainJob(BaseJob):
         result["Acquisition"] = copy.deepcopy(self._motion_compilation[1])
         return result
 
+    def _validate_point_source(self) -> None:
+        if self.point_source not in ("auto", "dirac"):
+            raise ValueError("point_source must be auto or dirac")
+        ratio = self.gaussian_amplitude_ratio
+        if not isinstance(ratio, (int, float, np.floating)) or not 0 < ratio < 1:
+            raise ValueError(
+                "gaussian_amplitude_ratio must lie strictly between 0 and 1"
+            )
+
+    def _automatic_point_sources(self) -> bool:
+        """Limit the policy to Cartesian forward workflows with volume support."""
+        self._validate_point_source()
+        if self.point_source == "dirac" or self.workflow != "forward":
+            return False
+        sim = cast("SeismicSimulation", self.simulation)
+        overrides = self.simulation_overrides
+        return (
+            overrides.get("dimension", sim.dimension) in (2, 3)
+            and not overrides.get("axisymmetric", sim.axisymmetric)
+            and overrides.get("physics", sim.physics)
+            in {
+                "acoustic",
+                "anisotropic_acoustic",
+                "elastic",
+                "coupled",
+                "coupled_aep",
+                "poroelastic",
+            }
+        )
+
     def to_fs(
         self, ctx: Optional[ExportContext] = None, *, project_relative: bool = False
     ) -> dict:
         """Serialize the requested derivative order using Sauce's job contract."""
 
         payload = super().to_fs(ctx, project_relative=project_relative)
+        if self._automatic_point_sources():
+            payload["point_source"] = {
+                "type": "gaussian",
+                "amplitude_ratio": float(self.gaussian_amplitude_ratio),
+            }
         if self.phase_derivatives:
             payload["derivative_order"] = self.phase_derivatives
             payload["source_derivative"] = self.source_derivative
@@ -393,6 +438,8 @@ class FrequencyDomainJob(BaseJob):
                 k_units=self.k_units,
                 phase_derivatives=self.phase_derivatives,
                 source_derivative=self.source_derivative,
+                point_source=self.point_source,
+                gaussian_amplitude_ratio=self.gaussian_amplitude_ratio,
                 preserve_task_outputs=self.preserve_task_outputs,
                 source=self.source,
                 source_motion=self.source_motion,
@@ -444,6 +491,14 @@ class FrequencyDomainJob(BaseJob):
 
         moving = d.get("source_motion")
         acquisition_motion = d.get("acquisition_motion", {})
+        # Old forward jobs omitted this policy and used singular point loads.
+        policy = d.get("point_source", {"type": "dirac"})
+        if (
+            not isinstance(policy, dict)
+            or policy.get("type") not in ("dirac", "gaussian")
+            or policy.keys() - {"type", "amplitude_ratio"}
+        ):
+            raise ValueError("Invalid frequency-domain point_source policy")
         job = cls(
             name=d["name"],
             simulation=sim,
@@ -454,6 +509,8 @@ class FrequencyDomainJob(BaseJob):
             k_units=d.get("k_units"),
             phase_derivatives=phase_derivatives,
             source_derivative=d.get("source_derivative", "total"),
+            point_source="auto" if policy["type"] == "gaussian" else "dirac",
+            gaussian_amplitude_ratio=policy.get("amplitude_ratio", 0.99),
             receiver_times=acquisition_motion.get("receiver_times"),
             source=None if moving is None else TimeFunction.from_fs(moving["source"]),
             source_motion=(
@@ -489,6 +546,8 @@ class FrequencyDomainJob(BaseJob):
         payload = BaseJob._fingerprint_job_payload(
             job_data, include_frequencies=include_frequencies
         )
+        if "point_source" in job_data:
+            payload["point_source"] = job_data["point_source"]
         if "patches" in job_data:
             payload["patches"] = job_data["patches"]
         return payload

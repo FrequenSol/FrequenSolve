@@ -2470,6 +2470,8 @@ class ImagingProblem:
             self.backend.job_name("forward"),
             self.simulation_at(state),
             list(self._frequencies),
+            # Match the point loads used by the imaging linearization.
+            point_source="dirac",
         )
         result = self.backend.run(job)
         return DataVector(self.data_space.pack(result.traces()), self.data_space)

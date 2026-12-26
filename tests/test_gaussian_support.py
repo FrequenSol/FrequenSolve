@@ -144,3 +144,77 @@ def test_lightweight_sampling_default_and_explicit_adaptive_tolerance():
     accurate = GaussianSupport(2 * ureg.m, tolerance=1e-4)
     assert accurate.to_fs()["tolerance"] == 1e-4
     assert GaussianSupport.from_fs(accurate.to_fs()).to_fs() == accurate.to_fs()
+
+
+def test_frequency_width_policy_round_trip_and_task_identity(tmp_path):
+    import frequensolve as fs
+
+    project = fs.Project(name="forward", path=tmp_path / "project")
+    sim = project.new_simulation(name="wave", physics="elastic", dimension=2)
+    sim.acquisition.add_sources(kind="vector", coords=[[0.5, 0.5]])
+    sim.save()
+    original = sim.acquisition.sources.to_fs()
+    job = fs.FrequencyDomainJob("harmonic", sim, [5, 12])
+    job.save()
+    data = job.to_fs()
+    assert data["point_source"] == {"type": "gaussian", "amplitude_ratio": 0.99}
+    fingerprint = job.task_fingerprint(1)
+    restored = fs.BaseJob.load(job.job_file)
+    assert restored.point_source == "auto"
+    assert restored.to_fs() == data
+    assert restored.task_fingerprint(1) == fingerprint
+    job.gaussian_amplitude_ratio = 0.995
+    assert job.task_fingerprint(1) != fingerprint
+    assert job.to_fs()["point_source"]["amplitude_ratio"] == 0.995
+    job.point_source = "dirac"
+    assert "point_source" not in job.to_fs()
+    assert job.task_fingerprint(1) != fingerprint
+    job.save()
+    legacy = fs.BaseJob.load(job.job_file)
+    assert legacy.point_source == "dirac"
+    assert legacy.to_fs() == job.to_fs()
+    assert sim.acquisition.sources.to_fs() == original
+
+
+@pytest.mark.parametrize(
+    ("physics", "dimension", "derivatives", "automatic"),
+    [
+        ("acoustic", 2, 0, True),
+        ("anisotropic_acoustic", 2, 0, True),
+        ("elastic", 3, 0, True),
+        ("coupled", 2, 0, True),
+        ("coupled_aep", 2, 0, True),
+        ("poroelastic", 2, 0, True),
+        ("acoustic_axisym", 2, 0, False),
+        ("elastic", 2.5, 0, False),
+        ("em", 3, 0, False),
+        ("elastic", 2, 1, False),
+    ],
+)
+def test_frequency_automatic_source_scope(
+    tmp_path, physics, dimension, derivatives, automatic
+):
+    import frequensolve as fs
+
+    project = fs.Project(name="scope", path=tmp_path / "project")
+    sim = project.new_simulation(name="wave", physics=physics, dimension=dimension)
+    sim.save()
+    job = fs.FrequencyDomainJob("freq", sim, [8], phase_derivatives=derivatives)
+    assert ("point_source" in job.to_fs()) is automatic
+
+
+def test_frequency_point_source_validation_and_overrides(tmp_path):
+    import frequensolve as fs
+
+    project = fs.Project(name="policy", path=tmp_path / "project")
+    sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
+    sim.save()
+    with pytest.raises(ValueError, match="point_source"):
+        fs.FrequencyDomainJob("freq", sim, [10], point_source="unknown")
+    for ratio in [0, 1, math.nan, -0.5, 1.1]:
+        with pytest.raises(ValueError, match="amplitude_ratio"):
+            fs.FrequencyDomainJob("freq", sim, [10], gaussian_amplitude_ratio=ratio)
+    job = fs.FrequencyDomainJob(
+        "freq", sim, [8], simulation_overrides={"axisymmetric": True}
+    )
+    assert "point_source" not in job.to_fs()
