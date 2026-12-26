@@ -62,6 +62,7 @@ from frequensolve.imaging._artifacts import (
 from frequensolve.seismic.trace_conversion import _ordered_weights
 from frequensolve.simulation.jobs.artifacts import TraceOutputSpec
 from frequensolve.simulation.jobs.base import BaseJob
+from frequensolve.simulation.jobs.serialization import _control_settings_fs
 from frequensolve.simulation.outputs import JobOutputs, Output
 from frequensolve.simulation.simulation import BaseSimulation
 from frequensolve.units import (
@@ -2885,11 +2886,13 @@ class FWIOperatorJob(_ImagingJobBase):
                 # The --smooth postprocess aggregates <gradient>_<task>.h5
                 # parts; bind it to the covector task parts.
                 sensitivities["gradient"] = _job_path(self.covector, ctx, False)
-                sensitivities["Smoothing"] = self.smoothing.to_control_fs()
+                sensitivities["Smoothing"] = _control_settings_fs(
+                    self.smoothing.to_control_fs()
+                )
             if self.weights is not None:
                 sensitivities["weights"] = list(self.weights)
             if self.regularization is not None:
-                request = dict(self.regularization)
+                request = _control_settings_fs(self.regularization)
                 for key in ("context", "result"):
                     request[key] = _job_path(request[key], ctx, False)
                 for key in ("inputs", "outputs"):
@@ -3738,7 +3741,9 @@ class ControlGradientJob(_ImagingJobBase):
         if self.weights is not None:
             sensitivities["weights"] = list(self.weights)
         if self.smoothing is not None:
-            sensitivities["Smoothing"] = self.smoothing.to_control_fs()
+            sensitivities["Smoothing"] = _control_settings_fs(
+                self.smoothing.to_control_fs()
+            )
         if self.raw_gradient is not None:
             sensitivities["raw_gradient"] = _job_path(self.raw_gradient, ctx, False)
         if self.receiver_diagonal is not None:
@@ -4744,7 +4749,9 @@ class SmoothJob(_ImagingJobBase):
         else:
             sensitivities = payload.setdefault("control_sensitivities", {})
             assert isinstance(self.smoothing, SmoothingConfig)
-            sensitivities["Smoothing"] = self.smoothing.to_control_fs()
+            sensitivities["Smoothing"] = _control_settings_fs(
+                self.smoothing.to_control_fs()
+            )
             if self.weights is not None:
                 sensitivities["weights"] = list(self.weights)
             if self.gradient is not None:

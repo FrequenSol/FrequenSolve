@@ -14,6 +14,7 @@ from frequensolve.seismic.sparse_survey import (
     SparseTrace,
 )
 from frequensolve.simulation import FrequencyDomainJob
+from tests.native_solver_fixture import native_candidate_solver
 from tests.test_imaging_integration import (
     FREQUENCY,
     START_VP,
@@ -25,21 +26,34 @@ from tests.test_imaging_integration import (
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(1800)]
 
 
+# The shared layered model supplies bare values in km, km/s and g/cm³.
+_MODEL_UNITS = {"length": "km", "velocity": "km/s", "density": "g/cm^3"}
+
+
 @pytest.fixture
 def site():
-    with LocalSite(
-        solver=_executable(),
-        n_workers=1,
-        threads_per_worker=4,
-        shutdown_on_completion=False,
-        # Unreleased local builds have no immutable release-pair declaration.
-        solver_policy="warn",
-    ) as local:
+    solver = _executable()
+    with (
+        native_candidate_solver(solver),
+        LocalSite(
+            solver=solver,
+            n_workers=1,
+            threads_per_worker=4,
+            shutdown_on_completion=False,
+            # Unreleased local builds have no immutable release-pair declaration.
+            solver_policy="warn",
+        ) as local,
+    ):
         yield local
 
 
 def _problem(tmp_path, site, *, sparse=False, loss="l2"):
-    project = Project(name="workflows", path=tmp_path / "project", load_if_exists=False)
+    project = Project(
+        name="workflows",
+        path=tmp_path / "project",
+        load_if_exists=False,
+        units=_MODEL_UNITS,
+    )
     truth = _simulation(project, "truth", TRUTH_VP)
     initial = _simulation(project, "initial", START_VP)
     if sparse:
@@ -237,6 +251,7 @@ def test_native_tv_fwi_objective_through_local_orchestration(tmp_path, site):
 def test_reference_wavelength_weights_match_the_sdk_resolution(tmp_path, site):
     """Sauce resolves ``lambda*reference_wavelength`` (no 2*pi) like the SDK."""
     from frequensolve.imaging._native_regularization import bind_workflow_regularization
+    from frequensolve.units import ureg as u
 
     problem = _problem(tmp_path, site)
     linearization = problem.linearize()
@@ -245,7 +260,7 @@ def test_reference_wavelength_weights_match_the_sdk_resolution(tmp_path, site):
         wavelength = im.Smoothing(
             kind=kind,
             wavelength_fraction=0.25,
-            reference_wavelength=0.4,
+            reference_wavelength=0.4 * u.km,
             tgv_ratio=2.0,
             normalize_amplitude=False,
         )
@@ -272,7 +287,12 @@ def test_multifrequency_zero_data_kernel_stacks_native_task_images(tmp_path, sit
     """Observed-RMS problems can request a zero-data kernel and native frequency mean."""
     from frequensolve.geometry.grids import CartesianGrid
 
-    project = Project(name="kernel", path=tmp_path / "project", load_if_exists=False)
+    project = Project(
+        name="kernel",
+        path=tmp_path / "project",
+        load_if_exists=False,
+        units=_MODEL_UNITS,
+    )
     truth = _simulation(project, "truth", TRUTH_VP)
     initial = _simulation(project, "initial", START_VP)
     frequencies = [FREQUENCY - 1, FREQUENCY]

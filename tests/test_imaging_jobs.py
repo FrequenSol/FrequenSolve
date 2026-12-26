@@ -95,6 +95,43 @@ def _saved_simulation(tmp_path, name="controlled"):
     return simulation
 
 
+@pytest.mark.parametrize("tagged", [False, True])
+def test_control_job_writes_numeric_reference_wavelength(tmp_path, tagged):
+    from frequensolve.imaging.jobs import RegularizationJob
+    from frequensolve.units import Q_, writing_tagged_quantities
+
+    source = FWIOperatorJob(
+        "native",
+        _saved_simulation(tmp_path),
+        [4.0],
+        action="linearize",
+        active=["model.vp"],
+        state="s.json",
+        covector="g.h5",
+    )
+    config = SmoothingConfig(kind="tv", reference_wavelength=Q_(400, "m"))
+    vector = ControlVectorFile({"model.vp": [1.0, 2.0]})
+    prepare = RegularizationJob(
+        source, smoothing=config, input_vector=vector, operation="prepare"
+    )
+    with writing_tagged_quantities(tagged):
+        for job, key in (
+            (SmoothJob(source, smoothing=config), "Smoothing"),
+            (prepare, "Regularization"),
+        ):
+            payload = job.to_fs()
+            wavelength = payload["control_sensitivities"][key]["reference_wavelength"]
+            assert wavelength == pytest.approx(0.4)
+            assert payload["f_list"] == (
+                {"value": [4.0], "units": "Hz"} if tagged else [4.0]
+            )
+        if tagged:
+            assert config.to_control_fs()["reference_wavelength"] == {
+                "value": pytest.approx(0.4),
+                "units": "km",
+            }
+
+
 def test_background_checkpoint_roundtrip_and_recursive_staging(tmp_path):
     sim = _saved_simulation(tmp_path)
     linearize = FWIOperatorJob(

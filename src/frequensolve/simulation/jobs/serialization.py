@@ -59,6 +59,24 @@ if TYPE_CHECKING:
     from frequensolve.simulation.outputs import JobOutputs
 
 
+def _control_settings_fs(settings: Mapping[str, Any]) -> Dict[str, Any]:
+    """Write fs-job-1 control wavelengths as numeric kilometres, even in tagged jobs."""
+
+    result = dict(settings)
+    if "reference_wavelength" in result:
+        value = contract_value(
+            result["reference_wavelength"], "km", "reference_wavelength"
+        )
+        if isinstance(value, bool) or not isinstance(
+            value, (int, float, np.integer, np.floating)
+        ):
+            raise ValueError("reference_wavelength must be a positive length")
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError("reference_wavelength must be a positive length")
+        result["reference_wavelength"] = float(value)
+    return result
+
+
 class JobFileSource(Protocol):
     """A saved job-like object accepted by the public loader."""
 

@@ -24,6 +24,7 @@ from frequensolve.simulation.jobs.artifacts import RunMetadata
 from frequensolve.simulation.jobs.base import BaseJob, _in_simulation_units
 from frequensolve.simulation.jobs.forward import _simulation_length_units
 from frequensolve.simulation.jobs.run_state import SkipPolicy, TaskRunPlan
+from frequensolve.simulation.jobs.serialization import _control_settings_fs
 from frequensolve.simulation.outputs import JobOutputs, Output
 from frequensolve.simulation.overrides import reference_overrides
 from frequensolve.simulation.source_motion import SourceMotion
@@ -1060,6 +1061,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         payload["Time"] = self._time_payload()
         if self.control_sensitivities is not None:
             controls = copy.deepcopy(self.control_sensitivities)
+            for key in ("Regularization", "Smoothing"):
+                if key in controls:
+                    controls[key] = _control_settings_fs(controls[key])
             if ctx is not None and project_relative:
                 controls["observed"] = str(
                     ctx.relative_to_project(Path(controls["observed"]))

@@ -50,6 +50,30 @@ def legacy_time_output(**options):
         return fs.TimeOutput(**options)
 
 
+@pytest.mark.parametrize("key", ["Regularization", "Smoothing"])
+def test_transient_control_wavelength_is_in_kilometres(tmp_path, key):
+    from frequensolve.units import writing_tagged_quantities
+
+    authored = {"value": 400, "units": "m"}
+    job = job_at(
+        tmp_path,
+        point_source="dirac",
+        control_sensitivities={
+            "observed": "observed.h5",
+            key: {"type": "tv", "reference_wavelength": authored},
+        },
+    )
+    with writing_tagged_quantities():
+        payload = job.to_fs()
+    assert payload["control_sensitivities"][key][
+        "reference_wavelength"
+    ] == pytest.approx(0.4)
+    assert job.control_sensitivities[key]["reference_wavelength"] == authored
+    job.control_sensitivities[key]["reference_wavelength"] = {"value": 2, "units": "s"}
+    with pytest.raises(ValueError, match="reference_wavelength"):
+        job.to_fs()
+
+
 def test_generalized_alpha_job_roundtrip(tmp_path):
     job = job_at(tmp_path, scheme="generalized_alpha")
     assert job.time.order == 2
