@@ -315,6 +315,29 @@ class JobRemoteMixin:
             project._save_for_submission()
         return file
 
+    @staticmethod
+    def _use_run_image_directory(
+        site: str, data: Dict[str, Any], layout: "JobLayout"
+    ) -> None:
+        """Keep the solver's output and task receipts under the same managed result root."""
+        if site != "AWSSite" or data.get("_type") != "ImageKernelJob":
+            return
+        image = data.get("Imaging")
+        if not isinstance(image, dict) or not image.get("save_path"):
+            return
+        legacy = data.get("Image")
+        if legacy is not None and legacy != image:
+            return
+        results = layout.result_dir.relative_to(layout.project)
+        if image["save_path"] != (results / "imaging").as_posix():
+            # Strict retries use the staged descriptor verbatim. Both paths
+            # resolve below the remote project, including for a custom directory.
+            data["result_path"] = results.as_posix()
+            return
+        del image["save_path"]
+        if isinstance(legacy, dict) and legacy is not image:
+            del legacy["save_path"]
+
     def save_for_remote(
         self,
         site: str,
@@ -358,6 +381,7 @@ class JobRemoteMixin:
             target=remote_layout,
             source_projects=source_projects,
         )
+        self._use_run_image_directory(site, data, local_layout)
         external_root = self._external_input_root(remote_layout)
         external = list(
             self._external_input_locations(
@@ -590,6 +614,9 @@ class JobRemoteMixin:
                         local_layout, local_job
                     ),
                 )
+                # Older staged jobs contain the explicit default. Keep their identities valid.
+                if staged_job != expected_job:
+                    self._use_run_image_directory(site, expected_job, local_layout)
                 expected_simulation = self._map_payload_project_roots(
                     local_simulation,
                     source_projects=self._remote_source_projects(

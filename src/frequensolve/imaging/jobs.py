@@ -4262,7 +4262,7 @@ class ImageKernelJob(_ImagingJobBase):
     def requires_postprocess(self) -> bool:
         """Ordinary kernels use smoothing. Extended images are reduced during pack."""
 
-        return "extended_image" not in self.extra
+        return not self.born_traces_only and "extended_image" not in self.extra
 
     def postprocess_file(self, part: Optional[int] = None) -> Path:
         """Return the aggregate or task-local image path."""

@@ -114,7 +114,8 @@ def test_local_single_rank_and_frequency_group_launches(tmp_path, launches):
 
 _SWEEP_SOLVER = """\
 #!{python}
-import json, os, sys
+import hashlib, json, os, sys
+from pathlib import Path
 args = sys.argv[1:]
 record = dict(argv=args, env={{name: os.environ.get(name) for name in {recorded!r}}})
 with open(os.environ["FAKE_SWEEP_CALLS"], "a") as calls:
@@ -123,6 +124,20 @@ if "--sizing" in args:
     tasks = int(os.environ["FAKE_SWEEP_TASKS"])
     with open(args[args.index("--sizing") + 1], "w") as sizing:
         json.dump({{"schema": "fs-sizing-2", "task": [{{"memory": "1 GB"}}] * tasks}}, sizing)
+if "--task" in args:
+    descriptor = Path(args[args.index("--job") + 1]).read_bytes()
+    job = json.loads(descriptor)
+    task = int(args[args.index("--task") + 1])
+    folder = Path(job["project_path"], job["result_path"], "_fs_run", "tasks", "task_{{:06d}}".format(task))
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "result.json").write_text(json.dumps({{
+        "schema": "fs-task-result-2",
+        "partition": {{"task": task, "task_count": int(os.environ["FAKE_SWEEP_TASKS"])}},
+        "fingerprints": {{"job": "sha256:" + hashlib.sha256(descriptor).hexdigest()}},
+        "status": {{"state": "success", "code": 0}},
+        "solver": {{"convergence": {{"converged": True, "failure_count": 0, "status": "converged"}}}},
+        "artifacts": [],
+    }}))
 """
 
 

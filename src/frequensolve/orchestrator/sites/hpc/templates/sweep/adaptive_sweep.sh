@@ -275,6 +275,11 @@ echo "Skipping frequency sweep; running solver postprocess only."
 
 {% if postprocess_job %}
 echo "Running solver postprocess step..."
+{% if not smooth_only %}
+# The job descriptor can be unchanged after replacing a frequency. Rebuild
+# the aggregate from this sweep without forcing preserved tasks to rerun.
+fresh_flag="--fresh"
+{% endif %}
 begin_step smooth "$dir_out/smooth.log"
 "$mpi_exec" ${mpi_args[@]+"${mpi_args[@]}"} -n "$n_procs" ${place[@]+"${place[@]}"} "$executable" -nthreads "$n_threads" --job "$job_file" $fresh_flag --smooth >> "$dir_out/smooth.log" 2>&1
 {% if smooth_only %}
