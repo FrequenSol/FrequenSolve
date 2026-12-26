@@ -986,3 +986,68 @@ def test_changed_input_is_never_cached_during_hashing(tmp_path, monkeypatch):
     assert file_identity(path, JobSerializationMixin._sha256_file) == (
         JobSerializationMixin._sha256_file(path)
     )
+
+
+@pytest.mark.parametrize("size", [3, 4097, 1024 * 1024])
+def test_same_tick_rewrites_do_not_reuse_a_stale_digest(tmp_path, monkeypatch, size):
+    from frequensolve.util import input_hashing
+
+    path = tmp_path / "observed.h5"
+    path.write_bytes(b"a" * size)
+    unchanged = input_hashing._version(path)
+    monkeypatch.setenv("FS_INPUT_HASHING", "full")
+    monkeypatch.setattr(input_hashing, "_version", lambda path: unchanged)
+    monkeypatch.setattr(input_hashing, "_recent", lambda version: True)
+    first = BaseJob._path_content_fingerprint(path)
+    path.write_bytes(b"b" * size)
+    second = BaseJob._path_content_fingerprint(path)
+    assert second != first
+
+    def change_during_read(file):
+        value = JobSerializationMixin._sha256_file(file)
+        file.write_bytes(b"c" * size)
+        return value
+
+    with pytest.raises(RuntimeError, match="changed while being hashed"):
+        input_hashing.file_identity(path, change_during_read, scope="test")
+    monkeypatch.setattr(input_hashing, "_recent", lambda version: False)
+    third = BaseJob._path_content_fingerprint(path)
+    assert third != second
+    monkeypatch.setattr(input_hashing, "_witness", lambda path: pytest.fail("reread"))
+    assert BaseJob._path_content_fingerprint(path) == third
+
+
+def test_recent_companion_is_checked_after_the_clock_advances(tmp_path, monkeypatch):
+    from frequensolve.util import input_hashing
+
+    path = tmp_path / "base.h5"
+    companion = tmp_path / "filter.h5"
+    path.write_bytes(b"basis")
+    companion.write_bytes(b"one")
+    versions = {f: input_hashing._version(f) for f in (path, companion)}
+    monkeypatch.setenv("FS_INPUT_HASHING", "full")
+    monkeypatch.setattr(input_hashing, "_version", versions.get)
+    monkeypatch.setattr(input_hashing, "_recent", lambda v: v == versions[companion])
+
+    def compute(_):
+        return companion.read_text()
+
+    assert input_hashing.file_identity(path, compute, companion=companion) == "one"
+    companion.write_bytes(b"two")
+    monkeypatch.setattr(input_hashing, "_recent", lambda version: False)
+    assert input_hashing.file_identity(path, compute, companion=companion) == "two"
+
+
+def test_publication_replaced_before_remembering_digest(tmp_path, monkeypatch):
+    from frequensolve.util import input_hashing
+
+    path = tmp_path / "traces.h5"
+    path.write_bytes(b"one")
+    digest = JobSerializationMixin._sha256_file(path)
+    path.write_bytes(b"two")
+    monkeypatch.setenv("FS_INPUT_HASHING", "full")
+    monkeypatch.setattr(input_hashing, "_recent", lambda version: True)
+    input_hashing.remember_published_file(path, digest)
+    assert input_hashing.file_identity(
+        path, JobSerializationMixin._sha256_file
+    ) == JobSerializationMixin._sha256_file(path)
