@@ -141,6 +141,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 
+import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
@@ -212,7 +213,10 @@ ACQUISITION_PARAMS = {
         "amplitude": 1.0 * u("m^3/s^2"),
     },
     "receivers": {
-        "name": "surface_hydrophones",
+        # The pressure-release boundary has zero exact pressure. Plot the
+        # submerged line and check surface leakage in the Green function test.
+        "name": "submerged_hydrophones",
+        "depth": 0.03,
         "device": "hydrophone",
         "component": {"name": "p", "field": "pressure"},
         "coords": {"x_range": [0.0, 1.0], "n": 201},
@@ -282,6 +286,7 @@ def create_project(project_path):
         name="project",
         pretty_name="Simple Simulation",
         path=project_path,
+        units={"length": "km", "velocity": "km/s", "density": "g/cm^3"},
         load_if_exists=False,
     )
     return project
@@ -302,6 +307,7 @@ def create_simulation(project):
     """
     sim = project.new_simulation(
         name="simulation_01",
+        line_length=1.0 * u.m,
         physics="acoustic",
         dimension=2,
     )
@@ -363,7 +369,7 @@ def setup_complete_simulation(simulation):
 
     # Create receiver coordinates
     coords = [
-        [x, 0.0]
+        [x, ACQUISITION_PARAMS["receivers"]["depth"]]
         for x in np.linspace(
             ACQUISITION_PARAMS["receivers"]["coords"]["x_range"][0],
             ACQUISITION_PARAMS["receivers"]["coords"]["x_range"][1],
@@ -1022,9 +1028,18 @@ def test_model_plot(simulation):
         plt.close(fig)
 
 
+# Matplotlib 3.11 changed the bundled FreeType renderer. Text extents move
+# the axes of tight-layout figures even for identical pressure samples.
+def _pressure_baseline(view):
+    suffix = "_mpl310" if matplotlib.__version_info__[:2] < (3, 11) else ""
+    return f"ex01_30m_{view}{suffix}.png"
+
+
 @pytest.mark.integration
 @pytest.mark.visual
-@pytest.mark.mpl_image_compare(tolerance=2.2)
+@pytest.mark.mpl_image_compare(
+    tolerance=2.2, filename=_pressure_baseline("common_frequency")
+)
 def test_time_domain_common_frequency_plot(time_domain_results):
     """Test the common frequency plot from time domain simulation.
 
@@ -1044,7 +1059,7 @@ def test_time_domain_common_frequency_plot(time_domain_results):
 
 @pytest.mark.integration
 @pytest.mark.visual
-@pytest.mark.mpl_image_compare(tolerance=2.0)
+@pytest.mark.mpl_image_compare(tolerance=2.0, filename=_pressure_baseline("gather"))
 def test_time_domain_gather_plot(time_domain_results):
     """Test the gather plot from time domain simulation.
 
@@ -1056,6 +1071,6 @@ def test_time_domain_gather_plot(time_domain_results):
     component = trace_db.components(group)[0]
     source = trace_db.sources(group)[0]
     shot = trace_db.td(group, component, source, wavelet, upscale=4)
-    fig, _ = plot_gather(shot, cmap="gray")
+    fig, _ = plot_gather(shot, cmap="gray", receiver_coord="receiver")
 
     return fig

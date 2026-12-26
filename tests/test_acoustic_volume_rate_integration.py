@@ -21,6 +21,7 @@ from frequensolve.seismic import (
 )
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
 from frequensolve.units import ureg as u
+from tests.native_solver_fixture import native_candidate_solver
 
 pytestmark = pytest.mark.integration
 
@@ -30,7 +31,11 @@ def _run(tmp_path, method, density, source_units, airgun=None, line_length=None)
     if not executable:
         pytest.skip("set FS_SAUCE_EXECUTABLE to a local solver")
     solver = Path(executable)
-    project = Project(name="volume-rate", path=tmp_path / method)
+    project = Project(
+        name="volume-rate",
+        path=tmp_path / method,
+        units={"length": "km", "velocity": "km/s", "density": "g/cm^3"},
+    )
     options = {} if line_length is None else {"line_length": line_length}
     sim = project.new_simulation(
         name="acoustic", physics="acoustic", dimension=2, **options
@@ -40,7 +45,7 @@ def _run(tmp_path, method, density, source_units, airgun=None, line_length=None)
     model.add_layer(name="fluid", properties={"vp": 1.5, "rho": density})
     model.add_surface(name="bottom", depth=1)
     sim += model
-    sim += model.hex_mesh_generator(n=[8, 8])
+    sim += model.hex_mesh_generator(n=[2, 2])
     sim.mesh.set_adapt(elems_per_wave=2, order=7, f_low=4, f_high=4)
     sim += BoundaryCondition(
         conditions=["pml"],
@@ -58,7 +63,9 @@ def _run(tmp_path, method, density, source_units, airgun=None, line_length=None)
                     coords=[0.25, 0.5], kind="volume_injection", amplitude=source_units
                 ),
                 PointSource(
-                    coords=[0.25, 0.5], kind="scalar", amplitude=2.0 * u.N * u.m
+                    coords=[0.25, 0.5],
+                    kind="isotropic_moment",
+                    amplitude=2.0 * u.N * u.m,
                 ),
             ],
         )
@@ -85,12 +92,12 @@ def _run(tmp_path, method, density, source_units, airgun=None, line_length=None)
         precision="single" if str(solver).endswith("_s") else "double",
         tolerance=1e-6 if str(solver).endswith("_s") else 1e-8,
         max_iter=300,
-        grids=2,
     )
     job = FrequencyDomainJob("volume-rate", sim, frequencies.tolist())
-    result = LocalSite(solver=solver, n_workers=1, threads_per_worker=2).run(
-        job, check=True
-    )
+    with native_candidate_solver(solver):
+        result = LocalSite(solver=solver, n_workers=1, threads_per_worker=2).run(
+            job, check=True
+        )
     assert result.successful
     with result.traces() as traces:
         gather = traces.fd("line", "p", source=1).load()
