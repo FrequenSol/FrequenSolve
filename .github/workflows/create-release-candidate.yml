@@ -30,7 +30,7 @@ on:
         type: string
 
 env:
-  REVIEWED_IMAGE_BUILDER: 2dae730b09fd747e9d60743f795949582b0f2821
+  REVIEWED_IMAGE_BUILDER: 3a58862d81ab79e6beea8d86563314857009035e
 
 permissions:
   contents: write
@@ -482,7 +482,7 @@ jobs:
           test ! -L "$heavy_evidence"
           test ! -L "$solver_identity"
           test ! -L "$dispatch_evidence"
-          python scripts/validate_heavy_test_evidence.py \
+          python scripts/validate_heavy_test_evidence.py --installed-run \
             "$heavy_evidence" \
             --commit "$TARGET_SHA"
 
@@ -674,7 +674,7 @@ jobs:
             solver_identity=.solver-evidence/frequensolver-identity.json
           fi
           dispatch_evidence=.solver-evidence/docker-dispatch-evidence.json
-          python scripts/validate_heavy_test_evidence.py \
+          python scripts/validate_heavy_test_evidence.py --installed-run \
             "$heavy_evidence" \
             --commit "$TARGET_SHA"
           python scripts/validate_solver_identity.py \

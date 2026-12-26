@@ -17,6 +17,7 @@ from urllib.parse import quote
 from mcp.types import ImageContent, TextContent
 
 from .analysis import OPERATION, analyze_pressure
+from .publication import Publication
 from .storage import canonical
 from .study import model_summary
 
@@ -483,7 +484,12 @@ def figure_png(
 
 
 def present(
-    view: dict, chapter: Chapter, indices: list[int], figures: bool = True
+    view: dict,
+    chapter: Chapter,
+    indices: list[int],
+    figures: bool = True,
+    *,
+    publication: Publication = Publication(),
 ) -> Presentation:
     if len(canonical(view)) > 120_000 or chapter not in (
         "overview",
@@ -634,6 +640,20 @@ def present(
                 [],
                 "Saved analysis could not be verified; execution and financial observations below remain independent.",
             )
+        if publication.total is not None:
+            index = f"Published. Archives listed for {publication.archived} of {publication.total} frequencies."
+        elif publication.checked_at:
+            index = "Unknown. The result index could not be confirmed."
+        else:
+            index = "Unknown. No verified result check is available."
+        provenance["result_publication"] = {
+            "checked_at": publication.checked_at,
+            "index": "published" if publication.total is not None else "unknown",
+            "archived_frequencies": publication.archived,
+            "total_frequencies": publication.total,
+            "download_eligibility": "unknown",
+            "retrieval_attempted": False,
+        }
         lines = [
             f"**{title} · progress and Credits**",
             {
@@ -652,13 +672,16 @@ def present(
                     ["Execution outcome", execution.get("outcome")],
                     ["Execution settlement phase", execution.get("phase")],
                     ["Cancellation requested", execution.get("cancel_requested")],
+                    ["Current worker activity", "Unknown"],
+                    ["Result index", index],
+                    ["Publication check", publication.checked_at or "Not checked"],
+                    ["Download access", "Unknown. No file transfer was attempted."],
                     [
                         "Saved analysis",
                         "Available for current run" if reports else analysis_note,
                     ],
                 ],
             ),
-            "Current download availability is not checked here. Solver completion, publication and financial settlement are independent.",
         ]
         observations = credits.get("observations", [])
         if observations:
@@ -689,12 +712,46 @@ def present(
         lines.append(
             "Charges use the service's settlement receipts; Chargebee remains authoritative. Internal reserved exposure is not a Chargebee hold. An account-balance change is not this study's cost."
         )
-        provenance["credit_history"] = credits
-        provenance["next_action"] = (
-            "results"
-            if reports
-            else "observe_same_operation_and_check_result_publication"
-        )
+        # Keep operational identifiers out of the customer summary.
+        provenance["head"] = {
+            k: head.get(k) for k in ("status", "revision", "updated_at")
+        }
+        provenance["credit_history"] = {
+            **{
+                k: credits.get(k)
+                for k in (
+                    "history_complete",
+                    "continue_scan",
+                    "captured_credits",
+                    "settlement_pending",
+                )
+            },
+            "observations": [
+                {
+                    k: row.get(k)
+                    for k in (
+                        "purpose",
+                        "phase",
+                        "quoted_maximum_credits",
+                        "authorized_maximum_credits",
+                        "captured_credits",
+                        "reconciliation",
+                        "observed_at",
+                    )
+                }
+                for row in observations
+            ],
+        }
+        if publication.archived:
+            provenance["next_action"] = "inspect_published_files"
+        elif publication.total is not None:
+            provenance["next_action"] = "inspect_run_diagnostics"
+        elif not head.get("execution_id"):
+            provenance["next_action"] = "observe_plan_progress"
+        else:
+            provenance["next_action"] = (
+                "observe_same_operation_and_check_result_publication"
+            )
     elif chapter == "results":
         reports, note = current_reports(view)
         selected = [
@@ -886,7 +943,10 @@ def present(
             "plan": "Inspect the proposed resources and any edits here.",
             "review_current_stage_or_observe_existing_operation": "Review the current paid stage, or follow work that is already authorized.",
             "results": "Inspect the selected receiver pressures here.",
-            "observe_same_operation_and_check_result_publication": "Check the same saved operation and its published results.",
+            "observe_same_operation_and_check_result_publication": "Reopen this saved run and retry the results list with your existing access.",
+            "observe_plan_progress": "Follow this saved plan. Check results once a run is recorded.",
+            "inspect_published_files": "Open this run’s results and select an archive to check access when you want to download it.",
+            "inspect_run_diagnostics": "The index lists no archives. Check the saved run diagnostics.",
             "reproduce": "Reproduce this analysis in an editable notebook.",
             "retrieve_and_analyze_current_outputs": "Retrieve and verify the current outputs before interpreting them.",
             "create_or_verify_analysis_notebook": "Create a notebook, or verify the existing replay evidence.",
