@@ -2,7 +2,7 @@
 
 Run with --solver /path/to/fs2d_s --project ./borehole_demo. Open the printed
 borehole_velocity.pvd in ParaView. Coordinates are (r,z), stored in VTK's XY
-plane, in metres; vector components are (v_r,v_z,0), in m/s; time is seconds.
+plane, in metres; vector components are (v_r,v_z), in m/s; time is seconds.
 The off-axis monopole represents an axisymmetric ring source in the fluid.
 """
 
@@ -79,7 +79,9 @@ def create_job(project_path: Path) -> fs.TransientJob:
     )
     acquisition = fs.Acquisition()
     acquisition.add_sources(
-        kind="scalar", coords=fs.Q_([[0.035, 1.0]], "m"), amplitude=fs.Q_(1, "N*m")
+        kind="isotropic_moment",
+        coords=fs.Q_([[0.035, 1.0]], "m"),
+        amplitude=fs.Q_(1, "N*m"),
     )
     sim += acquisition
     sim.extra["helmholtz_projection"] = {

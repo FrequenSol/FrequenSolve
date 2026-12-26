@@ -296,7 +296,7 @@ class SolverConfig(ExtraFieldsMixin):
             if (
                 isinstance(budget, bool)
                 or not isinstance(budget, Integral)
-                or not 1 <= budget <= 30
+                or not 1 <= int(budget) <= 30
             ):
                 raise ValueError("Tree hierarchy grids must be an integer from 1 to 30")
         if self.mode is not None and self.mode not in _SOLVER_MODES:

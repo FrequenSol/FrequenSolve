@@ -7,12 +7,11 @@ from scipy.special import hankel2
 from frequensolve.mesh import BoundaryCondition
 from frequensolve.model.layered import LayeredModel
 from frequensolve.orchestrator.sites.local import LocalSite
-from frequensolve.project import Project
 from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
 from frequensolve.units import ureg as u
 from tests.native_solver_fixture import native_candidate_solver
-from tests.test_imaging_integration import _executable
+from tests.test_imaging_integration import _executable, _project
 
 pytestmark = pytest.mark.integration
 
@@ -20,11 +19,7 @@ pytestmark = pytest.mark.integration
 def test_free_surface_pressure_against_incident_field(tmp_path):
     """Use the incident norm since the exact boundary pressure is zero."""
     solver = _executable()
-    project = Project(
-        name="release",
-        path=tmp_path / "project",
-        units={"length": "km", "velocity": "km/s", "density": "g/cm^3"},
-    )
+    project = _project(tmp_path, "release")
     frequencies = np.array([4.0, 8.0, 12.0, 16.0])
     x = np.linspace(0.2, 0.8, 41)
     depths = {"surface": 0.0, "submerged": 0.03}
