@@ -500,7 +500,8 @@ def test_indexed_picks_align_columns_and_objective_inputs(base):
         [3.0, 1.5], dims="cip", coords={"cip": ["B", "A"]}, attrs={"units": "km/s"}
     )
     np.testing.assert_allclose(p.dso(speed)[:, 0], [6, 12])
-    with h5py.File(p.objective(1, weights=speed / 1.5).weights) as h:
+    weights = xr.DataArray([2.0, 1.0], dims="cip", coords=speed.coords)
+    with h5py.File(p.objective(1, weights=weights).weights) as h:
         np.testing.assert_array_equal(h["weights"][0], [1, 2])
     for ids in (["C", "A"], ["A", "A"]):
         with pytest.raises(ValueError, match="cip labels"):

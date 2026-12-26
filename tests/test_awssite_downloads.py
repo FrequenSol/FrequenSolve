@@ -1437,7 +1437,7 @@ def staged_cloud_job(tmp_path, *, image=False):
     return job, payload, staged
 
 
-@pytest.mark.parametrize("image", [False, True])
+@pytest.mark.parametrize("image", [None, "Image", "Imaging"])
 def test_cloud_catalog_checks_exact_run_scoped_descriptor(tmp_path, image):
     from frequensolve.simulation.artifact_contract import (
         ArtifactCatalog,
@@ -1445,7 +1445,14 @@ def test_cloud_catalog_checks_exact_run_scoped_descriptor(tmp_path, image):
         TaskResult,
     )
 
-    job, payload, staged = staged_cloud_job(tmp_path, image=image)
+    job, payload, staged = staged_cloud_job(tmp_path, image=bool(image))
+    if image == "Imaging":
+        payload["Imaging"] = payload.pop("Image")
+        raw = json.dumps(payload, indent=3).encode()
+        staged.write_bytes(raw)
+        job._frozen_staged_provenance["AWSSite"]["job"] = {
+            "digest": "sha256:" + hashlib.sha256(raw).hexdigest()
+        }
     prepared = AWSSite._prepare_run_snapshot(job)
     other_prepared = AWSSite._prepare_run_snapshot(job)
     # Later authoring/staging changes must not replace the accepted snapshot.
@@ -1453,7 +1460,7 @@ def test_cloud_catalog_checks_exact_run_scoped_descriptor(tmp_path, image):
     run = AWSSite._bind_run_snapshot(prepared, "simulation-1")
     payload["result_path"] = "jobs/simulation-a/job-a/results/runs/simulation-1"
     if image:
-        payload["Image"]["save_path"] = payload["result_path"] + "/image.h5"
+        payload[image]["save_path"] = payload["result_path"] + "/image.h5"
     # Exact installed runtime serialization, independent of the SDK hash helper.
     remote_digest = (
         "sha256:"

@@ -1486,18 +1486,19 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
                 )
             scoped = deepcopy(payload)
             scoped["result_path"] = f"{authored_relative}/runs/{simulation_id}"
-            image = scoped.get("Image")
-            if isinstance(image, dict) and image.get("save_path"):
-                image_path = project_relative(image["save_path"])
-                if not image_path.startswith(authored_relative + "/"):
-                    raise ValueError(
-                        "Cloud staged imaging path escapes the job results"
+            for key in ("Image", "Imaging"):
+                image = scoped.get(key)
+                if isinstance(image, dict) and image.get("save_path"):
+                    image_path = project_relative(image["save_path"])
+                    if not image_path.startswith(authored_relative + "/"):
+                        raise ValueError(
+                            "Cloud staged imaging path escapes the job results"
+                        )
+                    image["save_path"] = (
+                        scoped["result_path"]
+                        + "/"
+                        + image_path.removeprefix(authored_relative + "/")
                     )
-                image["save_path"] = (
-                    scoped["result_path"]
-                    + "/"
-                    + image_path.removeprefix(authored_relative + "/")
-                )
             descriptor = (json.dumps(scoped, sort_keys=True) + "\n").encode()
             result._frozen_staged_provenance["AWSSite"]["job"] = {
                 "digest": "sha256:" + hashlib.sha256(descriptor).hexdigest()
