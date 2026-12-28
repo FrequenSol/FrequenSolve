@@ -645,8 +645,8 @@ class LayeredAuthoringMixin:
     ) -> Fracture:
         """Add a fracture represented as an opened volume or a closed interface.
 
-        ``gap`` is the fracture aperture as a one-dimensional curve, usually an
-        ``xarray.DataArray`` over the horizontal coordinate. ``depth`` locates
+        ``gap`` is the fracture aperture as a constant, horizontal profile or
+        x-y map in a three-dimensional model. ``depth`` locates
         the fracture centerline. Fractures are ordered model surfaces, so adding
         one after a layer can close that layer just like ``add_surface(...)``.
         When ``properties`` are supplied, a matching material ``ModelSubdomain``
@@ -657,7 +657,7 @@ class LayeredAuthoringMixin:
                 assigns a unique name.
             depth: Fracture center depth as a scalar, Pint quantity, property
                 payload, file reference, or ``xarray.DataArray``.
-            gap: One-dimensional aperture curve as an array, property payload,
+            gap: Aperture profile or surface map as an array, property payload,
                 or array-like value.
             mesh_block_id: Optional solver mesh-block id for the opened
                 fracture material interval.
@@ -688,7 +688,7 @@ class LayeredAuthoringMixin:
 
         Raises:
             ValueError: If generated or supplied mesh-block ids collide, or if
-                the fracture gap is not one-dimensional.
+                the fracture aperture has incompatible dimensions.
         """
 
         name = self._get_unique_name(
@@ -724,6 +724,9 @@ class LayeredAuthoringMixin:
 
     def __iadd__(self, other):
         if isinstance(other, Fracture):
+            gap = other.gap.darr
+            if gap is not None and gap.ndim == 2 and self.dimension != 3:
+                raise ValueError("A fracture gap map requires a 3D model")
             if any(
                 other.mesh_block_id is not None
                 and surface.mesh_block_id == other.mesh_block_id

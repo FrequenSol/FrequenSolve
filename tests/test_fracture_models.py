@@ -299,3 +299,27 @@ def test_hydraulic_fracture_is_disabled(deserialize):
             Fracture.from_fs(payload)
         else:
             Fracture("f", 0.5, {"value": 0.01}, fracture_model="hydraulic")
+
+
+def test_reduced_fracture_aperture_map_roundtrip():
+    model = LayeredModel(dimension=3, x_limits=[0, 1], y_limits=[0, 1])
+    model.add_surface(name="top", depth=0)
+    model.add_layer(name="rock", mesh_block_id=1, properties={"Vp": 2})
+    gap = xr.DataArray(
+        [[0.0, 0.003, 0.0], [0.0, 0.002, 0.0]],
+        dims=["x", "y"],
+        coords={"x": [0, 1], "y": [0, 0.5, 1]},
+    )
+    model.add_fracture("disk", depth=0.5, gap=gap, fracture_model=REDUCED[1])
+    model.add_surface(name="bottom", depth=1)
+    payload = model.to_fs()
+    aperture = payload["surfaces"][1]["gap"]
+    assert aperture["dims"] == ["x", "y"]
+    assert aperture["data"] == gap.values.tolist()
+    assert LayeredModel.from_fs(payload).to_fs() == payload
+    with pytest.raises(ValueError, match="3D model"):
+        make_model().add_fracture("disk", depth=0.5, gap=gap)
+    with pytest.raises(ValueError, match="horizontal"):
+        Fracture("bad", 0.5, gap.rename(y="z"))
+    with pytest.raises(ValueError, match="profile or a surface map"):
+        Fracture("volume", 0.5, gap.expand_dims(z=[0, 1]))

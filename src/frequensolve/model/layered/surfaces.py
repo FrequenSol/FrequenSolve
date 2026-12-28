@@ -951,16 +951,16 @@ class LayerBounds:
 class Fracture(SimpleSurface):
     """Fracture geometry represented as an opened volume or a closed interface.
 
-    A fracture is defined by a center depth and a one-dimensional aperture/gap
-    curve. Volumetric models open the curve into a material domain. Reduced
-    models keep it closed and use positive aperture to define interface support.
-    Reduced models currently support 2D mesh generation only.
+    A fracture has a center depth and an aperture profile or surface map.
+    Volumetric models open it into a material domain. Reduced models use
+    positive aperture to define interface support on a closed surface.
+    In 3D the closure contour must follow mesh face edges.
 
     Args:
         name: Fracture surface name.
         depth: Fracture center depth as a scalar, Pint quantity, property
             payload, file reference, or ``xarray.DataArray``.
-        gap: One-dimensional aperture curve.
+        gap: Constant aperture, profile or horizontal surface map.
         grid: Optional grid metadata for ``depth`` and ``gap``.
         units: Optional units for geometry values.
         system: Optional coordinate-system name for geometry coordinates.
@@ -1206,8 +1206,11 @@ class Fracture(SimpleSurface):
             prop = Property(_inline_dataarray_from_fs(value))
         else:
             prop = Property(cast(Any, value), grid=grid, units=units, system=system)
-        if prop.darr is not None and not prop.is_constant and prop.darr.ndim != 1:
-            raise ValueError("Fracture gap must be one-dimensional")
+        if prop.darr is not None and not prop.is_constant:
+            if prop.darr.ndim not in (1, 2):
+                raise ValueError("Fracture gap must be a profile or a surface map")
+            if prop.darr.ndim == 2 and set(prop.darr.dims) != {"x", "y"}:
+                raise ValueError("Fracture gap maps require horizontal x and y axes")
         return prop
 
     def _property_to_fs(
