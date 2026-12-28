@@ -1821,7 +1821,8 @@ def _path_matches_base(path: Path, base: Optional[str]) -> bool:
     if stem == base:
         return True
     suffix = stem.removeprefix(f"{base}_")
-    return suffix != stem and len(suffix) == 5 and suffix.isdigit()
+    # VTK files use a five-digit rank or a twelve-digit transient step.
+    return suffix != stem and len(suffix) in (5, 12) and suffix.isdigit()
 
 
 def _normalize_kind(kind: Optional[str]) -> Optional[str]:

@@ -18,8 +18,7 @@ FrequenSolve scripts usually follow the same authoring pattern:
 
 1. Create a :class:`frequensolve.Project` to own paths, logs, and simulations.
 2. Create a project-owned :term:`simulation` with ``project.new_simulation(...)``.
-3. Add a model, mesh generator, boundary conditions, acquisition geometry, and
-   solver settings.
+3. Add the model, mesh generator, boundary conditions and acquisition geometry.
 4. Create a :term:`time-domain` or :term:`frequency-domain` job.
 5. Submit the job to a :term:`site` and read outputs from the returned result.
 
@@ -97,7 +96,7 @@ absorption.
 .. code-block:: python
 
    sim += model.hex_mesh_generator([8, 4])
-   sim.mesh.set_adapt(elems_per_wave=2.0, order=4, f_low=5.0, f_high=30.0)
+   sim.mesh.set_adapt(elems_per_wave=2.0, order=4)
    sim.mesh.set_source_grading(d1=0.08, d0=0.02, factor=2.0)
 
    sim += fs.BoundaryCondition(
@@ -116,8 +115,7 @@ absorption.
    acq.add_receiver_group(name="surface", device=hydrophone, coords=receiver_coords)
    sim += acq
 
-   sim += fs.Discretization()
-   sim += fs.SolverConfig(tolerance=1.0e-4, grids=3)
+The simulation uses the default discretization and solver settings.
 
 Build and Inspect Before Running
 --------------------------------

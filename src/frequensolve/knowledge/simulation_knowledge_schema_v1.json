@@ -923,8 +923,6 @@
             "mesh",
             "boundary_conditions",
             "acquisition",
-            "discretization",
-            "solver",
             "job"
           ],
           "properties": {
@@ -932,9 +930,7 @@
               "type": "object",
               "additionalProperties": false,
               "required": [
-                "name",
-                "pretty_name",
-                "load_if_exists"
+                "name"
               ],
               "properties": {
                 "name": {
@@ -1062,8 +1058,7 @@
               "required": [
                 "type",
                 "n",
-                "adapt",
-                "source_grading"
+                "adapt"
               ],
               "properties": {
                 "type": {
@@ -1081,10 +1076,7 @@
                   "type": "object",
                   "additionalProperties": false,
                   "required": [
-                    "elems_per_wave",
-                    "order",
-                    "f_low",
-                    "f_high"
+                    "elems_per_wave"
                   ],
                   "properties": {
                     "elems_per_wave": {
@@ -1110,7 +1102,6 @@
                   "additionalProperties": false,
                   "required": [
                     "d1",
-                    "d0",
                     "factor"
                   ],
                   "properties": {
@@ -1211,7 +1202,6 @@
                   "additionalProperties": false,
                   "required": [
                     "name",
-                    "device_name",
                     "component",
                     "coordinate_line"
                   ],
@@ -1295,10 +1285,6 @@
             "solver": {
               "type": "object",
               "additionalProperties": false,
-              "required": [
-                "tolerance",
-                "grids"
-              ],
               "properties": {
                 "solver": {
                   "type": "string",
@@ -1362,10 +1348,7 @@
                         "type": "object",
                         "additionalProperties": false,
                         "required": [
-                          "name",
-                          "fields",
-                          "properties",
-                          "upscale"
+                          "fields"
                         ],
                         "properties": {
                           "name": {

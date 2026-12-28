@@ -1411,7 +1411,7 @@
       "severity": "warning",
       "path": "model.attenuation_model",
       "explanation": "Kjartansson constant-Q attenuation, also the solver default an unset law with attenuation settings resolves to, is a frequency-domain law. A transient job ignores it and propagates without attenuation, so the same model file serves both job types.",
-      "remediation": "Set model.attenuation = fs.AttenuationConfig('gsls', frequency_min=..., frequency_max=...) for transient attenuation, or attenuation_model='none' to state lossless propagation."
+      "remediation": "For transient attenuation, set model.attenuation = fs.AttenuationConfig('gsls', f_min=..., f_max=...) with a band containing the reference frequency (10 Hz unless f_ref is set). Set attenuation_model='none' to silence this notice."
     },
     {
       "code": "model.missing",
@@ -2389,9 +2389,7 @@
           ],
           "adapt": {
             "elems_per_wave": 2.0,
-            "order": 4,
-            "f_low": 5.0,
-            "f_high": 30.0
+            "order": 4
           },
           "source_grading": {
             "d1": 0.08,
@@ -2449,10 +2447,7 @@
           }
         },
         "discretization": {},
-        "solver": {
-          "tolerance": 0.0001,
-          "grids": 3
-        },
+        "solver": {},
         "job": {
           "type": "FrequencyDomainJob",
           "name": "frequency_10hz",

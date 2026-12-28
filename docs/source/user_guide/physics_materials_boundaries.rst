@@ -323,20 +323,19 @@ Attenuation
 
 Elastic :term:`attenuation` is controlled by ``Qp`` and ``Qs``. Poroelastic
 direct-Biot attenuation uses ``qk`` and ``qmu`` where supported. The model-wide
-attenuation configuration selects how those quality factors are interpreted:
+attenuation configuration selects how the solver interprets those quality factors.
 
 .. code-block:: python
 
    model = fs.LayeredModel(
        dimension=2,
        x_limits=[0.0, 10.0] * fs.ureg.km,
-       attenuation_model="kjartansson",
-       reference_frequency=10.0 * fs.ureg.Hz,
    )
+   model.attenuation = fs.AttenuationConfig("kjartansson", f_ref=10 * fs.ureg.Hz)
 
 ``kjartansson`` is the default attenuation law and uses a 10 Hz reference when
-``reference_frequency`` is omitted. Model names are case-insensitive. A bare
-reference-frequency scalar is interpreted as hertz; Pint quantities and
+``f_ref`` is omitted. Model names are case-insensitive. Bare frequencies are
+in hertz. Pint quantities and
 ``{"value": ..., "units": ...}`` mappings may use any compatible frequency
 unit.
 
@@ -344,10 +343,13 @@ Set ``attenuation_model="none"`` on a model to ignore ``Qp``, ``Qs``, ``Qk``,
 and ``Qmu``. This disables solid-frame Q attenuation but does not disable
 :term:`JKD` hydraulic dispersion.
 
-Solver payloads may spell the reference-frequency field ``reference_frequency``,
-``f0``, or ``f_ref``. They are mutually exclusive. FrequenSolve accepts all
-three when loading dictionaries and emits the canonical ``reference_frequency``
-spelling.
+For :doc:`transient` attenuation, use ``fs.AttenuationConfig("gsls", f_ref=10,
+f_min=2, f_max=40)``. The fitting band must contain the reference frequency.
+
+``AttenuationConfig`` accepts ``reference_frequency`` or ``f0`` as aliases for
+``f_ref``, and ``frequency_min`` and ``frequency_max`` as aliases for ``f_min``
+and ``f_max``. Use one spelling per frequency. Solver files keep the keys
+``reference_frequency``, ``frequency_min`` and ``frequency_max``.
 
 Simulation Boundary Conditions
 ------------------------------

@@ -2112,9 +2112,15 @@ def test_transient_configures_unset_defaults_and_preserves_explicit_choices(tmp_
         "method": "Galerkin",
     }
     assert sim.model.attenuation_model is None
-    assert sim.mesh.adapt.f_adapt is None
+    assert sim.mesh.adapt is None
+    baseline = sim.mesh.to_fs()["adapt"]
+    assert sim.mesh.adapt is None
+    for current in (effective, job.effective_simulation):
+        assert current.mesh.adapt.order == baseline["order"]
+        assert current.mesh.adapt.elems_per_wave == baseline["elems_per_wave"]
+        assert current.mesh.adapt.f_adapt == 20
+    assert sim.mesh.adapt is None
     assert effective.model.attenuation_model == "none"
-    assert effective.mesh.adapt.f_adapt == 20
     job.save()
     assert fs.BaseJob.load(job.job_file).to_fs() == job.to_fs()
     sim.mesh.set_adapt(elems_per_wave=3, order=4, f_adapt=fs.Q_(0.03, "kHz"))

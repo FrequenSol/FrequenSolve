@@ -38,10 +38,11 @@ def _build_catalog_job(project_path: Path):
     mesh_config = dict(setup["mesh"])
     assert mesh_config.pop("type") == "HexMeshGenerator"
     adapt = mesh_config.pop("adapt")
-    source_grading = mesh_config.pop("source_grading")
+    source_grading = mesh_config.pop("source_grading", None)
     simulation += model.hex_mesh_generator(**mesh_config)
     simulation.mesh.set_adapt(**adapt)
-    simulation.mesh.set_source_grading(**source_grading)
+    if source_grading is not None:
+        simulation.mesh.set_source_grading(**source_grading)
 
     for boundary in setup["boundary_conditions"]:
         simulation += fs.BoundaryCondition(**boundary)
@@ -50,7 +51,7 @@ def _build_catalog_job(project_path: Path):
     acquisition = fs.Acquisition()
     acquisition.add_sources(**acquisition_config["source"])
     receiver_config = acquisition_config["receiver_group"]
-    receiver = fs.ReceiverNode(name=receiver_config["device_name"])
+    receiver = fs.ReceiverNode(name=receiver_config.get("device_name"))
     receiver.add_component(**receiver_config["component"])
     line = receiver_config["coordinate_line"]
     coordinates = [
@@ -63,8 +64,10 @@ def _build_catalog_job(project_path: Path):
         coords=coordinates,
     )
     simulation += acquisition
-    simulation += fs.Discretization(**setup["discretization"])
-    simulation += fs.SolverConfig(**setup["solver"])
+    if setup.get("discretization"):
+        simulation += fs.Discretization(**setup["discretization"])
+    if setup.get("solver"):
+        simulation += fs.SolverConfig(**setup["solver"])
 
     job_config = dict(setup["job"])
     assert job_config.pop("type") == "FrequencyDomainJob"

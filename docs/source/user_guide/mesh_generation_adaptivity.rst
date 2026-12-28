@@ -230,17 +230,19 @@ Adaptivity
        elems_per_wave=2.0,
        order=4,
        f_low=5.0,
-       f_high=30.0,
        hmin=0.005,
        hmax=0.08,
    )
 
-``f_low`` and ``f_high`` bound the adaptation frequency. ``f_adapt`` sets an
-explicit physical adaptation frequency in hertz and serializes as
-``Mesh/adapt/f_adapt`` independently of those bounds. Transient wave simulations
-require a positive ``f_adapt``; ``f0`` only sets the nondimensionalization
-reference. For example, add ``f_adapt=30.0`` to the call above to resolve that
-frequency throughout a transient run.
+For a frequency sweep, the mesh follows each solve frequency. Use ``f_low``
+to set a minimum adaptation frequency if the lowest frequencies would leave
+the mesh too coarse near sources or thin layers. Leave the upper bound unset
+so the mesh continues to refine when you extend the sweep.
+
+A transient job uses one mesh across the band. Set ``TimeIntegration.f_max``
+to the highest frequency to resolve. An explicit ``f_adapt`` overrides that
+choice and fixes the adaptation frequency for every solve. The reference
+frequency ``f0`` only controls nondimensionalization.
 
 ``order`` is the initial :term:`polynomial order` assigned to the root mesh.
 ``elems_per_wave`` is the requested minimum element count per wavelength after

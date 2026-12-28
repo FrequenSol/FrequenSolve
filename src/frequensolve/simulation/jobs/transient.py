@@ -580,19 +580,10 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             if model.reference_frequency is None and not model._attenuation_extra:
                 defaults["Model"] = {"attenuation": {"model": "none"}}
         adapt = getattr(simulation.mesh, "adapt", None)
-        if adapt is None and self.time.f_max is not None:
+        if self.time.f_max is not None and (adapt is None or adapt.f_adapt is None):
             defaults["Mesh"] = {
-                "adapt": {
-                    "elems_per_wave": 2,
-                    "order": 2,
-                    "f_adapt": contract_quantity(self.time.f_max, "Hz"),
-                }
+                "adapt": {"f_adapt": contract_quantity(self.time.f_max, "Hz")}
             }
-        elif adapt is not None:
-            if adapt.f_adapt is None and self.time.f_max is not None:
-                defaults["Mesh"] = {
-                    "adapt": {"f_adapt": contract_quantity(self.time.f_max, "Hz")}
-                }
         result = merge_simulation_overrides(defaults, explicit)
         from frequensolve.simulation._acquisition_motion import (
             compile_receivers,

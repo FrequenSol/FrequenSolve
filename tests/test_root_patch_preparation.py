@@ -251,6 +251,10 @@ def test_mesh_sizing_frequency_matches_the_solver_rule():
     assert mesh_sizing_frequency([3, 5 + 1j], {}) == 5.0
     assert mesh_sizing_frequency([3, -6], {"Mesh": {"adapt": {}}}) == 6.0
     assert mesh_sizing_frequency([3], {"Mesh": {"adapt": {"f_low": 7}}}) == 7.0
+    floor = {"value": 0.012, "units": "kHz"}
+    simulation = {"Mesh": {"adapt": {"f_low": floor}}}
+    assert mesh_sizing_frequency([3, 7], simulation) == 12.0
+    assert mesh_sizing_frequency([3, 14], simulation) == 14.0
 
 
 def test_preparation_selects_the_recorded_keyed_artifact_exactly(tmp_path):

@@ -43,10 +43,11 @@ def _build_starter_job(scenario: fs.StarterScenario, project_path):
     mesh_config = dict(setup["mesh"])
     assert mesh_config.pop("type") == "HexMeshGenerator"
     adapt = mesh_config.pop("adapt")
-    source_grading = mesh_config.pop("source_grading")
+    source_grading = mesh_config.pop("source_grading", None)
     simulation += model.hex_mesh_generator(**mesh_config)
     simulation.mesh.set_adapt(**adapt)
-    simulation.mesh.set_source_grading(**source_grading)
+    if source_grading is not None:
+        simulation.mesh.set_source_grading(**source_grading)
 
     for boundary in setup["boundary_conditions"]:
         simulation += fs.BoundaryCondition(**boundary)
@@ -55,7 +56,7 @@ def _build_starter_job(scenario: fs.StarterScenario, project_path):
     acquisition = fs.Acquisition()
     acquisition.add_sources(**acquisition_config["source"])
     receiver_config = acquisition_config["receiver_group"]
-    receiver = fs.ReceiverNode(name=receiver_config["device_name"])
+    receiver = fs.ReceiverNode(name=receiver_config.get("device_name"))
     receiver.add_component(**receiver_config["component"])
     line = receiver_config["coordinate_line"]
     assert line["axis"] == "x"
@@ -70,8 +71,10 @@ def _build_starter_job(scenario: fs.StarterScenario, project_path):
     )
     simulation += acquisition
 
-    simulation += fs.Discretization(**setup["discretization"])
-    simulation += fs.SolverConfig(**setup["solver"])
+    if setup.get("discretization"):
+        simulation += fs.Discretization(**setup["discretization"])
+    if setup.get("solver"):
+        simulation += fs.SolverConfig(**setup["solver"])
 
     job_config = dict(setup["job"])
     assert job_config.pop("type") == "FrequencyDomainJob"
@@ -751,10 +754,60 @@ def test_starter_constructor_mappings_reject_undeclared_fields(mapping_path):
         fs.SimulationKnowledgeCatalog.from_mapping(payload)
 
 
+@pytest.mark.parametrize(
+    "bounds",
+    [{}, {"f_low": 5.0}, {"f_high": 30.0}, {"f_low": 5.0, "f_high": 30.0}],
+)
+def test_starter_adaptation_bounds_are_independently_optional(bounds, tmp_path):
+    payload = _resource_payload(fs.CATALOG_RESOURCE)
+    adapt = payload["starter_scenarios"][0]["setup"]["mesh"]["adapt"]
+    adapt.update(bounds)
+
+    jsonschema.validate(payload, _resource_payload(fs.CATALOG_SCHEMA_RESOURCE))
+    catalog = fs.SimulationKnowledgeCatalog.from_mapping(payload)
+    scenario = catalog.get_starter_scenario()
+    assert scenario.setup["mesh"]["adapt"] == adapt
+    _, job = _build_starter_job(scenario, tmp_path / "mesh-bounds")
+    assert fs.validate_job(job).ok
+
+
+def test_starter_uses_sdk_defaults_for_omitted_options(tmp_path, monkeypatch):
+    from frequensolve.mcp_server.rendering import render_starter_python_source
+
+    payload = _resource_payload(fs.CATALOG_RESOURCE)
+    setup = payload["starter_scenarios"][0]["setup"]
+    for key in ("solver", "discretization"):
+        del setup[key]
+    for key in ("pretty_name", "load_if_exists"):
+        del setup["project"][key]
+    del setup["mesh"]["source_grading"]
+    del setup["mesh"]["adapt"]["order"]
+    del setup["acquisition"]["receiver_group"]["device_name"]
+    setup["job"]["outputs"]["vtk"] = [{"fields": ["pressure"]}]
+
+    jsonschema.validate(payload, _resource_payload(fs.CATALOG_SCHEMA_RESOURCE))
+    scenario = fs.SimulationKnowledgeCatalog.from_mapping(
+        payload
+    ).get_starter_scenario()
+    _, job = _build_starter_job(scenario, tmp_path / "minimal")
+    assert fs.validate_job(job).ok
+    assert job.simulation.solver.to_fs() == fs.SolverConfig().to_fs()
+
+    monkeypatch.chdir(tmp_path)
+    source = render_starter_python_source(setup)
+    assert "set_source_grading" not in source
+    assert "SolverConfig" not in source
+    assert "Discretization" not in source
+    namespace = {}
+    exec(source, namespace)
+    assert fs.validate_job(namespace["job"]).ok
+
+
 def test_starter_constructor_mappings_keep_named_optional_fields(tmp_path):
     schema = _resource_payload(fs.CATALOG_SCHEMA_RESOURCE)
     payload = _resource_payload(fs.CATALOG_RESOURCE)
     setup = payload["starter_scenarios"][0]["setup"]
+    del setup["mesh"]["source_grading"]["d0"]
     setup["mesh"]["source_grading"]["power"] = 1.5
     setup["boundary_conditions"][1].update(
         {
@@ -767,6 +820,8 @@ def test_starter_constructor_mappings_keep_named_optional_fields(tmp_path):
     setup["solver"].update(
         {
             "solver": "gmres(10)",
+            "grids": 3,
+            "tolerance": 0.0001,
             "max_iter": 300,
             "precision": "single",
         }
@@ -815,6 +870,8 @@ def test_runtime_starter_rejects_nonpositive_or_nonfinite_frequencies(
         lambda setup: setup["model"]["layers"][0]["properties"].update({"Vp": "fast"}),
         lambda setup: setup["mesh"].update({"n": [8, 0]}),
         lambda setup: setup["mesh"]["adapt"].update({"order": 0}),
+        lambda setup: setup["mesh"]["adapt"].update({"f_low": -1.0}),
+        lambda setup: setup["mesh"]["adapt"].update({"f_high": -1.0}),
         lambda setup: setup["mesh"]["source_grading"].update({"d0": -0.1}),
         lambda setup: setup["boundary_conditions"][1].update({"pml_wavelengths": 0}),
         lambda setup: setup["acquisition"]["source"].update({"coords": [[0.5]]}),
@@ -845,6 +902,7 @@ def test_starter_runtime_and_schema_reject_invalid_scalar_values(mutate):
 def test_known_small_acoustic_scenario_builds_valid_contracts(tmp_path):
     catalog = fs.load_simulation_knowledge()
     scenario = catalog.get_starter_scenario()
+    assert not {"f_low", "f_high"}.intersection(scenario.setup["mesh"]["adapt"])
     required_properties = set(
         catalog.lookup_physics(scenario.physics).required_properties
     )

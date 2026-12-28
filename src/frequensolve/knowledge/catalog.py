@@ -71,10 +71,9 @@ _REQUIRED_SETUP_SECTIONS = {
     "mesh",
     "boundary_conditions",
     "acquisition",
-    "discretization",
-    "solver",
     "job",
 }
+_OPTIONAL_SETUP_SECTIONS = {"discretization", "solver"}
 _DOCUMENTED_BOUNDARY_CONDITIONS = (
     "free",
     "pml",
@@ -1689,7 +1688,9 @@ def _scenario(value: object, path: str) -> StarterScenario:
         )
     setup = _mapping(data["setup"], f"{path}.setup")
     missing_sections = sorted(_REQUIRED_SETUP_SECTIONS - set(setup))
-    extra_sections = sorted(set(setup) - _REQUIRED_SETUP_SECTIONS)
+    extra_sections = sorted(
+        set(setup) - _REQUIRED_SETUP_SECTIONS - _OPTIONAL_SETUP_SECTIONS
+    )
     if missing_sections:
         raise CatalogValidationError(
             f"{path}.setup is missing sections: {', '.join(missing_sections)}"
@@ -1728,11 +1729,14 @@ def _validate_starter_setup(
     project = _required_mapping(
         setup["project"],
         f"{setup_path}.project",
-        {"name", "pretty_name", "load_if_exists"},
+        {"name"},
+        optional={"pretty_name", "load_if_exists"},
     )
     _string(project["name"], f"{setup_path}.project.name")
-    _string(project["pretty_name"], f"{setup_path}.project.pretty_name")
-    _boolean(project["load_if_exists"], f"{setup_path}.project.load_if_exists")
+    if "pretty_name" in project:
+        _string(project["pretty_name"], f"{setup_path}.project.pretty_name")
+    if "load_if_exists" in project:
+        _boolean(project["load_if_exists"], f"{setup_path}.project.load_if_exists")
 
     simulation = _required_mapping(
         setup["simulation"],
@@ -1818,7 +1822,8 @@ def _validate_starter_setup(
     mesh = _required_mapping(
         setup["mesh"],
         f"{setup_path}.mesh",
-        {"type", "n", "adapt", "source_grading"},
+        {"type", "n", "adapt"},
+        optional={"source_grading"},
     )
     mesh_type = _string(mesh["type"], f"{setup_path}.mesh.type")
     if mesh_type != "HexMeshGenerator":
@@ -1835,27 +1840,34 @@ def _validate_starter_setup(
     adapt = _required_mapping(
         mesh["adapt"],
         f"{setup_path}.mesh.adapt",
-        {"elems_per_wave", "order", "f_low", "f_high"},
+        {"elems_per_wave"},
+        optional={"order", "f_low", "f_high"},
     )
     _positive_number(adapt["elems_per_wave"], f"{setup_path}.mesh.adapt.elems_per_wave")
-    _positive_integer(adapt["order"], f"{setup_path}.mesh.adapt.order")
-    _positive_number(adapt["f_low"], f"{setup_path}.mesh.adapt.f_low")
-    _positive_number(adapt["f_high"], f"{setup_path}.mesh.adapt.f_high")
-    source_grading = _required_mapping(
-        mesh["source_grading"],
-        f"{setup_path}.mesh.source_grading",
-        {"d1", "d0", "factor"},
-        optional={"power"},
-    )
-    _positive_number(source_grading["d1"], f"{setup_path}.mesh.source_grading.d1")
-    _nonnegative_number(source_grading["d0"], f"{setup_path}.mesh.source_grading.d0")
-    _positive_number(
-        source_grading["factor"], f"{setup_path}.mesh.source_grading.factor"
-    )
-    if "power" in source_grading:
-        _positive_number(
-            source_grading["power"], f"{setup_path}.mesh.source_grading.power"
+    if "order" in adapt:
+        _positive_integer(adapt["order"], f"{setup_path}.mesh.adapt.order")
+    for bound in ("f_low", "f_high"):
+        if bound in adapt:
+            _positive_number(adapt[bound], f"{setup_path}.mesh.adapt.{bound}")
+    if "source_grading" in mesh:
+        source_grading = _required_mapping(
+            mesh["source_grading"],
+            f"{setup_path}.mesh.source_grading",
+            {"d1", "factor"},
+            optional={"d0", "power"},
         )
+        _positive_number(source_grading["d1"], f"{setup_path}.mesh.source_grading.d1")
+        if "d0" in source_grading:
+            _nonnegative_number(
+                source_grading["d0"], f"{setup_path}.mesh.source_grading.d0"
+            )
+        _positive_number(
+            source_grading["factor"], f"{setup_path}.mesh.source_grading.factor"
+        )
+        if "power" in source_grading:
+            _positive_number(
+                source_grading["power"], f"{setup_path}.mesh.source_grading.power"
+            )
 
     boundaries = _non_empty_list(
         setup["boundary_conditions"], f"{setup_path}.boundary_conditions"
@@ -1922,13 +1934,15 @@ def _validate_starter_setup(
     receiver = _required_mapping(
         acquisition["receiver_group"],
         f"{setup_path}.acquisition.receiver_group",
-        {"name", "device_name", "component", "coordinate_line"},
+        {"name", "component", "coordinate_line"},
+        optional={"device_name"},
     )
     _string(receiver["name"], f"{setup_path}.acquisition.receiver_group.name")
-    _string(
-        receiver["device_name"],
-        f"{setup_path}.acquisition.receiver_group.device_name",
-    )
+    if "device_name" in receiver:
+        _string(
+            receiver["device_name"],
+            f"{setup_path}.acquisition.receiver_group.device_name",
+        )
     component = _required_mapping(
         receiver["component"],
         f"{setup_path}.acquisition.receiver_group.component",
@@ -1994,18 +2008,20 @@ def _validate_starter_setup(
     )
 
     _required_mapping(
-        setup["discretization"],
+        setup.get("discretization", {}),
         f"{setup_path}.discretization",
         set(),
     )
     solver = _required_mapping(
-        setup["solver"],
+        setup.get("solver", {}),
         f"{setup_path}.solver",
-        {"tolerance", "grids"},
-        optional={"solver", "max_iter", "precision"},
+        set(),
+        optional={"solver", "max_iter", "precision", "tolerance", "grids"},
     )
-    _positive_number(solver["tolerance"], f"{setup_path}.solver.tolerance")
-    _positive_integer(solver["grids"], f"{setup_path}.solver.grids")
+    if "tolerance" in solver:
+        _positive_number(solver["tolerance"], f"{setup_path}.solver.tolerance")
+    if "grids" in solver:
+        _positive_integer(solver["grids"], f"{setup_path}.solver.grids")
     if "solver" in solver:
         selector = _string(solver["solver"], f"{setup_path}.solver.solver")
         if selector not in _SOLVER_SELECTORS and not _GMRES_RESTART.fullmatch(selector):
@@ -2042,16 +2058,28 @@ def _validate_starter_setup(
         vtk_data = _required_mapping(
             vtk_output,
             f"{setup_path}.job.outputs.vtk[{index}]",
-            {"name", "fields", "properties", "upscale"},
-            optional={"path", "show_pml", "format", "order", "parts"},
+            {"fields"},
+            optional={
+                "name",
+                "properties",
+                "upscale",
+                "path",
+                "show_pml",
+                "format",
+                "order",
+                "parts",
+            },
         )
         vtk_path = f"{setup_path}.job.outputs.vtk[{index}]"
-        _string(vtk_data["name"], f"{vtk_path}.name")
+        if "name" in vtk_data:
+            _string(vtk_data["name"], f"{vtk_path}.name")
         _string_tuple(vtk_data["fields"], f"{vtk_path}.fields")
-        _string_tuple(vtk_data["properties"], f"{vtk_path}.properties")
-        upscale = _integer(vtk_data["upscale"], f"{vtk_path}.upscale")
-        if upscale < 0 or upscale > 2:
-            raise CatalogValidationError(f"{vtk_path}.upscale must be from 0 to 2")
+        if "properties" in vtk_data:
+            _string_tuple(vtk_data["properties"], f"{vtk_path}.properties")
+        if "upscale" in vtk_data:
+            upscale = _integer(vtk_data["upscale"], f"{vtk_path}.upscale")
+            if upscale < 0 or upscale > 2:
+                raise CatalogValidationError(f"{vtk_path}.upscale must be from 0 to 2")
         if "path" in vtk_data:
             _repository_path(vtk_data["path"], f"{vtk_path}.path")
         if "show_pml" in vtk_data:

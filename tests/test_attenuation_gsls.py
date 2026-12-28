@@ -23,6 +23,84 @@ GSLS_FS = {
 GSLS_BAND = {"frequency_min": 2.0, "frequency_max": 40.0}
 
 
+def test_short_frequency_names_export_solver_keys_and_roundtrip():
+    config = fs.AttenuationConfig(
+        "gsls", f_ref=10 * u.Hz, f_min=2 * u.Hz, f_max=0.04 * u.kHz, mechanisms=3
+    )
+    expected = {
+        "model": "gsls",
+        "reference_frequency": {"value": 10, "units": "Hz"},
+        "frequency_min": {"value": 2, "units": "Hz"},
+        "frequency_max": {"value": 0.04, "units": "kHz"},
+        "mechanisms": 3,
+    }
+    assert config.to_fs() == expected
+    assert config.extra == {}
+    assert config.fs_extra() == {
+        k: v for k, v in expected.items() if k not in ("model", "reference_frequency")
+    }
+
+    model = fs.LayeredModel(dimension=2, x_limits=[0, 1])
+    model.add_surface(name="top", depth=0)
+    model.add_layer(name="rock", properties={"vp": 1500, "rho": 1000, "qp": 30})
+    model.add_surface(name="bottom", depth=1)
+    model.attenuation = config
+    restored = fs.LayeredModel.from_fs(model.to_fs()).attenuation
+    assert restored.to_fs() == expected
+    assert restored.f_ref == expected["reference_frequency"]
+    assert restored.f_min == expected["frequency_min"]
+    assert restored.f_max == expected["frequency_max"]
+
+
+def test_frequency_aliases_share_one_writable_value():
+    config = fs.AttenuationConfig("gsls", 10, frequency_min=2, frequency_max=40)
+    assert config.f_ref == config.f0 == config.reference_frequency == 10
+    assert config.f_min == 2
+    assert config.f_max == 40
+    config.f_ref, config.f_min, config.f_max = 12, 4, 48
+    assert config.f0 == config.reference_frequency == 12
+    assert config.frequency_min == 4
+    assert config.frequency_max == 48
+    config.f0 = 14
+    assert config.f_ref == 14
+    config.reference_frequency, config.frequency_min, config.frequency_max = 8, 2, 32
+    assert (config.f_ref, config.f_min, config.f_max) == (8, 2, 32)
+    assert config.to_fs() == {
+        "model": "gsls",
+        "reference_frequency": 8,
+        "frequency_min": 2,
+        "frequency_max": 32,
+    }
+
+
+@pytest.mark.parametrize(
+    "aliases",
+    [
+        {"f_ref": 10, "reference_frequency": 10},
+        {"f_ref": 10, "f0": 10},
+        {"f_min": 2, "frequency_min": 2},
+        {"f_max": 40, "frequency_max": 40},
+    ],
+)
+def test_duplicate_frequency_aliases_are_rejected(aliases):
+    with pytest.raises(ValueError, match="only one"):
+        fs.AttenuationConfig("gsls", **aliases)
+    with pytest.raises(ValueError, match="only one"):
+        fs.AttenuationConfig.from_fs({"model": "gsls", **aliases})
+
+
+def test_short_names_load_from_mappings_and_validate_after_mutation():
+    config = fs.AttenuationConfig.from_fs(
+        {"model": "gsls", "f_min": 2, "f_max": 40, "f_ref": 10}
+    )
+    assert config.to_fs() == {"model": "gsls", "reference_frequency": 10, **GSLS_BAND}
+    config.f_max = 2
+    with pytest.raises(ValueError, match="f_min < f_max"):
+        config.to_fs()
+    with pytest.raises(ValueError, match="only one"):
+        fs.AttenuationConfig("gsls", f_min=2, extra=GSLS_BAND)
+
+
 def test_gsls_config_roundtrips_dict_object_dict():
     source = copy.deepcopy(GSLS_FS)
 
@@ -75,17 +153,17 @@ def test_gsls_fields_are_not_exported_for_other_models():
 @pytest.mark.parametrize(
     "fields,error,match",
     [
-        ({}, ValueError, "frequency_min and frequency_max"),
-        ({"frequency_min": 2.0}, ValueError, "missing frequency_max"),
+        ({}, ValueError, "f_min and f_max"),
+        ({"frequency_min": 2.0}, ValueError, "missing f_max"),
         (
             {"frequency_min": 40.0, "frequency_max": 2.0},
             ValueError,
-            "frequency_min < frequency_max",
+            "f_min < f_max",
         ),
         (
             {"frequency_min": 5.0, "frequency_max": 5.0},
             ValueError,
-            "frequency_min < frequency_max",
+            "f_min < f_max",
         ),
         ({**GSLS_BAND, "reference_frequency": 50.0}, ValueError, "in the band"),
         ({**GSLS_BAND, "f0": {"value": 1.0, "units": "Hz"}}, ValueError, "in the band"),
@@ -111,7 +189,7 @@ def test_gsls_rejects_invalid_solver_payloads(fields, error, match):
 def test_gsls_constructor_defers_missing_band_to_export():
     config = AttenuationConfig(model="gsls", mechanisms=3)
 
-    with pytest.raises(ValueError, match="frequency_min and frequency_max"):
+    with pytest.raises(ValueError, match="f_min and f_max"):
         config.to_fs()
 
     config.frequency_min = 2.0
@@ -120,7 +198,7 @@ def test_gsls_constructor_defers_missing_band_to_export():
 
 
 def test_gsls_constructor_rejects_inverted_band_and_typed_extra_conflict():
-    with pytest.raises(ValueError, match="frequency_min < frequency_max"):
+    with pytest.raises(ValueError, match="f_min < f_max"):
         AttenuationConfig(model="gsls", frequency_min=40.0, frequency_max=2.0)
 
     with pytest.raises(ValueError, match="both"):
@@ -162,7 +240,7 @@ def test_model_typed_attenuation_rejects_invalid_assignment_without_mutation():
     model = ModelBase(name="model", dimension=2, attenuation_model="none")
     with pytest.raises(TypeError, match="AttenuationConfig"):
         model.attenuation = "gsls"
-    with pytest.raises(ValueError, match="frequency_min and frequency_max"):
+    with pytest.raises(ValueError, match="f_min and f_max"):
         model.attenuation = AttenuationConfig(model="gsls")
     assert model.to_fs()["attenuation"] == {"model": "none"}
 
@@ -208,7 +286,7 @@ def test_transient_job_accepts_gsls_and_exports_band(tmp_path):
 
 
 def test_transient_job_rejects_gsls_without_band(tmp_path):
-    with pytest.raises(ValueError, match="frequency_min and frequency_max"):
+    with pytest.raises(ValueError, match="f_min and f_max"):
         _transient_job(tmp_path, "gsls")
 
 
@@ -231,7 +309,7 @@ def test_transient_job_runs_kjartansson_lossless_with_one_notice(tmp_path):
     assert len(notices) == 1
     assert notices[0].severity == "warning"
     assert "runs without attenuation" in notices[0].message
-    assert "AttenuationConfig('gsls'" in notices[0].hint
+    assert "AttenuationConfig('gsls', f_min=..., f_max=...)" in notices[0].hint
     job.validate(raise_errors=True)
 
 

@@ -59,11 +59,16 @@ Assign a complete transient attenuation law with its physical fitting band:
 .. code-block:: python
 
    model.attenuation = fs.AttenuationConfig(
-       model               = "gsls",
-       reference_frequency = 10 * fs.ureg.Hz,
-       frequency_min       = 10 * fs.ureg.Hz,
-       frequency_max       = 200 * fs.ureg.Hz,
+       "gsls",
+       f_ref=10 * fs.ureg.Hz,
+       f_min=10 * fs.ureg.Hz,
+       f_max=200 * fs.ureg.Hz,
    )
+
+Choose ``f_min`` and ``f_max`` to cover the source spectrum. The fitting band
+must include ``f_ref``, the frequency at which the model velocities apply.
+It defaults to 10 Hz. The ``f_max`` on ``TimeIntegration`` controls the
+transient bandwidth independently.
 
 Layer properties supply ``Qp`` and ``Qs``. GSLS applies to Cartesian 2D/3D and axisymmetric 2D acoustic,
 elastic and coupled transients; axisymmetric elastic and coupled models relax the
@@ -434,8 +439,7 @@ integration step as ``initial_macro_step``.
 .. code-block:: python
 
    # sim already contains the coupled material, source geometry, and receivers.
-   sim.model.attenuation = fs.AttenuationConfig(
-       "gsls", frequency_min=2, frequency_max=32, reference_frequency=8)
+   sim.model.attenuation = fs.AttenuationConfig("gsls", f_ref=8, f_min=2, f_max=32)
    sim.BCs.append(fs.BoundaryCondition(
        name="bottom", boundaries=["zmax"], conditions=["pml:fixed"]))
    regional = fs.RegionalTimeStepping(

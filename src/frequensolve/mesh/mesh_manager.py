@@ -810,8 +810,8 @@ class MeshAdaptor(UnitInputs, ExtraFieldsMixin):
             aspect closure (native default True); False restores physical closure.
         f_low: Low frequency used for adaptation.
         f_high: High frequency used for adaptation.
-        f_adapt: Explicit physical frequency in hertz or a Pint quantity.
-            Required and positive for transient wave simulations.
+        f_adapt: Fixed adaptation frequency in hertz or a Pint quantity.
+            Transient jobs use ``TimeIntegration.f_max`` when omitted.
         adapt_order: Kept for compatibility; the solver ignores it. Element
             orders follow ``order`` and the ``hp`` rules.
         source_grading: Optional distance grading around sources.
@@ -1307,8 +1307,8 @@ class MeshManager:
                 layer settings override it.
             f_low: Low frequency used for adaptation.
             f_high: High frequency used for adaptation.
-            f_adapt: Explicit physical frequency in hertz or a Pint quantity.
-                Required and positive for transient wave simulations.
+            f_adapt: Fixed adaptation frequency in hertz or a Pint quantity.
+                Transient jobs use ``TimeIntegration.f_max`` when omitted.
             adapt_order: Kept for compatibility; the solver ignores it.
                 Element orders follow ``order`` and the ``hp`` rules.
             source_grading: Optional distance grading around sources; replaces
@@ -1487,11 +1487,15 @@ class MeshManager:
         self._adaptor().surface_gradings.append(grading)
         return grading
 
+    @staticmethod
+    def _default_adaptor() -> MeshAdaptor:
+        return MeshAdaptor(elems_per_wave=2.0, adapt_sources=1)
+
     def _adaptor(self) -> MeshAdaptor:
         """Return the mesh adaptor, creating the default one on first use."""
 
         if self.adapt is None:
-            self.adapt = MeshAdaptor(elems_per_wave=2.0, adapt_sources=1)
+            self.adapt = self._default_adaptor()
         return self.adapt
 
     def set_parallel(
@@ -1579,11 +1583,10 @@ class MeshManager:
         export_path = ctx.path
         if project_path is not None:
             project_path = Path(project_path).expanduser().resolve()
-        if self.adapt is None:
-            self.set_adapt(elems_per_wave=2.0, adapt_sources=1)
-
+        # Reading a job or saving the mesh must not modify the authoring state.
+        adapt = self.adapt if self.adapt is not None else self._default_adaptor()
         mesh_dict = {
-            "adapt": self.adapt.to_fs(ctx),
+            "adapt": adapt.to_fs(ctx),
         }
         if self.root_patch is not None:
             if self.mesh is not None or self.file is None:

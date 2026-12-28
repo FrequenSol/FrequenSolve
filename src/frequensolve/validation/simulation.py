@@ -234,9 +234,9 @@ def _validate_model(model: Any, ctx: _ValidationContext) -> None:
             "transient job runs without attenuation.",
             path="model.attenuation_model",
             hint="For transient attenuation, set model.attenuation = "
-            "fs.AttenuationConfig('gsls', frequency_min=..., frequency_max=...) "
+            "fs.AttenuationConfig('gsls', f_min=..., f_max=...) "
             "with a band containing the reference frequency (10 Hz unless "
-            "reference_frequency is set); set attenuation_model='none' to "
+            "f_ref is set). Set attenuation_model='none' to "
             "silence this notice.",
         )
 

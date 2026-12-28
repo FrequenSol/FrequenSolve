@@ -46,9 +46,7 @@ def build_starter(directory: Path):
     simulation += model
 
     simulation += model.hex_mesh_generator(n=[8, 4])
-    simulation.mesh.set_adapt(
-        elems_per_wave=2.0, order=4, f_low=5 * u.Hz, f_high=30 * u.Hz
-    )
+    simulation.mesh.set_adapt(elems_per_wave=2.0, order=4)
     simulation.mesh.set_source_grading(d1=0.08 * u.km, d0=0.02 * u.km, factor=2.0)
 
     simulation += fs.BoundaryCondition(conditions=["free"], boundaries=["z_min"])
