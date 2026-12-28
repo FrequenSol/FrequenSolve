@@ -1444,31 +1444,26 @@ use a tight solver tolerance and the raw ``gradient``. Configured smoothing
 and optimizer preconditioning do not alter this derivative. PML elements are excluded from sensitivities; the PML
 uses the outward extension of the boundary model, which is held fixed.
 
-``FWIOperatorJob``, and with it every ``ImagingProblem`` gradient, JVP, VJP and
-normal action, defaults to ``sensitivity_quadrature="wavefield"``: pullbacks
-integrate with the quadrature of the JVP, so ``J.H`` is the exact transpose of
-``J`` for supported active controls. ``"auto"`` is equivalent for every ``FWIOperatorJob`` action, which
-keeps native quadrature. ``ControlGradientJob`` defaults to ``"auto"``, which
-retains wavefield quadrature for meshed materials; only RTM images default to
-nodal tensor sensitivities (see below). Explicit
-``"material_intersections"`` evaluates volume pullbacks on wavefield/material-cell
-intersections. This experimental option leaves forward
-assembly, JVPs, face quadrature and wavefield DOFs unchanged, so its covector is
-an approximate continuous sensitivity and need not match a finite-difference
-check of the discrete objective. Compare both policies using the same material
-artifact and model; check objective reduction as well as the gradient image.
-Waveform and spectral receiver-probe diagonal contractions use the same selected
-policy as the gradient, with wavefield quadrature as the default. Probe fields
-share a bounded memory cache and spill to run-temporary files as needed;
-contractions tile source columns without changing forward-solve batching. They assemble all
-mixed contributions into the constrained control basis and MPI-reduce before
-squaring each source response separately. With intersections, these are positive
-preconditioner approximations, not exact discrete GN diagonals.
-Born/JVP, normal and WRI curvature/diagonal jobs retain ``"wavefield"`` by default
-and reject an explicit request for intersections. Intersection
-geometry is cached with bounded per-worker storage; uncut elements keep the
-ordinary rule. Coarse material meshes generally incur only the tree lookup,
-while cut-element work grows with the number of intersected leaves.
+A single wave element can span several material cells. For frequency-domain
+inversion with meshed controls, the solver splits volume integrals along
+those boundaries by default. A fine control can then contribute even when
+none of the original wavefield quadrature points lie inside its support.
+See `Material-aware volume assembly`_ for the supported configurations.
+
+Keep the default ``sensitivity_quadrature="wavefield"`` on
+``FWIOperatorJob``. It follows the **actual assembly rule**, including any
+material intersections. The JVP and VJP then use the same integration
+points. The same holds for ``"auto"`` on FWI operators.
+``ControlGradientJob`` uses ``"auto"`` and can also sample RTM tensor
+images at their nodes.
+
+If you explicitly choose wavefield-only assembly, setting
+``sensitivity_quadrature="material_intersections"`` changes only the
+volume pullback. It can then disagree with the discrete objective's
+finite differences. Receiver-probe diagonals computed this way are
+approximate preconditioners. Born, normal and WRI curvature jobs
+use the assembly rule. They reject a separate request to refine the
+pullback alone.
 
 Transient FWI
 -------------
@@ -4244,7 +4239,7 @@ Tensor-point sensitivities
 
 ``ControlGradientJob``'s default ``sensitivity_quadrature="auto"`` samples
 tensor-hat volume sensitivities at control nodes without cell-volume weights
-for RTM images only. Every ``FWIOperatorJob`` action keeps native quadrature under ``auto``,
+for RTM images with wavefield-only assembly. Every ``FWIOperatorJob`` action keeps native quadrature under ``auto``,
 so FWI gradients are exact coefficient covectors of the discrete objective (the
 transpose of the JVP, as optimizers, Taylor tests and regularization weights
 require); pass ``sensitivity_quadrature="tensor_points"`` to sample FWI
@@ -4264,14 +4259,24 @@ uses nodal input; explicit input vectors retain their configured input role.
 Material-aware volume assembly
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-For meshed-material seismic models, opt in with
-``fs.Discretization(material_quadrature="material_intersections")`` and
-``Solver.forms_backend="cpu"`` (the default). This uses the common material/wave
-cell rule for volume assembly and coefficient derivatives, including curved
-geometry. Standard assembly remains the default. Faces retain their native rule;
-tensor/depth partitions are not implemented. Leave sensitivity quadrature at
-``auto`` or ``wavefield`` to inherit the assembly rule. Total DPG Gram/test-map
-derivatives still require the separately supported ``gram_derivative="total"``.
+With meshed material properties, frequency-domain seismic jobs use
+material intersections by default for Gauss quadrature with automatic
+or CPU assembly. The solver integrates over the parts of each wave
+element that fall inside individual material cells. This also applies
+to meshed model extensions. Uncut elements keep the original rule.
+More cuts can increase assembly time. The linear solve can still run
+on a GPU when assembly runs on the CPU.
+
+Transient jobs, explicitly selected GPU assembly, Ainsworth quadrature,
+explicit tensor-point sampling and models without meshed properties
+keep their existing integration rules. Face quadrature and the sampling
+grid of a Cartesian extended image are independent of this choice.
+
+Use ``fs.Discretization(material_quadrature="wavefield")`` to reproduce
+the earlier volume rule. To estimate integration error, keep the
+control mesh fixed and compare gradients as you refine the wave mesh.
+Total DPG Gram derivatives still require ``gram_derivative="total"``
+on supported jobs.
 
 
 Native material mass metric

@@ -16,14 +16,14 @@ assume the rest of their section.
 | 0 Getting started | `00_getting_started` | A minimal first-run script and notebook. |
 | 1 Modeling basics | `01_modeling_basics` | One model, step by step: acoustic, elastic, poroelastic, and coupled media; 2D, 2.5D, 3D, and axisymmetric models. |
 | 2 Sites | `02_sites` | Running on the cloud, on HPC clusters, and locally; saving and reloading projects and jobs. |
-| 3 Models and materials | `03_models_and_materials` | Units, material parameterizations, building models, and coordinate systems. |
+| 3 Models and materials | `03_models_and_materials` | Units, material parameterizations, building models, coordinate systems, and anisotropy. |
 | 4 Meshing | `04_meshing` | Adaptive meshing from coarse starting meshes, a coastal wedge, gradings, and borehole meshes. |
-| 5 Acquisition | `05_acquisition` | Receivers and DAS, sources and moment-tensor mechanisms, and moving sources and receivers. |
-| 6 Time domain | `06_time_domain` | Frequency-domain versus transient modeling, PMLs, time-integration schemes, explicit versus implicit cost, and local time stepping. |
+| 5 Acquisition | `05_acquisition` | Receivers and DAS, sources and moment-tensor mechanisms, moving acquisition, and instrument response. |
+| 6 Time domain | `06_time_domain` | Frequency-domain versus transient modeling, PMLs, time-integration schemes, explicit versus implicit cost, local time stepping, and attenuation. |
 | 7 Interfaces and boreholes | `07_interfaces_and_boreholes` | Gravity and wetted surfaces, fractures, and cased boreholes. |
-| 8 Outputs | `08_outputs` | Traces, ParaView/VTK output, and P/S wave-mode decomposition. |
-| 9 Imaging | `09_imaging` | Objectives and gradients, RTM and LSRTM, FWI, control types, imaging parameterizations, [Cartesian extended images](09_imaging/07_cartesian_extended_images.ipynb), and [extended imaging](09_imaging/advanced/02_extended_imaging.ipynb). |
-| 10 Performance | `10_performance` | Diagnostics and habits for scaling up. |
+| 8 Outputs | `08_outputs` | Traces, ParaView/VTK output, P/S wave-mode decomposition, first arrivals, and dispersion. |
+| 9 Imaging | `09_imaging` | Objectives and gradients, RTM and LSRTM, frequency and time-domain FWI, recorded data, control types, regularization, source inversion, [Cartesian extended images](09_imaging/07_cartesian_extended_images.ipynb), and [transient lag gathers](09_imaging/advanced/02_extended_imaging.ipynb). |
+| 10 Performance | `10_performance` | Wall time, memory, solver settings, encoded shots, and checkpoints. |
 
 ## Running the notebooks
 
@@ -33,4 +33,4 @@ assume the rest of their section.
 3. Run the cells in order. Each notebook writes its project under `./scratch/<name>` next to the notebook. If a solver
    cell fails, the job's `logs/` and `results/` folders in that project show why.
 
-The Sphinx documentation links these notebooks as downloads; it does not execute them.
+The [tutorial index](../docs/source/tutorials/index.rst) lists dependencies for each notebook.

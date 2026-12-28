@@ -22,6 +22,12 @@ class Discretization(ExtraFieldsMixin):
     supporting backends. Other element shapes and boundary integrals retain
     their existing rules. The default is ``quadrature="gauss"``.
 
+    With meshed material properties, frequency-domain Gauss integration
+    splits volume integrals at material cell boundaries by default for CPU
+    or automatic assembly. Use ``material_quadrature="wavefield"`` to keep
+    the original wavefield points. This setting is separate from the
+    sampling grid of a Cartesian image.
+
     Raises:
         ValueError: If legacy ``order`` is supplied here instead of through mesh
             adaptivity.

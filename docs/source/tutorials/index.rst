@@ -1,19 +1,17 @@
 Tutorials
 =========
 
-The tutorial notebooks live under `tutorials
-<https://github.com/FrequenSol/FrequenSolve/tree/v2/tutorials>`__
-in the GitHub repository. They are linked from the documentation site as
-notebook files rather than rendered or executed during the Sphinx build. This
-keeps documentation builds independent of local solver, cloud, and :term:`HPC`
-availability.
+Download a notebook below or browse the
+`tutorials directory <https://github.com/FrequenSol/FrequenSolve/tree/next/tutorials>`__.
+The saved figures and tables come from local runs. The starter, cloud and HPC
+notebooks show the setup steps only. You choose when to submit those jobs.
 
 Running a Notebook
 ------------------
 
 1. Install the :term:`Python API` and any extras listed in the notebook table below.
 2. Download the notebook from this page or the `FrequenSolve repository
-   <https://github.com/FrequenSol/FrequenSolve/tree/v2/tutorials>`__.
+   <https://github.com/FrequenSol/FrequenSolve/tree/next/tutorials>`__.
 3. Open it in JupyterLab, Jupyter Notebook, VS Code, or another notebook
    environment.
 4. Configure a default :term:`site` before running solver cells. Ordinary
@@ -28,33 +26,17 @@ The Requirements column below lists prerequisites in addition to the base
 ``frequensolve`` install. Terms such as :term:`EPW`, :term:`PML`, :term:`DAS`,
 :term:`RTM`, and :term:`FWI` are defined in :doc:`../glossary`.
 
-How to Use These Tutorials
---------------------------
-
-The notebooks are ordered as a learning path. Start with acoustic modeling even
-if your target problem is elastic, :term:`poroelastic`, or coupled: the first
-tutorial introduces the project layout, layered model vocabulary, generated
-meshes, acquisition objects, jobs, traces, logs, and :term:`ParaView output`.
-Later notebooks reuse that same shape and add one idea at a time.
-
-Each tutorial should leave the reader with three concrete artifacts:
-
-1. A small project directory whose generated inputs can be inspected.
-2. One submitted job cell that returns a result and leaves logs/results in
-   place for inspection.
-3. A plotted or listed result that shows what the selected option changed.
-
-The companion user-guide pages define the catalog-style tables and conceptual
-reference material; the notebooks show the same concepts in complete runnable
-workflows.
-
 Learning Path
 -------------
 
-Read Section 1 first; after that, the sections can be read in any order. Notebooks
-in an ``advanced/`` folder assume the rest of their section. Section 0
-(``tutorials/00_getting_started``) is the minimal first-run script described in
-:doc:`../acoustic_starter`.
+Start with Section 1 to build a simulation, run it at your site and read the
+result. The later sections can be read in any order. The advanced examples
+assume familiarity with the earlier material in their section.
+
+For the shortest route to a first submission, download the
+:download:`starter notebook <../../../tutorials/00_getting_started/acoustic_starter.ipynb>`
+and its :download:`companion module <../../../tutorials/00_getting_started/acoustic_starter.py>`
+into the same directory. See :doc:`../acoustic_starter` for the command-line workflow.
 
 Modeling Basics
 ---------------
@@ -143,6 +125,10 @@ Models and Materials
      - Topography, surface-relative coordinates, and surface-normal components.
      - ``visual`` plus a configured site.
      - :download:`04_coordinate_systems.ipynb <../../../tutorials/03_models_and_materials/04_coordinate_systems.ipynb>`
+   * - 3.5 Anisotropic Media
+     - Measure the directional dependence of wave speed.
+     - Configured site and ``visual``.
+     - :download:`05_anisotropic_media.ipynb <../../../tutorials/03_models_and_materials/05_anisotropic_media.ipynb>`
 
 Meshing
 -------
@@ -195,6 +181,10 @@ Acquisition tutorials
      - Moving sources and receivers, Doppler shift, and towed streamers.
      - ``visual`` plus a configured site.
      - :download:`03_moving_acquisition.ipynb <../../../tutorials/05_acquisition/03_moving_acquisition.ipynb>`
+   * - 5.4 Source Signatures And Instrument Response
+     - Apply source and instrument responses to synthetic traces.
+     - Configured site and Matplotlib.
+     - :download:`04_source_signatures.ipynb <../../../tutorials/05_acquisition/04_source_signatures.ipynb>`
 
 Time Domain
 -----------
@@ -223,6 +213,10 @@ Time Domain
      - Global versus local time stepping on a model with a thin, fast layer.
      - ``visual`` plus a configured site.
      - :download:`04_local_time_stepping.ipynb <../../../tutorials/06_time_domain/04_local_time_stepping.ipynb>`
+   * - 6.5 Attenuation In Time-Domain Runs
+     - Compare attenuating and lossless propagation.
+     - Configured site and Matplotlib.
+     - :download:`05_attenuation_in_time_domain.ipynb <../../../tutorials/06_time_domain/05_attenuation_in_time_domain.ipynb>`
    * - 6.A1 Spectral Derivatives And Smooth Time Windows
      - Frequency derivatives of the wavefield as smooth time windows.
      - ``visual`` plus a configured site.
@@ -275,6 +269,10 @@ Output tutorials
      - P and S parts of the particle velocity in VTU and trace outputs.
      - ``visual`` plus a configured site.
      - :download:`03_wave_mode_decomposition.ipynb <../../../tutorials/08_outputs/03_wave_mode_decomposition.ipynb>`
+   * - 8.4 Trace Analysis
+     - Pick first arrivals, measure time shifts and estimate dispersion.
+     - Configured site and Matplotlib.
+     - :download:`04_trace_analysis.ipynb <../../../tutorials/08_outputs/04_trace_analysis.ipynb>`
 
 Imaging
 -------
@@ -292,11 +290,11 @@ Imaging
      - Configured site.
      - :download:`01_objectives_and_gradients.ipynb <../../../tutorials/09_imaging/01_objectives_and_gradients.ipynb>`
    * - 9.2 RTM And LSRTM
-     - :term:`RTM` and least-squares RTM on a Marmousi-like model.
+     - :term:`RTM` and least-squares RTM on a folded and faulted model.
      - Configured site.
      - :download:`02_rtm_and_lsrtm.ipynb <../../../tutorials/09_imaging/02_rtm_and_lsrtm.ipynb>`
    * - 9.3 Full-Waveform Inversion
-     - Multi-stage :term:`FWI` from a smooth starting model.
+     - Refine the control mesh across :term:`FWI` bands and check the fit with a transient shot.
      - Configured site.
      - :download:`03_fwi.ipynb <../../../tutorials/09_imaging/03_fwi.ipynb>`
    * - 9.4 Control Types
@@ -307,6 +305,10 @@ Imaging
      - Elastic parameter charts, cross-talk, and mixed control spaces.
      - Configured site.
      - :download:`05_imaging_parameterizations.ipynb <../../../tutorials/09_imaging/05_imaging_parameterizations.ipynb>`
+   * - 9.6 Imaging Recorded Data
+     - Read SPS geometry and SEG-Y traces, then estimate the source wavelet during FWI.
+     - Configured site, Matplotlib and ``seismic-io``.
+     - :download:`06_imaging_recorded_data.ipynb <../../../tutorials/09_imaging/06_imaging_recorded_data.ipynb>`
    * - 9.7 Cartesian Extended Images
      - Compare Vp and Vs gathers from one coupled migration and filter along half-offset.
      - Configured site with extended FWI imaging and Matplotlib.
@@ -315,10 +317,22 @@ Imaging
      - Misfits against cycle skipping and outliers.
      - Configured site.
      - :download:`01_misfits.ipynb <../../../tutorials/09_imaging/advanced/01_misfits.ipynb>`
-   * - 9.A2 Extended Imaging
-     - Time-lag and subsurface-offset extended images.
-     - Configured site.
+   * - 9.A2 Transient Extended Imaging
+     - Migrate transient pressure reflections and interpret time-lag gathers.
+     - Configured site with CPU transient imaging and Matplotlib.
      - :download:`02_extended_imaging.ipynb <../../../tutorials/09_imaging/advanced/02_extended_imaging.ipynb>`
+   * - 9.A3 Regularization And Resolution
+     - Compare regularization strengths and their effect on resolution.
+     - Configured site, Matplotlib and pandas.
+     - :download:`03_regularization_and_uncertainty.ipynb <../../../tutorials/09_imaging/advanced/03_regularization_and_uncertainty.ipynb>`
+   * - 9.A4 Source Inversion
+     - Recover a source position and force and track convergence.
+     - Configured site, Matplotlib and pandas.
+     - :download:`04_source_inversion.ipynb <../../../tutorials/09_imaging/advanced/04_source_inversion.ipynb>`
+   * - 9.A5 Time-Domain FWI
+     - Invert transient pressure records over successive frequency bands.
+     - Configured site and Matplotlib.
+     - :download:`05_time_domain_fwi.ipynb <../../../tutorials/09_imaging/advanced/05_time_domain_fwi.ipynb>`
 
 Performance
 -----------
@@ -332,9 +346,13 @@ Performance
      - Requirements
      - File
    * - 10.1 Performance
-     - Run timings, resources, problem size, and source and receiver grouping.
+     - Measure wall time and memory while changing source and receiver grouping.
      - Configured site.
      - :download:`01_performance.ipynb <../../../tutorials/10_performance/01_performance.ipynb>`
+   * - 10.2 Solver Settings, Encoded Shots And Checkpoints
+     - Compare RTM images, measure the cost of encoding and resume a transient simulation.
+     - Configured site, Matplotlib and pandas.
+     - :download:`02_solver_settings_and_encoding.ipynb <../../../tutorials/10_performance/02_solver_settings_and_encoding.ipynb>`
 
 Related User Guide Pages
 ------------------------

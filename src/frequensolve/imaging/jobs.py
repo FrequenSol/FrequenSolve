@@ -1471,8 +1471,9 @@ class FWIOperatorJob(_ImagingJobBase):
             ``"auto"`` is equivalent: it keeps native quadrature for every
             ``fwi_operator`` action. Explicit ``"tensor_points"`` samples
             tensor-hat controls at their nodes without cell-volume weights;
-            explicit ``"material_intersections"`` selects approximate
-            continuous pullbacks.
+            ``"material_intersections"`` changes only the pullback when
+            assembly uses wavefield points alone. With meshed properties,
+            the default already follows material cuts in assembly.
         gram_derivative: Optional ``control_sensitivities.gram_derivative``.
         outputs: Optional output requests.
     """
@@ -3188,7 +3189,9 @@ class ControlGradientJob(_ImagingJobBase):
             (including receiver-probe diagonals); other kinds keep native
             quadrature. Explicit ``"wavefield"`` keeps exact coefficient
             derivatives for ``rtm``; explicit ``"material_intersections"``
-            selects approximate continuous RTM pullbacks.
+            selects approximate RTM pullbacks with wavefield-only
+            assembly. Intersected assembly uses its own coefficient
+            rule for both ``"auto"`` and ``"wavefield"``.
         gram_derivative: ``"frozen"`` or ``"total"`` DPG Gram dependence.
         current: Optional control-coefficient override file.
         active: Optional ordered unqualified control subspace.
