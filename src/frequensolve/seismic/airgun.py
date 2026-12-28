@@ -169,7 +169,7 @@ class AirgunSignature:
 
         Each source injects the airgun's total volume rate. A plain 2D
         simulation spreads it over the simulation's ``line_length`` (default
-        1 km), so set the out-of-plane length there, for example
+        1 m), so set the out-of-plane length there, for example
         ``project.new_simulation(..., dimension=2, line_length=100 * u.m)``.
         Coordinate values retain the usual acquisition coordinate units.
         Receivers/encoding can be added to the returned Acquisition normally.

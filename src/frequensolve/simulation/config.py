@@ -35,9 +35,9 @@ class SimulationConfig:
        dimension (int | float | str): Dimension of the simulator (2D, 2.5D, or 3D).
        axisymmetric (bool): Whether a 2D/2.5D simulation uses axisymmetric geometry.
        line_length (pint.Quantity | dict | None): Out-of-plane length L of a
-          plain 2D simulation, such as ``Q_(1, "km")`` or
-          ``{"value": 1, "units": "km"}``. ``None`` keeps the solver default
-          of 1 km. Each 2D point source of strength A is a line source of
+          plain 2D simulation, such as ``Q_(1, "m")`` or
+          ``{"value": 1, "units": "m"}``. ``None`` keeps the solver default
+          of 1 m. Each 2D point source of strength A is a line source of
           density A/L along the omitted axis, for every source kind. 2.5D,
           axisymmetric and 3D simulations reject it.
     """
@@ -81,7 +81,7 @@ class SimulationConfig:
             # Saved solver inputs keep the solver's bare-number unit for lengths, km.
             if not (isinstance(value, Real) and _units_known(value)):
                 raise ValueError(
-                    "line_length needs length units, for example Q_(1, 'km')"
+                    "line_length needs length units, for example Q_(1, 'm')"
                 )
             value = Q_(float(value), "km")
         try:

@@ -474,9 +474,9 @@ the constitutive (stress) test.
 - 2.5D: the out-of-plane derivative of the test is the formulation's algebraic
   factor `i*k_y`, so `M_iy` loads the momentum value and `M_ix`, `M_iz` load the
   in-plane gradient. All six components are used.
-- Ordinary planar 2D keeps the shared omitted-thickness convention: force and
-  moment kinds are distributed over 1 km (a 250 kN force is a 250 N/m line force);
-  acoustic `volume_injection` uses 1 m. 2.5D, cylindrical, and 3D sources are not
+- Ordinary planar 2D distributes every point strength over the simulation
+  `line_length` (default 1 m). A 250 kN force gives a 250 kN/m line force
+  at the default. 2.5D, cylindrical, and 3D sources are not
   rescaled.
 - Unsupported layouts fail instead of producing a wrong amplitude: elastic
   `scalar`, `monopole`, and `tensor` sources in the axisymmetric and torsional DPG
@@ -687,7 +687,7 @@ group is rejected when the objective is configured.
 
 Use `pressure_monopole` for a wavelet applied directly to the pressure equation:
 `beta*p_tt - div(rho^-1 grad(p)) = S(t)*delta`. Amplitude `S` defaults to
-1 m^3/s^2; planar 2D spreads it over a fixed 1 m invariant thickness. In a
+1 m^3/s^2; planar 2D spreads it over the simulation `line_length` (default 1 m). In a
 homogeneous 3D medium (including an on-axis axisymmetric source), the direct
 pressure pulse preserves the signature up to delay and geometrical spreading.
 Planar 2D propagation and heterogeneous media can change the received shape.

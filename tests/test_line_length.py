@@ -15,7 +15,7 @@ def project_at(tmp_path):
     return fs.Project(name="p", path=tmp_path / "p")
 
 
-def test_default_leaves_the_solver_default_of_one_kilometre(tmp_path):
+def test_omitted_line_length_uses_the_one_metre_solver_default(tmp_path):
     sim = project_at(tmp_path).new_simulation(name="s", physics="acoustic", dimension=2)
     assert sim.line_length is None
     assert "line_length" not in sim.to_fs()

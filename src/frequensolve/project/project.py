@@ -437,7 +437,7 @@ class Project:
                 ``axisymmetric``, ``azimuthal_mode``, ``line_length``, ``units``,
                 ``unit_config``, and ``default_units``; remaining keys are passed
                 through as simulation ``extra`` fields. ``line_length`` is the
-                out-of-plane length L of a plain 2D simulation (default 1 km):
+                out-of-plane length L of a plain 2D simulation (default 1 m):
                 each 2D point source of strength A loads the line density A/L.
 
         Returns:

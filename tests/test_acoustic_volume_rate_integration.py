@@ -107,7 +107,7 @@ def _run(tmp_path, method, density, source_units, airgun=None, line_length=None)
     omega = 2 * np.pi * frequencies
     # Planar 2D spreads Q over the simulation's line length L, giving line rate Q / L.
     # exp(+i omega t): outgoing H_0^(2), pressure = rho*omega*(Q / L)/4 * H_0^(2).
-    length = 1000.0 if line_length is None else line_length.to("m").magnitude
+    length = 1.0 if line_length is None else line_length.to("m").magnitude
     expected = (
         density
         * 1000
@@ -138,9 +138,21 @@ def test_airgun_signature_against_planar_green_function(tmp_path):
 
 @pytest.mark.parametrize("density", [1.0, 2.2])
 def test_absolute_amplitude_phase_and_formulation_agreement(tmp_path, density):
-    # The default line length and an explicit 1 km must agree.
+    # The default line length and an explicit 1 m must agree.
     first = _run(tmp_path, "Galerkin", density, 0.0025 * u.m**3 / u.s)
-    second = _run(tmp_path, "DPG", density, 2500 * u.cm**3 / u.s, line_length=1 * u.km)
+    second = _run(tmp_path, "DPG", density, 2500 * u.cm**3 / u.s, line_length=1 * u.m)
     np.testing.assert_allclose(
         first, second, rtol=0.003, atol=5e-6 * np.abs(first).max()
+    )
+
+
+def test_explicit_kilometre_gives_the_same_line_rate_as_one_thousandth_the_load(
+    tmp_path,
+):
+    default = _run(tmp_path / "default", "DPG", 1.0, 0.001 * u.m**3 / u.s)
+    extended = _run(
+        tmp_path / "extended", "DPG", 1.0, 1 * u.m**3 / u.s, line_length=1 * u.km
+    )
+    np.testing.assert_allclose(
+        default, extended, rtol=0.003, atol=5e-6 * np.abs(default).max()
     )

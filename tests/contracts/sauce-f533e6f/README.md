@@ -142,3 +142,6 @@ definitions keep their existing provenance.
 The acquisition v1 and v2 schemas include the update from
 `FrequenSol/Sauce@b625ba5dd87c60233ddebe55790c58846303d037` for
 `kind="force"` and its compatibility alias `"vector"`, including force footprints.
+
+The acquisition descriptions also reflect the 1 m default for plain 2D
+`line_length`. Explicit lengths continue to set the line density.

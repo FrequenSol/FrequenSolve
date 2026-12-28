@@ -38,7 +38,7 @@ existing acoustic ``volume_injection`` source and source-spectrum contract:
 
 Add receivers and source encoding to ``acq`` normally. Each source injects the
 airgun's total volume rate. A plain 2D simulation spreads it over the
-simulation's ``line_length`` (default 1 km; see
+simulation's ``line_length`` (default 1 m; see
 :ref:`simulation dimensions <user-guide-simulation-dimensions>`), for example
 ``project.new_simulation(..., dimension=2, line_length=100 * u.m)``. This does
 not equate 2D line-source spreading with a 3D airgun at every range. These sources currently require acoustic physics and
@@ -501,9 +501,10 @@ Without a physical strength, a source uses its kind's default strength:
   ``gradient``, ``dipole`` and ``tensor``: 1e9 N·m.
 
 These are point strengths in every dimension. A plain 2D simulation spreads each
-one over its ``line_length`` L (default 1 km), the same for every kind: a
-1 m³/s volume rate becomes the line rate 1e-3 m²/s and a 250 kN force a 250 N/m
-line force at the default. See
+one over its ``line_length`` L. The default of 1 m gives a line rate of 1 m²/s
+for a 1 m³/s volume rate and a line force of 250 kN/m for a 250 kN force.
+Set ``line_length=1 * fs.ureg.km`` to spread the same total force over 1 km,
+giving 250 N/m. See
 :ref:`simulation dimensions <user-guide-simulation-dimensions>` for the relation
 between 2D and 3D traces.
 

@@ -213,7 +213,7 @@ Simulation Dimensions
   axis ``r = 0``; a source on the axis is a 3D point source.
 
 A plain 2D simulation has an out-of-plane line length ``L``, set with
-``line_length`` (default 1 km):
+``line_length`` (default 1 m):
 
 .. code-block:: python
 
