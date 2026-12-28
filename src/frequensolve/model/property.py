@@ -2516,26 +2516,25 @@ class PropertyMap(UnitInputs, MutableMapping):
             Mapping from canonical property name to serialized property payload.
         """
 
+        from frequensolve.model.parameterization import ParameterizedProperty
+
         payload = {}
         for key, prop in self._store.items():
+            # Controls have no array of their own. Allocate storage for the
+            # reference grid before the wrapper adds its /reference suffix.
+            field = prop.reference if isinstance(prop, ParameterizedProperty) else prop
             file = None
             dataset = None
             use_store = ctx is not None and getattr(ctx, "store", None) is not None
             if (
-                file_factory is not None
-                and not use_store
-                and not prop.is_constant
-                and prop.darr is not None
-                and "time" not in prop.darr.dims
+                not field.is_constant
+                and field.darr is not None
+                and "time" not in field.darr.dims
             ):
-                file = file_factory(key, prop)
-            if (
-                dataset_factory is not None
-                and not prop.is_constant
-                and prop.darr is not None
-                and "time" not in prop.darr.dims
-            ):
-                dataset = dataset_factory(key, prop)
+                if file_factory is not None and not use_store:
+                    file = file_factory(key, field)
+                if dataset_factory is not None:
+                    dataset = dataset_factory(key, field)
             payload[key] = prop.to_fs(
                 ctx=ctx,
                 file=file,

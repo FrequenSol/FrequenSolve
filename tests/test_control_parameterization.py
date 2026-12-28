@@ -14,6 +14,35 @@ from frequensolve.model.parameterization import (
 from frequensolve.model.property import Property
 
 
+def test_parameterized_reference_grid_uses_simulation_store(tmp_path):
+    import h5py
+    import xarray as xr
+
+    from frequensolve.model.model import ModelSubdomain
+    from frequensolve.util.mixins import ExportContext
+    from frequensolve.util.store import SimulationStore
+
+    grid = xr.DataArray(
+        np.arange(6.0).reshape(3, 2) + 1500,
+        dims=("x", "z"),
+        coords={"x": [0.0, 1.0, 2.0], "z": [0.0, 1.0]},
+        attrs={"units": "m/s"},
+    )
+    velocity = ParameterizedProperty(
+        grid,
+        id="speed",
+        control=HatControl(axis="z", spacing=1.0, coefficients=[0.0, 0.0]),
+    )
+    layer = ModelSubdomain(1, properties={"vp": velocity})
+    store = SimulationStore(tmp_path / "model.h5", project_path=tmp_path)
+    exported = layer.to_fs(ExportContext(tmp_path, store=store))["properties"]["vp"]
+    reference = exported["parameterized"]["reference"]
+    assert "value" not in reference
+    assert reference["dataset"] == "inputs/model/subdomains/1/properties/vp/reference"
+    with h5py.File(tmp_path / reference["file"]) as h5:
+        np.testing.assert_array_equal(h5[reference["dataset"]][:], grid.values)
+
+
 def test_hat_control_is_an_ordered_uniform_grid_without_point_ids():
     control = HatControl(
         coordinate_system="top_relative",
