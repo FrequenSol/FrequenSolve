@@ -723,6 +723,7 @@ def test_regional_mesh_output_job_roundtrip(tmp_path):
         0,
         1,
         f_max=20,
+        max_dt=0.25 * fs.ureg.ms,
         regional=fs.RegionalTimeStepping("local_explicit", write_mesh=True),
     )
     job = fs.TransientJob(

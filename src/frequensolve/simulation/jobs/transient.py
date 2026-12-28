@@ -892,6 +892,8 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                     "Initial macro step must subdivide the adaptive regional clock"
                 )
         cap = time.cfl * bound
+        if time.max_dt is not None:
+            cap = min(cap, float(time.max_dt))
         if (
             not np.isfinite(bound)
             or bound <= 0
@@ -1104,6 +1106,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 "start",
                 "end",
                 "time_step",
+                "max_time_step",
                 "cfl",
                 "regional",
                 "output_requests",

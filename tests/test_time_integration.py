@@ -747,6 +747,63 @@ def test_regional_time_omits_unspecified_explicit_depth():
     assert fs.RegionalTimeStepping("local_implicit").to_fs()["max_levels"] == 3
 
 
+@pytest.mark.parametrize("regional", [None, fs.RegionalTimeStepping("local_explicit")])
+def test_explicit_max_dt(regional):
+    time = fs.TimeIntegration.explicit(
+        0, 1, regional=regional, max_dt=0.25 * fs.ureg.ms
+    )
+    assert time.dt is None
+    assert time.max_dt == 0.00025
+    assert fs.TimeIntegration.from_fs(time.to_fs()) == time
+    assert time.with_dt(0.00025).max_dt == time.max_dt
+    assert "max_time_step" not in time.replace(max_dt=None).to_fs()
+    with pytest.raises(ValueError, match="max_dt"):
+        time.with_dt(0.0003)
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, float("nan"), float("inf"), 1e-25])
+def test_explicit_max_dt_rejects_invalid_values(limit):
+    with pytest.raises(ValueError, match="max_dt"):
+        fs.TimeIntegration.explicit(0, 1, max_dt=limit)
+
+
+def test_max_dt_limits_substeps_of_adaptive_regional_clock():
+    time = fs.TimeIntegration.explicit(
+        0,
+        1,
+        dt=0.01,
+        max_dt=0.001,
+        adapt=fs.WavefieldAdaptivity(interval=10),
+        regional=fs.RegionalTimeStepping("local_explicit"),
+    )
+    assert fs.TimeIntegration.from_fs(time.to_fs()) == time
+    with pytest.raises(ValueError, match="max_dt"):
+        time.replace(
+            adapt=fs.WavefieldAdaptivity(interval=10, extra={"adjust_time_step": False})
+        )
+    with pytest.raises(ValueError, match="max_dt"):
+        fs.TimeIntegration.implicit(0, 1, dt=0.01, max_dt=0.02)
+
+
+@pytest.mark.parametrize("steps", [None, 0, 160.5, 320])
+def test_regional_period_limit_roundtrip(steps):
+    regional = fs.RegionalTimeStepping("local_explicit", steps_per_period=steps)
+    time = fs.TimeIntegration.explicit(0, 1, regional=regional)
+    payload = time.to_fs()
+    if steps is None:
+        assert "steps_per_period" not in payload["regional"]
+    else:
+        assert payload["regional"]["steps_per_period"] == steps
+    assert fs.TimeIntegration.from_fs(payload) == time
+    assert time.with_dt(0.001).regional == regional
+
+
+@pytest.mark.parametrize("steps", [-1, True, float("nan"), float("inf"), "160"])
+def test_regional_period_limit_rejects_invalid_values(steps):
+    with pytest.raises(ValueError, match="steps_per_period"):
+        fs.RegionalTimeStepping("local_explicit", steps_per_period=steps)
+
+
 def test_regional_time_with_remesh_and_solver_options():
     options = {
         "adjust_time_step": True,

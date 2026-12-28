@@ -58,6 +58,7 @@ _TIME_CONTRACT_UNITS = {
     "start": "s",
     "end": "s",
     "time_step": "s",
+    "max_time_step": "s",
     "f_0": "Hz",
     "fit_band": "Hz",
     "pml_frequency": "Hz",
@@ -565,6 +566,11 @@ class RegionalTimeStepping:
     choose the clock from coarse leaves and derive the required dyadic depth.
     ``strategy="local_implicit"`` uses a same-clock midpoint patch for cells
     that would need more than ``max_levels`` explicit halvings.
+
+    For second-order centered stepping, ``steps_per_period`` optionally
+    limits the automatic macro step to resolve the mesh adaptation frequency.
+    Omit it to use the solver default. Zero explicitly disables this limit.
+    A fixed step and fourth-order centered stepping ignore the limit.
     """
 
     strategy: str
@@ -573,6 +579,7 @@ class RegionalTimeStepping:
     write_mesh: bool = False
     partition: str = "total"
     implicit_above_level: int = 0
+    steps_per_period: float | None = None
 
     def __post_init__(self) -> None:
         if self.strategy not in ("local_explicit", "local_implicit"):
@@ -601,6 +608,11 @@ class RegionalTimeStepping:
         if implicit and implicit >= (3 if levels is None else levels):
             raise ValueError("implicit_above_level must be less than max_levels")
         object.__setattr__(self, "implicit_above_level", implicit)
+        if self.steps_per_period is not None:
+            steps = _number(self.steps_per_period, "steps_per_period")
+            if steps < 0:
+                raise ValueError("steps_per_period must be nonnegative")
+            object.__setattr__(self, "steps_per_period", steps)
 
     def to_fs(self) -> dict:
         return dict(
@@ -609,6 +621,11 @@ class RegionalTimeStepping:
             write_mesh=self.write_mesh,
             **({"max_levels": self.max_levels} if self.max_levels is not None else {}),
             **({"partition": self.partition} if self.partition != "total" else {}),
+            **(
+                {"steps_per_period": self.steps_per_period}
+                if self.steps_per_period is not None
+                else {}
+            ),
             **(
                 {"implicit_above_level": self.implicit_above_level}
                 if self.implicit_above_level
@@ -628,6 +645,7 @@ class RegionalTimeStepping:
                     "write_mesh",
                     "partition",
                     "implicit_above_level",
+                    "steps_per_period",
                 },
                 "regional",
             )
@@ -663,7 +681,8 @@ class TimeIntegration(UnitInputs):
     interval by default. Transient jobs can adjust the step to align outputs.
     A supplied dt is preserved. Stepping stops at the last full step at or
     before ``end``. Explicit schemes can instead choose dt from the mesh CFL
-    bound at setup, scaled by ``cfl`` (default 0.9).
+    bound at setup, scaled by ``cfl`` (default 0.9). Optional ``max_dt``
+    caps the explicit global or regional macro step in seconds or time units.
     ``pml_advanced={"sizing_frequency": hz}`` overrides the automatic PML
     geometry frequency. The default follows mesh adaptation. The legacy
     ``pml_frequency`` keyword remains an alias.
@@ -673,6 +692,7 @@ class TimeIntegration(UnitInputs):
         "start": "time",
         "end": "time",
         "dt": "time",
+        "max_dt": "time",
         "f_0": "frequency",
         "fit_band": "frequency",
         "f_max": "frequency",
@@ -698,6 +718,7 @@ class TimeIntegration(UnitInputs):
     period_error: float | None = None
     window_error: float | Quantity | None = None
     cfl: float | None = None
+    max_dt: float | Quantity | None = None
     regional: RegionalTimeStepping | None = None
     _step_cap: float | None = field(init=False, repr=False, compare=False, default=None)
     _stability_bound: float | None = field(
@@ -713,14 +734,20 @@ class TimeIntegration(UnitInputs):
         *,
         scheme: str = "central_difference",
         cfl: float = 0.9,
+        max_dt: float | Quantity | None = None,
         **kwargs: Any,
     ) -> TimeIntegration:
-        """Configure an explicit method with a fixed or CFL-selected timestep."""
+        """Configure explicit stepping.
+
+        Omit ``dt`` to choose a stable step at setup. Supply ``max_dt`` to
+        bound that choice in seconds or time units. With adaptive regional
+        stepping, the bound applies to each subdivision of the output clock.
+        """
         if scheme not in _EXPLICIT_SCHEMES:
             raise ValueError(
                 f"Explicit scheme must be one of {tuple(_EXPLICIT_SCHEMES)}"
             )
-        return cls(start, end, dt, scheme=scheme, cfl=cfl, **kwargs)
+        return cls(start, end, dt, scheme=scheme, cfl=cfl, max_dt=max_dt, **kwargs)
 
     @classmethod
     def implicit(
@@ -785,6 +812,8 @@ class TimeIntegration(UnitInputs):
             return
         if self.cfl is not None:
             raise ValueError("cfl requires an explicit integration scheme")
+        if self.max_dt is not None:
+            raise ValueError("max_dt requires an explicit integration scheme")
         if scheme == "newmark":
             beta = 0.25 if self.beta is None else _number(self.beta, "beta")
             gamma = 0.5 if self.gamma is None else _number(self.gamma, "gamma")
@@ -966,6 +995,25 @@ class TimeIntegration(UnitInputs):
             dt = _scalar_in_units(self.dt, "s", "dt")
             self._validate_dt(dt)
             object.__setattr__(self, "dt", dt)
+        if self.max_dt is not None:
+            limit = _scalar_in_units(self.max_dt, "s", "max_dt")
+            if (
+                limit <= 0
+                or self.start + limit <= self.start
+                or self.end - limit >= self.end
+            ):
+                raise ValueError(
+                    "max_dt must be positive and resolvable at the interval endpoints"
+                )
+            # An adaptive regional clock can span multiple macro steps.
+            subdivides = (
+                self.regional is not None
+                and self.adapt is not None
+                and self.adapt.extra.get("adjust_time_step", True)
+            )
+            if self.dt is not None and self.dt > limit and not subdivides:
+                raise ValueError("Fixed dt must not exceed max_dt")
+            object.__setattr__(self, "max_dt", limit)
 
     def _validate_dt(self, dt: float) -> None:
         start, end = self.start, self.end
@@ -1016,6 +1064,7 @@ class TimeIntegration(UnitInputs):
                 values["order"] = self.order
         if changes.get("scheme", self.scheme) in _EXPLICIT_SCHEMES:
             values["cfl"] = self.cfl
+            values["max_dt"] = self.max_dt
             values["regional"] = self.regional
         if (
             "f_0" not in changes
@@ -1253,6 +1302,8 @@ class TimeIntegration(UnitInputs):
             payload["time_step"] = contract_quantity(float(self.dt), "s")
         if self.cfl is not None:
             payload["cfl"] = self.cfl
+        if self.max_dt is not None:
+            payload["max_time_step"] = contract_quantity(float(self.max_dt), "s")
         if self.regional is not None:
             payload["regional"] = self.regional.to_fs()
         if self.adapt is not None:
@@ -1291,6 +1342,7 @@ class TimeIntegration(UnitInputs):
                 "start",
                 "end",
                 "time_step",
+                "max_time_step",
                 "method",
                 "newmark",
                 "generalized_alpha",
@@ -1379,6 +1431,7 @@ class TimeIntegration(UnitInputs):
             pml_frequency=data.get("pml_frequency"),
             pml_advanced=data.get("pml_advanced"),
             cfl=data.get("cfl"),
+            max_dt=data.get("max_time_step"),
             regional=(
                 RegionalTimeStepping.from_fs(data["regional"])
                 if "regional" in data

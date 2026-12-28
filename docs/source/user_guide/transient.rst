@@ -407,6 +407,20 @@ cap. Stationary acquisition uses the usual field and trace writers. ``job.result
 integration grid from the committed result. Use ``TimeIntegration.implicit``
 to select Newmark, Gauss, or Radau explicitly in the Python API.
 
+For a physical upper bound, omit ``dt`` and supply ``max_dt`` in seconds
+or time units. For example, the following allows up to 0.25 ms per global
+step. Add ``regional=fs.RegionalTimeStepping("local_explicit")`` to apply
+the same limit to the coarsest local step.
+
+.. code-block:: python
+
+   time = fs.TimeIntegration.explicit(0, 5, max_dt=0.25 * fs.ureg.ms)
+
+The solver takes the smaller of the CFL-scaled stability limit and
+``max_dt`` before aligning outputs. A fixed ``dt`` must satisfy both limits.
+When the adaptive regional clock is subdivided, ``max_dt`` limits each
+integration step within that clock tick.
+
 Central differences can use different timesteps on different cells. Choose
 ``local_explicit`` for dyadic subcycling with at most one level between
 neighboring elements, including hanging faces. Add ``WavefieldAdaptivity`` to
@@ -437,6 +451,17 @@ to all receivers. On meshes eligible for repartitioning, MPI weights local work
 by update count. An already compact distributed mesh keeps its partition.
 ``write_mesh=True`` exports a VTU piece per rank with each leaf's timestep,
 level, material physics, and volume CFL bound.
+
+For second-order centered local stepping, the solver normally chooses the
+macro step from stability bounds, the regional schedule and output times.
+To limit phase error, specify a minimum number of macro steps per period
+at the mesh adaptation frequency. For example,
+``fs.RegionalTimeStepping("local_explicit", steps_per_period=160)`` caps
+the automatic macro step at 0.5 ms for 12.5 Hz. A value of 320 reproduces
+the previous limit. An explicit zero removes it, including on older solvers
+that default to 320. Compare traces at finer time resolution to check phase
+accuracy for long records. A fixed ``dt`` and fourth-order centered stepping
+ignore this setting.
 
 Local explicit stepping supports fixed acoustic and elastic volumes with GSLS and
 Cartesian PML, plus conforming low-frequency Biot volumes with Darcy drag and
