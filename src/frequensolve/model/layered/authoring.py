@@ -65,6 +65,7 @@ class LayeredAuthoringMixin:
     within their model collections.
     """
 
+    dimension: int | float | str
     subdomains: NamedList
 
     def add_layer(

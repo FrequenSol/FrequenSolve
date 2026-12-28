@@ -137,6 +137,10 @@ class BaseSimulation(SimulationConfig):
     :class:`SeismicSimulation`.
     """
 
+    if TYPE_CHECKING:
+        # SimulationConfig installs a property over its constructor-only InitVar.
+        axisymmetric: bool
+
     model: Optional[ModelBase] = None
     mesh: Optional[MeshManager] = None
     BCs: BoundaryConditions = field(default_factory=BoundaryConditions)
