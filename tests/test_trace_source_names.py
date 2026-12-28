@@ -101,3 +101,20 @@ def test_unnamed_trace_files_keep_id_selection(tmp_path):
     np.testing.assert_array_equal(traces.fd("surface", "p", source=7).values.real, 1.0)
     with pytest.raises(KeyError, match="no source names"):
         traces.fd("surface", "p", source="near")
+
+
+def test_summary_aligns_channels_and_reports_only_uniform_windows(tmp_path):
+    path = tmp_path / "traces.h5"
+    _write_two_source_traces(path)
+    summary = str(TraceDataset.open(path).summary)
+    assert "\t" not in summary
+    assert "Components   p\n" in summary
+    assert "Δf=1 Hz" in summary
+    assert "Window       0 - 1 s" in summary
+
+    with h5py.File(path, "r+") as h5:
+        h5["frequency"][-1] = 5.0
+    irregular = str(TraceDataset.open(path).summary)
+    assert "0 - 5 Hz (4 samples)" in irregular
+    assert "Δf" not in irregular
+    assert "Window" not in irregular

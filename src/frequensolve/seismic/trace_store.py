@@ -1094,6 +1094,9 @@ class TraceStore:
                     return f"\033[90m{text}\033[0m"
             return text
 
+        def row(label: str, value: str) -> str:
+            return f"  {_gray(label)}{' ' * (13 - len(label))}{value}\n"
+
         out = ""
         for group in self.groups:
             freq = self.frequencies(group)
@@ -1132,20 +1135,24 @@ class TraceStore:
                 shot_label = ""
 
             out += f"{group}\n"
-            out += f"  {_gray('Receivers')}\t: {recv[0]} - {recv[-1]}\n"
+            out += row("Receivers", f"{recv[0]} - {recv[-1]}")
             if len(shot) > 1:
-                out += f"  {_gray('Shots')}\t\t: {shot[0]} - {shot[-1]}{shot_label}\n"
+                out += row("Shots", f"{shot[0]} - {shot[-1]}{shot_label}")
             else:
-                out += f"  {_gray('Shot')}\t\t: {shot[0]}{shot_label}\n"
-            out += f"  {_gray('Components')}\t: {comp}\n"
+                out += row("Shot", f"{shot[0]}{shot_label}")
+            out += row("Components", ", ".join(map(str, comp)))
             if len(freq) > 1:
-                df = freq[1] - freq[0]
-                out += f"  {_gray('Frequencies')}\t: {freq[0]:.2f} - {freq[-1]:.2f} Hz (Δf={df:.2f})\n"
-                out += f"  {_gray('Window')}\t: {0:.2f} - {1.0 / df:.2f} s\n"
+                steps = np.diff(freq)
+                band = f"{min(freq):g} - {max(freq):g} Hz"
+                if steps[0] > 0 and np.allclose(steps, steps[0], atol=0):
+                    out += row("Frequencies", f"{band} (Δf={steps[0]:g} Hz)")
+                    out += row("Window", f"0 - {1.0 / steps[0]:g} s")
+                else:
+                    out += row("Frequencies", f"{band} ({len(freq)} samples)")
             else:
-                out += f"  {_gray('Frequency')}\t: {freq[0]:.2f} Hz\n"
+                out += row("Frequency", f"{freq[0]:g} Hz")
             out += "\n"
-        return TraceSummary(out)
+        return TraceSummary(out.rstrip() + "\n")
 
     @property
     def summary(self) -> TraceSummary:

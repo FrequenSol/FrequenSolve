@@ -147,6 +147,7 @@ def test_vector_mesh_checks_basis_identity(
     )
     keep = np.arange(7) % 2 == 0
     active = vector.space.with_support({"vp": keep})
+    np.testing.assert_allclose(active.mesh_nodes("vp"), adapted_artifact[1][keep])
     np.testing.assert_allclose(
         active.mesh_nodes("vp", units="km"), adapted_artifact[1][keep] / 1000
     )

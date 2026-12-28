@@ -3967,7 +3967,8 @@ class ControlSpace(UnitInputs):
                 "Missing vertex coordinates for an active mesh coefficient"
             )
         if units is None:
-            units = simulation_unit_defaults(self.simulation).unit_for("length")
+            simulation = getattr(self, "simulation", None)
+            units = simulation_unit_defaults(simulation).unit_for("length")
         return ureg.Quantity(nodes, "m").to(units).magnitude
 
     def support_masks(self) -> Dict[str, np.ndarray]:
