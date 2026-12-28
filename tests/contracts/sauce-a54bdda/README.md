@@ -38,3 +38,9 @@ On 2026-12-14 `trunk/contracts/inputs/fs-coordinate-system-1/schema.json` was
 refreshed verbatim from Sauce `00fd662096e4686eb46eb108df252a178185a216`
 (branch `angular-control-units`; adds the `angle_units` key of angular
 coordinate systems).
+
+The `/properties/Solver/properties/mode` definition in
+`trunk/contracts/inputs/fs-simulation-1/schema.json` comes from
+`FrequenSol/Sauce@1c515442d6bc7ff1905ce5cd21a2e6b6defb585f`. This adopts the
+`fast`, `robust` and `memory` presets for SDK exports in place of the retired
+`fast-3` spelling.

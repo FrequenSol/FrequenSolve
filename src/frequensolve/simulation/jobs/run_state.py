@@ -762,6 +762,7 @@ class JobRunStateMixin:
         import hashlib
 
         from frequensolve.simulation.overrides import effective_simulation_payload
+        from frequensolve.simulation.solver import DEFAULT_SOLVER_MODE
 
         job, simulation = copy.deepcopy(job), effective_simulation_payload(
             job, simulation
@@ -786,11 +787,11 @@ class JobRunStateMixin:
             for key, value in simulation.get("Solver", {}).items()
             if key in protected
         }
+        structure.setdefault("mode", DEFAULT_SOLVER_MODE)
         algorithm = simulation.get("Solver", {}).get("solver", "auto")
         if algorithm != "auto":
             structure["solver"] = "one_grid" if algorithm == "mumps" else "multigrid"
-        if structure:
-            identity["solver_structure"] = structure
+        identity["solver_structure"] = structure
         simulation["Solver"] = None
         encoded = json.dumps(
             identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False

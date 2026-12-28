@@ -283,7 +283,9 @@ def test_authoring_rules_match_public_boundaries_and_numerics():
 
     solver_rules = catalog.lookup_authoring_rule("solver")
     assert isinstance(solver_rules, fs.SolverAuthoringRules)
+    assert fs.SolverConfig().mode == solver_rules.default_mode == "fast"
     assert fs.SolverConfig().to_fs() == {
+        "mode": solver_rules.default_mode,
         "precision": solver_rules.default_precision,
     }
     assert fs.SolverConfig().solver == solver_rules.default_solver == "auto"
@@ -584,6 +586,12 @@ def test_vetted_example_sources_and_tests_exist():
         (
             lambda payload: payload["authoring_rules"]["solver"]["defaults"].update(
                 {"precision": "half"}
+            ),
+            "default solver settings are invalid",
+        ),
+        (
+            lambda payload: payload["authoring_rules"]["solver"]["defaults"].update(
+                {"mode": "robust"}
             ),
             "default solver settings are invalid",
         ),

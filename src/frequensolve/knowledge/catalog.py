@@ -254,6 +254,7 @@ class SolverAuthoringRules:
     additional_fields_status: str
     tolerance_guidance: str = ""
     solver_guidance: str = ""
+    default_mode: str = "fast"
 
 
 @dataclass(frozen=True)
@@ -1063,6 +1064,7 @@ def _solver_rules(value: object, path: str) -> SolverAuthoringRules:
     _keys(
         defaults,
         required={"solver", "max_iter", "tolerance", "precision"},
+        optional={"mode"},
         path=f"{path}.defaults",
     )
     return SolverAuthoringRules(
@@ -1081,6 +1083,7 @@ def _solver_rules(value: object, path: str) -> SolverAuthoringRules:
             data["precision_values"], f"{path}.precision_values"
         ),
         default_solver=_string(defaults["solver"], f"{path}.defaults.solver"),
+        default_mode=_string(defaults.get("mode", "fast"), f"{path}.defaults.mode"),
         default_max_iter=(
             None
             if defaults["max_iter"] is None
@@ -2299,6 +2302,7 @@ def _validate_authoring_rules(
         raise CatalogValidationError("solver precision values are invalid")
     if (
         solver.default_solver != "auto"
+        or solver.default_mode != "fast"
         or solver.default_max_iter is not None
         or solver.default_tolerance is not None
         or solver.default_precision != "single"

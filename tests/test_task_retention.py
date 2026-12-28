@@ -22,6 +22,10 @@ def test_retry_identity_tracks_hierarchy_and_solver_grid_class():
     assert digest(solver="gmres") == digest(solver="gmres(7)")
     assert digest(solver="gmres") != digest(solver="mumps")
     assert digest() == digest(solver="auto")
+    assert digest() == digest(mode="fast")
+    assert digest() != digest(mode="robust")
+    assert digest() != digest(mode="memory")
+    assert digest() != digest(relaxed_assembly=False)
 
 
 def test_tree_solver_reaches_local_and_staged_jobs(tmp_path):
@@ -31,6 +35,7 @@ def test_tree_solver_reaches_local_and_staged_jobs(tmp_path):
     job.preserve_task_outputs = True
     job.save()
     local = json.loads(simulation._file.read_text())["Solver"]
+    assert local["mode"] == "fast"
     assert local["hierarchy"] == "tree" and local["grids"] == 5
     assert "refinements" not in local
     job.save_for_remote("test", "/remote/project")

@@ -347,6 +347,10 @@
             "solver": {
               "$ref": "#/$defs/nonEmptyString"
             },
+            "mode": {
+              "const": "fast",
+              "default": "fast"
+            },
             "max_iter": {
               "type": [
                 "integer",

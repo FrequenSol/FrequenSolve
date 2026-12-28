@@ -307,15 +307,23 @@ Solver Settings
 
 .. code-block:: python
 
-   sim += fs.SolverConfig()                           # backend chooses
+   sim += fs.SolverConfig()                           # fast preset, automatic solver
    sim += fs.SolverConfig(solver="gmres(10)", mode="fast", tolerance=1e-4)
 
 ``solver`` selects the linear solver: ``"auto"`` (default), ``"mumps"``,
 ``"pcg"``, ``"gmres"`` (restart 5), ``"gmres(N)"`` with restart ``N >= 1``,
 ``"shifted_laplace"`` (pass backend options such as ``laplace_shift`` as
-extras) and ``"mr"`` for transient solves. ``mode`` is ``None``, ``"fast"``,
-``"robust"`` or ``"memory"``. Unset ``solver``, ``mode``, ``tolerance`` and
-``max_iter`` are omitted from solver JSON so the backend defaults apply;
+extras) and ``"mr"`` for transient solves. New configurations write
+``mode="fast"`` by default. This preset enables regularized Gram assembly
+and selects low-precision patches where supported. In 3D it also selects
+an iterative coarse solve and log-growth multigrid visits. Explicit
+settings take precedence. For example, ``relaxed_assembly=False`` requests
+an unregularized Gram while keeping the other preset choices.
+
+Other presets are ``"robust"`` and ``"memory"``. Pass ``mode=None`` to let the
+backend decide. Loading a file with no mode preserves that omission.
+Current backends use ``"fast"`` in this case. Older backends may differ.
+Unset ``solver``, ``tolerance`` and ``max_iter`` are also omitted.
 ``precision`` (``"single"`` or ``"double"``) is always written.
 
 ``execution`` chooses the device: ``"auto"`` (default; the solver decides),

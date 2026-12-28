@@ -11,7 +11,12 @@ from frequensolve import SolverConfig, SuperPatch
 @pytest.mark.parametrize("hierarchy", ["tree", "live", "recorded"])
 def test_hierarchy_roundtrip(hierarchy):
     config = SolverConfig(hierarchy=hierarchy, grids=5)
-    payload = {"precision": "single", "hierarchy": hierarchy, "grids": 5}
+    payload = {
+        "mode": "fast",
+        "precision": "single",
+        "hierarchy": hierarchy,
+        "grids": 5,
+    }
     assert config.to_fs() == payload
     parsed = SolverConfig.from_fs(payload)
     assert parsed.hierarchy == hierarchy
@@ -83,12 +88,20 @@ def test_invalid_selector_is_rejected(selector):
         SolverConfig(solver=selector)
 
 
-def test_defaults_leave_backend_policy_unset():
+def test_new_configs_request_fast_and_leave_solver_selection_automatic():
     config = SolverConfig()
     assert config.solver == "auto"
-    assert config.mode is config.tolerance is config.max_iter is None
-    assert config.to_fs() == {"precision": "single"}
+    assert config.mode == "fast"
+    assert config.tolerance is config.max_iter is None
+    assert config.to_fs() == {"mode": "fast", "precision": "single"}
     assert "solver" not in SolverConfig(solver="auto").to_fs()
+
+
+def test_explicit_backend_default_and_legacy_input_preserve_omission():
+    payload = {"precision": "single", "relaxed_assembly": False}
+    assert SolverConfig(mode=None, relaxed_assembly=False).to_fs() == payload
+    assert SolverConfig.from_fs(payload).to_fs() == payload
+    assert SolverConfig(relaxed_assembly=False).to_fs() == {**payload, "mode": "fast"}
 
 
 def test_named_fields_serialize_when_set():
@@ -103,6 +116,7 @@ def test_named_fields_serialize_when_set():
         "precision": "double",
     }
     assert SolverConfig(max_iter=300, tolerance=1e-4).to_fs() == {
+        "mode": "fast",
         "tolerance": 1e-4,
         "max_iter": 300,
         "precision": "single",
@@ -152,6 +166,7 @@ def test_backend_options_pass_through_opaquely():
     payload = config.to_fs()
     assert payload == {
         "solver": "shifted_laplace",
+        "mode": "fast",
         "precision": "single",
         **config.extra,
     }
@@ -163,7 +178,13 @@ def test_backend_options_pass_through_opaquely():
 def test_multigrid_settings_round_trip_and_serialize_mutations():
     config = SolverConfig(cycle="v", pre_smooth=2, post_smooth=3)
     config.pre_smooth = 0
-    payload = {"precision": "single", "cycle": "V", "pre_smooth": 0, "post_smooth": 3}
+    payload = {
+        "mode": "fast",
+        "precision": "single",
+        "cycle": "V",
+        "pre_smooth": 0,
+        "post_smooth": 3,
+    }
     assert config.to_fs() == payload
 
     restored = SolverConfig.from_fs(payload)
@@ -225,7 +246,7 @@ def test_solve_on_is_deprecated_and_never_serialized(build):
     with pytest.warns(DeprecationWarning, match="solve_on is deprecated"):
         config = build()
     assert config.solver == "auto"
-    assert config.to_fs() == {"max_iter": 500, "precision": "single"}
+    assert config.to_fs() == {"mode": "fast", "max_iter": 500, "precision": "single"}
 
 
 def test_legacy_positional_settings_raise_clear_type_error():

@@ -121,6 +121,7 @@ class SuperPatch(ExtraFieldsMixin):
 
 _SOLVER_SELECTORS = ("auto", "mumps", "pcg", "gmres", "shifted_laplace", "mr")
 _GMRES_RESTART = re.compile(r"gmres\(([1-9][0-9]*)\)")
+DEFAULT_SOLVER_MODE = "fast"
 _SOLVER_MODES = ("fast", "robust", "memory")
 # Device selections Sauce accepts for Solver/execution.
 _EXECUTIONS = ("auto", "cpu", "gpu")
@@ -180,8 +181,10 @@ class SolverConfig(ExtraFieldsMixin):
             with restart ``N >= 1``, ``"shifted_laplace"`` (pass backend
             options such as ``laplace_shift`` as extras), and ``"mr"``
             (transient).
-        mode: Optional solver preset: ``"fast"``, ``"robust"`` or
-            ``"memory"``. None uses the backend default.
+        mode: Solver preset. New configurations use ``"fast"`` (regularized
+            Gram assembly). Other presets are ``"robust"`` and ``"memory"``.
+            Pass None to omit the field and defer to the installed backend.
+            An explicit ``relaxed_assembly`` overrides the preset.
         tolerance: Solver convergence tolerance. None uses the backend default
             (1e-3 for transient solves, 1e-4 for frequency-domain solves). It
             may not exceed ``acceptance_residual``.
@@ -217,7 +220,7 @@ class SolverConfig(ExtraFieldsMixin):
     """
 
     solver: str = "auto"
-    mode: Optional[str] = None
+    mode: Optional[str] = DEFAULT_SOLVER_MODE
     tolerance: Optional[float] = None
     max_iter: Optional[int] = None
     precision: Literal["single", "double"] = "single"
@@ -233,7 +236,7 @@ class SolverConfig(ExtraFieldsMixin):
         self,
         solver: str = "auto",
         *legacy_positional: Any,
-        mode: Optional[str] = None,
+        mode: Optional[str] = DEFAULT_SOLVER_MODE,
         tolerance: Optional[float] = None,
         max_iter: Optional[int] = None,
         precision: Literal["single", "double"] = "single",
@@ -353,6 +356,7 @@ class SolverConfig(ExtraFieldsMixin):
         payload.pop("solve_on", None)
         obj = cls(
             solver=payload.pop("solver", "auto"),
+            # Preserve an omitted preset when round-tripping existing inputs.
             mode=payload.pop("mode", None),
             tolerance=payload.pop("tolerance", None),
             max_iter=payload.pop("max_iter", None),
