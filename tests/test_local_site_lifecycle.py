@@ -265,6 +265,31 @@ def test_ensure_dask_retains_finished_futures_until_run_finalization(monkeypatch
     assert not future.released
 
 
+@pytest.mark.parametrize("outcome", ["completed", "cancelled", "timeout"])
+def test_local_shutdown_waits_for_other_submitted_runs(monkeypatch, outcome):
+    site, closed = make_site(monkeypatch)
+    first = make_run(site, DummyJob(), [DummyFuture()])
+    second = make_run(site, DummyJob(), [DummyFuture()])
+    pending = second.backend["futures"][0]
+    monkeypatch.setattr(
+        local_module, "wait", lambda futures, timeout=None: SimpleNamespace(not_done=[])
+    )
+
+    if outcome == "cancelled":
+        site._cancel_local_run(first)
+    elif outcome == "timeout":
+        site._timeout_local_run(first, JobStatus(state="timeout", job_id=first.id))
+    else:
+        assert site._wait_local_run(first).successful
+
+    assert not closed
+    assert site._futures == [pending]
+    assert not pending.released
+    assert site._wait_local_run(second).successful
+    assert pending.released
+    assert closed == [{"wait": True, "retire": True}]
+
+
 def test_local_wait_releases_futures_and_closes_by_default(monkeypatch, capsys):
     site, closed = make_site(monkeypatch)
     job = DummyJob()

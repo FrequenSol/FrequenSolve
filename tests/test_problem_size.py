@@ -3,6 +3,8 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 import frequensolve as fs
 from frequensolve.orchestrator.sites.base import JobStatus, RunResult
 from frequensolve.simulation.artifact_contract import task_result_path
@@ -82,3 +84,31 @@ def test_transient_job_without_a_committed_result_has_no_size(monkeypatch):
     monkeypatch.setattr(TransientJob, "results", property(missing))
 
     assert object.__new__(TransientJob).task_dofs() == {}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_task_summary_reports_only_aggregate_measurements(tmp_path, legacy):
+    job = _job(tmp_path)
+    _commit(job, 2, 4.0, dofs=10721, elements=72)
+    path = task_result_path(job._result_path, 2)
+    payload = json.loads(path.read_text())
+    reading = {"max_per_rank_bytes": 238_000_000, "min_per_rank_bytes": 123}
+    payload["resources"] = {"memory": {"before_solve": reading} if legacy else reading}
+    payload["timings"]["elapsed"] = 5.3
+    payload["solver"] = {
+        "convergence": {"solves": [{"iterations": 121, "residual": 4.9e-5}]}
+    }
+    path.write_text(json.dumps(payload))
+    result = job.task_summary(2)
+    assert result.memory_bytes == 238_000_000
+    assert result.solve_seconds == 5.3
+    assert result.iterations == 121
+    assert str(result).splitlines()[1:] == [
+        "Wall time    5.30 s",
+        "Memory       238 MB",
+        "Iterations   121",
+        "Residual     4.90e-05",
+    ]
+    assert str(job.task_summary()) == "Task 1  ·  2 Hz  ·  Not run"
+    with pytest.raises(IndexError):
+        job.task_summary(0)

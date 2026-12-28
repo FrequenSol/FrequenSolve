@@ -3478,7 +3478,39 @@ def _uninstallable_message(block: ResolvedBlock) -> str:
 # ---------------------------------------------------------------------------
 
 
-class Linearization:
+class _ControlFieldView:
+    """Shared control field conversion for transient and frequency solves."""
+
+    def field(
+        self: Any,
+        vector: Any = None,
+        *,
+        input_role: Any = "dual",
+        local_solver: Any = None,
+    ) -> Any:
+        """View a mesh-control gradient as a field using Sauce's lumped mass.
+
+        Defaults to this linearization's gradient. Use input_role='primal' for
+        model coefficients or already-preconditioned updates; these are sampled
+        without mass scaling. The original optimizer vector is never changed.
+        """
+        from ._field_export import NativeControlField
+
+        vector = self.gradient if vector is None else vector
+        if vector is None:
+            raise ValueError("This linearization has no gradient to export")
+        if input_role not in {"dual", "primal"}:
+            raise ValueError("input_role must be dual or primal")
+        if not isinstance(vector, ControlVector):
+            vector = ControlVector(vector, self.space)
+        if not vector.space.equivalent(self.space):
+            raise ValueError("Field and linearization control spaces differ")
+        return NativeControlField(
+            self, vector, input_role=input_role, local_solver=local_solver
+        )
+
+
+class Linearization(_ControlFieldView):
     """One saved ``fwi_operator`` state (one task per frequency).
 
     Attributes:
@@ -3577,34 +3609,6 @@ class Linearization:
         self._ops: Dict[Tuple[str, str], Any] = {}
         self._reuse_background = True
         self._counter = itertools.count(1)
-
-    def field(
-        self: Any,
-        vector: Any = None,
-        *,
-        input_role: Any = "dual",
-        local_solver: Any = None,
-    ) -> Any:
-        """View a mesh-control gradient as a field using Sauce's lumped mass.
-
-        Defaults to this linearization's gradient. Use input_role='primal' for
-        model coefficients or already-preconditioned updates; these are sampled
-        without mass scaling. The original optimizer vector is never changed.
-        """
-        from ._field_export import NativeControlField
-
-        vector = self.gradient if vector is None else vector
-        if vector is None:
-            raise ValueError("This linearization has no gradient to export")
-        if input_role not in {"dual", "primal"}:
-            raise ValueError("input_role must be dual or primal")
-        if not isinstance(vector, ControlVector):
-            vector = ControlVector(vector, self.space)
-        if not vector.space.equivalent(self.space):
-            raise ValueError("Field and linearization control spaces differ")
-        return NativeControlField(
-            self, vector, input_role=input_role, local_solver=local_solver
-        )
 
     def __repr__(self) -> str:
         return (

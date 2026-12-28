@@ -204,6 +204,45 @@ def test_plot_gather_preserves_all_wavenumbers_and_shared_scale(
         plt.close(fig)
 
 
+def test_gather_preserves_subplot_layout():
+    fig, ax = plt.subplots(layout="constrained")
+    try:
+        layout = fig.get_layout_engine()
+        plot_gather(_time_trace(), ax=ax)
+        assert fig.get_layout_engine() is layout
+    finally:
+        plt.close(fig)
+
+
+def test_ring_gather_keeps_receiver_order_and_accepts_azimuth():
+    trace = _time_trace().assign_coords(
+        receiver=np.arange(1, 9),
+        x=("receiver", [3, 2, 1, 0, 0, 1, 2, 3]),
+        azimuth=("receiver", np.arange(8) * 45, {"units": "deg"}),
+    )
+    fig, ax = plot_gather(trace)
+    try:
+        assert ax.get_xlabel() == "Receiver"
+        assert list(ax.images[0].get_extent())[:2] == [1, 8]
+        np.testing.assert_array_equal(ax.images[0].get_array(), trace)
+    finally:
+        plt.close(fig)
+    fig, axes = diff_gathers(trace, 0.8 * trace, receiver_coord="azimuth")
+    try:
+        for panel in axes:
+            assert list(panel.images[0].get_extent())[:2] == [0, 315]
+    finally:
+        plt.close(fig)
+
+
+def test_nonfinite_explicit_clip_cannot_silently_blank_a_gather():
+    trace = _time_trace()
+    with pytest.raises(ValueError, match="finite and positive"):
+        plot_gather(trace, A=np.nan)
+    with pytest.raises(ValueError, match="finite and positive"):
+        diff_gathers(trace, trace, A=np.inf)
+
+
 def test_plot_gather_applies_the_percentile_clip():
     trace = _time_trace()
     limit = float(np.percentile(np.abs(trace.values), 97))

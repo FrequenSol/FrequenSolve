@@ -8,6 +8,18 @@ target FrequenSol Cloud, a local solver installation, or an :term:`HPC`
 cluster. Most user scripts should call ``fs.Site()`` and let the
 :term:`site configuration file` choose the active backend.
 
+Notebook progress
+-----------------
+
+Jobs you wait for in one notebook cell share a progress display. It tracks
+completed runs alongside the current jobs. To give the group a title, use
+``fs.ProgressGroup`` around the waits::
+
+   site = fs.Site()
+   with fs.ProgressGroup("Compare source counts"):
+       for job in jobs:
+           site.submit(job).wait()
+
 Persistent SLURM sessions
 -------------------------
 

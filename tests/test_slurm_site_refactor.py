@@ -2024,7 +2024,7 @@ def test_slurm_wait_all_polls_batch_runs_with_combined_status(
     assert "Dummy freq_b [102]: complete" in captured.out
 
 
-def test_wait_all_status_html_uses_count_columns():
+def test_wait_all_status_html_keeps_all_task_counts():
     site = DummyBaseSite()
     job = DummyJob()
     job.name = "freq_a"
@@ -2047,21 +2047,10 @@ def test_wait_all_status_html_uses_count_columns():
 
     assert "background:#ffffff" in panel
     assert "Progress" not in panel
-    for heading in (
-        "Site",
-        "Job",
-        "Job ID",
-        "State",
-        "Succeeded",
-        "Failed",
-        "Running",
-        "Pending",
-        "Total",
-    ):
-        assert heading in panel
-    for value in ("2", "1", "3", "4", "10"):
-        assert f">{value}</td>" in panel
-    assert "border-left:1px solid #d0d7de" in panel
+    assert "Job ID" in panel
+    assert "Succeeded 2/10" in panel
+    assert "Failed 1" in panel and "Running 3" in panel and "Pending 4" in panel
+    assert "flex-wrap:wrap" in panel
     assert "background:#052e16" not in panel
 
 
@@ -2340,8 +2329,7 @@ def test_slurm_batch_poll_includes_already_current_tasks(monkeypatch):
         "submitted_total": 71,
         "includes_current_tasks": True,
     }
-    assert ">20</td>" in panel
-    assert ">90</td>" in panel
+    assert "Succeeded 20/90" in panel
 
 
 def test_slurm_batch_poll_ignores_scheduler_status_while_pending(monkeypatch):

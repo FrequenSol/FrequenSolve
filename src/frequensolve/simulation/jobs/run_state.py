@@ -46,6 +46,39 @@ _RECEIVER_TRACE_REQUEST = ArtifactRequest(
 
 
 @dataclass(frozen=True)
+class TaskSummary:
+    """User-facing measurements for one frequency task.
+
+    Times are in seconds. Memory is the largest reported rank reading in bytes,
+    not a high-water mark. Iterations and residual are maxima across solves.
+    Missing measurements are omitted when printed.
+    """
+
+    task: int
+    frequency: complex
+    status: str
+    wall_seconds: Optional[float] = None
+    solve_seconds: Optional[float] = None
+    memory_bytes: Optional[int] = None
+    iterations: Optional[int] = None
+    residual: Optional[float] = None
+
+    def __str__(self) -> str:
+        state = self.status.replace("_", " ").capitalize()
+        frequency = self.frequency if self.frequency.imag else self.frequency.real
+        lines = [f"Task {self.task}  ·  {frequency:g} Hz  ·  {state}"]
+        if self.wall_seconds is not None:
+            lines.append(f"Wall time    {self.wall_seconds:.2f} s")
+        if self.memory_bytes is not None:
+            lines.append(f"Memory       {self.memory_bytes / 1e6:,.0f} MB")
+        if self.iterations is not None:
+            lines.append(f"Iterations   {self.iterations:,}")
+        if self.residual is not None:
+            lines.append(f"Residual     {self.residual:.2e}")
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True)
 class SkipPolicy:
     """Policy controlling which existing task outputs may be skipped.
 
@@ -534,6 +567,45 @@ class JobRunStateMixin:
             if dofs is not None:
                 sizes[task] = dofs
         return sizes
+
+    def task_summary(self, task: int = 1) -> TaskSummary:
+        """Return a compact summary of a one-based frequency task.
+
+        Use ``print(job.task_summary())`` for a single frequency. For a sweep,
+        pass the task number, for example ``job.task_summary(3)``. Wall time
+        includes task launch overhead when the site reports it. Solve time
+        is elapsed time inside the executable, including setup.
+
+        Raises:
+            IndexError: The task is outside this job's frequency list.
+        """
+
+        if not 1 <= task <= self.n_tasks:
+            raise IndexError(f"Task {task} is outside 1..{self.n_tasks}")
+        row = self.frequency_status()[task - 1]
+        record = row["metadata"]
+        resources = record.get("resources") or {}
+        memory = resources.get("memory") or {}
+        # Older releases nested the same reading under the sampling point.
+        reading = memory.get("max_per_rank_bytes")
+        if reading is None:
+            reading = (memory.get("before_solve") or {}).get("max_per_rank_bytes")
+        convergence = self.solver_convergence_summary(record) or {}
+        elapsed = (record.get("timings") or {}).get("elapsed")
+        wall = row.get("duration_seconds")
+        frequency = row["frequency"]
+        if isinstance(frequency, Mapping):
+            frequency = complex(frequency["real"], frequency.get("imag", 0))
+        return TaskSummary(
+            task=task,
+            frequency=frequency,
+            status=row["status"],
+            wall_seconds=wall if wall is not None else elapsed,
+            solve_seconds=elapsed,
+            memory_bytes=reading,
+            iterations=convergence.get("iterations"),
+            residual=convergence.get("residual"),
+        )
 
     def frequency_summary(self) -> Dict[str, int]:
         """Count succeeded, failed, and not-yet-run frequencies.

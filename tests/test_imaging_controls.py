@@ -2342,3 +2342,32 @@ def test_dataset_preserves_independent_control_grids(simulation, count):
     np.testing.assert_array_equal(space.pack(ds).values, vector.values)
     varied = ds.isel({ds.rho.dims[0]: slice(None, None, -1)})
     np.testing.assert_array_equal(space.pack(varied).values, vector.values)
+
+
+def test_sampled_plot_clips_only_the_display_and_accepts_axes(simulation, plt):
+    from frequensolve.geometry.grids import CartesianGrid
+
+    space = im.ControlSpace(g=im.GridParameters("vp", "water", shape=[3, 3])).bind(
+        simulation
+    )
+    vector = space.pack({"g": np.arange(9).reshape(3, 3)})
+    grid = CartesianGrid(n=[5, 5], x0=[0, 0], x1=[4000, 200], dims=["x", "z"])
+    expected = vector.to_grid(grid, "g")
+    fig, ax = plt.subplots()
+    assert (
+        vector.plot(
+            "g", grid=grid, ax=ax, cmap="gray", clip_percentile=90, title="Migration"
+        )
+        is ax
+    )
+    artist = ax.collections[0]
+    np.testing.assert_allclose(artist.get_array().reshape(expected.shape), expected)
+    limit = np.nanpercentile(abs(expected), 90)
+    np.testing.assert_allclose(artist.get_clim(), [-limit, limit])
+    assert ax.get_title() == "Migration"
+    assert ax.yaxis_inverted()
+    with pytest.raises(ValueError, match="clip_percentile"):
+        vector.plot("g", grid=grid, clip_percentile=101)
+    with pytest.raises(ValueError, match="clip_percentile"):
+        vector.plot("g", grid=grid, clip_percentile=90, vmin=-1)
+    plt.close(fig)

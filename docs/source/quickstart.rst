@@ -151,19 +151,30 @@ under the project directory.
 .. code-block:: python
 
    site = fs.Site()
+   f_peak = 12.0  # Hz
    job = fs.TimeDomainJob(
        name="time",
        simulation=sim,
        f_min=0.0,
-       f_max=45.0,
+       f_max=3 * f_peak,
        T_max=1.0,
    )
 
    result = site.submit(job).wait()
+   print(job.task_summary(job.n_tasks))
    traces = result.traces(upscale=4)
    traces.summary
 
-Expected output: ``traces.summary`` lists receiver groups, components, source
+The task summary reports the status of the last frequency, wall time and,
+when available, memory and convergence. Memory is the largest reading
+across ranks at the sampling point. Allow headroom for higher usage at
+other times. Use ``job.task_timings()`` to compare the whole sweep.
+
+For a Ricker pulse, setting ``f_max`` to three times the peak frequency
+keeps the spectral amplitude at the cutoff to about 0.3% of the peak.
+This reduces ringing from truncating the spectrum.
+
+``traces.summary`` lists receiver groups, components, source
 ids, frequency samples, and time-domain sampling metadata. The project
 directory should now contain a saved job, logs, and result files under
 ``jobs/quickstart_acoustic/time/``.
@@ -175,7 +186,7 @@ time functions.
 
 .. code-block:: python
 
-   wavelet = fs.RickerWavelet(f=12.0)
+   wavelet = fs.RickerWavelet(f=f_peak)
    group = traces.groups[0]
    component = traces.components(group)[0]
    source = traces.sources(group)[0]

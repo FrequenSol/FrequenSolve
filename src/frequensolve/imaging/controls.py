@@ -3939,6 +3939,37 @@ class ControlSpace(UnitInputs):
         clone._min_support = None
         return clone
 
+    def mesh_nodes(self, key: str, *, units: Optional[str] = None) -> np.ndarray:
+        """Coordinates of active material mesh coefficients in optimizer order.
+
+        Columns are x, z in 2D and x, y, z in 3D. Hanging nodes are interpolated
+        by the basis and have no independent coefficient. The default length
+        unit is the simulation's. Use these coordinates with :meth:`pack` to
+        construct a localized perturbation on the current stage mesh.
+        """
+        from frequensolve.units import ureg
+
+        from .property_mesh import PropertyMesh
+        from .statistics import mesh_descriptor
+
+        block = self.block(key)
+        if block.kind != "mesh":
+            raise ValueError("mesh_nodes requires a mesh material control")
+        info = mesh_descriptor(self, block)
+        mesh = PropertyMesh.read(info["path"], material=info["material"])
+        axes = [0, 2] if mesh.dimension == 2 else [0, 1, 2]
+        rows, columns = (mesh.basis == 1).nonzero()
+        nodes = np.full((block.size, mesh.dimension), np.nan)
+        nodes[columns] = mesh.points[rows][:, axes]
+        nodes = nodes[self._mask_of(block)]
+        if not np.isfinite(nodes).all():
+            raise ValueError(
+                "Missing vertex coordinates for an active mesh coefficient"
+            )
+        if units is None:
+            units = simulation_unit_defaults(self.simulation).unit_for("length")
+        return ureg.Quantity(nodes, "m").to(units).magnitude
+
     def support_masks(self) -> Dict[str, np.ndarray]:
         """Return ``qualified name -> mask`` for blocks with frozen DOFs."""
 
@@ -4590,6 +4621,33 @@ def _resolve_mesh_dataset(
         "mesh= a PyVista dataset (or a readable mesh path) whose points follow "
         "the property-space node order"
     )
+
+
+def _plot_sampled_field(sampled: xr.DataArray, ax: Any, **kwargs: Any) -> Any:
+    """Draw a sampled control on physical axes, keeping depth positive down."""
+    if sampled.ndim != 2:
+        raise ValueError("plot(grid=...) requires a 2D grid; slice to_grid() for 3D")
+    percentile = kwargs.pop("clip_percentile", None)
+    if percentile is not None:
+        from frequensolve.plotting.traces import _clip_options, _percentile_limit
+
+        if any(kwargs.get(k) is not None for k in ("norm", "vmin", "vmax")):
+            raise ValueError(
+                "clip_percentile cannot be combined with norm, vmin or vmax"
+            )
+        _clip_options(None, percentile)
+        limit = _percentile_limit(sampled.values, percentile)
+        kwargs.update(vmin=-limit, vmax=limit)
+
+    title = kwargs.pop("title", sampled.name)
+    figsize = kwargs.pop("figsize", None)
+    if ax is None:
+        _, ax = _matplotlib().subplots(figsize=figsize, layout="constrained")
+    vertical, horizontal = sampled.dims
+    kwargs.setdefault("yincrease", vertical not in _VERTICAL_AXES)
+    sampled.plot.pcolormesh(ax=ax, x=horizontal, y=vertical, **kwargs)
+    ax.set_title(title)
+    return ax
 
 
 def _plot_mesh_block(
@@ -5478,10 +5536,11 @@ class ControlVector:
         (``resolution=600`` along the longer axis), avoiding diagonal
         interpolation artifacts in quads. Frozen DOFs appear as gaps.
 
-        With ``grid=CartesianGrid(...)``, evaluate one profile or tensor-hat
-        block as a 2D image through :meth:`to_grid`. This renders the basis
-        field before material transforms; raw covectors remain coefficient
-        derivatives, not physical gradient densities.
+        With ``grid=CartesianGrid(...)``, plot a 2D field using :meth:`to_grid`.
+        Native mesh gradients retain their physical density conversion.
+        Pass ``clip_percentile=99`` for symmetric limits at the 99th percentile
+        of finite absolute values. Use ``title``, ``figsize`` or an existing
+        ``ax`` to customize the plot. Clipping affects only the display.
 
         Args:
             key: Block key, address or qualified name; ``None`` draws every
@@ -5500,22 +5559,7 @@ class ControlVector:
             if key is None:
                 raise ValueError("plot(grid=...) requires one block key")
             sampled = self.to_grid(grid, key, context=kwargs.pop("context", None))
-            if sampled.ndim != 2:
-                raise ValueError(
-                    "plot(grid=...) requires a 2D grid; slice to_grid() for 3D"
-                )
-            if ax is None:
-                _, ax = _matplotlib().subplots()
-            vertical, horizontal = sampled.dims
-            sampled.plot.pcolormesh(
-                ax=ax,
-                x=horizontal,
-                y=vertical,
-                yincrease=vertical not in _VERTICAL_AXES,
-                **kwargs,
-            )
-            ax.set_title(f"{sampled.name}: sampled coefficient field")
-            return ax
+            return _plot_sampled_field(sampled, ax, **kwargs)
         if key is None:
             blocks = [b for b in self.space.resolved_blocks if b.kind != "mesh"]
             if not blocks:

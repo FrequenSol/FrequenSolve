@@ -1,8 +1,4 @@
-"""acoustic-starter-v1: prepare locally; submit only with --submit.
-
-The model matches the MCP known-small-2d-acoustic starter: 10 Hz, two
-acoustic layers, 101 pressure receivers and one domain VTK output.
-"""
+"""Prepare a two-layer acoustic model and solve at 10 Hz with --submit."""
 
 from __future__ import annotations
 
@@ -19,8 +15,8 @@ TUTORIAL_ID = "acoustic-starter-v1"
 def build_starter(directory: Path):
     """Build and validate the fixed model without network or solver access."""
     project = fs.Project(
-        name="acoustic-starter-v1",
-        pretty_name="Known-small 2D acoustic",
+        name=TUTORIAL_ID,
+        pretty_name="Two-layer acoustic model",
         path=directory,
         load_if_exists=False,
     )
@@ -36,34 +32,26 @@ def build_starter(directory: Path):
         dimension=2,
         x_limits=[0.0, 1.0],
     )
-    model.add_surface(**{"name": "top", "depth": 0.0})
-    model.add_layer(**{"name": "upper_layer", "properties": {"Vp": 2.0, "Rho": 2.2}})
-    model.add_surface(**{"name": "interface", "depth": 0.25})
-    model.add_layer(**{"name": "lower_layer", "properties": {"Vp": 2.8, "Rho": 2.4}})
-    model.add_surface(**{"name": "bottom", "depth": 0.5})
+    model.add_surface(name="top", depth=0.0)
+    model.add_layer(name="upper_layer", properties={"Vp": 2.0, "Rho": 2.2})
+    model.add_surface(name="interface", depth=0.25)
+    model.add_layer(name="lower_layer", properties={"Vp": 2.8, "Rho": 2.4})
+    model.add_surface(name="bottom", depth=0.5)
     simulation += model
 
     simulation += model.hex_mesh_generator(n=[8, 4])
-    simulation.mesh.set_adapt(
-        **{"elems_per_wave": 2.0, "order": 4, "f_low": 5.0, "f_high": 30.0}
-    )
-    simulation.mesh.set_source_grading(**{"d1": 0.08, "d0": 0.02, "factor": 2.0})
+    simulation.mesh.set_adapt(elems_per_wave=2.0, order=4, f_low=5.0, f_high=30.0)
+    simulation.mesh.set_source_grading(d1=0.08, d0=0.02, factor=2.0)
 
+    simulation += fs.BoundaryCondition(conditions=["free"], boundaries=["z_min"])
     simulation += fs.BoundaryCondition(
-        **{"conditions": ["free"], "boundaries": ["z_min"]}
-    )
-    simulation += fs.BoundaryCondition(
-        **{
-            "conditions": ["pml"],
-            "boundaries": ["x_min", "x_max", "z_max"],
-            "pml_wavelengths": 0.75,
-        }
+        conditions=["pml"], boundaries=["x_min", "x_max", "z_max"], pml_wavelengths=0.75
     )
 
     acquisition = fs.Acquisition()
-    acquisition.add_sources(**{"kind": "scalar", "coords": [[0.5, 0.025]]})
+    acquisition.add_sources(kind="scalar", coords=[[0.5, 0.025]])
     receiver = fs.ReceiverNode(name="hydrophone")
-    receiver.add_component(**{"name": "p", "field": "pressure"})
+    receiver.add_component(name="p", field="pressure")
     receiver_coordinates = [[x, 0.05] for x in np.linspace(0.0, 1.0, 101)]
     acquisition.add_receiver_group(
         name="surface",
@@ -72,16 +60,8 @@ def build_starter(directory: Path):
     )
     simulation += acquisition
 
-    simulation += fs.Discretization(**{})
-    simulation += fs.SolverConfig(**{"tolerance": 0.0001, "grids": 3})
-
     vtk_output = fs.VtkOutput.domain(
-        **{
-            "name": "pressure",
-            "fields": ["pressure"],
-            "properties": ["vp", "rho"],
-            "upscale": 1,
-        }
+        name="pressure", fields=["pressure"], properties=["vp", "rho"], upscale=1
     )
     job = fs.FrequencyDomainJob(
         name="frequency_10hz",
@@ -89,8 +69,7 @@ def build_starter(directory: Path):
         f_list=[10.0],
         outputs=[vtk_output],
     )
-    validation = fs.validate_job(job)
-    validation.raise_for_errors()
+    fs.validate_job(job).raise_for_errors()
     return project, job
 
 
@@ -98,7 +77,7 @@ def prepare(directory: Path):
     """Save inspectable inputs, preserving an existing prepared project."""
     if directory.exists() and any(directory.iterdir()):
         raise ValueError(
-            "Choose an empty directory; existing inputs and results are preserved."
+            "Choose an empty directory. Existing inputs and results are preserved."
         )
     project, job = build_starter(directory)
     project.save()
@@ -116,17 +95,14 @@ def submit(directory: Path, profile: str):
     print(f"Run ID: {run.id}")
     print("Keep this ID with the saved inputs. Follow this run in Cloud Projects.")
     result = run.wait(check=False)
-    print(f"Run status: {result.status}")
     if not result.successful:
         print(
             "Open this run's diagnostics before retrying. Saved inputs are unchanged."
         )
         return result
-    print(result.traces().summary)
-    print(
-        "Domain VTK files:",
-        result.output_files(base="pressure", suffix=".vtu", existing=True),
-    )
+    print("Run completed.")
+    for output in result.output_files(base="pressure", suffix=".vtu", existing=True):
+        print(output)
     return result
 
 
@@ -136,7 +112,7 @@ def main():
     parser.add_argument(
         "--submit",
         action="store_true",
-        help="Submit prepared inputs to Cloud; consumes Credits for performed work.",
+        help="Submit prepared inputs to Cloud. Performed work consumes Credits.",
     )
     parser.add_argument(
         "--profile", default="cloud", help="Existing site.toml Cloud profile."

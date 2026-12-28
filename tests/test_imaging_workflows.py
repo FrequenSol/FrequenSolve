@@ -597,6 +597,58 @@ def test_fwi_unlimited_lbfgs_resumes_beyond_nominal_stage_budget(
     np.testing.assert_allclose(result.state.values, _least_squares(J, d), atol=1e-5)
 
 
+def test_fwi_history_uses_accepted_stage_steps(problem, fake):
+    plt = pytest.importorskip("matplotlib.pyplot")
+    _surrogate(fake, problem)
+    result = FWI(
+        problem,
+        [Stage(FREQUENCIES, 2, name="low"), Stage(FREQUENCIES, 1, name="high")],
+        optimizer=LBFGS(**TIGHT),
+    ).run()
+    ax = result.plot_history()
+    assert len(ax.lines) == 2
+    for line, stage in zip(ax.lines, result.stages):
+        assert line.get_ydata()[0] == pytest.approx(1.0)
+        assert line.get_ydata()[-1] == pytest.approx(
+            stage.objective / stage.initial_loss.total
+        )
+        assert len(line.get_xdata()) == stage.iterations + 1
+    assert ax.lines[0].get_xdata()[-1] == ax.lines[1].get_xdata()[0]
+    ax.clear()
+    assert result.plot_history(ax=ax, relative=False, marker="x") is ax
+    assert ax.lines[0].get_ydata()[0] == pytest.approx(
+        result.stages[0].initial_loss.total
+    )
+    assert ax.lines[1].get_marker() == "x"
+    plt.close(ax.figure)
+
+
+def test_fwi_summary_distinguishes_budget_convergence_and_failure(problem, fake):
+    _surrogate(fake, problem)
+    result = FWI(
+        problem, Stage(FREQUENCIES, 1, name="low"), optimizer=LBFGS(**TIGHT)
+    ).run()
+    stage = result.final
+    assert stage.status == 0 and stage.success
+    assert "Iteration limit" in result.summary()
+    stages = (
+        dataclasses.replace(
+            stage, status=1, name="full", message="projected gradient tolerance reached"
+        ),
+        dataclasses.replace(stage, skipped=True, name="previous"),
+        dataclasses.replace(
+            stage, success=False, status=-1, message="line search failed", name="failed"
+        ),
+    )
+    table = dataclasses.replace(result, stages=stages).summary().splitlines()
+    assert len(table) == 4 and "Linearizations" in table[0]
+    assert "full" in table[1] and table[1].endswith("Converged")
+    assert f"{stage.reduction-1:+.1%}" in table[1]
+    assert table[2].endswith("Skipped") and "%" not in table[2]
+    assert table[3].endswith("Failed (line search failed)")
+    assert dataclasses.replace(result, stages=()).summary() == "No FWI stages."
+
+
 def test_fwi_lbfgs_reduces_the_objective_and_converges_on_the_surrogate(
     problem, fake, tmp_path
 ):

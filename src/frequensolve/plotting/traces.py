@@ -13,6 +13,7 @@ from frequensolve._optional import optional_dependency_error
 from frequensolve.plotting.analysis import compute_timelag, phase_velocity_transform
 from frequensolve.plotting.animate import animate_gather, animate_wavefield
 from frequensolve.seismic.trace_geometry import (
+    AxisInfo,
     _receiver_grid_display_shape,
     _selected_frequency_value,
     as_trace_array,
@@ -58,7 +59,12 @@ def _amplitude_limit(values: np.ndarray, limit: Any | None) -> float:
         scalar = to_numpy(limit.data if isinstance(limit, xr.DataArray) else limit)
         if scalar.size != 1:
             raise ValueError("A must be a scalar")
-        return float(scalar.reshape(-1)[0])
+        value = float(scalar.reshape(-1)[0])
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(
+                "A must be finite and positive. For gaps use clip_percentile."
+            )
+        return value
     finite = np.asarray(values)[np.isfinite(values)]
     if finite.size == 0:
         return 1.0
@@ -138,7 +144,8 @@ def _time_axis(
 
 
 def _finalize_figure(fig, *, save: str | Path | None, show: bool) -> None:
-    fig.tight_layout()
+    if fig.get_layout_engine() is None:
+        fig.tight_layout()
     if save is not None:
         fig.savefig(save, bbox_inches="tight")
     if show:
@@ -325,6 +332,20 @@ def _decorate_image(
         ax.grid(True)
 
 
+def _gather_axis(
+    trace: xr.DataArray, *, units: str, coord: str | None = None
+) -> AxisInfo:
+    """Use trace order when the projected line folds back on itself."""
+    axis = receiver_axis(trace, units=units, coord=coord)
+    if coord is None and axis.values.size > 1:
+        steps = np.diff(axis.values.astype(float))
+        if not (np.all(steps > 0) or np.all(steps < 0)):
+            # Image extents use the first and last positions, which may
+            # coincide on a ring or a curved fibre. Never reorder traces.
+            return receiver_axis(trace, coord="receiver")
+    return axis
+
+
 def plot_gather(
     trace: xr.DataArray,
     *,
@@ -361,7 +382,9 @@ def plot_gather(
 
     The receiver axis shows the receiver position that varies most along the
     gather (``x``, ``y`` or ``z``, with its units), or the coordinate named by
-    ``receiver_coord``; receiver numbers are the fallback.
+    ``receiver_coord``. If the inferred position doubles back along the line,
+    the axis uses receiver order. For a ring or curved fibre, supply a
+    coordinate such as azimuth or distance along the fibre.
 
     Example:
         >>> fs.plot_gather(gather, cmap="gray", clip_percentile=97, aspect=1.5,
@@ -467,7 +490,7 @@ def plot_gather(
 
     trace = _prepare_time_gather(trace, T_max=T_max, Tf=Tf)
     values = trace_values(trace)
-    x_axis = receiver_axis(trace, units=units, coord=receiver_coord)
+    x_axis = _gather_axis(trace, units=units, coord=receiver_coord)
     time, time_label = _time_axis(trace, T_scale=T_scale, time_units=time_units)
     if clip_percentile is not None:
         A = _percentile_limit(values, clip_percentile)
@@ -588,7 +611,7 @@ def diff_gathers(
     if clip_percentile is not None:
         A = _percentile_limit(data[0], clip_percentile)
     vmin, vmax = _image_clim(np.stack(data), A, symmetric=True)
-    x_axis = receiver_axis(baseline, units=units, coord=receiver_coord)
+    x_axis = _gather_axis(baseline, units=units, coord=receiver_coord)
     time, time_label = _time_axis(baseline, T_scale=T_scale, time_units=time_units)
 
     if stack not in ("horizontal", "vertical"):
@@ -692,7 +715,7 @@ def plot_xf(
     values_complex = trace_values(trace, complex_=True)
     values, symmetric = _complex_mode_values(values_complex, mode=mode)
 
-    x_axis = receiver_axis(trace, units=units)
+    x_axis = _gather_axis(trace, units=units)
     frequency = coordinate_values(trace, "frequency", require_numeric=True)
     vmin, vmax = _image_clim(values, A, symmetric=symmetric)
 
@@ -938,7 +961,7 @@ def plot_timelag(
 
     baseline = as_trace_array(baseline)
     lag = compute_timelag(baseline, monitor, **kwargs)
-    x_axis = receiver_axis(baseline, units=units)
+    x_axis = _gather_axis(baseline, units=units)
 
     plt = _pyplot()
     _apply_font_size(fontsize)

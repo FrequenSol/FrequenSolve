@@ -114,10 +114,18 @@ coefficient derivatives for optimizer algebra, but their ``to_grid``,
 mass before interpolation. The original vector is unchanged::
 
    lin = problem.linearize()
+   display_grid = fs.CartesianGrid(x=x * u.km, z=z * u.km)
    image = lin.gradient.to_grid(display_grid, "vp")
    property_image = lin.gradient.to_property(display_grid, "vp")
 
-These are gradient densities, not Hessian-preconditioned model updates.
+For a migration image, plot the negative gradient on the same axes.
+The percentile sets symmetric colour limits and leaves the samples unchanged::
+
+   image = -im.rtm(problem)
+   image.plot("vp", grid=display_grid, cmap="gray", clip_percentile=99, title="RTM image")
+
+Use ``ax=`` to draw into a Matplotlib panel, or ``to_grid`` to get an xarray
+array for further analysis. The mesh gradient represents a density.
 To sample an independently loaded covector, use
 ``lin.field(g, input_role="dual")``. To sample a model or an already-preconditioned
 update without another mass division, use
@@ -2248,11 +2256,24 @@ Running and resuming
    result = fwi.run(resume=True)
    result.state                 # complete ControlState
    result.history               # every evaluation and iteration
+   print(result.summary())
+   result.plot_history()
    result.stages                # one StageResult per stage
    result.simulation            # the simulation at the recovered state
    result.vector().to_xarray("vp").plot()
    result.save("fwi_result")    # state.h5, history.json, result.json
    result = im.FWIResult.load("fwi_result", problem)
+
+The history plot shows accepted steps relative to the start of each stage.
+Pass ``relative=False`` to plot absolute values. The method returns a
+Matplotlib axis. For a custom analysis, ``result.history.losses()`` returns
+the objective values and ``result.history.iterations`` includes step details.
+
+The summary shows the relative objective change, accepted steps, evaluation
+counts and stop reason for each stage. An iteration limit means the stage
+used its step budget. Only a convergence stop indicates that the optimizer
+met its convergence criterion. Compare changes within a stage, since the
+frequency band and objective can change between stages.
 
 ``step_limit`` caps the RMS update of every block per iteration in optimizer
 coordinates; ``scaling="curvature"`` applies a per-block diagonal change of
@@ -2388,6 +2409,29 @@ even if its frequency and EPW are unchanged. Omitted blocks retain their bases.
 Checkpoints retain each stage's accepted entry state to reconstruct the same
 sizing input on restart; retain those accompanying ``*.stage_*.h5`` files and the
 property artifacts.
+
+To refine the material controls along with a frequency schedule, set the sizing
+frequency for each band. Each completed stage keeps its own sampling geometry
+in memory, so comparing updates does not require additional forward solves::
+
+   bands = [[3, 4], [4, 5, 6], [5, 6, 7]]
+   stages = [
+       im.Stage(
+           band, iterations=5,
+           controls={"vp": im.MeshParameters(
+               "vp", "sediment", frequency=max(band) * u.Hz, epw=3, transform="log"
+           )},
+       )
+       for band in bands
+   ]
+   result = im.FWI(problem, stages=stages).run()
+   result.plot_history()
+   updates = [stage.vector.to_grid(display_grid, "vp") for stage in result.stages]
+
+These are log-velocity updates. For a localized perturbation, use
+``stage.space.mesh_nodes("vp", units="km")`` to obtain the active node
+coordinates in vector order. Transient FWI holds the control layout fixed
+while changing the trace passband.
 
 Mesh transfer defaults to nodal interpolation, available explicitly as
 ``transfer=im.Transfer.nodal()``. To project onto **either a finer or a coarser

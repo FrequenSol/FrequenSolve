@@ -63,6 +63,7 @@ from frequensolve.imaging.misfit import Loss, Misfit, Normalization
 from frequensolve.imaging.problem import (
     _FRS_AUTHORED_KINDS,
     ImagingProblem,
+    _ControlFieldView,
     _project_path,
     _resolve_path,
     _Shared,
@@ -204,7 +205,7 @@ def _misfit_errors(misfit: Misfit, groups: List[str]) -> List[str]:
 
 
 @dataclass(frozen=True)
-class TransientLinearization:
+class TransientLinearization(_ControlFieldView):
     """Objective value and optional gradient of one transient evaluation.
 
     Attributes:
@@ -229,6 +230,13 @@ class TransientLinearization:
     route: str = "full"
     regularization_value: float = 0.0
     state: Optional[ControlState] = None
+    problem: Optional[TransientImagingProblem] = field(
+        default=None, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        if self.problem is not None and self.gradient is not None:
+            self.gradient._field_factory = self.field
 
     @property
     def data_value(self) -> float:
@@ -943,6 +951,7 @@ class TransientImagingProblem(ImagingProblem):
             route,
             regularization_value=float(part),
             state=state,
+            problem=self,
         )
         if imaging is not None:
             return linearization

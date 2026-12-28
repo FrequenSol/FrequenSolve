@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,17 @@ from frequensolve.geometry.grids import CartesianGrid
 from frequensolve.units import simulation_default_units, ureg
 
 from ._artifacts import ControlVectorFile, unqualified_block_name
+
+
+@dataclass(frozen=True)
+class StageFieldSource:
+    """Keep the geometry of a solved stage without retaining its wavefields."""
+
+    problem: Any
+    job: Any
+
+    def __call__(self, vector: Any) -> NativeControlField:
+        return NativeControlField(self, vector, input_role="primal")
 
 
 class NativeControlField:
@@ -247,6 +259,18 @@ class NativeControlField:
         for dim, unit in self._grid_units(grid).items():
             field.coords[dim].attrs["units"] = unit
         return field
+
+    def plot(
+        self, key: str, *, grid: CartesianGrid, ax: Any = None, **kwargs: Any
+    ) -> Any:
+        """Plot a 2D mesh field using the same grid options as ControlVector.plot.
+
+        Use ``lin.field(update, input_role="primal").plot("vp", grid=grid)``
+        for an update that should be sampled without mass scaling.
+        """
+        from .controls import _plot_sampled_field
+
+        return _plot_sampled_field(self.to_grid(grid, key), ax, **kwargs)
 
     def _grid_units(self, grid: CartesianGrid) -> dict[str, str]:
         """Resolve explicit and default coordinate units per axis."""

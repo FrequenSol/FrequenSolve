@@ -1275,7 +1275,7 @@ class LocalSite(BaseSite):
                 **kwargs,
             )
         except Exception:
-            if shutdown_on_completion:
+            if shutdown_on_completion and not self._futures:
                 self.close(wait=False, retire=False)
             raise
         if isinstance(submission, LocalTaskSubmission):
@@ -1635,6 +1635,13 @@ class LocalSite(BaseSite):
             },
         )
 
+    def _should_close_after(self, run: RunHandle) -> bool:
+        # A second submitted run may still need the client, even when its
+        # futures have finished. Only finalization releases those futures.
+        return not self._futures and run.backend.get(
+            "shutdown_on_completion", self.shutdown_on_completion
+        )
+
     def _wait_local_run(
         self,
         run: RunHandle,
@@ -1969,7 +1976,7 @@ class LocalSite(BaseSite):
             return run._make_result(status)
         finally:
             self._release_futures(all_futures)
-            if run.backend.get("shutdown_on_completion", self.shutdown_on_completion):
+            if self._should_close_after(run):
                 self.close(wait=True, retire=True)
 
     def _wait_local_smooth_only(self, run: RunHandle) -> RunResult:
@@ -2042,7 +2049,7 @@ class LocalSite(BaseSite):
             return run._make_result(status)
         finally:
             self._release_futures(all_futures)
-            if run.backend.get("shutdown_on_completion", self.shutdown_on_completion):
+            if self._should_close_after(run):
                 self.close(wait=True, retire=True)
 
     def _finalize_local_run(self, run: RunHandle, status: JobStatus) -> RunResult:
@@ -2058,14 +2065,14 @@ class LocalSite(BaseSite):
         except Exception:
             logger.debug("Could not write timed-out run state", exc_info=True)
         self._release_futures(futures)
-        if run.backend.get("shutdown_on_completion", self.shutdown_on_completion):
+        if self._should_close_after(run):
             self.close(wait=False, retire=False)
         return run._make_result(status)
 
     def _cancel_local_run(self, run: RunHandle) -> None:
         self._cancel_futures(run.backend.get("futures", []))
         self._release_futures(run.backend.get("futures", []))
-        if run.backend.get("shutdown_on_completion", self.shutdown_on_completion):
+        if self._should_close_after(run):
             self.close(wait=False, retire=False)
 
     def _submit_local_tasks(

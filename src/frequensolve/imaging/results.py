@@ -60,6 +60,7 @@ class StageResult:
         index: Position of the stage in the FWI stage list.
         name: Stage label.
         frequencies: Frequencies of the stage view.
+        band_hz: Passband endpoints for a time-domain stage.
         active: Qualified active block names of the stage view.
         iterations: Accepted optimizer iterations performed in this run.
         stage_iteration: Accepted iterations of the stage in total, including
@@ -98,6 +99,7 @@ class StageResult:
     space: Optional[ControlSpace] = None
     metrics: Mapping[str, Any] = field(default_factory=dict)
     uncertainty: Any = None
+    band_hz: Optional[Tuple[float, float]] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "index", int(self.index))
@@ -136,6 +138,7 @@ class StageResult:
             "index": self.index,
             "name": self.name,
             "frequencies_hz": _frequency_pairs(self.frequencies),
+            **({"band_hz": list(self.band_hz)} if self.band_hz else {}),
             "active": list(self.active),
             "iterations": self.iterations,
             "stage_iteration": self.stage_iteration,
@@ -159,6 +162,7 @@ class StageResult:
             index=data["index"],
             name=data["name"],
             frequencies=_frequencies_from_pairs(data["frequencies_hz"]),
+            band_hz=tuple(data["band_hz"]) if data.get("band_hz") else None,
             active=tuple(data["active"]),
             iterations=data["iterations"],
             stage_iteration=data["stage_iteration"],
@@ -232,6 +236,120 @@ class FWIResult:
 
         final = self.final
         return None if final is None else final.final_loss
+
+    def plot_history(
+        self, ax: Any = None, *, relative: bool = True, **kwargs: Any
+    ) -> Any:
+        """Plot accepted objective values and return the Matplotlib axes.
+
+        Each stage starts a separate curve. By default its initial objective
+        sets the scale. Use ``relative=False`` for absolute objectives. Repeated
+        checkpoint entries count once, and line-search trials are excluded.
+        Additional keywords style the lines. For individual records and loss
+        components, use ``result.history.iterations``.
+        """
+        from .controls import _matplotlib
+
+        if ax is None:
+            _, ax = _matplotlib().subplots(figsize=(8, 4), layout="constrained")
+        records: Dict[int, Dict[int, float]] = {}
+        for record in self.history.iterations:
+            if record.accepted is False:
+                continue
+            index = record.metrics.get("stage_index")
+            step = record.metrics.get("stage_iteration")
+            if index is not None and step is not None:
+                records.setdefault(int(index), {})[int(step)] = record.loss.total
+
+        offset = 0
+        for stage in self.stages:
+            values = records.get(stage.index, {})
+            if not values and stage.skipped:
+                offset += stage.stage_iteration
+                continue
+            # When a restart has no earlier history, start at its restored step.
+            start = stage.stage_iteration - stage.iterations
+            values.setdefault(start, stage.initial_loss.total)
+            steps = sorted(values)
+            scale = values[steps[0]] if relative else 1.0
+            if scale == 0:
+                if any(values.values()):
+                    raise ValueError("Zero initial objective. Use relative=False.")
+                scale = 1.0
+            label = stage.name
+            if stage.band_hz:
+                label = f"{stage.band_hz[0]:g}–{stage.band_hz[1]:g} Hz"
+            elif stage.frequencies and len(stage.frequencies) <= 4:
+                label = ", ".join(f"{f:g}" for f in stage.frequencies) + " Hz"
+            style = {"marker": "o", "label": label, **kwargs}
+            ax.plot(
+                [offset + k for k in steps], [values[k] / scale for k in steps], **style
+            )
+            offset += stage.stage_iteration
+
+        ax.set(
+            xlabel="Iteration",
+            ylabel="Objective / stage start" if relative else "Objective",
+        )
+        if len(self.stages) > 1 and ax.lines:
+            ax.legend()
+        return ax
+
+    def summary(self) -> str:
+        """Return a compact table of stage costs, objective changes and stop reasons.
+
+        Counts cover this run only. An iteration limit is a normal continuation
+        boundary but does not imply convergence. Use ``stages`` for exact losses,
+        optimizer messages and counts carried over from earlier runs.
+        """
+        if not self.stages:
+            return "No FWI stages."
+
+        rows = [("Stage", "Hz", "Steps", "Evals", "Linearizations", "Change", "Stop")]
+        for stage in self.stages:
+            frequencies = stage.frequencies
+            if stage.band_hz:
+                band = f"{stage.band_hz[0]:g}–{stage.band_hz[1]:g}"
+            elif len(frequencies) > 4:
+                band = f"{len(frequencies)} samples"
+            else:
+                band = ", ".join(f"{f:g}" for f in frequencies) or "—"
+
+            start = stage.initial_loss.total
+            change = "—"
+            if start and not stage.skipped:
+                change = f"{(stage.objective - start) / abs(start):+.1%}"
+
+            if stage.skipped:
+                stop = "Skipped"
+            elif not stage.success or stage.status < 0:
+                stop = f"Failed ({stage.message})"
+            elif stage.status == 0:
+                stop = "Iteration limit"
+            else:
+                stop = "Converged"
+            rows.append(
+                (
+                    stage.name,
+                    band,
+                    str(stage.iterations),
+                    str(stage.evaluations),
+                    str(stage.linearizations),
+                    change,
+                    stop,
+                )
+            )
+
+        widths = [max(map(len, column)) for column in zip(*rows)]
+        return "\n".join(
+            "  ".join(
+                value.ljust(width) if index == 0 else value.rjust(width)
+                for index, (value, width) in enumerate(zip(row[:-1], widths))
+            )
+            + "  "
+            + row[-1]
+            for row in rows
+        )
 
     @property
     def simulation(self) -> Any:

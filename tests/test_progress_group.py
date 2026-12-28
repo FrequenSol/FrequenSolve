@@ -31,6 +31,7 @@ class FakeDisplay:
 
 @pytest.fixture
 def notebook(monkeypatch):
+    progress._CELL_GROUP.set(None)
     shown = FakeDisplay()
     monkeypatch.setattr(display_module, "display", shown)
     monkeypatch.setattr(display_module, "HTML", lambda text: text)
@@ -56,11 +57,12 @@ def _wait(name, state="completed"):
     )
 
 
-def test_each_wait_adds_a_display_without_a_group(notebook):
+def test_sequential_waits_share_a_display_by_default(notebook):
     _wait("first")
     _wait("second")
 
-    assert len(notebook.shown.outputs) == 2
+    (display,) = notebook.shown.outputs
+    assert "2/2 complete" in display and "second" in display
 
 
 def test_waits_in_a_group_share_one_display_per_cell(notebook):
@@ -74,7 +76,7 @@ def test_waits_in_a_group_share_one_display_per_cell(notebook):
     (display,) = notebook.shown.outputs
     assert "FWI" in display and "linearize_0003" in display
     assert "gradient_0002" not in display
-    assert "2 earlier runs: 2 completed" in display
+    assert "3/3 complete" in display
 
     # A later cell gets its own display, counting only its own runs.
     notebook.cell.number = 2
@@ -91,7 +93,8 @@ def test_group_is_inactive_after_its_block(notebook):
         _wait("inside")
     _wait("outside")
 
-    assert len(notebook.shown.outputs) == 2
+    (display,) = notebook.shown.outputs
+    assert "outside" in display and "2/2 complete" in display
 
 
 def test_imaging_backend_groups_its_jobs(tmp_path):
@@ -101,3 +104,37 @@ def test_imaging_backend_groups_its_jobs(tmp_path):
 
     assert isinstance(backend.progress, ProgressGroup)
     assert backend.progress.label == "FrequenSolve runs: fwi"
+
+
+def test_outer_group_combines_separate_imaging_problems(notebook):
+    with ProgressGroup("Compare encodings"):
+        for name in ("unencoded", "code_1", "code_2"):
+            with ProgressGroup(name):
+                _wait(name)
+
+    (display,) = notebook.shown.outputs
+    assert "Compare encodings" in display and "code_2" in display
+    assert "3/3 complete" in display
+    _wait("separate")
+    (display,) = notebook.shown.outputs
+    assert "Compare encodings" not in display and "4/4 complete" in display
+
+
+def test_grouping_preserves_failures_and_escapes_long_names(notebook):
+    _wait("failed<name>", state="failed")
+    _wait("long_" * 60)
+    (display,) = notebook.shown.outputs
+    assert "failed&lt;name&gt;" in display and "failed<name>" not in display
+    assert "overflow-wrap:anywhere" in display and "flex-wrap:wrap" in display
+    assert "1 earlier unsuccessful" in display
+    notebook.cell.number += 1
+    _wait("fresh")
+    assert "1/1 complete" in notebook.shown.outputs[1]
+    assert "unsuccessful" not in notebook.shown.outputs[1]
+
+
+def test_local_run_id_does_not_repeat_the_job_name():
+    run = _run("rtm_code_1")
+    run.id = "local:rtm_code_1"
+    panel = progress.status_table_html([run], {0: JobStatus(state="completed")})
+    assert panel.count("rtm_code_1") == 1

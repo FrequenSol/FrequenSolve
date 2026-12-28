@@ -411,6 +411,13 @@ def test_fwi_runs_passband_stages_and_switches_misfit(tmp_path, fake_results):
     assert result.problem.value() < 0.05 * start
     bands = [job.control_sensitivities["misfit"].get("band_hz") for job in site.jobs]
     assert [2.0, 5.0] in bands and [2.0, 12.0] in bands
+    assert "2–5" in result.summary() and "2–12" in result.summary()
+    last = result.stages[-1]
+    assert type(last).from_fs(last.to_fs()).band_hz == (2, 12)
+    plt = pytest.importorskip("matplotlib.pyplot")
+    ax = result.plot_history()
+    assert [line.get_label() for line in ax.lines] == ["2–5 Hz", "2–8 Hz", "2–12 Hz"]
+    plt.close(ax.figure)
     comparisons = {
         job.control_sensitivities["misfit"]["comparison"] for job in site.jobs
     }

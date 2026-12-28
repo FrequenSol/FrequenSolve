@@ -3204,6 +3204,7 @@ class FWI:
             index=index,
             name=stage.label(index),
             frequencies=stage.frequencies,
+            band_hz=stage.band,
             active=view.space.blocks,
             iterations=0,
             stage_iteration=stage_iteration,
@@ -3875,6 +3876,14 @@ class FWI:
             ),
         )
         final = ControlVector(result.model, space)
+        # The next stage may change the mesh. Sample each accepted model on
+        # its own basis, without another linearization or mass scaling.
+        if getattr(first, "job", None) is not None and any(
+            block.kind == "mesh" for block in space.resolved_blocks
+        ):
+            from ._field_export import StageFieldSource
+
+            final._field_factory = StageFieldSource(view, first.job)
         problem.state = view.state_from(final)
         final_loss = objective.loss(result.model)
         stage_iteration = start_iteration + int(result.iterations)
@@ -3928,6 +3937,7 @@ class FWI:
             index=index,
             name=label,
             frequencies=stage.frequencies,
+            band_hz=stage.band,
             active=space.blocks,
             iterations=int(result.iterations),
             stage_iteration=stage_iteration,
@@ -4209,6 +4219,7 @@ class FWI:
             index=index,
             name=label,
             frequencies=stage.frequencies,
+            band_hz=stage.band,
             active=space.blocks,
             iterations=0,
             stage_iteration=plan.start_iteration,
