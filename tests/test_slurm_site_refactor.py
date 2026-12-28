@@ -2840,6 +2840,53 @@ def test_explicit_modules_ignore_a_runtime_script_by_default(monkeypatch, tmp_pa
     assert loaded == ["load intel/25.1", "load impi/21.15", "list"]
 
 
+@pytest.mark.parametrize(
+    "partition, solver_runtime, override, expected",
+    [
+        ("pvc", True, None, "0"),
+        ("pvc", False, None, "0"),
+        ("pvc", True, "1", "1"),
+        ("spr", True, None, None),
+    ],
+)
+def test_stampede3_mpi_pipeline_in_job_environments(
+    monkeypatch, partition, solver_runtime, override, expected
+):
+    from frequensolve.orchestrator.sites.hpc.curvature import SlurmCurvatureRunner
+
+    monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
+    monkeypatch.setattr(DummySlurmSite, "config_cls", Stampede3Config)
+    name = "I_MPI_OFFLOAD_PIPELINE"
+    site = DummySlurmSite(
+        config=Stampede3Config(partition),
+        default_queue=partition,
+        solver_runtime=solver_runtime,
+        environment={} if override is None else {name: override},
+    )
+    sweep = site._sweep_SLURM_script(
+        n_tasks=1, n_nodes=2, stdout="/scratch/user/logs", duration="00:10:00"
+    )
+    _, session = site.session(nodes=2, ranks_per_node=8, duration="00:10:00")._plan()
+    curvature = SlurmCurvatureRunner(site)._script(
+        Path("/scratch/user/request"),
+        ranks=16,
+        threads=12,
+        queue=partition,
+        name="test",
+        launch_log="launch.log",
+        n_nodes=2,
+        ranks_per_node=8,
+        cpus_per_task=None,
+        duration="00:10:00",
+        account=None,
+        notify_on=None,
+        notify_email=None,
+    )
+    for setup in (sweep.splitlines(), session.runtime_setup, curvature.splitlines()):
+        exports = [line for line in setup if line.startswith(f"export {name}=")]
+        assert exports == ([] if expected is None else [f"export {name}={expected}"])
+
+
 def test_stampede3_pvc_mpi_runtime_belongs_to_the_preset_modules(monkeypatch):
     monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
     monkeypatch.setattr(DummySlurmSite, "config_cls", Stampede3Config)

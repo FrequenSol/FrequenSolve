@@ -58,7 +58,10 @@ def test_stampede3_pvc_jobs_default_to_gpu_aware_mpi():
         == f"{runtime}/lib:${{CMPLR_ROOT}}/lib:${{LD_LIBRARY_PATH}}"
     )
     assert "FS_CUDA_AWARE_MPI" not in pvc
-    assert Stampede3Config("pvc").partition_environment == {"KMP_BLOCKTIME": "0"}
+    assert Stampede3Config("pvc").partition_environment == {
+        "KMP_BLOCKTIME": "0",
+        "I_MPI_OFFLOAD_PIPELINE": "0",
+    }
     assert Stampede3Config("spr").partition_environment == {}
     assert Stampede3Config("spr").partition_runtime_environment == {}
 

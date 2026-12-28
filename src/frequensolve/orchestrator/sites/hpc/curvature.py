@@ -277,6 +277,9 @@ class SlurmCurvatureRunner:
         **batch: Any,
     ) -> str:
         site = self.site
+        partition = (
+            site.config_for_partition(batch["queue"]) if batch.get("queue") else None
+        )
         return site._render_template(
             "curvature/curvature.sh",
             keep_trailing_newline=True,
@@ -284,7 +287,10 @@ class SlurmCurvatureRunner:
             status_shell=_quote(directory / _STATUS),
             pid_shell=_quote(directory / _PID),
             directory_shell=_quote(directory),
-            runtime_setup=site._runtime_setup_lines(),
+            runtime_setup=site._runtime_setup_lines(
+                getattr(partition, "partition_environment", None),
+                getattr(partition, "partition_runtime_environment", None),
+            ),
             n_procs=ranks,
             n_threads=threads,
             mpi_shell=_quote(site.mpi_cmd),

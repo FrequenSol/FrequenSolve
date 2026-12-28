@@ -228,11 +228,12 @@ same time get separate stacks, and each frequency's rank count accounts for the
 allows up to four ``pvc`` nodes and 48 hours per job; TACC also limits each user
 to two running ``pvc`` jobs.
 
-Ranks exchange data directly between GPU stacks through GPU-aware Intel MPI:
-the preset's ``pvc`` environment enables Intel MPI's GPU support with a
-compatible runtime, and the solver uses it whenever it is on. To stage the
-exchanges through host memory instead, add ``FS_CUDA_AWARE_MPI = "0"`` to the
-profile's ``[sites.stampede3.environment]`` table.
+With GPU-aware Intel MPI, the solver passes GPU buffers to MPI. The
+``pvc`` preset sets ``I_MPI_OFFLOAD_PIPELINE=0`` after loading either the
+solver runtime or the fallback modules. This avoids a stall during concurrent
+multi-node halo exchanges. Local GPU communication stays enabled. MPI may
+still use host memory internally between nodes. Explicit site environment
+values take precedence.
 
 To keep a job on the CPU of a ``pvc`` node, for example to compare results,
 disable the GPU solve before saving the simulation:

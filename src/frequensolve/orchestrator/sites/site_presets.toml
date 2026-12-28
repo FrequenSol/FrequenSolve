@@ -71,6 +71,9 @@ gpu_memory_per_gpu = 65536
 # Let idle Intel OpenMP workers sleep immediately so GPU submission threads can
 # run.
 KMP_BLOCKTIME = "0"
+# Concurrent GPU halo transfers can hang in Intel MPI's pipeline on Omni-Path.
+# Apply after either runtime is loaded. MPI still accepts device buffers.
+I_MPI_OFFLOAD_PIPELINE = "0"
 
 # GPU-aware MPI is the default on PVC: halo exchanges hand device buffers to
 # Intel MPI. impi/21.15 hangs with offload in one MPI_Alltoallv pattern, and no
