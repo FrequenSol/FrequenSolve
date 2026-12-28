@@ -3336,21 +3336,9 @@ job. Image-only calls, value-only trials and standalone adjoints skip capture.
 Set ``reuse_background=False`` on ``ImageDomainProblem`` to trade recomputation
 for less temporary disk use.
 
-The :download:`two-anomaly example <../../../examples/cascaded.py>` reconstructs
-Figures 1–3 of Díaz and Sava (2017), *Cascaded wavefield tomography and
-inversion using extended common-image-point gathers*. It synthesizes density
-reflections, checks the derivatives and compares three focusing criteria.
-The synthetic acquisition, bandwidth and optimizer are reconstruction
-choices. Use a fresh output path and a double-precision executable.
-
-.. code-block:: bash
-
-   python examples/cascaded.py --solver /path/to/fs2d --output /tmp/cascaded --threads 6
-   python examples/cascaded_figures.py /tmp/cascaded
-
-The :download:`plotting script <../../../examples/cascaded_figures.py>` reads
-the saved arrays. Add ``--filtered`` to the first command to repeat illumination
-focusing after a smoothed second time derivative of the observations.
+For a worked example, see the
+:download:`Cartesian extended images tutorial <../../../tutorials/09_imaging/07_cartesian_extended_images.ipynb>`.
+It shows how to define the image grid and inspect signed spatial offsets.
 
 One-way acoustic shot-record migration
 ---------------------------------------

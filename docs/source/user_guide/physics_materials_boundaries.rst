@@ -28,9 +28,6 @@ Frequency-domain geophysical EM
 
 Use a Cartesian ``physics="em"`` simulation, an ``em:geophysics`` layer with
 conductivity in S/m or resistivity in ohm metres, and a frequency-domain job.
-The :download:`buried conductor example <../../../examples/em_survey.py>`
-builds a complete synthetic survey, checks GPU routing when requested and
-uses Born fields for a small log-conductivity inversion.
 
 .. code-block:: python
 
@@ -48,8 +45,7 @@ Choose one acquisition per simulation. Coordinates follow the simulation's
 length units. MT thickness and surface elevation use metres. Set impedance
 faces for the two MT plane waves. Their background supplies incident data.
 Model the finite-element interior separately, including any air layer.
-The example uses an earth-only box with fixed exterior data. For conductive
-earth a representative ``sim.extra["em_reference_conductivity"]`` in S/m
+For conductive earth a representative ``sim.extra["em_reference_conductivity"]`` in S/m
 can improve scaling. Recheck element conditioning when including air.
 
 For a conductive survey with a known spatial scale, choose the physical
@@ -90,85 +86,13 @@ polarizations. Phases are signed for exp(+iωt). The transfer matrix stacks
 the dimensionless downward tipper below the two impedance rows in ohms.
 Use compatible weights when combining them. ``response.jvp`` accepts SI
 field increments and ``response.vjp`` returns SI field covectors. Both keep
-the incident background fixed. The example fits complex data and reserves
-one frequency for prediction. It uses a common synthetic model family.
-
-Running the example
-^^^^^^^^^^^^^^^^^^^
-
-Use a new output directory. The double precision reference uses MUMPS.
-For the recovery plot, install Matplotlib and download the
-:download:`plotting script <../../../examples/em_figures.py>` as well.
-
-.. code-block:: console
-
-   python em_survey.py --solver /path/to/fs2d --output profile --nx 32 --order 3 --invert
-   python em_figures.py profile
-
-The example uses independent MT and controlled-source fits, four
-Gauss–Newton updates and six native Born solves per update. The synthetic
-noise norm is 1% of the 4 Hz anomaly norm. Complex MT impedances are scaled
-by the half-space impedance magnitude. The 2D current survey fits the
-along-strike electric field. The 8 Hz data are used only for prediction.
-At the starting model the example checks the native adjoint against all
-six Born columns using a random complex weight. See
-:doc:`control_sensitivities` for the observation derivative.
-The arrays in each NPZ follow the stored frequency order and the station
-and transmitter order in the script.
-
-The survey starts with four physical root elements. Changing ``--nx``
-changes the maximum adapted cell size while keeping the same roots.
-The 3D default runs GPU-resident SYCL. Use ``--dimension 3 --nx 32 --order 2``
-with a SYCL build of ``fs3d_s``. The survey selects fast single-precision
-assembly and solves with FP32 Schur storage. SYCL iterative refinement
-evaluates the residual and accumulates corrections on the GPU in FP64.
-The correction solves use the same single-precision operator.
-Collection checks device assembly and every rank's resident iterations.
-For 3D CSEM subtraction start with ``--mode csem --fixed-grid --nx 16``.
-This sets a common adaptation frequency and caps element size at half
-the shortest skin depth in the model family. Both models retain automatic
-Maxwell sizing. It can produce more cells than the nominal target count
-suggests. Verify mesh consistency before
-interpreting small differences near a source. A conductivity-dependent
-mesh can produce a large spurious secondary signal there.
-Use ``--backend mg`` with ``fs2d_s`` or ``fs3d_s`` for single-precision CPU
-multigrid, or ``--backend direct`` for the double-precision reference.
-For a small secondary field,
-repeat both solves with ``--tolerance 1e-5`` and compare the difference
-against the measurement uncertainty. A small residual for the total
-field can still dominate a subtraction. For SYCL select ``--backend sycl``
-and a single precision build with resident solve diagnostics. Use
-``--ranks`` and ``--threads`` to set MPI and OpenMP parallelism. Local MPI
-runs use ``mpirun`` and require device binding through the environment or
-launcher. Validate float32 results against the double precision case.
-
-For scheduled SYCL jobs, replace ``--solver`` with
-``--prepare /absolute/remote/project``. Copy each mode and model's
-``upload/`` contents to its corresponding remote subdirectory, for example
-``project/mt/background/``. Generate the mesh once there on one rank.
-Run the survey job for indices 1 through 4 with the configured ranks and
-save each result to ``result1`` through ``result4`` with stdout in
-``task.log`` in that result directory. For 2D, optional ``--linearize``
-also prepares six 4 Hz background jobs. Run each at index 1, writing to
-``born0`` through ``born5``. Retrieve the logs, task result JSON and trace
-shards into the same directory structure beneath the local output
-directory. Replace ``--prepare /absolute/remote/project`` with ``--collect``
-to check convergence, device routing and the MPI transport before
-exporting the compact arrays. Run the plotting script on the collected
-3D directory to compare the frequency maps.
-Use ``python em_figures.py volume --explore`` with a graphical Matplotlib
-backend to select a station, change frequency and move the active source
-among the five transmitter locations. The example maps are synthetic
-response differences. Check absolute fields and convergence independently
-before interpreting amplitudes.
+the incident background fixed. For secondary fields,
+compare the background and target on a common mesh. A change in mesh near
+the source can overwhelm a small scattered signal. Check the difference
+against a more tightly converged pair of solves before interpreting it.
 
 Weighting uncertain measurements
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Use ``--invert --uncertainty-weighted`` to simulate five times the standard
-error at every fifth station. This mode reports whitened RMS per real
-component in the recovery history. The unweighted 8 Hz prediction remains
-an independent check.
 
 For observations in physical units, assign separate floors to the impedance
 rows (ohms) and tipper (dimensionless). For CSEM use the channel's field

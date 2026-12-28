@@ -11,9 +11,8 @@ the supported job families.
 A conductivity direction
 ------------------------
 
-The :download:`EM survey example <../../../examples/em_survey.py>` binds a
-tensor hat control with identifier ``sigma`` to conductivity. Its logarithmic
-transform makes each coefficient a dimensionless contrast against the
+Consider a tensor hat control with identifier ``sigma`` bound to conductivity.
+Its logarithmic transform makes each coefficient a dimensionless contrast against the
 reference conductivity. A positive increment increases conductivity. Each
 direction includes the fixed zero rim of the grid. Use the same flattened
 node order as the original control.
@@ -105,8 +104,8 @@ imaginary entries for each of Zxx, Zxy, Zyx, Zyy, Tx and Ty in order.
 Masked rows and columns are removed before whitening. Reuse the same
 observations, weights and station order for every model trial.
 
-The small example builds a real Jacobian from the real and imaginary parts
-of six Born columns and solves a damped least-squares problem. This makes
-each sensitivity inspectable. For a larger control space, first validate
+For a small control space, stack the real and imaginary parts of each
+Born column into a real Jacobian and solve a damped least-squares problem.
+This makes each sensitivity inspectable. For a larger control space, first validate
 the complete matrix-free forward and reverse actions on the same small
 problem, including the effect of trace normalization and data weights.
