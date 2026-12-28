@@ -1585,9 +1585,7 @@ class MeshManager:
             project_path = Path(project_path).expanduser().resolve()
         # Reading a job or saving the mesh must not modify the authoring state.
         adapt = self.adapt if self.adapt is not None else self._default_adaptor()
-        mesh_dict = {
-            "adapt": adapt.to_fs(ctx),
-        }
+        mesh_dict: Dict[str, Any] = {"adapt": adapt.to_fs(ctx)}
         if self.root_patch is not None:
             if self.mesh is not None or self.file is None:
                 raise ValueError("A root patch requires its immutable parent mesh file")
