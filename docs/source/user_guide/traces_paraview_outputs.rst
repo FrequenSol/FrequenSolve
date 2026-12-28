@@ -335,6 +335,13 @@ Hermitian symmetry; this phase factor restores Hermitian parity and yields the
 real time-moment representation. Frequency-domain reads remain raw and
 unchanged.
 
+A wavelet supplied to a trace reader multiplies the selected spectrum. For
+example, reading ``receivers_d4f`` with a wavelet applies the pulse to the
+fourth moment of the impulse response. To obtain the fourth moment of the
+**recorded trace**, include the pulse derivatives using the product rule.
+Tutorial 6.A1 shows how to combine the five groups with time-weighted copies
+of the pulse and check the result by direct multiplication in time.
+
 The ``p_velocity`` and ``s_velocity`` fields request the compressional and
 shear Helmholtz projections. Sauce enables decomposition automatically when either
 field is requested, for both frequency-domain and transient jobs. No separate

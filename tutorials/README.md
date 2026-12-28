@@ -1,8 +1,9 @@
 # FrequenSolve Tutorials
 
-These notebooks teach the FrequenSolve Python SDK through small, complete simulations. Each notebook focuses on one
-set of ideas, runs in a few minutes on a laptop, and is committed with its outputs, so you can read it without running
-anything.
+These notebooks teach the FrequenSolve Python SDK through worked simulations. Saved outputs let you inspect
+the results without running a solver. The getting-started, AWS and HPC notebooks show local setup only.
+Run the remaining cells there with your own configured site to submit jobs. Some advanced imaging examples
+can take considerably longer than the introductory notebooks.
 
 Start with **1.1 Your First Simulation**: it introduces the project, simulation, job, site, and result objects that
 every later notebook reuses. After that, the sections can be read in any order. Notebooks in an `advanced/` folder
