@@ -84,6 +84,35 @@ def _problem(tmp_path, site, *, sparse=False, loss="l2"):
     )
 
 
+def test_resume_discovers_mesh_layout_on_a_fresh_problem(tmp_path, site):
+    project = Project(name="mesh_resume", path=tmp_path / "project", units=_MODEL_UNITS)
+    truth = _simulation(project, "truth", TRUTH_VP)
+    initial = _simulation(project, "initial", START_VP)
+    observed = FrequencyDomainJob("observed", truth, [FREQUENCY])
+    assert site.run(observed, check=True).successful
+
+    def workflow():
+        problem = im.ImagingProblem(
+            initial,
+            controls=im.MeshParameters("vp", "layer_2", frequency=FREQUENCY, epw=2.0),
+            observed=im.ObservedData(observed),
+            site=site,
+            name="mesh_resume",
+        )
+        return im.FWI(
+            problem,
+            im.Stage([FREQUENCY], iterations=1),
+            step_limit=0.1,
+            checkpoint=tmp_path / "checkpoint.h5",
+        )
+
+    result = workflow().run()
+    restart = workflow()
+    assert not restart.problem.full_space.resolved
+    restored = restart.run(resume=True)
+    np.testing.assert_array_equal(restored.state.values, result.state.values)
+
+
 def test_lsrtm_solvers_and_fwi_checkpoint_through_public_api(tmp_path, site):
     problem = _problem(tmp_path, site)
     lin = problem.linearize()

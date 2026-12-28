@@ -3012,6 +3012,10 @@ class FWI:
         self._stage_inputs = json.loads(meta.get("stage_inputs", "{}"))
         self._pml_stages = json.loads(meta.get("pml_stages", "{}"))
         problem = self._problem_for(index)
+        # A fresh problem has no mesh block sizes until Sauce supplies its
+        # registry. Discover them before checking the saved layout.
+        if isinstance(problem, ImagingProblem) and not problem.full_space.resolved:
+            problem._ensure_registry()
         if self._curvature_output:
             from .statistics import UncertaintyResult
 
