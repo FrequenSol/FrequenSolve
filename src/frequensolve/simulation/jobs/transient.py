@@ -521,7 +521,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         kinds = (
             {"pressure_monopole", "dipole"}
             if sim.physics == "acoustic"
-            else {"vector", "scalar", "isotropic_moment", "monopole", "tensor"}
+            else {"force", "scalar", "isotropic_moment", "monopole", "tensor"}
         )
         if sim.physics == "elastic":
             kinds.add("gradient")
@@ -529,14 +529,12 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             raise ValueError(
                 f"{sim.physics} source motion supports {', '.join(sorted(kinds))}"
             )
-        if motion.directions is not None and kind not in {"dipole", "vector"}:
-            raise ValueError("Time-varying directions require a dipole or vector force")
+        if motion.directions is not None and kind not in {"dipole", "force"}:
+            raise ValueError("Time-varying directions require a dipole or force")
         if (
             motion.rotations is not None or motion.rotation_angles is not None
-        ) and kind not in {"dipole", "vector", "tensor"}:
-            raise ValueError(
-                "Time-varying rotations require a dipole, vector force or tensor"
-            )
+        ) and kind not in {"dipole", "force", "tensor"}:
+            raise ValueError("Time-varying rotations require a dipole, force or tensor")
         if any(
             key in acquisition
             for key in ("source_signature", "source_encoding", "boundary_loadings")

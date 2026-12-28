@@ -34,6 +34,7 @@ from frequensolve.seismic.sources import (
     PointSource,
     SourceEncoding,
     SourceGeometry,
+    _canonical_source_kind,
 )
 from frequensolve.seismic.sparse_survey import (
     ReceiverSampling,
@@ -619,7 +620,11 @@ class Acquisition(UnitInputs, ExtraFieldsMixin):
         mechanism: Optional[Any] = None,
         defaults: Optional[Mapping[str, Any]] = None,
     ) -> List[str]:
-        """Append physical point sources and return their stable names."""
+        """Append physical point sources and return their stable names.
+
+        Use ``kind="force"`` with a unit ``direction`` and an amplitude in newtons
+        for a point force. Existing calls with ``kind="vector"`` remain valid.
+        """
 
         existing = self.source_point_count()
         probe = SourceGeometry.points(
@@ -731,7 +736,9 @@ class Acquisition(UnitInputs, ExtraFieldsMixin):
         current = self.source_geometry
         if current.geometry_type != "Inline" or geometry.geometry_type != "Inline":
             raise ValueError("Cannot append inline sources to file-backed geometry")
-        if current.kind != geometry.kind:
+        if _canonical_source_kind(current.kind) != _canonical_source_kind(
+            geometry.kind
+        ):
             raise ValueError("All source points in one geometry must share a kind")
         if current.domain != geometry.domain:
             raise ValueError("All source points in one geometry must share a domain")

@@ -203,7 +203,7 @@ The corresponding Radau-3 check uses `order=3` and `dt=0.004`. Use a Sauce build
 
 [03 · Solid and marine image checks](03_vector_tomography.ipynb) uses two shots over a flat interface. The notebook compares the two directional images, checks both velocity derivatives and distinguishes a reduction in the image penalty from recovery of the layer speeds. A separate transient test isolates a known density reflector using paired synthetic data. See the run record in the shared bundle for failed trials.
 
-Supply one directed `displacement` receiver component in metres in an elastic simulation. The frequency job uses a fixed vector source in the same direction. For a coupled survey use a water pressure monopole and a pressure component in Pa. Sample all displacement image points in the solid. The simulator correlates corresponding components, sums across shots and differentiates through both wavefields. The controls can use independent meshes.
+Supply one directed `displacement` receiver component in metres in an elastic simulation. The frequency job uses a fixed `force` source in the same direction. For a coupled survey use a water pressure monopole and a pressure component in Pa. Sample all displacement image points in the solid. The simulator correlates corresponding components, sums across shots and differentiates through both wavefields. The controls can use independent meshes.
 
 ```python
 grid = fs.CartesianGrid(x=np.arange(40, 561, 20)*u.m, z=np.arange(140, 461, 20)*u.m)

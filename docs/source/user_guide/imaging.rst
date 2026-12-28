@@ -2796,7 +2796,7 @@ interface coefficients and every changed source block it can represent:
   :ref:`imaging-source-coordinates`, in ``/scaling_units/<block>``), which a
   state export from a current Sauce records; the physical components become
   the inline source's ``amplitude`` (scalar kinds), unit ``direction`` and
-  ``amplitude`` (vector and dipole kinds) or a ``moment_tensor`` mechanism
+  ``amplitude`` (``force`` and ``dipole`` kinds) or a ``moment_tensor`` mechanism
   (``xx, zz, xz`` in 2D, ``xx, yy, zz, yz, xz, xy`` in 3D). Complex
   components must share one phase, which is applied like a signature.
 
@@ -3233,7 +3233,7 @@ Elastic and coupled image objectives
 A solver reporting ``imaging.transient.tomography.vector`` or
 ``imaging.frequency.tomography.vector`` can migrate fixed observations into
 solid displacement gathers. Use a directed displacement receiver in metres
-with a vector force for an elastic survey. For frequency execution the
+with a point force for an elastic survey. For frequency execution the
 force and receiver directions must match and be constant. For a marine
 survey, use a pressure monopole and one water pressure component in Pa.
 Place the image grid entirely below the seafloor. Use one dense group and

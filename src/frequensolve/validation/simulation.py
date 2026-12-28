@@ -48,6 +48,7 @@ from .report import ValidationReport
 
 _SOURCE_KINDS = {
     "scalar",
+    "force",
     "vector",
     "tensor",
     "monopole",

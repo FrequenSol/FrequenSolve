@@ -1388,18 +1388,36 @@ def test_source_groups_compatibility_view_rejects_mutation_without_state_loss():
     assert acquisition.to_fs() == before
 
 
-def test_inline_point_kind_overrides_are_validated_and_preserved():
+@pytest.mark.parametrize("kind, alias", [("force", "vector"), ("vector", "force")])
+def test_point_force_catalog_accepts_both_spellings_and_preserves_export(kind, alias):
+    acquisition = Acquisition()
+    for index, spelling in enumerate((kind, alias)):
+        acquisition.add_sources(
+            kind=spelling, coords=[[index, 1]], direction=[0, 1], amplitude=2 * ureg.kN
+        )
+    payload = acquisition.to_fs()
+    _sauce_acquisition_validator().validate(payload)
+    catalog = payload["source_geometry"]
+    assert catalog["kind"] == kind
+    assert len(catalog["sources"]) == 2
+    assert catalog["defaults"]["direction"] == [0, 1]
+    assert catalog["defaults"]["amplitude"] == {"value": 2, "units": "kN"}
+    assert Acquisition.from_fs(payload).to_fs() == payload
+
+
+@pytest.mark.parametrize("kind", ["force", "vector"])
+def test_inline_point_kind_overrides_are_validated_and_preserved(kind):
     geometry = SourceGeometry.inline(
         kind="scalar",
         sources=[
             PointSource(
-                name="force", coordinates=[0.5, 0.05], kind="vector", direction=[0, 1]
+                name="force", coordinates=[0.5, 0.05], kind=kind, direction=[0, 1]
             )
         ],
     )
 
     mixed = Acquisition(source_geometry=geometry).to_fs()
-    assert mixed["source_geometry"]["sources"][0]["kind"] == "vector"
+    assert mixed["source_geometry"]["sources"][0]["kind"] == kind
     _sauce_acquisition_validator().validate(mixed)
     geometry.sources[0].kind = "unknown"
     with pytest.raises(ValueError, match="Unsupported inline source kind"):

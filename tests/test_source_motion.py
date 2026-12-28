@@ -143,10 +143,10 @@ def test_motion_gaussian_support(tmp_path):
 
 @pytest.mark.parametrize("physics", ["elastic", "poroelastic"])
 @pytest.mark.parametrize(
-    "kind", ["vector", "scalar", "isotropic_moment", "monopole", "tensor"]
+    "kind", ["force", "vector", "scalar", "isotropic_moment", "monopole", "tensor"]
 )
 def test_solid_motion_roundtrip(tmp_path, physics, kind):
-    options = {"directions": [[1, 0], [0, 1]]} if kind == "vector" else {}
+    options = {"directions": [[1, 0], [0, 1]]} if kind in {"force", "vector"} else {}
     job = moving_job(tmp_path, physics=physics, kind=kind, **options)
     job.save()
     restored = fs.TransientJob.from_fs(job.to_fs(), base_path=job.job_file.parent)
@@ -167,7 +167,7 @@ def test_unsupported_solid_mechanism(tmp_path, physics, kind):
 
 
 def test_moment_direction_rejected(tmp_path):
-    with pytest.raises(ValueError, match="dipole or vector"):
+    with pytest.raises(ValueError, match="dipole or force"):
         moving_job(
             tmp_path, physics="elastic", kind="tensor", directions=[[1, 0], [0, 1]]
         )

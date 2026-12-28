@@ -65,7 +65,7 @@ runs.
 
 Trace values are the response to the source's physical strength, not to a unit
 source. When a source gives no amplitude, the solver assumes the default
-strength for its kind: 1e6 N for force (``vector``) sources and 1e9 N·m for
+strength for its kind: 1e6 N for ``force`` sources and 1e9 N·m for
 moment sources. Each returned ``DataArray`` records what it is relative
 to in its attributes:
 
@@ -76,7 +76,8 @@ to in its attributes:
 - ``source_strength_origin``: ``specified`` when the input fixed the strength,
   ``default`` when the default strength was assumed, and ``scaled_default``
   when a bare numeric ``amplitude`` multiplied that default.
-- ``source_kind``: the source kind, such as ``vector`` or ``monopole``.
+- ``source_kind``: the source kind, such as ``force`` or ``monopole``.
+  Older files may report ``vector`` for a force.
 - ``wavelet``, ``wavelet_f``, ``wavelet_scale``, ``wavelet_center`` and
   ``wavelet_units``: the wavelet applied, when there is one. Wavelets are
   dimensionless shapes (``wavelet_units == "1"``), so they do not change the

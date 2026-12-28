@@ -392,8 +392,26 @@ centers and omits ``channel_spacing`` and helical parameters. A field of
 Survey Sources
 --------------
 
-Point source kinds include ``scalar``, ``vector``, ``tensor``, ``monopole``,
-and ``dipole``. ``SourceGeometry`` describes physical source points. When
+Use ``kind="force"`` for a point force. Supply a unit vector for the
+direction and a force for the amplitude. This example applies 20 kN along
+the positive z axis in a 2D model.
+
+.. code-block:: python
+
+   survey = fs.Acquisition()
+   survey.add_sources(
+       kind="force",
+       coords=[[0.6, 0.02]] * fs.ureg.km,
+       direction=[0, 1],
+       amplitude=20 * fs.ureg.kN,
+   )
+
+``kind="vector"`` remains a compatibility alias. The SDK preserves the
+spelling you supply when exporting the acquisition. Use the alias when
+targeting an older solver that only accepts ``vector``.
+
+Other point source kinds include ``scalar``, ``tensor``, ``monopole`` and
+``dipole``. ``SourceGeometry`` describes physical source points. When
 ``source_encoding`` is omitted, each point is one identity :term:`source field`.
 ``SourceEncoding.named`` can instead combine named points into sparse fields:
 
@@ -475,7 +493,7 @@ Source Amplitudes
 ``amplitude`` follows the Sauce ``fs-acquisition-2`` source-basis contract.
 Without a physical strength, a source uses its kind's default strength:
 
-- ``vector`` (force) sources: 1e6 N.
+- ``force`` sources default to 1e6 N.
 - Opt-in acoustic ``volume_injection``: volume injection rate, 1 m³/s in every
   dimension.
 - Acoustic/coupled ``scalar`` and ``pressure_monopole``: 1 m³/s².
@@ -508,7 +526,7 @@ or explicit ``value``/``units`` mapping is an exact physical source strength:
 
    elastic = fs.Acquisition()
    elastic.add_sources(
-       kind="vector",
+       kind="force",
        coords=[[0.5, 0.05]],
        direction=[0.0, 1.0],
        amplitude=20.0 * u.kN,
@@ -640,10 +658,10 @@ Its width has physical units and remains unchanged when the mesh is refined::
 
     source = fs.PointSource(
         "shot", coordinates=[0, 0] * fs.ureg.m,
-        kind="vector", direction=[0, 1], amplitude=1e6 * fs.ureg.N,
+        kind="force", direction=[0, 1], amplitude=1e6 * fs.ureg.N,
         support=fs.GaussianSupport(sigma=2 * fs.ureg.m),
     )
-    geometry = fs.SourceGeometry.inline(kind="vector", sources=[source], domain=2)
+    geometry = fs.SourceGeometry.inline(kind="force", sources=[source], domain=2)
     simulation.acquisition.set_sources(geometry)
 
 ``SourceGeometry.points(..., support=fs.GaussianSupport(...))`` applies the same

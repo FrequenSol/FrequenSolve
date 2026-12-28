@@ -83,7 +83,7 @@ def transient_sources(
             {"pressure_monopole", "scalar", "dipole"}
             if physics == "acoustic"
             else {
-                "vector",
+                "force",
                 "scalar",
                 "isotropic_moment",
                 "monopole",
@@ -122,14 +122,12 @@ def transient_sources(
             m = Motion.from_fs(motion)
             if dimension is not None and m.positions.shape[1] != dimension:
                 raise ValueError("Source motion dimension must match the simulation")
-            if m.directions is not None and kind not in {"dipole", "vector"}:
-                raise ValueError("Source directions require a dipole or vector force")
+            if m.directions is not None and kind not in {"dipole", "force"}:
+                raise ValueError("Source directions require a dipole or force")
             if (
                 m.rotation_angles is not None or m.rotations is not None
-            ) and kind not in {"dipole", "vector", "tensor"}:
-                raise ValueError(
-                    "Source rotations require a dipole, vector force or tensor"
-                )
+            ) and kind not in {"dipole", "force", "tensor"}:
+                raise ValueError("Source rotations require a dipole, force or tensor")
             support = p.get("support", {})
             if (
                 support

@@ -9,8 +9,10 @@
   "x-fs-docs": true,
   "$defs": {
     "sourceKind": {
+      "description": "Use force for a point force in newtons. The compatibility alias vector applies the same load.",
       "enum": [
         "scalar",
+        "force",
         "vector",
         "tensor",
         "monopole",
@@ -56,7 +58,7 @@
         },
         "amplitude": {
           "$ref": "../../fragments/fs-common-defs.schema.json#/$defs/quantity",
-          "description": "Optional source-strength multiplier. A number is dimensionless. An object with `value` is an exact physical source strength; omitted units default to m^3/s in every dimension for explicit acoustic volume_injection sources, N for vector sources, and N*m for seismic moment sources. volume_injection defaults to 1 m^3/s; its reciprocal measurement is pressure without density weighting. Explicit isotropic_moment and legacy monopole sources retain N*m units and default strength 1e9. Acoustic/coupled scalar is an alias for pressure_monopole; elastic scalar remains an isotropic moment. Planar 2D spreads Q over a fixed 1 m out-of-plane thickness (internal line rate Q / 1 m); metadata remains in m^3/s. Cartesian Maxwell electric_current strengths default to A*m in 3D and A per unit invariant length in 2D; magnetic_current uses V*m and V respectively. These are impressed current moments, not loop magnetic dipole moments. magnetic_dipole is a loop or coil moment (current times area, times turns) in A*m^2 in 3D and A*m per unit invariant length in 2D; its load is the equivalent magnetic current i*omega*mu0*m, so it is the one Maxwell point source with a frequency derivative. Acoustic pressure_monopole amplitudes use m^3/s^2 (default 1). Their signature directly forces the second-order pressure equation; first-order frequency equations load S/(i*omega), requiring nonzero frequency. Planar 2D uses a fixed 1 m thickness. Use isotropic_moment with N*m amplitudes to recover the former acoustic scalar convention."
+          "description": "Optional source-strength multiplier. A number is dimensionless. An object with `value` is an exact physical source strength; omitted units default to m^3/s in every dimension for explicit acoustic volume_injection sources, N for point forces, and N*m for seismic moment sources. volume_injection defaults to 1 m^3/s; its reciprocal measurement is pressure without density weighting. Explicit isotropic_moment and legacy monopole sources retain N*m units and default strength 1e9. Acoustic/coupled scalar is an alias for pressure_monopole; elastic scalar remains an isotropic moment. Planar 2D spreads Q over a fixed 1 m out-of-plane thickness (internal line rate Q / 1 m); metadata remains in m^3/s. Cartesian Maxwell electric_current strengths default to A*m in 3D and A per unit invariant length in 2D; magnetic_current uses V*m and V respectively. These are impressed current moments, not loop magnetic dipole moments. magnetic_dipole is a loop or coil moment (current times area, times turns) in A*m^2 in 3D and A*m per unit invariant length in 2D; its load is the equivalent magnetic current i*omega*mu0*m, so it is the one Maxwell point source with a frequency derivative. Acoustic pressure_monopole amplitudes use m^3/s^2 (default 1). Their signature directly forces the second-order pressure equation; first-order frequency equations load S/(i*omega), requiring nonzero frequency. Planar 2D uses a fixed 1 m thickness. Use isotropic_moment with N*m amplitudes to recover the former acoustic scalar convention."
         },
         "mechanism": {
           "oneOf": [
@@ -132,7 +134,7 @@
           "then": {
             "properties": {
               "kind": {
-                "const": "vector"
+                "enum": ["force", "vector"]
               }
             }
           }
@@ -1807,7 +1809,7 @@
         }
       },
       "additionalProperties": false,
-      "description": "Optional mesh-fitted uniform total-force support for an Inline vector source. Cartesian elastic/elastic2 DPG forward frequency solves only; coordinates remain a reference location. Amplitude is total force, not traction density."
+      "description": "Optional mesh-fitted uniform total-force support for an Inline force source. Cartesian elastic/elastic2 DPG forward frequency solves only; coordinates remain a reference location. Amplitude is total force, not traction density."
     },
     "quadratureSourceGeometry": {
       "type": "object",

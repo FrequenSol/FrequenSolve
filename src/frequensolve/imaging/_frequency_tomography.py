@@ -17,6 +17,7 @@ import h5py
 import numpy as np
 
 from frequensolve.seismic.receivers import coordinate_array_metadata
+from frequensolve.seismic.sources import _canonical_source_kind
 from frequensolve.seismic.trace_conversion import _align_spectrum, _constant_laplace
 from frequensolve.simulation.jobs.forward import FrequencyDomainJob
 from frequensolve.units import Q_, simulation_default_units
@@ -192,14 +193,14 @@ class FrequencyMigration:
         if solid:
             direction = (a.sources.defaults or {}).get("direction")
             if (
-                a.sources.kind != "vector"
+                _canonical_source_kind(a.sources.kind) != "force"
                 or comps[0].field not in {"displacement", "elastic:displacement"}
                 or comps[0].units != "m"
                 or direction is None
                 or not np.array_equal(direction, comps[0].direction)
             ):
                 raise ValueError(
-                    "Use vector sources and displacement receivers in m with the same fixed direction"
+                    "Use force sources and displacement receivers in m with the same fixed direction"
                 )
             source_args["direction"] = direction
         elif (

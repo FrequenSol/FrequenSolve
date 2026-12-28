@@ -79,7 +79,7 @@ def medium(project, name, kind, *, frequency=False, reflector=None, vp=VP, vs=VS
         rc = fs.ReceiverComponent(name="p", field="acoustic:pressure", units="Pa")
     else:
         sim.acquisition.add_sources(
-            kind="vector", coords=location(SX, 60), direction=[0.0, 1.0]
+            kind="force", coords=location(SX, 60), direction=[0.0, 1.0]
         )
         rc = fs.ReceiverComponent(
             name="uz", field="displacement", units="m", direction=[0.0, 1.0]

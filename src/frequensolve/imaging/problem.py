@@ -140,6 +140,7 @@ from frequensolve.imaging.transfer import Transfer, resolve_transfer
 from frequensolve.inversion.validation import gradient_taylor_test, real_adjoint_test
 from frequensolve.orchestrator.sites.base import BaseSite
 from frequensolve.orchestrator.sites.execution import resolve_execution
+from frequensolve.seismic.sources import _canonical_source_kind
 from frequensolve.seismic.trace_conversion import _frequency_indices, _ordered_weights
 from frequensolve.solver import (
     KERNEL_DERIVATIVE_NORMAL_DIRECTIONS,
@@ -2541,7 +2542,7 @@ class ImagingProblem:
           baseline): the physical components ``coordinate * scaling`` in
           ``/scaling_units/<block>`` become the inline source's basis --
           ``amplitude`` for scalar/monopole kinds, unit ``direction`` plus
-          ``amplitude`` for vector/dipole kinds, and a
+          ``amplitude`` for ``force`` and ``dipole`` kinds, and a
           ``moment_tensor`` mechanism (``xx/zz/xz`` in 2D, embedded in the
           x-z plane; ``xx/yy/zz/yz/xz/xy`` in 3D) for tensor kinds.  Complex
           coordinates must share one phase; the phase is applied like a
@@ -3323,7 +3324,7 @@ def _install_source_mechanism(
     """
 
     geometry, point, _index = _inline_point(simulation, block)
-    kind = str(point.kind or geometry.kind).strip().lower()
+    kind = _canonical_source_kind(str(point.kind or geometry.kind).strip().lower())
     dimension = int(simulation.dimension)
     real, phase = _real_components(values, block.name)
     physical = real * float(scale)
@@ -3351,13 +3352,13 @@ def _install_source_mechanism(
             default_units = "m^3/s^2"
         point.amplitude = {"value": float(physical[0]), "units": units or default_units}
         return phase
-    if kind in {"vector", "dipole"}:
+    if kind in {"force", "dipole"}:
         if physical.size != dimension:
             raise ValueError(
                 f"{block.name!r} must have {dimension} components for {kind}"
             )
         strength = float(np.linalg.norm(physical))
-        default_units = "N" if kind == "vector" else "N*m"
+        default_units = "N" if kind == "force" else "N*m"
         if strength > 0.0:
             point.direction = (physical / strength).tolist()
         point.amplitude = {"value": strength, "units": units or default_units}

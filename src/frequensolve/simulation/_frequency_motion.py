@@ -87,25 +87,25 @@ def frequency_acquisition(
             "isotropic_moment",
             "monopole",
             "dipole",
-            "vector",
+            "force",
         },
         "elastic": {
-            "vector",
+            "force",
             "scalar",
             "isotropic_moment",
             "monopole",
             "tensor",
             "gradient",
         },
-        "poroelastic": {"vector", "scalar", "isotropic_moment", "monopole", "tensor"},
+        "poroelastic": {"force", "scalar", "isotropic_moment", "monopole", "tensor"},
     }
     if physics not in kinds or kind not in kinds[physics]:
         raise ValueError(f"Unsupported {physics} moving source kind {kind!r}")
-    if motion.directions is not None and kind not in {"vector", "dipole"}:
-        raise ValueError("Moving directions require a dipole or vector force")
+    if motion.directions is not None and kind not in {"force", "dipole"}:
+        raise ValueError("Moving directions require a dipole or force")
     rotating = motion.rotations is not None or motion.rotation_angles is not None
-    if rotating and kind not in {"vector", "dipole", "tensor"}:
-        raise ValueError("Rotations require a dipole, vector force or moment tensor")
+    if rotating and kind not in {"force", "dipole", "tensor"}:
+        raise ValueError("Rotations require a dipole, force or moment tensor")
     if (rotating or motion.directions is not None) and any(
         k in template for k in ("rotation", "orientation")
     ):

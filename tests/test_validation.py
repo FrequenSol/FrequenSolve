@@ -344,9 +344,10 @@ def test_maxwell_source_validation(tmp_path):
     assert "acquisition.source.kind.unsupported" in _codes(job.validate())
 
 
-def test_validation_accepts_inline_point_kind_overrides(tmp_path):
+@pytest.mark.parametrize("kind", ["force", "vector"])
+def test_validation_accepts_inline_point_kind_overrides(tmp_path, kind):
     job = _simple_job(tmp_path)
-    job.simulation.acquisition.source_geometry.sources[0].kind = "vector"
+    job.simulation.acquisition.source_geometry.sources[0].kind = kind
 
     report = job.validate()
 

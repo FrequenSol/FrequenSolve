@@ -20,6 +20,7 @@ from frequensolve.seismic.sources import (
     PointSource,
     SourceEncoding,
     SourceGeometry,
+    _canonical_source_kind,
 )
 from frequensolve.units import is_quantity
 from frequensolve.util.named_list import NamedList
@@ -214,7 +215,10 @@ def migrate_source_groups(
         if source_kind is None:
             source_kind = str(kind)
             source_domain = domain
-        elif str(kind) != source_kind or domain != source_domain:
+        elif (
+            _canonical_source_kind(str(kind)) != _canonical_source_kind(source_kind)
+            or domain != source_domain
+        ):
             raise ValueError(
                 "fs-acquisition-2 requires one homogeneous source kind and "
                 "domain per source geometry"

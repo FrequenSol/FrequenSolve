@@ -51,7 +51,7 @@ def survey(project, name, fluid_source, res):
         )
     else:
         sim.acquisition.add_sources(
-            kind="vector", coords=rock, direction=[0, 1], amplitude=1 * u.N
+            kind="force", coords=rock, direction=[0, 1], amplitude=1 * u.N
         )
         rec = fs.ReceiverComponent(name="p", field="acoustic:pressure", units="Pa")
     sim.acquisition.add_receiver_group(

@@ -44,3 +44,7 @@ The `/properties/Solver/properties/mode` definition in
 `FrequenSol/Sauce@1c515442d6bc7ff1905ce5cd21a2e6b6defb585f`. This adopts the
 `fast`, `robust` and `memory` presets for SDK exports in place of the retired
 `fast-3` spelling.
+
+The acquisition v1 and v2 schemas include the update from
+`FrequenSol/Sauce@b625ba5dd87c60233ddebe55790c58846303d037` for
+`kind="force"` and its compatibility alias `"vector"`, including force footprints.

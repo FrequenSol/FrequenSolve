@@ -898,9 +898,9 @@ are Cartesian metres, independent of the acquisition's coordinate units::
     )
 
 Cartesian acoustic jobs support ``pressure_monopole`` and ``dipole``; elastic
-and poroelastic jobs support ``vector``, ``scalar``/``isotropic_moment``,
+and poroelastic jobs support ``force``, ``scalar``/``isotropic_moment``,
 ``monopole`` and ``tensor``. Poroelastic sources load the solid frame. The legacy job-level spelling supports one source with identity encoding;
-acquisition-owned motion supports multiple coherent sources. Directions rotate dipoles or vector forces
+acquisition-owned motion supports multiple coherent sources. Directions rotate dipoles or point forces
 and preserve their physical strength; moment tensors translate with their authored mechanism unless a rotation is supplied. Positions interpolate linearly; directions use normalized linear
 interpolation. Add intermediate directions for turns of 180 degrees or more.
 The path must cover the complete time interval and stay in the physical mesh,
@@ -976,9 +976,9 @@ Separate frequency processes do not share those maps. Static jobs retain their
 existing path. This representation requires an updated Sauce backend.
 
 Cartesian acoustic jobs support ``pressure_monopole``/``scalar``, ``dipole``,
-``vector``, ``volume_injection`` and ``isotropic_moment``/``monopole``. Elastic
-jobs support ``vector``, ``scalar``/``isotropic_moment``, ``monopole``, ``tensor``
-and ``gradient``. Poroelastic jobs support solid-frame ``vector``,
+``force``, ``volume_injection`` and ``isotropic_moment``/``monopole``. Elastic
+jobs support ``force``, ``scalar``/``isotropic_moment``, ``monopole``, ``tensor``
+and ``gradient``. Poroelastic jobs support solid-frame ``force``,
 ``scalar``/``isotropic_moment``, ``monopole`` and ``tensor`` sources. Native named
 force and moment mechanisms are preserved. One source with point or explicit
 volume Gaussian support is supported, without existing encoding, signatures,

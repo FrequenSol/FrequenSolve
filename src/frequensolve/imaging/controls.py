@@ -538,7 +538,9 @@ def _open_uniform_knots(
 
 
 def _mechanism_components(kind: str, dimension: int) -> int:
-    kind = str(kind).strip().lower()
+    from frequensolve.seismic.sources import _canonical_source_kind
+
+    kind = _canonical_source_kind(str(kind).strip().lower())
     if kind in {
         "scalar",
         "monopole",
@@ -547,7 +549,7 @@ def _mechanism_components(kind: str, dimension: int) -> int:
         "isotropic_moment",
     }:
         return 1
-    if kind in {"vector", "dipole"}:
+    if kind in {"force", "dipole"}:
         return int(dimension)
     if kind == "tensor":
         return int(dimension) * (int(dimension) + 1) // 2

@@ -81,6 +81,7 @@ _SOURCE_KINDS = {
     *_EM_SOURCE_KINDS,
     "gradient",
     "scalar",
+    "force",
     "vector",
     "tensor",
     "monopole",
@@ -91,17 +92,22 @@ _SOURCE_KINDS = {
 }
 
 
+def _canonical_source_kind(kind: str) -> str:
+    """Compare source kinds without rewriting legacy catalogs on export."""
+    return "force" if kind == "vector" else kind
+
+
 def _effective_source_kind(basis: Mapping[str, Any], default: str) -> str:
     """Resolve a native mechanism's load kind without converting its basis or units."""
     kind = {
-        "force": "vector",
+        "force": "force",
         "isotropic": "isotropic_moment",
         "moment_tensor": "tensor",
         "double_couple": "tensor",
         "clvd": "tensor",
         "microseismic": "tensor",
     }.get((basis.get("mechanism") or {}).get("type", ""))
-    return basis.get("kind", default) if kind is None else kind
+    return _canonical_source_kind(basis.get("kind", default)) if kind is None else kind
 
 
 def _path_to_fs(path: Optional[Union[str, Path]], ctx: Optional[ExportContext]) -> str:
@@ -1256,7 +1262,12 @@ SourceGeometryStorage = Union[
 
 @dataclass(init=False)
 class SourceGeometry(UnitInputs, ExtraFieldsMixin):
-    """Physical source catalog with one concrete storage representation."""
+    """Physical source catalog with one concrete storage representation.
+
+    Use ``kind="force"`` for a point force along ``direction``. The compatibility
+    alias ``"vector"`` has the same units and loading. Export keeps the supplied
+    spelling so existing catalogs can still target older solvers.
+    """
 
     kind: str
     name: Optional[str]
@@ -1776,7 +1787,8 @@ class SourceGeometry(UnitInputs, ExtraFieldsMixin):
                     or source.extra
                     or (
                         source.kind is not None
-                        and _source_kind(source.kind) != self.kind
+                        and _canonical_source_kind(_source_kind(source.kind))
+                        != _canonical_source_kind(self.kind)
                     )
                     or (isinstance(coordinates, CoordinateValue) and coordinates.extra)
                 ):

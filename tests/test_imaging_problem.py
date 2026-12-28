@@ -856,6 +856,7 @@ def test_simulation_at_installs_a_scaled_mechanism(tmp_path, fake):
 @pytest.mark.parametrize(
     "kind, dimension, components, expected",
     [
+        ("force", 2, [3.0, 4.0], {"direction": [0.6, 0.8], "amplitude": 10.0}),
         ("vector", 2, [3.0, 4.0], {"direction": [0.6, 0.8], "amplitude": 10.0}),
         ("dipole", 3, [0.0, 0.0, -2.0], {"direction": [0, 0, -1.0], "amplitude": 4.0}),
         (
@@ -914,7 +915,7 @@ def test_mechanism_components_map_to_the_source_basis(
         assert point.amplitude is None
     else:
         np.testing.assert_allclose(point.direction, expected["direction"])
-        units = "N" if kind == "vector" else "N*m"
+        units = "N" if kind in {"force", "vector"} else "N*m"
         assert point.amplitude == {"value": expected["amplitude"], "units": units}
     assert geometry.sources[0].amplitude is None  # other sources untouched
     # mixed phases have no real representation

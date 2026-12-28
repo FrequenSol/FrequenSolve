@@ -32,8 +32,10 @@
               ]
             },
             "kind": {
+              "description": "Use force for a point force in newtons. The compatibility alias vector applies the same load.",
               "enum": [
                 "scalar",
+                "force",
                 "vector",
                 "tensor",
                 "monopole",

@@ -138,3 +138,7 @@ retain their existing provenance.
 The job schema includes the two optional Sauce extension keys `stack_weights`
 and `cache_solution` from the coupled-half-offsets worktree. The remaining
 definitions keep their existing provenance.
+
+The acquisition v1 and v2 schemas include the update from
+`FrequenSol/Sauce@b625ba5dd87c60233ddebe55790c58846303d037` for
+`kind="force"` and its compatibility alias `"vector"`, including force footprints.
