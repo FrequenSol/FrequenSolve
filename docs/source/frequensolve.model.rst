@@ -80,11 +80,11 @@ geographic frame on any simulation that will refer to it by name.
    u = fs.ureg
    relief = fs.presets.topography.earth_relief()
    earth = fs.presets.models.prem(
+       ocean=True,
        topography=relief,
        conductivity=fs.presets.properties.puthe2015(),
        max_depth=1000 * u.km,
    )
-   earth.add_ocean(conductivity=3.2 * u.S / u.m)
    earth.add_atmosphere(height=5000 * u.km)
 
    seismic = project.new_simulation("waves", dimension=3, physics=earth.physics)
@@ -93,12 +93,47 @@ geographic frame on any simulation that will refer to it by name.
    mt += earth
    mt += earth.geographic()
 
-Both simulations retain the authored Earth layers. The Maxwell view in
-this example also has a vacuum shell. With bathymetry, ``add_ocean()``
-raises the Maxwell surface to sea level over water and blends conductivity
-at the seafloor. It creates no separate fluid layer. For a uniform 3 km
-PREM ocean on a level globe, use ``ocean=True`` and set the water property
-on ``earth.layers["ocean"]``. Inspect the Maxwell mesh layout with
+With relief, ``ocean=True`` fills negative elevations to sea level.
+The sheet appears in ``earth.layers``. Only volumes get entries in
+``earth.subdomains``. Without relief the uniform 3 km PREM ocean
+remains an acoustic volume. The default seawater conductivity is
+3.2 S/m. Change it with ``earth.layers["ocean"].conductivity``.
+
+MT uses the electrical background below the seabed and blends into
+seawater over the first 100 m above it. Thin water columns can therefore
+have reduced conductance. Check convergence of your observable with mesh
+resolution. The atmosphere adds a vacuum shell.
+
+Implicit seismic jobs on a spherical Earth use a pressure-release sheet
+with four radial pressure modes. Change ``earth.layers["ocean"].modes``
+from 1 to 16 to check convergence. Use a free surface and an implicit
+integrator such as Newmark. Specify seabed points using depth equal to
+minus the solid elevation returned by ``earth.topography(...)``.
+The sheet supports a static sea level and excludes Cartesian PML.
+Both paths require a solver with radial water support.
+
+During seismic mesh adaptation, a wet seabed face uses the shorter of
+the local solid and water wavelengths along the face. For example,
+``sim.mesh.set_adapt(order=3, epw=1, f_adapt=0.12 * u.Hz)`` gives a
+water target of about 12.1 km for the PREM sound speed of 1450 m/s.
+Rock controls the radial spacing by default. Ordinary mesh balancing can
+refine nearby elements. The mode count controls resolution within
+each water column. Check narrow channels against the adapted mesh
+because a coarse face can miss a submerged patch between samples.
+
+To include the dispersive seabed wave, use
+``sim.mesh.set_adapt(order=3, epw=1, f_adapt=0.12 * u.Hz, scholte=True)``.
+At each wet sample, the solver estimates the fundamental phase speed for a
+pressure-release water column over a locally flat, isotropic elastic
+half-space. It uses the local water depth and material properties at the
+adaptation frequency. The mode adds a wavelength target along the bed and
+a decay-length target into the underlying rock. A shorter water or rock
+wavelength still takes precedence. To grade only along the bed, pass
+``scholte={"enabled": True, "normal": {"h0": 0}}``. Check convergence
+separately for strongly layered beds and for the number of pressure modes.
+See `Ball et al. (2016), Appendix B <https://doi.org/10.1093/gji/ggw110>`_.
+
+Inspect the Maxwell mesh layout with
 ``earth.for_physics("em").root_count()``. Save the editable shared model with
 ``earth.to_fs()``. A simulation stores its active material view.
 

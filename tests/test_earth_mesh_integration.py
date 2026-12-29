@@ -236,7 +236,11 @@ def test_maxwell_preview_defers_solve(tmp_path, water_sigma, mixed_axes):
     project = fs.Project(name="earth", path=tmp_path / "inputs")
     sim = project.new_simulation("preview", physics="em", dimension=3)
     earth = fs.EarthModel.prem(
-        max_depth=100, topography="earth_relief", latitude=(-2, 2), longitude=(1, 18)
+        max_depth=100,
+        topography="earth_relief",
+        ocean=True,
+        latitude=(-2, 2),
+        longitude=(1, 18),
     )
     sigma = fs.presets.properties.puthe2015()
     if mixed_axes:
@@ -248,7 +252,7 @@ def test_maxwell_preview_defers_solve(tmp_path, water_sigma, mixed_axes):
             attrs={"interpolation": {"depth": "floor", "longitude": "linear"}},
         )
     earth.conductivity = sigma
-    earth.add_ocean(conductivity=water_sigma * u.S / u.m)
+    earth.layers["ocean"].conductivity = water_sigma * u.S / u.m
     earth.add_atmosphere(height=3000 * u.km)
     sim += earth
     sim += earth.geographic()
@@ -333,3 +337,14 @@ def test_maxwell_preview_defers_solve(tmp_path, water_sigma, mixed_axes):
     else:
         # Same coastline and profile, but the water now matches upper crust.
         assert np.median(inland) == pytest.approx(np.median(offshore), rel=0.15)
+        # Check the uniform control. Linear VTU output on an adapted mesh moves
+        # hanging points to the chord of the neighboring coarse element.
+        x, y, z = top.reshape(-1, 3).T
+        bed = earth.topography(
+            latitude=np.degrees(np.arctan2(z, np.hypot(x, y))),
+            longitude=np.degrees(np.arctan2(y, x)),
+        ).m_as("m")
+        assert np.min(bed) < 0 < np.max(bed)
+        heights = np.linalg.norm(top.reshape(-1, 3), axis=1) - 6371000
+        # Float32 output near a 6,371 km radius has ~0.5 m spacing.
+        np.testing.assert_allclose(heights, np.maximum(bed, 0), atol=0.6)

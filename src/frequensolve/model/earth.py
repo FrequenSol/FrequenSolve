@@ -13,7 +13,12 @@ from numpy.typing import NDArray
 
 from frequensolve._property_names import property_default_units
 from frequensolve.geometry.frame import CoordinateSystem
-from frequensolve.model._prem import gravity_profile, prem_gravity, prem_layers
+from frequensolve.model._prem import (
+    gravity_profile,
+    prem_gravity,
+    prem_layers,
+    prem_water,
+)
 from frequensolve.model.attenuation import AttenuationConfig
 from frequensolve.model.blend import BlendProperty
 from frequensolve.model.implicit_geometry import ImplicitSurface, RBFSurface
@@ -101,6 +106,8 @@ def _inclusion_values(
 
 
 _ELECTRICAL = ("conductivity", "resistivity")
+_SEAWATER = Q_(3.2, "S/m")
+_SEAFLOOR_WIDTH_KM = 0.1
 _GEOGRAPHIC_UNITS = {"longitude": "degree", "latitude": "degree", "depth": "km"}
 
 
@@ -215,6 +222,78 @@ class _EarthLayer(_ElectricalProperties, ModelSubdomain):
                 if key in self.properties:
                     self._set_electrical(key, self.properties.pop(key))
 
+    def electrical_value(
+        self, key: str, background: Property | None = None
+    ) -> Property:
+        """Express a scalar layer override in the Earth's electrical units."""
+        if key in self._electrical:
+            return self._electrical[key]
+        if self._electrical:
+            other, prop = next(iter(self._electrical.items()))
+            # Inverting a grid before interpolation would change the material.
+            if not prop.is_constant or self._electrical_inclusion is not None:
+                raise ValueError(
+                    f"Use {key} for layer {self.name!r} and its inclusions"
+                )
+            return _electrical_property(key, 1 / self._get_electrical(other))
+        if background is None:
+            raise ValueError(
+                f"Set {key} for layer {self.name!r} or supply an Earth default"
+            )
+        return background
+
+
+class _OceanSheet(_EarthLayer):
+    """An acoustic layer carried on the seabed, without a volume block."""
+
+    def __init__(self, properties: Mapping[str, Any], modes: int = 4):
+        super().__init__(
+            mesh_block_id=-1,
+            name="ocean",
+            physics="acoustic",
+            properties=dict(properties),
+        )
+        self.modes = modes
+
+    def reduced_water(self, surface: str) -> dict[str, Any]:
+        if type(self.modes) is not int or not 1 <= self.modes <= 16:
+            raise ValueError("Ocean sheet modes must be an integer from 1 to 16")
+        if set(self.properties) != {"vp", "rho"} or not all(
+            prop.is_constant for prop in self.properties.values()
+        ):
+            raise ValueError("A reduced ocean requires constant Vp and density")
+        props = self.properties.to_fs()
+        rho = float(_values(props["rho"], "kg/m^3"))
+        vp = float(_values(props["vp"], "m/s"))
+        if min(rho, vp) <= 0:
+            raise ValueError("Ocean Vp and density must be positive")
+        return dict(
+            surface=surface,
+            support="surface",
+            profile="modes",
+            modes=self.modes,
+            dry="constrain",
+            fluid_density=rho,
+            fluid_bulk_modulus=rho * vp**2,
+        )
+
+
+class _SeaSurface(Topography):
+    """Clip interpolated terrain at sea level, including within a coastal cell."""
+
+    def __init__(self, terrain: Topography, sea_level_m: float):
+        self.terrain = terrain
+        self.sea_level_m = sea_level_m
+        super().__init__(
+            latitude=terrain.latitude,
+            longitude=terrain.longitude,
+            elevation=np.maximum(terrain.elevation, sea_level_m),
+        )
+
+    def __call__(self, *, latitude: Any, longitude: Any) -> Any:
+        height = self.terrain(latitude=latitude, longitude=longitude)
+        return Q_(np.maximum(height.m_as("m"), self.sea_level_m), "m")
+
 
 @register_class
 class EarthModel(_ElectricalProperties, ModelBase):
@@ -301,6 +380,7 @@ class EarthModel(_ElectricalProperties, ModelBase):
         self.conductivity = conductivity
         self.resistivity = resistivity
         self._ocean: dict[str, float] | None = None
+        self._sheet: _OceanSheet | None = None
         self._ocean_floor: Topography | None = None
         self._atmosphere: float | None = None
 
@@ -332,6 +412,10 @@ class EarthModel(_ElectricalProperties, ModelBase):
         The outer core is acoustic. By default
         upper crust replaces the 3 km ocean up to the relief surface. Use
         ``ocean=True`` for the original uniform ocean on a level globe.
+        With relief, water fills negative elevations up to sea level. MT
+        samples electrical properties and implicit seismic jobs use a radial
+        acoustic sheet on the solid surface. Neither adds ocean mesh roots.
+        The water defaults to 3.2 S/m. Edit it via ``layers["ocean"]``.
         Supply ``max_depth`` for a shell or a regional window. Set
         ``conductivity`` or ``resistivity`` to a scalar or a geographic
         DataArray. Its coordinates sample material within the existing layers.
@@ -353,8 +437,7 @@ class EarthModel(_ElectricalProperties, ModelBase):
             raise ValueError(
                 "Use a positive max_depth up to 6371 km, strictly less for a region"
             )
-        if ocean and topography is not None:
-            raise ValueError("The uniform PREM ocean requires a level surface")
+        sheet = ocean and model.topography is not None
         model.attenuation = AttenuationConfig(
             "kjartansson" if attenuation else "none", f_ref=Q_(1, "Hz")
         )
@@ -362,12 +445,20 @@ class EarthModel(_ElectricalProperties, ModelBase):
             model._gravity_profile = prem_gravity(ocean)
         for layer in prem_layers(
             limit,
-            ocean,
+            ocean and not sheet,
             anisotropy=anisotropy,
             attenuation=attenuation,
             flattening=model.flattening,
         ):
             model.add_layer(**layer)
+        if ocean:
+            if sheet:
+                model._sheet = _OceanSheet(prem_water())
+            layer = model.layers["ocean"]
+            if resistivity is not None:
+                layer.resistivity = 1 / _SEAWATER
+            else:
+                layer.conductivity = _SEAWATER
         return model
 
     @property
@@ -377,12 +468,21 @@ class EarthModel(_ElectricalProperties, ModelBase):
 
     @topography.setter
     def topography(self, value: _Relief) -> None:
+        if self._sheet is not None and value is None:
+            raise ValueError("A reduced ocean requires seafloor topography")
         self._topography = _relief(value)
 
     @property
     def layers(self) -> NamedList:
-        """Material subdomains in depth order, accessible by name or index."""
+        """Physical layers in depth order. Only volume layers appear in subdomains."""
+        if self._sheet is not None:
+            return NamedList([self._sheet, *self.subdomains])
         return self.subdomains
+
+    @property
+    def has_reduced_water(self) -> bool:
+        """Whether the ocean is represented by pressure modes at the seabed."""
+        return self._sheet is not None
 
     @property
     def max_depth(self) -> float:
@@ -392,21 +492,29 @@ class EarthModel(_ElectricalProperties, ModelBase):
     @property
     def physics(self) -> str:
         """Simulation physics required by the authored layers."""
-        kinds = {layer.physics.split(":")[0] for layer in self.layers}
+        kinds = {layer.physics.split(":")[0] for layer in self.subdomains}
         if not kinds:
             raise ValueError("Add a layer first")
         return kinds.pop() if len(kinds) == 1 else "coupled"
 
     def add_ocean(
-        self, *, sea_level: Any = 0, conductivity: Any = 3.2, width: Any = 0.1
+        self,
+        *,
+        sea_level: Any = 0,
+        conductivity: Any = 3.2,
+        width: Any = _SEAFLOOR_WIDTH_KM,
     ) -> None:
         """Fill bathymetry electrically up to sea level, retaining the seismic surface.
 
         Sea level is positive upward. Bare lengths are km and conductivity
         is S/m. The transition extends from the seafloor upward by width.
-        The electrical view follows the higher of land and sea at each grid
-        node. This does not add an acoustic layer to the seismic model.
+        The electrical view follows the higher of interpolated land and sea.
+        Use prem(ocean=True, topography=...) to include seismic water too.
         """
+        if self._sheet is not None:
+            raise ValueError(
+                'Ocean already present. Edit earth.layers["ocean"] instead.'
+            )
         if self.topography is None or not any(
             "conductivity" in source._electrical for source in (self, *self.layers)
         ):
@@ -442,9 +550,9 @@ class EarthModel(_ElectricalProperties, ModelBase):
             )
         if self.physics == "em":
             return self
-        keys = set(self._electrical)
-        for layer in self.layers:
-            keys.update(layer._electrical)
+        keys = set(self._electrical) or {
+            key for layer in self.subdomains for key in layer._electrical
+        }
         if not keys:
             raise ValueError(
                 "Set conductivity or resistivity before exporting an EM Earth"
@@ -464,17 +572,21 @@ class EarthModel(_ElectricalProperties, ModelBase):
             topography=self.topography,
         )
         model.implicit_surfaces = copy.deepcopy(self.implicit_surfaces)
-        if self._ocean is not None:
+        ocean = self._ocean
+        water = None
+        if self._sheet is not None:
+            ocean = dict(sea_level=0.0, width=_SEAFLOOR_WIDTH_KM)
+            water = self._sheet.electrical_value(key)
+        elif ocean is not None:
+            sigma = Q_(ocean["conductivity"], "S/m")
+            water = sigma if key == "conductivity" else 1 / sigma
+        if ocean is not None:
             grid = self.topography
             if grid is None:
                 raise ValueError("An electrical ocean needs topography")
-            model.topography = Topography(
-                latitude=grid.latitude,
-                longitude=grid.longitude,
-                elevation=np.maximum(grid.elevation, 1000 * self._ocean["sea_level"]),
-            )
+            model.topography = _SeaSurface(grid, 1000 * ocean["sea_level"])
             model._ocean_floor = grid
-            model._ocean = self._ocean.copy()
+            model._ocean = ocean.copy()
             if "earth_seafloor" in model._reserved_surface_names():
                 raise ValueError("Reserved electrical ocean surface 'earth_seafloor'")
         if self._atmosphere is not None:
@@ -492,33 +604,29 @@ class EarthModel(_ElectricalProperties, ModelBase):
                 topography=ground,
             )
         wet_depth = None
-        if self._ocean is not None and self.topography is not None:
+        if ocean is not None and self.topography is not None:
             deepest = -float(self.topography.elevation.min()) / 1000
-            if deepest > -self._ocean["sea_level"]:
+            if deepest > -ocean["sea_level"]:
                 wet_depth = deepest
         units = property_default_units(key)
         # Only authored interfaces define mesh blocks. Resolve the background,
         # layer override and local inclusion in that order within each block.
         for index, (layer, bottom, interface) in enumerate(
-            zip(self.layers, self._bottoms, self._interfaces)
+            zip(self.subdomains, self._bottoms, self._interfaces)
         ):
             top = model.max_depth
-            value = layer._electrical.get(key, background)
-            if value is None:
-                raise ValueError(
-                    f"Set {key} for layer {layer.name!r} or supply an Earth default"
-                )
+            value = layer.electrical_value(key, background)
             if (
-                self._ocean is not None
+                ocean is not None
                 and wet_depth is not None
                 and (index == 0 or top < wet_depth)
             ):
                 value = BlendProperty(
                     "earth_seafloor",
                     upper_surface=f"earth_interface_{int(self._atmosphere is not None)}",
-                    width=Q_(self._ocean["width"], "km"),
+                    width=Q_(ocean["width"], "km"),
                     inside=value,
-                    outside=Q_(self._ocean["conductivity"], "S/m"),
+                    outside=water,
                     units=units,
                 )
             inclusion = layer._electrical_inclusion
@@ -601,9 +709,9 @@ class EarthModel(_ElectricalProperties, ModelBase):
         return lat, lon
 
     def _depths(self, lat: Any, lon: Any) -> np.ndarray:
-        if not self._bottoms or len(self.layers) != len(self._bottoms):
+        if not self._bottoms or len(self.subdomains) != len(self._bottoms):
             raise ValueError("Use add_layer to define one bottom per material")
-        depths = np.empty((len(self.layers) + 1, *np.shape(lat)))
+        depths = np.empty((len(self.subdomains) + 1, *np.shape(lat)))
         for i, (depth, grid) in enumerate(
             zip([0.0, *self._bottoms], [self.topography, *self._interfaces])
         ):
@@ -616,10 +724,12 @@ class EarthModel(_ElectricalProperties, ModelBase):
             raise ValueError(
                 "Topography crosses a layer boundary or reaches the centre"
             )
+        if self._sheet is not None:
+            return np.concatenate([np.minimum(depths[:1], 0.0), depths])
         return depths
 
     def elevation(self, *, latitude: Any, longitude: Any) -> Any:
-        """Return the land or seafloor elevation in metres. An EM view includes sea level and excludes the atmosphere."""
+        """Return land or ocean surface elevation. Use topography for the seabed."""
         lat, lon = self._points(latitude, longitude)
         grid = (
             self._interfaces[0]
@@ -628,7 +738,10 @@ class EarthModel(_ElectricalProperties, ModelBase):
         )
         if grid is None:
             return Q_(np.zeros_like(lat), "m")
-        return grid(latitude=lat, longitude=lon)
+        height = grid(latitude=lat, longitude=lon)
+        if self._sheet is not None:
+            return Q_(np.maximum(height.m_as("m"), 0.0), "m")
+        return height
 
     def cartesian(self, *, latitude: Any, longitude: Any, depth: Any = None) -> Any:
         """Return Earth-centred (x, y, z) in km, on the surface if depth is omitted.
@@ -663,7 +776,7 @@ class EarthModel(_ElectricalProperties, ModelBase):
         if self._gravity_profile is not None:
             return self._gravity_profile
         shells: list[tuple[float, tuple[float, ...]]] = []
-        for bottom, layer in zip(self._bottoms, self.layers):
+        for bottom, layer in zip(self._bottoms, self.subdomains):
             rho = layer.properties.to_fs()["rho"]
             if "value" not in rho or np.ndim(rho["value"]):
                 raise ValueError(
@@ -727,6 +840,8 @@ class EarthModel(_ElectricalProperties, ModelBase):
             if np.linalg.norm(center - other["center"]) <= r + other["radius"]:
                 raise ValueError("Inclusions must not overlap or touch")
         host = self.layers[i]
+        if host is self._sheet:
+            raise ValueError("A reduced ocean cannot contain a volume inclusion")
         keys = ("earth_x", "earth_y", "earth_z")
         xyz = {key: coord("global", a, units="km") for key, a in zip(keys, "xyz")}
         dx, dy, dz = (var(key) - float(c) for key, c in zip(keys, center))
@@ -803,6 +918,8 @@ class EarthModel(_ElectricalProperties, ModelBase):
         if transition.to(surface.units).magnitude > 2 * surface.bias:
             raise ValueError("Use an RBF bias of at least half the blend width")
         host = self.layers[layer]
+        if host is self._sheet:
+            raise ValueError("A reduced ocean cannot contain a volume inclusion")
         updates = {}
         electrical = None
         for key, value in properties.items():
@@ -971,14 +1088,14 @@ class EarthModel(_ElectricalProperties, ModelBase):
         if self.regional:
             ny = max(ny, ceil((self.latitude[1] - self.latitude[0]) / 45))
             nx = max(nx, ceil((self.longitude[1] - self.longitude[0]) / 45))
-            return int(nx * ny * len(self.layers))
+            return int(nx * ny * len(self.subdomains))
         core = nx**3 if self.max_depth == self.radius else 0
-        return int(6 * nx**2 * len(self.layers) + core)
+        return int(6 * nx**2 * len(self.subdomains) + core)
 
     def _validate_geometry(self) -> None:
         # A bilinear layer thickness attains its minimum on the union of
         # both grids' knots. Check those points, even inside a single root.
-        if not self._bottoms or len(self.layers) != len(self._bottoms):
+        if not self._bottoms or len(self.subdomains) != len(self._bottoms):
             raise ValueError("Use add_layer to define one bottom per material")
         lat, lon = self.latitude, self.longitude
         grids = [self.topography, *self._interfaces]
@@ -1049,11 +1166,18 @@ class EarthModel(_ElectricalProperties, ModelBase):
                     longitude=grid.longitude.tolist() if grid else [-180.0, 180.0],
                     height=grid.elevation.ravel().tolist() if grid else [0.0] * 4,
                 )
+                if isinstance(grid, _SeaSurface):
+                    surface["height"] = grid.terrain.elevation.ravel().tolist()
+                    surface["min_height"] = grid.sea_level_m
                 if self.flattening:
                     surface.update(flattening=self.flattening)
                     if grid is None:
                         surface["level"] = True
             surfaces.append(surface)
+        if self._sheet is not None:
+            if self.flattening and ctx is not None and ctx.physics is not None:
+                raise ValueError("Reduced water sheets require a spherical Earth")
+            payload["reduced_water"] = self._sheet.reduced_water(names[0])
         # The native material reader needs a finite Cartesian domain before
         # the mesh exists, including the highest point of the radial graph.
         highest = (
@@ -1162,6 +1286,7 @@ class EarthModel(_ElectricalProperties, ModelBase):
             s for s in payload["surfaces"] if s.get("name") not in generated
         ]
         layers = payload.pop("subdomains")
+        sheet = payload.pop("reduced_water", None)
         base = ModelBase.from_fs({**payload, "_type": "ModelBase"})
         base.subdomains = NamedList([_EarthLayer.from_fs(item) for item in layers])
         model = cls(
@@ -1190,11 +1315,22 @@ class EarthModel(_ElectricalProperties, ModelBase):
                     elevation=height,
                     units=s["units"],
                 )
+                if "min_height" in s:
+                    grid = _SeaSurface(
+                        grid, float(Q_(s["min_height"], s["units"]).m_as("m"))
+                    )
             grids.append(grid)
         if len(names) == len(model.layers):
             grids.append(None)
         model.topography = grids[0]
         model._interfaces = grids[1:]
+        if sheet is not None:
+            density = sheet["fluid_density"]
+            speed = (sheet["fluid_bulk_modulus"] / density) ** 0.5
+            model._sheet = _OceanSheet(
+                {"rho": Q_(density, "kg/m^3"), "vp": Q_(speed, "m/s")},
+                modes=sheet["modes"],
+            )
         model.inclusions = copy.deepcopy(geometry["inclusions"])
         for key, value in geometry.get("properties", {}).items():
             model._set_electrical(key, Property.from_value(value))
@@ -1215,7 +1351,7 @@ class EarthModel(_ElectricalProperties, ModelBase):
         for name, inclusion in geometry.get("electrical_inclusions", {}).items():
             model.layers[name]._electrical_inclusion = _ElectricalInclusion(**inclusion)
         for entry in geometry.get("electrical_blends", []):
-            layer = model.layers[model._bottoms.index(entry["bottom"])]
+            layer = model.subdomains[model._bottoms.index(entry["bottom"])]
             layer._electrical_inclusion = _ElectricalInclusion(
                 entry["surface"], entry["width"], entry["value"]
             )

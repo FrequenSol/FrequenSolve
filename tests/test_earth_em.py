@@ -83,6 +83,67 @@ def test_ocean_layer_override_and_roundtrip():
         np.testing.assert_allclose(values.magnitude, [3.2, 3.2, 0.001814, 0.001829])
 
 
+@pytest.mark.parametrize("atmosphere", [False, True])
+def test_bathymetric_ocean_export_and_pointwise_shoreline(tmp_path, atmosphere):
+    relief = fs.Topography(
+        latitude=[-1, 1], longitude=[0, 2], elevation=[[-3000, 1000], [-3000, 1000]]
+    )
+    earth = fs.presets.models.prem(
+        latitude=(-1, 1),
+        longitude=(0, 2),
+        max_depth=30,
+        ocean=True,
+        topography=relief,
+        conductivity=fs.presets.properties.puthe2015(),
+    )
+    sea = dict(latitude=0, longitude=1)
+    assert earth.sample("conductivity", **sea).m_as("S/m") == pytest.approx(3.2)
+    earth.layers["ocean"].conductivity = 4000 * u.mS / u.m
+    if atmosphere:
+        earth.add_atmosphere(height=200 * u.km)
+    project = fs.Project(name="both", path=tmp_path / "inputs")
+    seismic = project.new_simulation("waves", physics=earth.physics, dimension=3)
+    mt = project.new_simulation("mt", physics="em", dimension=3)
+    seismic += earth
+    mt += earth
+    mt += earth.geographic()
+    payload = mt.to_fs()["Model"]
+    assert "reduced_water" not in payload
+    assert len(payload["subdomains"]) == earth.root_count() + int(atmosphere)
+    upper = payload["surfaces"][int(atmosphere)]
+    assert upper["height"] == relief.elevation.ravel().tolist()
+    assert upper["min_height"] == 0
+    assert seismic.to_fs()["Model"]["reduced_water"]["dry"] == "constrain"
+    assert earth.topography is relief
+    mt.mesh.set_adapt(order=1, epw=1, f_adapt=0.01 * u.Hz)
+    restored = fs.SeismicSimulation.load(mt.save()).model
+    for model in (earth, fs.EarthModel.from_fs(earth.to_fs()), restored):
+        np.testing.assert_allclose(
+            model.elevation(latitude=0, longitude=[1, 1.5, 1.75]).m_as("m"), [0, 0, 500]
+        )
+        np.testing.assert_allclose(
+            model.sample("conductivity", depth=[-0.25, 0, 0.8, 1, 10], **sea).m_as(
+                "S/m"
+            ),
+            [np.nan, 4, 4, 0.001814, 0.001829],
+        )
+        np.testing.assert_allclose(
+            model.sample("conductivity", latitude=0, longitude=[1.5, 1.75]).m_as("S/m"),
+            [0.001814, 0.001814],
+        )
+
+
+@pytest.mark.parametrize("relief", [None, "earth_relief"])
+def test_seawater_default_before_or_after_setting_resistivity(relief):
+    options = dict(ocean=True, topography=relief, max_depth=30)
+    early = fs.EarthModel.prem(**options, resistivity=1000)
+    late = fs.EarthModel.prem(**options)
+    late.resistivity = 1000 * u.ohm * u.m
+    for earth in (early, late, fs.EarthModel.from_fs(late.to_fs())):
+        values = earth.sample("resistivity", latitude=0, longitude=-150, depth=[0, 8])
+        np.testing.assert_allclose(values.m_as("ohm*m"), [1 / 3.2, 1000])
+
+
 def test_depth_units_and_axis_rules_survive_hdf5(tmp_path):
     sigma = fs.DataArray(
         [[1, 2], [3, 4]] * u.mS / u.m,

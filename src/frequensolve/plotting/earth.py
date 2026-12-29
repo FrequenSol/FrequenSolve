@@ -53,7 +53,8 @@ def plot_globe(
     # Relief colour and illumination on the reference sphere. The plot
     # keeps the outline circular to avoid vertical exaggeration.
     h = np.zeros(disk.shape)
-    h[disk] = model.elevation(latitude=lat, longitude=lon).magnitude
+    terrain = model.topography if model.has_reduced_water else model.elevation
+    h[disk] = terrain(latitude=lat, longitude=lon).magnitude
     sea = LinearSegmentedColormap.from_list(
         "ocean", ["#071837", "#124d7e", "#2285a3", "#67bcc1"]
     )

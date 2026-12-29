@@ -121,16 +121,25 @@ def _validate_job(job: Any, ctx: _ValidationContext) -> None:
             check_controls()
         except ValueError as exc:
             ctx.report.error("job.config.invalid", str(exc), path="controls")
-    if getattr(job, "frequency_independent", False):
+    independent = getattr(job, "frequency_independent", False)
+    model = getattr(ctx.simulation, "model", None)
+    sheet = (
+        getattr(model, "has_reduced_water", False) and ctx.simulation.physics != "em"
+    )
+    if independent or sheet:
         try:
             job.validate_outputs()
         except (TypeError, ValueError) as exc:
             ctx.report.error(
                 "job.config.invalid",
                 str(exc),
-                path=getattr(job, "config_key", "Eikonal"),
+                path=(
+                    "model.layers.ocean"
+                    if sheet
+                    else getattr(job, "config_key", "Eikonal")
+                ),
             )
-    else:
+    if not independent:
         _validate_frequencies(getattr(job, "f_list", None), ctx.report)
     _validate_half_dimension_wavenumbers(job, ctx)
     outputs = getattr(job, "outputs", None)

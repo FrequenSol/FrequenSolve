@@ -58,8 +58,51 @@ def test_shell_clips_final_layer_and_can_include_ocean():
         [1450, 5800, 5800, np.nan],
     )
     assert len(shell.to_fs()["earth_geometry"]["interfaces"]) == 3
-    with pytest.raises(ValueError, match="uniform"):
-        fs.EarthModel.prem(ocean=True, topography=hill())
+
+
+def test_reduced_ocean_follows_interpolated_terrain_across_dateline():
+    bed = fs.Topography(
+        latitude=[-1, 1],
+        longitude=[179, 181],
+        elevation=[[-2000, 2000], [-2000, 2000]],
+    )
+    earth = fs.presets.models.prem(**WINDOW, max_depth=30, ocean=True, topography=bed)
+    assert earth.physics == "elastic"
+    assert earth.layers["ocean"].physics == "acoustic"
+    assert earth.root_count() == len(earth.subdomains) == 3
+    assert len(earth.layers) == 4
+    earth.layers["ocean"].modes = 3
+    payload = earth.to_fs()
+    assert payload["reduced_water"] == {
+        "surface": "earth_interface_0",
+        "support": "surface",
+        "dry": "constrain",
+        "profile": "modes",
+        "modes": 3,
+        "fluid_density": pytest.approx(1020),
+        "fluid_bulk_modulus": pytest.approx(1020 * 1450**2),
+    }
+    assert payload["subdomains"][0]["name"] == "upper_crust"
+    for model in (earth, fs.EarthModel.from_fs(json.loads(json.dumps(payload)))):
+        assert model.layers["ocean"].modes == 3
+        loc = dict(latitude=0, longitude=[179.5, 180, -179.5])
+        np.testing.assert_allclose(model.elevation(**loc).m_as("m"), [0, 0, 1000])
+        np.testing.assert_allclose(
+            model.sample("Vp", **loc).magnitude, [1450, 5800, 5800]
+        )
+        np.testing.assert_allclose(
+            model.sample("Vp", **loc, depth=1).magnitude, [5800, 5800, 5800]
+        )
+        assert np.isnan(model.sample("Vs", **loc).magnitude[0])
+        assert model.sample("rho", latitude=0, longitude=179, depth=1).m_as(
+            "kg/m^3"
+        ) == pytest.approx(1020)
+        assert np.isnan(
+            model.sample("Vp", latitude=0, longitude=179, depth=-1).magnitude
+        )
+    earth.layers["ocean"].modes = 0
+    with pytest.raises(ValueError, match="modes"):
+        earth.to_fs()
 
 
 def test_cartesian_axes_and_units():
@@ -69,6 +112,38 @@ def test_cartesian_axes_and_units():
     assert model.geographic().to_fs()["earth_radius"]["value"] == 5
     with pytest.raises(ValueError, match="exceeds"):
         model.cartesian(latitude=0, longitude=0, depth=6)
+
+
+def test_reduced_ocean_job_compatibility(tmp_path):
+    earth = fs.EarthModel.prem(
+        ocean=True, topography=hill(-2000), **WINDOW, max_depth=30
+    )
+    project = fs.Project(name="sheet", path=tmp_path / "sheet")
+    sim = project.new_simulation("waves", physics=earth.physics, dimension=3)
+    sim += earth
+    sim.mesh.set_adapt(order=2, epw=1, f_adapt=0.03 * u.Hz)
+
+    def pulse(scheme):
+        return fs.TransientJob(
+            "pulse",
+            sim,
+            time=fs.TimeIntegration(0, 10, 0.1, scheme=scheme),
+            source=fs.TimeFunction.ricker(0.01, delay=2.0),
+        )
+
+    assert not pulse("newmark").validate().errors
+    with pytest.raises(ValueError, match="implicit seismic"):
+        pulse("central_difference")
+    job = fs.FrequencyDomainJob("freq", sim, f_list=[0.01] * u.Hz)
+    assert any("implicit seismic" in issue.message for issue in job.validate().errors)
+    with pytest.raises(ValueError, match="implicit seismic"):
+        job.save()
+    saved = fs.SeismicSimulation.load(sim.save())
+    assert saved.model.has_reduced_water
+    assert (
+        saved.to_fs()["Model"]["reduced_water"] == sim.to_fs()["Model"]["reduced_water"]
+    )
+    assert saved.model.root_count() == 3
 
 
 def test_bundled_earth_relief_seams_and_ocean_floor():

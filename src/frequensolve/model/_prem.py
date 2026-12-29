@@ -16,12 +16,14 @@ from frequensolve.model.property import Property, PropertyExpression, coord, var
 from frequensolve.units import Q_
 
 _RADIUS = 6371.0
+_OCEAN_RHO = 1.02  # g/cm³
+_OCEAN_VP = 1.45  # km/s
 _MANTLE = (7.9565, -6.4761, 5.5283, -3.0807)
 
 # Bottom radius, name, density, P speed and S speed (absent for a fluid).
 # fmt: off
 _LAYERS = (
-    (6368.0, "ocean", (1.02,), (1.45,), ()),
+    (6368.0, "ocean", (_OCEAN_RHO,), (_OCEAN_VP,), ()),
     (6356.0, "upper_crust", (2.6,), (5.8,), (3.2,)),
     (6346.6, "lower_crust", (2.9,), (6.8,), (3.9,)),
     (6151.0, "upper_mantle", (2.6910, 0.6924), (4.1875, 3.9382), (2.1519, 2.3481)),
@@ -98,6 +100,11 @@ def _derived(value: Any) -> Any:
 
 def _speed(prop: Any) -> Any:
     return prop.expression if isinstance(prop, Property) else prop.magnitude
+
+
+def prem_water() -> dict[str, Any]:
+    """Return the constant acoustic properties for PREM water."""
+    return {"rho": Q_(_OCEAN_RHO, "g/cm^3"), "vp": Q_(_OCEAN_VP, "km/s")}
 
 
 def prem_layers(

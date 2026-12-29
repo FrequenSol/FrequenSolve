@@ -54,6 +54,7 @@ crust at the seafloor. See :doc:`frequensolve.model` for ocean options.
 
    relief = presets.topography.earth_relief()
    earth = presets.models.prem(
+       ocean=True,
        topography=relief,
        conductivity=presets.properties.puthe2015(),
    )

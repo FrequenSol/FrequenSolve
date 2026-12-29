@@ -831,14 +831,24 @@ class BaseJob(
                 frequency layout.
         """
 
-        acquisition = getattr(self.effective_simulation, "acquisition", None)
+        sim = self.effective_simulation
+        if (
+            getattr(getattr(sim, "model", None), "has_reduced_water", False)
+            and sim.physics != "em"
+            and self.workflow != "mesh"
+        ):
+            raise ValueError(
+                "The bathymetric ocean requires implicit seismic time stepping. "
+                "Use a TransientJob with an implicit scheme such as Newmark."
+            )
+        acquisition = getattr(sim, "acquisition", None)
         if acquisition is not None:
             if getattr(acquisition.source_encoding, "filters", None) is not None or any(
                 getattr(group.device, "filters", None) is not None
                 for group in acquisition.receiver_groups
             ):
                 raise ValueError("Acquisition convolution filters require TransientJob")
-        if getattr(self.effective_simulation, "azimuthal_mode", None) is not None:
+        if getattr(sim, "azimuthal_mode", None) is not None:
             raise ValueError("azimuthal_mode requires TransientJob")
         ordinary_vtk = [
             output

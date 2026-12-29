@@ -1282,15 +1282,19 @@ class MeshManager:
             aspect_limit: Baseline physical element aspect limit (native default 3).
             guided_anisotropy: Relax aspect closure using the local guided-wave
                 sizing ratio (native default True). False restores physical closure.
-            scholte: Size fluid-solid interfaces for the Scholte wave, which is
-                slower than every bulk wave there (off by default). ``True``
-                enables it; a mapping sets ``enabled``, ``lower_bound`` (a
+            scholte: Resolve the fluid-solid interface wave (off by default).
+                For reduced water sheets, ``True`` uses the fundamental phase
+                speed at ``f_adapt`` and local water depth, and grades the
+                adjacent isotropic solid using the mode's decay length.
+                The water sound speed still limits spacing along wet faces.
+                A mapping sets ``enabled``, ``lower_bound`` (a
                 minimum sizing speed, Pint or the default velocity),
                 ``normal`` (``h0``,
                 ``thickness``, ``grading``, ``factor``) and ``tangential``
                 (``thickness``, ``grading``, ``factor``). Sent as
-                ``Mesh/adapt/scholte``; a surface's own ``adapt/scholte``
-                overrides it.
+                ``Mesh/adapt/scholte``. A surface's own ``adapt/scholte``
+                overrides it. Set ``normal={"h0": 0}`` within the mapping
+                for tangential sizing alone.
             gravity_surface: Size the top surface for surface gravity waves
                 under a :class:`GravitySurfaceBC` (off by default). ``True``
                 enables it; a mapping sets ``enabled``, ``normal`` and

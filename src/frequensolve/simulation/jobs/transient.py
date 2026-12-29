@@ -1464,6 +1464,11 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         axisymmetric = sim.axisymmetric or sim.physics.endswith("_axisym")
         method = self.time.method_name
         explicit = method in _EXPLICIT_SCHEMES
+        if explicit and getattr(sim.model, "has_reduced_water", False):
+            raise ValueError(
+                "The bathymetric ocean requires implicit seismic time stepping. "
+                'Use an implicit scheme such as scheme="newmark".'
+            )
         reduced = [
             s
             for s in getattr(sim.model, "surfaces", []) or []
