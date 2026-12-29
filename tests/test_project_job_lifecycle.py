@@ -553,6 +553,62 @@ def test_run_metadata_filters_output_files(tmp_path):
     ]
 
 
+def test_output_file_requires_a_unique_local_match(tmp_path):
+    files = [
+        "ParaView/field_00000.vtu",
+        "ParaView/field_00001.vtu",
+        "ParaView/field.pvd",
+        "ParaView/field_other_00000.vtu",
+    ]
+    artifacts = tuple(_run_artifact(tmp_path, p, representation="vtk") for p in files)
+    result = RunResult(
+        job=object(),
+        status=JobStatus(state="completed", return_code=0),
+        run_metadata=RunMetadata(result_path=tmp_path, artifacts=artifacts),
+    )
+    (tmp_path / "ParaView").mkdir()
+    for path in (files[0], files[2], files[3]):
+        (tmp_path / path).touch()
+
+    assert result.run_metadata.output_file("field_other") == tmp_path / files[3]
+    assert result.output_file("field_other") == tmp_path / files[3]
+    assert result.output_file("field", suffix=".pvd") == tmp_path / files[2]
+    assert result.output_file(suffix=".pvd") == tmp_path / files[2]
+    with pytest.raises(FileNotFoundError, match="missing"):
+        result.output_file("missing")
+    with pytest.raises(ValueError, match="3 files.*output_files"):
+        result.output_file("field")
+    # A local subset of a remote series is still ambiguous.
+    with pytest.raises(ValueError, match="2 files"):
+        result.output_file("field", suffix=".vtu")
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_output_file_fetches_once_and_refreshes_inventory(tmp_path, known):
+    path = tmp_path / "mesh_00000.vtu"
+    artifact = _run_artifact(tmp_path, path.name, representation="vtk")
+    metadata = RunMetadata(result_path=tmp_path, artifacts=(artifact,))
+    calls = []
+
+    def fetch(job, *, kind, suffix):
+        calls.append((kind, suffix))
+        path.touch()
+        job.run_metadata = metadata
+
+    result = RunResult(
+        job=SimpleNamespace(),
+        status=JobStatus(state="completed", return_code=0),
+        site=SimpleNamespace(fetch_output_files=fetch),
+        run_metadata=metadata if known else RunMetadata(result_path=tmp_path),
+    )
+    with pytest.raises(FileNotFoundError, match="mesh"):
+        result.output_file("mesh", fetch_missing=False)
+    assert result.output_file("mesh", kind="vtk", suffix=".vtu") == path
+    assert result.output_file("mesh") == path
+    assert result.output_files(base="mesh", existing=True) == [path]
+    assert calls == [("vtk", ".vtu")]
+
+
 def test_run_device_reports_whether_any_committed_solve_ran_on_a_gpu(tmp_path):
     def commit(path, misc):
         path.parent.mkdir(parents=True, exist_ok=True)

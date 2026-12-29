@@ -800,7 +800,18 @@ ParaViewItem = VtkItem
 
 
 # Stages at which Sauce writes a ParaView output (IO/ParaView/output_manager).
-_VTK_EXECUTE_ON = {"solve", "final", "adapt", "initial", "special", "none"}
+_VTK_EXECUTE_ON = {"solve", "final", "initial", "special", "none"}
+
+
+def _validate_vtk_stage(options: dict) -> None:
+    if "execute_on" in options:
+        stage = str(options["execute_on"]).lower()
+        if stage not in _VTK_EXECUTE_ON:
+            raise ValueError(
+                f"execute_on must be one of {sorted(_VTK_EXECUTE_ON)}, "
+                f"got {options['execute_on']!r}"
+            )
+        options["execute_on"] = stage
 
 
 @dataclass(kw_only=True)
@@ -849,13 +860,10 @@ class VtkOutput(UnitInputs, Output):
             selection coordinates.
         writer: Optional explicit writer payload.
         source: Optional source-selection payload.
-        **kwargs: Additional solver-facing output fields. ``execute_on``
-            chooses when the output is written: ``"solve"`` (default, also
-            ``"final"``) after each solve; ``"adapt"`` once per mesh
-            adaptation pass, the first file showing the root mesh (with any
-            PML refinement when ``show_pml=True``) and the last the final
-            mesh; ``"initial"`` before adaptation; ``"special"``; or
-            ``"none"``.
+        **kwargs: Additional solver-facing output fields. The default
+            ``execute_on="solve"`` writes the result of each solve.
+            Other supported stages are ``"final"`` (an alias for ``"solve"``),
+            ``"initial"``, ``"special"`` and ``"none"``.
 
     VTU point coordinates are always in metres, whatever length unit the model
     was authored in; 2D meshes and grids lie in the x-y plane, with the model's
@@ -1003,14 +1011,7 @@ class VtkOutput(UnitInputs, Output):
         }
         if upscale is not None:
             self._set_target_upscale(upscale)
-        if "execute_on" in kwargs:
-            stage = str(kwargs["execute_on"]).lower()
-            if stage not in _VTK_EXECUTE_ON:
-                raise ValueError(
-                    f"execute_on must be one of {sorted(_VTK_EXECUTE_ON)}, "
-                    f"got {kwargs['execute_on']!r}"
-                )
-            kwargs["execute_on"] = stage
+        _validate_vtk_stage(kwargs)
         self._init_extra(None, **kwargs)
 
     def _unitless_inputs(self, defaults: Any) -> Any:
@@ -1214,6 +1215,7 @@ class VtkOutput(UnitInputs, Output):
         payload["show_pml"] = self.show_pml
         payload["writer"] = self._writer_payload()
         extra = copy.deepcopy(self.extra)
+        _validate_vtk_stage(extra)
         if self.fields is not None:
             payload["fields"] = _canonical_field_list(self.fields)
         if self.sources is not None:

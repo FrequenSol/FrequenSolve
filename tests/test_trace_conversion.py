@@ -516,3 +516,107 @@ def test_complex_time_transform_keeps_requested_laplace_axis(tmp_path):
     np.testing.assert_allclose(
         bins[..., 0] + 1j * bins[..., 1], data @ kernel, rtol=1e-6
     )
+
+
+def _field_survey(tmp_path):
+    from frequensolve.seismic import Survey
+
+    line = Survey.offset_domain(
+        sources=[[0, 10], [200, 20]],
+        receivers=[[0, 30], [100, 40], [200, 50]],
+        max=100,
+    )
+    return Survey.from_sps(*line.to_sps(tmp_path / "line", field_records=[44, 77]))
+
+
+def test_survey_segy_roundtrip_matches_headers_across_batches(tmp_path):
+    segyio = pytest.importorskip("segyio")
+    from frequensolve import write_segy
+
+    survey = _field_survey(tmp_path)
+    times = np.arange(8) * 2.0 - 0.5
+    values = xr.DataArray(
+        np.arange(32).reshape(4, 8),
+        dims=("trace", "time"),
+        coords={"time": ("time", times, {"units": "ms"})},
+    )
+    source = write_segy(values, tmp_path / "field.sgy", survey=survey)
+    with segyio.open(str(source), "r+", ignore_geometry=True) as sgy:
+        fields = segyio.TraceField
+        np.testing.assert_equal(sgy.attributes(fields.SourceX)[:], [0, 0, 200, 200])
+        np.testing.assert_equal(sgy.attributes(fields.GroupX)[:], [0, 100, 100, 200])
+        np.testing.assert_equal(sgy.attributes(fields.FieldRecord)[:], [44, 44, 77, 77])
+        np.testing.assert_equal(sgy.attributes(fields.TraceNumber)[:], [1, 2, 1, 2])
+        # Reverse the two shot records in the headers while retaining sample order.
+        for i, ffid in enumerate([77, 77, 44, 44]):
+            sgy.header[i][fields.FieldRecord] = ffid
+    output = convert_traces(
+        source, tmp_path / "out.h5", component="p", survey=survey, batch_bytes=1
+    )
+    with h5py.File(output) as h5:
+        np.testing.assert_equal(h5["survey/traces/source_id"][:], [2, 2, 1, 1])
+        np.testing.assert_equal(h5["survey/traces/receiver_id"][:], [2, 3, 1, 2])
+        np.testing.assert_equal(h5["data/time/value"][:], values.values)
+        assert h5["data/time/t0"][()] == pytest.approx(-0.0005)
+        assert h5["data/time/dt"][()] == pytest.approx(0.002)
+
+
+def test_survey_matching_rejects_unmapped_and_duplicate_keys(tmp_path):
+    pytest.importorskip("segyio")
+    survey = _field_survey(tmp_path)
+    source = tmp_path / "field.sgy"
+    make_segy(source)
+    out = tmp_path / "existing.h5"
+    out.write_bytes(b"keep")
+    survey.relations["field_record"][:2] = 7
+    survey.relations["channel_number"][:2] = [10, 11]
+    with pytest.raises(ValueError, match="field record 7, channel 12"):
+        convert_traces(
+            source, out, component="p", survey=survey, batch_bytes=1, overwrite=True
+        )
+    assert out.read_bytes() == b"keep"
+    survey.relations["channel_number"][:2] = 10
+    with pytest.raises(ValueError, match="duplicate field record"):
+        convert_traces(source, out, component="p", survey=survey, overwrite=True)
+    with pytest.raises(ValueError, match="source_ids"):
+        convert_traces(source, out, survey=survey, source_ids=1)
+    with pytest.raises(ValueError, match="only applies"):
+        convert_traces(np.zeros((3, 2)), out, survey=survey)
+
+
+def test_survey_matching_subset_on_custom_headers(tmp_path):
+    segyio = pytest.importorskip("segyio")
+    survey = _field_survey(tmp_path)
+    source = tmp_path / "subset.sgy"
+    make_segy(source)
+    fields = segyio.TraceField
+    with segyio.open(str(source), "r+", ignore_geometry=True) as f:
+        for i, (record, channel) in enumerate([(77, 2), (44, 1), (77, 1)]):
+            f.header[i].update({fields.CDP: record, fields.CDP_TRACE: channel})
+    output = convert_traces(
+        source,
+        tmp_path / "subset.h5",
+        component="p",
+        survey=survey,
+        segy_headers={"source_id": fields.CDP, "receiver_id": fields.CDP_TRACE},
+    )
+    with h5py.File(output) as h:
+        np.testing.assert_equal(h["survey/traces/source_id"][:], [2, 1, 2])
+        np.testing.assert_equal(h["survey/traces/receiver_id"][:], [3, 1, 2])
+
+
+def test_survey_write_requires_trace_alignment(tmp_path):
+    pytest.importorskip("segyio")
+    from frequensolve import Survey, write_segy
+
+    survey = _field_survey(tmp_path)
+    path = tmp_path / "line.sgy"
+    traces = xr.DataArray(
+        np.zeros((5, 3)), dims=("time", "trace"), coords={"time": np.arange(5) * 0.001}
+    )
+    with pytest.raises(ValueError, match="one trace per survey"):
+        write_segy(traces, path, survey=survey)
+    dense = Survey.dense(sources=survey.sources, receivers=survey.receivers)
+    with pytest.raises(ValueError, match="explicit trace relations"):
+        write_segy(traces, path, survey=dense)
+    assert not path.exists()

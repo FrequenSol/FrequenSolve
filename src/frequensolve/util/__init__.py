@@ -9,6 +9,7 @@ from typing import Any
 from frequensolve._exports import unique_exports
 
 _PUBLIC_MODULE_ORDER = (
+    "arrays",
     "fft",
     "fields",
     "input_hashing",

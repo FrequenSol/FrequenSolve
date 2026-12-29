@@ -674,6 +674,13 @@ groups to files; frequencies are inferred when the source declares them.
 Receiver-group names must match the simulation's acquisition, because the
 misfit pairs observed and simulated groups by name.
 
+For a synthetic derivative check or an exact source recovery test, set
+``point_source="dirac"`` on the ``FrequencyDomainJob`` that generates the
+observations. This matches the point loads used by the imaging operator.
+Ordinary Cartesian forward jobs use automatic Gaussian widths for eligible
+point sources. The two representations can produce different amplitudes even
+with identical model parameters.
+
 .. code-block:: python
 
    observed = im.ObservedData(observed_job)                       # frequencies from the job

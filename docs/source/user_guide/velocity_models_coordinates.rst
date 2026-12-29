@@ -46,6 +46,80 @@ the information needed to inspect the model later.
      - Coordinate-system-specific, file-backed, or expression-backed data.
      - Exported with explicit metadata so solver inputs remain inspectable.
 
+.. _sampled-data-with-units:
+
+Sampled data with units
+-----------------------
+
+``fs.DataArray`` and ``fs.Dataset`` are thin wrappers around the corresponding
+:term:`xarray` constructors. They accept :term:`Pint` quantities for data and
+coordinates and store each quantity's magnitude and unit separately. The
+results are ordinary ``xarray.DataArray`` and ``xarray.Dataset`` objects.
+
+For example, suppose a survey line uses kilometres for position and metres
+for depth.
+
+.. code-block:: python
+
+   import xarray as xr
+   import frequensolve as fs
+
+   u = fs.ureg
+   x = [0, 0.5, 1] * u.km
+   depth = [200, 280, 220] * u.m
+
+**One profile**
+
+With plain xarray, supply the magnitudes and label the data and coordinate
+with their units.
+
+.. code-block:: python
+
+   plain = xr.DataArray(
+       depth.magnitude,
+       dims="x",
+       coords={"x": ("x", x.magnitude, {"units": "km"})},
+       attrs={"units": "m"},
+   )
+
+With FrequenSolve, pass the same quantities directly.
+
+.. code-block:: python
+
+   syncline = fs.DataArray(depth, dims="x", coords={"x": x})
+   xr.testing.assert_identical(syncline, plain)
+
+**Several properties on one grid**
+
+The same convention applies to datasets. Here the depth and P-wave speed
+share the same horizontal coordinate.
+
+.. code-block:: python
+
+   vp = [1.8, 2.2, 2.0] * u.km / u.s
+
+   # Plain xarray
+   plain_section = xr.Dataset(
+       {
+           "depth": ("x", depth.magnitude, {"units": "m"}),
+           "vp": ("x", vp.magnitude, {"units": "km/s"}),
+       },
+       coords={"x": ("x", x.magnitude, {"units": "km"})},
+   )
+
+   # FrequenSolve
+   section = fs.Dataset(
+       {"depth": ("x", depth), "vp": ("x", vp)},
+       coords={"x": x},
+   )
+   xr.testing.assert_identical(section, plain_section)
+
+Use ``section.vp.sel(x=0.5)`` to select the speed at 0.5 km. Its value is
+``2.2`` and ``section.vp.attrs["units"]`` is ``"km/s"``. An explicit
+``attrs={"units": "m"}`` on ``fs.DataArray`` converts a length quantity to
+metres during construction. Later xarray arithmetic operates on numeric
+magnitudes, so convert quantities to compatible units before combining arrays.
+
 .. _units-and-defaults:
 
 Units and Defaults
@@ -391,6 +465,21 @@ Surface-relative systems are especially useful for topography. A property can
 vary with depth below the surface, and acquisition can be placed on or below the
 same surface with helper methods such as ``surface.on(...)`` and
 ``surface.below(...)``.
+
+On a geographic wavefield grid, use ``longitude``, ``latitude`` and ``depth``.
+The shorter names ``lon`` and ``lat`` are aliases. Give each axis once.
+The coordinate mapping defines the order of the grid dimensions.
+
+.. code-block:: python
+
+   coords = {
+       "longitude": np.linspace(-180, 180, 360, endpoint=False) * u.deg,
+       "latitude": [0] * u.deg,
+       "depth": np.linspace(0, 500, 101) * u.km,
+   }
+
+For a receiver on this grid, ``direction=geo.up`` measures the component
+along the local outward radius of the geographic frame ``geo``.
 
 Layered Model Geometry
 ----------------------

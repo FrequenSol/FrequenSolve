@@ -41,6 +41,7 @@ from frequensolve.orchestrator.utils.pool import PoolStatus
 from frequensolve.orchestrator.utils.progress import status_table_html, wait_all
 from frequensolve.project.project import Project
 from frequensolve.simulation.jobs import EikonalJob, FrequencyDomainJob
+from frequensolve.simulation.outputs import VtkOutput
 
 pytestmark = [pytest.mark.unit, pytest.mark.hpc_hermetic]
 
@@ -2934,6 +2935,21 @@ def test_launch_scripts_survive_interleaved_submissions(monkeypatch, tmp_path):
         "second",
         "first",
     ]
+
+
+@pytest.mark.parametrize("suffix", [".pvd", ".pvtu", ".vtp", ".vtu"])
+def test_fetch_visualization_index(tmp_path, suffix):
+    simulation = Project(name="indexed", path=tmp_path).new_simulation(
+        name="simulation", physics="acoustic", dimension=2
+    )
+    job = FrequencyDomainJob("forward", simulation, [4.0])
+    if suffix in (".pvd", ".pvtu"):
+        job += VtkOutput.domain(name="snapshot", fields=["pressure"])
+    site = object.__new__(SlurmSite)
+    calls = []
+    site.fetch_vtk = calls.append
+    site.fetch_output_files(job, suffix=suffix)
+    assert calls == [job]
 
 
 def test_fetch_traces_requests_native_packed_products(monkeypatch, tmp_path):

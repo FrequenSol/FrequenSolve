@@ -9,6 +9,16 @@ Unit Helpers
    :show-inheritance:
    :noindex:
 
+Arrays and Datasets
+-------------------
+
+See :ref:`sampled-data-with-units` for equivalent examples using plain xarray
+and the FrequenSolve wrappers.
+
+.. automodule:: frequensolve.util.arrays
+   :members:
+   :noindex:
+
 System Info
 -----------
 

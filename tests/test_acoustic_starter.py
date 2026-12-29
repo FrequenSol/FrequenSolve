@@ -66,6 +66,22 @@ def test_submit_uses_prepared_job_and_keeps_failure_diagnostics(
     assert calls[0][1] == "frequency_10hz"
 
 
+def test_starter_retrieves_pressure_after_success(
+    starter, tmp_path, monkeypatch, capsys
+):
+    directory = tmp_path / "starter"
+    starter.prepare(directory)
+    result = SimpleNamespace(successful=True, output_file=lambda name: f"{name}.vtu")
+    run = SimpleNamespace(id="example", wait=lambda **kwargs: result)
+    monkeypatch.setattr(
+        starter.fs,
+        "Site",
+        lambda **kwargs: SimpleNamespace(submit=lambda *args, **opts: run),
+    )
+    assert starter.submit(directory, "cloud") is result
+    assert "pressure.vtu" in capsys.readouterr().out
+
+
 def test_site_check_missing_configuration_has_no_side_effects(tmp_path):
     path = tmp_path / "missing.toml"
     result = CliRunner().invoke(

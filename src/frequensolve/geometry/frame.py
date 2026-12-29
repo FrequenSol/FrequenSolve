@@ -537,6 +537,73 @@ class CoordinateSystem(UnitInputs):
 
         return self.angle_units or default_units("angle")
 
+    def _receiver_axis(self, axis: Union[str, int]) -> Direction:
+        """Bind a receiver direction to this frame without fixing it at one point."""
+        axes = (
+            _GEOGRAPHIC_RECEIVER_AXES
+            if self._kind() == "geographic"
+            else self.storage_axis_names()
+        )
+        if isinstance(axis, int):
+            axis = axes[axis]
+        if axis not in axes:
+            raise AttributeError(
+                f"{self.type} frame {self.name!r} has no {axis!r} axis"
+            )
+        if not self.name:
+            raise ValueError("Receiver directions require a named coordinate system")
+        return Direction.axis_direction(axis, system=self.name)
+
+    @property
+    def r(self) -> Direction:
+        """Outward radial direction of a cylindrical or spherical frame."""
+        return self._receiver_axis("r")
+
+    @property
+    def theta(self) -> Direction:
+        """Tangential direction of increasing azimuth, evaluated at each receiver."""
+        return self._receiver_axis("theta")
+
+    @property
+    def phi(self) -> Direction:
+        """Direction of increasing polar angle in a spherical frame."""
+        return self._receiver_axis("phi")
+
+    @property
+    def x(self) -> Direction:
+        """Local x direction of a Cartesian or surface frame."""
+        return self._receiver_axis("x")
+
+    @property
+    def y(self) -> Direction:
+        """Local y direction of a Cartesian or surface frame."""
+        return self._receiver_axis("y")
+
+    @property
+    def z(self) -> Direction:
+        """Local z direction, including the axis of a cylindrical frame."""
+        return self._receiver_axis("z")
+
+    @property
+    def east(self) -> Direction:
+        """Local east along increasing longitude in a geographic frame."""
+        return self._receiver_axis("east")
+
+    @property
+    def north(self) -> Direction:
+        """Local north along increasing latitude in a geographic frame."""
+        return self._receiver_axis("north")
+
+    @property
+    def down(self) -> Direction:
+        """Local down toward the centre of a geographic frame."""
+        return self._receiver_axis("down")
+
+    @property
+    def up(self) -> Direction:
+        """Local up away from the centre of a geographic frame."""
+        return self._receiver_axis("up")
+
     def storage_axis_slot(self, axis: str) -> Optional[int]:
         """Return the zero-based storage coordinate ``axis`` names, if any.
 
@@ -678,6 +745,59 @@ class CoordinateSystem(UnitInputs):
         return np.column_stack(
             [_ALIGNMENT_DIRECTIONS[alignment[axis]] for axis in ("x", "y", "z")]
         ).astype(float)
+
+    def local_basis(self, points: Any = None) -> np.ndarray:
+        """Return local unit vectors as columns in the solver's Cartesian frame.
+
+        Cartesian frames use their constant axis alignment. Geographic points
+        have shape (..., 2) or (..., 3) with longitude, geodetic latitude and
+        optional depth. The columns are east, north, down, as in the native
+        receiver basis. Depth has no effect on direction. At a pole the
+        supplied longitude fixes the horizontal orientation.
+        """
+        if self.type == "cartesian":
+            return self.basis()
+        if self.type != "geographic":
+            raise ValueError("Local basis requires a Cartesian or geographic frame")
+        units = None
+        if isinstance(points, CoordinateValue):
+            if points.system and points.system != self.name:
+                raise ValueError("Station coordinates belong to a different system")
+            units = points.units
+            points = points.value
+        if is_quantity(points):
+            if _unit_dimension(points.units) != "angle":
+                raise ValueError("Geographic stations require angular coordinates")
+            units = str(points.units)
+            points = points.magnitude
+        # A station pair explicitly means lon/lat even in projects where
+        # a two-dimensional simulation would use longitude/depth.
+        if _value_count(points) == 3:
+            payload = _coordinate_payload(points, units, self, what="Station")
+            points, units = payload["value"], payload["units"]
+        elif isinstance(units, (tuple, list)):
+            if len(units) != 2:
+                raise ValueError("Specify one unit per station coordinate")
+            units = [*units, None]
+        coords = np.asarray(points, dtype=float)
+        if (
+            coords.ndim < 1
+            or coords.shape[-1] not in (2, 3)
+            or not np.isfinite(coords).all()
+        ):
+            raise ValueError(
+                "Expected finite geographic stations in longitude, latitude, optional depth order"
+            )
+        lon_unit, lat_unit, _ = _coordinate_units(self, 3, units, what="Station")
+        lon = Q_(coords[..., 0], lon_unit).to("rad").magnitude
+        lat = Q_(coords[..., 1], lat_unit).to("rad").magnitude
+        if np.any(np.abs(lat) > np.pi / 2):
+            raise ValueError("Station latitude must be between -90 and 90 degrees")
+        co, so, ca, sa = np.cos(lon), np.sin(lon), np.cos(lat), np.sin(lat)
+        east = np.stack((-so, co, np.zeros_like(co)), axis=-1)
+        north = np.stack((-sa * co, -sa * so, ca), axis=-1)
+        down = np.stack((-ca * co, -ca * so, -sa), axis=-1)
+        return np.stack((east, north, down), axis=-1)
 
     def storage_axis_names(self) -> List[str]:
         """Return the solver's names for this frame's three coordinates."""
@@ -1901,6 +2021,9 @@ _ALIGNMENT_DIRECTIONS: Dict[str, Tuple[float, float, float]] = {
     "up": (0.0, 0.0, -1.0),
 }
 _DEFAULT_ALIGNMENT = {"x": "east", "y": "north", "z": "down"}
+# Geographic points use lon/lat/depth. The receiver direction provider
+# instead requires the names of the local physical basis vectors.
+_GEOGRAPHIC_RECEIVER_AXES = ("east", "north", "down", "up")
 _STORAGE_AXIS_NAMES: Dict[str, Tuple[str, str, str]] = {
     "cartesian": ("x", "y", "z"),
     "cylindrical": ("r", "theta", "z"),

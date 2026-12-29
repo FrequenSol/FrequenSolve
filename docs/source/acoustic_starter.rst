@@ -111,7 +111,7 @@ vary. Use the run's usage record after completion for the actual charge.
 5. Read and interpret the result
 --------------------------------
 
-A successful run prints receiver metadata and the domain VTK filenames. In
+A successful run prints the local path to the pressure field. In
 Cloud open the run's **Results** and inspect the pressure field, receiver
 positions and layer interface. In the notebook, plot the magnitude of the
 frequency-domain pressure along receiver position; phase gives additional
@@ -123,11 +123,11 @@ For the domain field, select the named output and its complex magnitude:
 
 .. code-block:: python
 
-   files = result.output_files(base="pressure", suffix=".vtu", existing=True)
-   if files:
-       fs.plot_vtu(files[0], field="pressure", source=1, part="abs")
+   path = result.output_file("pressure")
+   fs.plot_vtu(path, field="pressure", source=1, part="abs")
 
-``base`` filters the output request name, not a directory. The plot uses unit
+``"pressure"`` is the name of the output request.
+The plot uses unit
 metadata from the VTK header when available. The starter geometry uses km;
 do not assign pressure units that the result does not report. Receiver plots
 use receiver identifiers unless you explicitly map them to saved acquisition

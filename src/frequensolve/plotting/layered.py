@@ -767,6 +767,20 @@ def _fiber_path_and_channels(
     return path / scale, channels / scale
 
 
+def _source_marker_area(ax: Any, coords: np.ndarray) -> float:
+    """Fit stars to typical shot spacing in display points, including vertical wells."""
+    from scipy.spatial import cKDTree
+
+    points = np.unique(coords[:, [0, -1]], axis=0)
+    points = points[np.isfinite(points).all(axis=1)]
+    if len(points) < 2:
+        return 120.0
+    pixels = ax.transData.transform(points)
+    distances, _ = cKDTree(pixels).query(pixels, k=2)
+    spacing = np.median(distances[:, 1]) * 72 / ax.figure.dpi
+    return float(np.clip((0.8 * spacing) ** 2, 9.0, 120.0))
+
+
 def _plot_acquisition(
     model: Any,
     acquisition: Any,
@@ -778,6 +792,7 @@ def _plot_acquisition(
     colors = ["b", "g", "orange", "y", "c", "m"]
 
     plot_sources = kwargs.pop("plot_sources", True)
+    size = kwargs.pop("s", None)
     groups = kwargs.pop("groups", None)
     if groups is None:
         groups = acquisition.receiver_groups
@@ -804,7 +819,7 @@ def _plot_acquisition(
                 channels[:, 0],
                 channels[:, -1],
                 marker=".",
-                s=12,
+                s=12 if size is None else size,
                 zorder=6,
                 color=color,
                 **kwargs,
@@ -815,7 +830,7 @@ def _plot_acquisition(
             coords[:, 0],
             coords[:, -1],
             marker=".",
-            s=30,
+            s=30 if size is None else size,
             label=_receiver_label(group.name),
             zorder=6,
             color=color,
@@ -834,7 +849,7 @@ def _plot_acquisition(
             coords[:, 0],
             coords[:, -1],
             marker="*",
-            s=120,
+            s=_source_marker_area(ax, coords) if size is None else size,
             label="Sources",
             zorder=7,
             facecolors="#fff700",

@@ -14,6 +14,7 @@ import numpy as np
 import xarray as xr
 
 from frequensolve._optional import optional_dependency_error
+from frequensolve.seismic.survey import Survey
 
 __all__ = ["convert_traces", "write_segy"]
 
@@ -596,6 +597,57 @@ class _ArrayTraces:
         return np.asarray(selected.transpose("_row", self.domain).values)
 
 
+class _SurveyIndex:
+    """Match SEG-Y field record and channel pairs in bounded trace batches."""
+
+    def __init__(self, survey: Survey) -> None:
+        if not isinstance(survey, Survey):
+            raise TypeError("survey must be a Survey")
+        rows = survey.relations
+        if not rows.size:
+            raise ValueError(
+                "SEG-Y matching requires a survey with explicit trace relations"
+            )
+        self.rows = rows
+        keys = self._keys(rows["field_record"], rows["channel_number"])
+        self.order = np.argsort(keys)
+        self.keys = keys[self.order]
+        if np.any(self.keys[1:] == self.keys[:-1]):
+            raise ValueError(
+                "Ambiguous survey relations: duplicate field record and channel"
+            )
+        for field, ids in (
+            ("source_id", survey.source_ids),
+            ("receiver_id", survey.receiver_ids),
+        ):
+            if not np.isin(rows[field], ids).all():
+                raise ValueError(f"Survey relations reference an unknown {field}")
+
+    @staticmethod
+    def _keys(records: np.ndarray, channels: np.ndarray) -> np.ndarray:
+        # Both SEG-Y headers are signed 32-bit integers. Pack them without
+        # forming a Python tuple or a dictionary entry for every trace.
+        for values in (records, channels):
+            if values.min() < -(2**31) or values.max() >= 2**31:
+                raise ValueError(
+                    "SEG-Y field records and channels must fit signed int32"
+                )
+        return (records.astype(np.int64) << 32) | (
+            channels.astype(np.int64) & 0xFFFFFFFF
+        )
+
+    def match(self, records: np.ndarray, channels: np.ndarray) -> np.ndarray:
+        keys = self._keys(records, channels)
+        indices = np.minimum(np.searchsorted(self.keys, keys), self.keys.size - 1)
+        missing = self.keys[indices] != keys
+        if missing.any():
+            i = int(missing.argmax())
+            raise ValueError(
+                f"No survey relation for field record {records[i]}, channel {channels[i]}"
+            )
+        return self.rows[self.order[indices]]
+
+
 class _SegyTraces:
     def __init__(
         self,
@@ -606,6 +658,7 @@ class _SegyTraces:
         endian: str,
         source_ids: Any,
         receiver_ids: Any,
+        survey: Survey | None = None,
         t0: float | None = None,
     ) -> None:
         try:
@@ -620,6 +673,7 @@ class _SegyTraces:
         self.domain = "time"
         self.source_ids = None if source_ids is None else np.asarray(source_ids)
         self.receiver_ids = None if receiver_ids is None else np.asarray(receiver_ids)
+        self.survey_index = _SurveyIndex(survey) if survey is not None else None
         self.file = segyio.open(str(file), "r", ignore_geometry=True, endian=endian)
         try:
             self.ntrace = self.file.tracecount
@@ -659,6 +713,8 @@ class _SegyTraces:
                 "headers": self.headers,
                 "endian": endian,
             }
+            if survey is not None:
+                self.provenance["survey"] = survey.name
             self.metadata(0, min(self.ntrace, 1))
         except BaseException:
             self.file.close()
@@ -685,6 +741,12 @@ class _SegyTraces:
         ):
             raise ValueError(
                 "SEG-Y traces have differing dt/t0; align sampling before conversion"
+            )
+        if self.survey_index is not None:
+            rows = self.survey_index.match(cols["source_id"], cols["receiver_id"])
+            cols["source_id"], cols["receiver_id"] = (
+                rows["source_id"],
+                rows["receiver_id"],
             )
         for name in ("source_id", "receiver_id"):
             override = getattr(self, name.replace("_id", "_ids"))
@@ -984,6 +1046,7 @@ def convert_traces(
     component_map: Mapping[str, int] | None = None,
     frequencies: Sequence[float] | None = None,
     batch_bytes: int = 64 * 1024**2,
+    survey: Survey | None = None,
     segy_headers: Mapping[str, int] | None = None,
     endian: str = "big",
     overwrite: bool = False,
@@ -1016,6 +1079,10 @@ def convert_traces(
     negative divides, zero is one), so sub-millisecond delays survive when the
     file sets it; an explicit ``t0`` (seconds, or a Pint time) overrides the
     headers. ``dt`` and ``t0`` of array inputs may also be Pint times.
+    With ``survey``, the two ID headers are field record and channel
+    numbers. Their unique pair selects the source and receiver IDs from
+    ``survey.relations``. File order is preserved, including for subsets.
+    Missing and ambiguous pairs raise an error. Omit explicit ID overrides.
     Override with segy_headers when IDs occupy other fields. Geometry and physical
     units must be configured separately in the Sauce acquisition; this converter
     preserves identifiers and sample amplitudes without geometry inference.
@@ -1025,6 +1092,16 @@ def convert_traces(
     """
     if not isinstance(batch_bytes, int) or batch_bytes <= 0:
         raise ValueError("batch_bytes must be a positive integer")
+    if survey is not None:
+        if not isinstance(data, (str, Path)) or Path(data).suffix.lower() not in {
+            ".sgy",
+            ".segy",
+        }:
+            raise ValueError("survey only applies to SEG-Y inputs")
+        if source_ids is not None or receiver_ids is not None:
+            raise ValueError(
+                "survey cannot be combined with source_ids or receiver_ids"
+            )
     dt, t0 = _seconds(dt, "dt"), _seconds(t0, "t0")
     output = Path(output).expanduser().resolve()
     if output.exists() and not overwrite:
@@ -1044,6 +1121,7 @@ def convert_traces(
                     source,
                     component=component,
                     headers=segy_headers,
+                    survey=survey,
                     endian=endian,
                     source_ids=source_ids,
                     receiver_ids=receiver_ids,
@@ -1131,6 +1209,7 @@ def write_segy(
     units_out: str = "m",
     T_max: float | None = None,
     field_records: Sequence[int] | None = None,
+    survey: Survey | None = None,
     **read_kwargs: Any,
 ) -> Path:
     """Write several shot gathers into one SEG-Y file.
@@ -1157,6 +1236,9 @@ def write_segy(
         units_out: Output coordinate units, ``"m"`` or ``"ft"``.
         T_max: Optional last time written.
         field_records: Optional ``FieldRecord`` per gather.
+        survey: For a time-by-trace DataArray, supply a survey with one relation
+            per trace in the same order. The survey sets geometry, field records
+            and channel numbers. Use ``time`` and ``trace`` dimensions.
         **read_kwargs: Further ``TraceDataset.td`` options (``upscale`` ...).
 
     Returns:
@@ -1174,6 +1256,61 @@ def write_segy(
         ) from exc
     from frequensolve.seismic.trace_record import _source_index
     from frequensolve.seismic.traces import TraceDataset
+
+    if survey is not None:
+        from frequensolve.seismic.trace_record import (
+            _segy_output_unit,
+            _write_segy_traces,
+        )
+        from frequensolve.units import ureg
+
+        if (
+            any(
+                value is not None
+                for value in (
+                    group,
+                    component,
+                    sources,
+                    wavelet,
+                    units_in,
+                    T_max,
+                    field_records,
+                )
+            )
+            or read_kwargs
+        ):
+            raise ValueError(
+                "survey supplies the geometry and headers; pass only traces, file and units_out"
+            )
+        if (
+            not isinstance(traces, xr.DataArray)
+            or set(traces.dims) != {"trace", "time"}
+            or "time" not in traces.coords
+        ):
+            raise ValueError(
+                "Supply a DataArray with trace and time dimensions and time coordinates"
+            )
+        if np.iscomplexobj(traces):
+            raise ValueError("SEG-Y time samples must be real")
+        rows = _SurveyIndex(survey).rows
+        if traces.sizes["trace"] != len(rows):
+            raise ValueError("Expected one trace per survey relation")
+        unit_code, _ = _segy_output_unit(units_out, ureg)
+        shot_points, receiver_points = survey._coordinates_in(units_out)
+
+        def positions(ids: np.ndarray, wanted: np.ndarray) -> np.ndarray:
+            order = np.argsort(ids)
+            return order[np.searchsorted(ids[order], wanted)]
+
+        return _write_segy_traces(
+            file,
+            traces.transpose("time", "trace"),
+            shot_points[positions(survey.source_ids, rows["source_id"])],
+            receiver_points[positions(survey.receiver_ids, rows["receiver_id"])],
+            rows["field_record"],
+            rows["channel_number"],
+            unit_code,
+        )
 
     if isinstance(traces, TraceDataset):
         groups = list(traces.groups)

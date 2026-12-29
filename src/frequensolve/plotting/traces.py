@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +10,7 @@ import numpy as np
 import xarray as xr
 
 from frequensolve._optional import optional_dependency_error
+from frequensolve.plotting._panels import panel_shape
 from frequensolve.plotting.analysis import compute_timelag, phase_velocity_transform
 from frequensolve.plotting.animate import animate_gather, animate_wavefield
 from frequensolve.seismic.trace_geometry import (
@@ -347,13 +348,14 @@ def _gather_axis(
 
 
 def plot_gather(
-    trace: xr.DataArray,
+    trace: xr.DataArray | Mapping[str, xr.DataArray],
     *,
     ax=None,
+    ncols: int | None = None,
     A: float | None = None,
     units: str = "",
     cmap: str = "Greys",
-    figsize: tuple[float, float] = (5, 5),
+    figsize: tuple[float, float] | None = None,
     fontsize: float | None = 12,
     Tf: float | None = None,
     T_max: float | None = None,
@@ -372,7 +374,10 @@ def plot_gather(
 ):
     """Plot a time-domain trace gather.
 
-    ``trace`` must have ``time`` and ``receiver`` dimensions. The function
+    Each gather must have ``time`` and ``receiver`` dimensions. A mapping
+    of panel titles to gathers returns a flat array of axes in input order.
+    Use ``A`` for a common amplitude scale or ``clip_percentile`` to scale
+    each panel independently. For a single gather the function
     returns ``(fig, ax)`` and never mutates the input trace. When a non-singleton
     ``wavenumber`` dimension is present, every slice is shown in a labeled panel
     with a shared amplitude range, and the return value is ``(fig, axes)`` where
@@ -391,8 +396,9 @@ def plot_gather(
         ...                time_units="ms")
 
     Args:
-        trace: Time-domain gather with ``time`` and ``receiver`` dimensions.
-        ax: Optional Matplotlib axes, or one axis per wavenumber.
+        trace: Time-domain gather or a mapping of titles to gathers.
+        ax: Optional Matplotlib axes, or one axis per panel.
+        ncols: Number of panel columns when creating axes. Defaults to one row.
         A: Optional symmetric amplitude limit. Defaults to the largest
             absolute amplitude.
         units: Receiver axis display units label.
@@ -407,7 +413,7 @@ def plot_gather(
             seconds).
         aspect: Image aspect setting.
         interpolation: Image interpolation method.
-        title: Optional axes title (figure title for wavenumber panels).
+        title: Optional axes title (figure title for panels).
         save: Optional output image path.
         show: Whether to show the figure.
         grid: Whether to draw grid lines.
@@ -423,99 +429,112 @@ def plot_gather(
         **imshow_kwargs: Additional image keyword arguments.
 
     Returns:
-        ``(fig, ax)``, or ``(fig, axes)`` for wavenumber panels.
+        ``(fig, ax)``, or ``(fig, axes)`` for titled or wavenumber panels.
     """
 
     _clip_options(A, clip_percentile)
-    trace = as_trace_array(trace, caller="plot_gather")
-    if "wavenumber" in trace.dims:
-        if "wavenumber" not in trace.coords:
-            raise ValueError(
-                "Wavenumber gathers require explicit wavenumber coordinates"
-            )
-        wavenumbers = coordinate_values(trace, "wavenumber", require_numeric=True)
-        if not len(wavenumbers) or not np.all(np.isfinite(wavenumbers)):
-            raise ValueError("Wavenumber coordinates must be nonempty and finite")
+    panels = True
+    names: list[str | None]
+    amplitude = A
+    if isinstance(trace, Mapping):
+        named = True
+        names = list(trace)
         gathers = [
-            _prepare_time_gather(trace.isel(wavenumber=i), T_max=T_max, Tf=Tf)
-            for i in range(len(wavenumbers))
+            _prepare_time_gather(value, T_max=T_max, Tf=Tf) for value in trace.values()
         ]
-        stacked = np.stack([trace_values(gather) for gather in gathers])
-        amplitude = (
-            _percentile_limit(stacked, clip_percentile)
-            if clip_percentile is not None
-            else _amplitude_limit(stacked, A)
-        )
+    else:
+        named = False
+        trace = as_trace_array(trace, caller="plot_gather")
+        if "wavenumber" not in trace.dims:
+            panels = False
+            names = [title]
+            gathers = [_prepare_time_gather(trace, T_max=T_max, Tf=Tf)]
+        else:
+            if "wavenumber" not in trace.coords:
+                raise ValueError(
+                    "Wavenumber gathers require explicit wavenumber coordinates"
+                )
+            wavenumbers = coordinate_values(trace, "wavenumber", require_numeric=True)
+            if not len(wavenumbers) or not np.all(np.isfinite(wavenumbers)):
+                raise ValueError("Wavenumber coordinates must be nonempty and finite")
+            gathers = [
+                _prepare_time_gather(trace.isel(wavenumber=i), T_max=T_max, Tf=Tf)
+                for i in range(len(wavenumbers))
+            ]
+            stacked = np.stack([trace_values(gather) for gather in gathers])
+            amplitude = (
+                _percentile_limit(stacked, clip_percentile)
+                if clip_percentile is not None
+                else _amplitude_limit(stacked, A)
+            )
+            label = coordinate_label(trace, "wavenumber", "Wavenumber")
+            names = [f"{label} = {value:g}" for value in wavenumbers]
+            clip_percentile = None
+    if panels:
+        rows, cols = panel_shape(len(gathers), ncols)
         _apply_font_size(fontsize)
         if ax is None:
             fig, axes = _pyplot().subplots(
-                1,
-                len(gathers),
-                figsize=figsize,
+                rows,
+                cols,
+                figsize=figsize or (5 * cols, 4 * rows),
                 squeeze=False,
-                sharex=True,
-                sharey=True,
+                sharex=not named,
+                sharey=not named,
+                layout="constrained" if named else None,
             )
             axes = axes.ravel()
+            for extra in axes[len(gathers) :]:
+                extra.remove()
+            axes = axes[: len(gathers)]
         else:
             axes = np.asarray(ax, dtype=object).reshape(-1)
             if len(axes) != len(gathers):
-                raise ValueError("Provide one axis per wavenumber")
+                raise ValueError(
+                    "Provide one axis per gather"
+                    if named
+                    else "Provide one axis per wavenumber"
+                )
             fig = axes[0].figure
             if any(axis.figure is not fig for axis in axes):
-                raise ValueError("Wavenumber axes must belong to the same figure")
-        label = coordinate_label(trace, "wavenumber", "Wavenumber")
-        for axis, value, gather in zip(axes, wavenumbers, gathers):
-            plot_gather(
-                gather,
-                ax=axis,
-                A=amplitude,
-                units=units,
-                cmap=cmap,
-                fontsize=fontsize,
-                T_scale=T_scale,
-                receiver_coord=receiver_coord,
-                time_units=time_units,
-                aspect=aspect,
-                interpolation=interpolation,
-                title=f"{label} = {value:g}",
-                grid=grid,
-                colorbar=colorbar,
-                **imshow_kwargs,
-            )
+                raise ValueError("Panel axes must belong to the same figure")
         if title is not None:
             fig.suptitle(title)
-        _finalize_figure(fig, save=save, show=show)
-        return fig, axes
+    else:
+        if ncols is not None:
+            raise ValueError("ncols requires multiple gathers or wavenumbers")
+        fig, ax = _figure_axis(ax, figsize=figsize or (5, 5), fontsize=fontsize)
+        axes = [ax]
+    for ax, name, trace in zip(axes, names, gathers):
+        values = trace_values(trace)
+        x_axis = _gather_axis(trace, units=units, coord=receiver_coord)
+        time, time_label = _time_axis(trace, T_scale=T_scale, time_units=time_units)
+        limit = (
+            _percentile_limit(values, clip_percentile)
+            if clip_percentile is not None
+            else amplitude
+        )
+        vmin, vmax = _image_clim(values, limit, symmetric=True)
 
-    trace = _prepare_time_gather(trace, T_max=T_max, Tf=Tf)
-    values = trace_values(trace)
-    x_axis = _gather_axis(trace, units=units, coord=receiver_coord)
-    time, time_label = _time_axis(trace, T_scale=T_scale, time_units=time_units)
-    if clip_percentile is not None:
-        A = _percentile_limit(values, clip_percentile)
-    vmin, vmax = _image_clim(values, A, symmetric=True)
-
-    fig, ax = _figure_axis(ax, figsize=figsize, fontsize=fontsize)
-    image = _imshow(
-        ax,
-        values,
-        origin="upper",
-        cmap=cmap,
-        x=x_axis.values,
-        y=time,
-        vmin=vmin,
-        vmax=vmax,
-        aspect=aspect,
-        interpolation=interpolation,
-        **imshow_kwargs,
-    )
-    ax.set_xlabel(x_axis.label)
-    ax.set_ylabel(time_label)
-    _decorate_image(fig, ax, image, title=title, grid=grid, colorbar=colorbar)
+        image = _imshow(
+            ax,
+            values,
+            origin="upper",
+            cmap=cmap,
+            x=x_axis.values,
+            y=time,
+            vmin=vmin,
+            vmax=vmax,
+            aspect=aspect,
+            interpolation=interpolation,
+            **imshow_kwargs,
+        )
+        ax.set_xlabel(x_axis.label)
+        ax.set_ylabel(time_label)
+        _decorate_image(fig, ax, image, title=name, grid=grid, colorbar=colorbar)
 
     _finalize_figure(fig, save=save, show=show)
-    return fig, ax
+    return fig, axes if panels else axes[0]
 
 
 def diff_gathers(

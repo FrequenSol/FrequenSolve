@@ -152,6 +152,47 @@ def test_layered_plot_draws_acquisition_in_axes_units_on_its_surface(
     np.testing.assert_allclose(sources, [[0.5, 0.01]])
 
 
+def test_plot_gather_named_panels_preserve_scale_and_order():
+    trace = _time_trace()
+    panels = {"Original": trace, "Doubled": 2 * trace, "Zero": trace * 0}
+    fig, axes = plot_gather(panels, ncols=2, A=1.5, T_max=0.4, title="Compare")
+    try:
+        assert len(fig.axes) == 3
+        assert [ax.get_title() for ax in axes] == list(panels)
+        assert [ax.images[0].get_clim() for ax in axes] == [(-1.5, 1.5)] * 3
+        assert all(ax.images[0].get_array().shape[0] == 41 for ax in axes)
+        assert axes[2].get_subplotspec().rowspan.start == 1
+    finally:
+        plt.close(fig)
+
+
+def test_plot_gather_named_panels_clip_independently_on_given_axes():
+    trace = _time_trace()
+    fig, axes = plt.subplots(2, 1)
+    try:
+        actual, panels = plot_gather(
+            {"Weak": trace, "Strong": trace * 5}, ax=axes, clip_percentile=90
+        )
+        assert actual is fig
+        assert list(panels) == list(axes)
+        first, second = [ax.images[0].get_clim()[1] for ax in axes]
+        assert first > 0
+        assert second == pytest.approx(5 * first)
+    finally:
+        plt.close(fig)
+
+
+@pytest.mark.parametrize("ncols", [0, True, 1.5, 3])
+def test_plot_gather_rejects_invalid_panel_shape(ncols):
+    with pytest.raises(ValueError, match="ncols"):
+        plot_gather({"A": _time_trace(), "B": _time_trace()}, ncols=ncols)
+
+
+def test_plot_gather_rejects_missing_panels():
+    with pytest.raises(ValueError, match="at least one"):
+        plot_gather({})
+
+
 def test_plot_gather_returns_figure_and_axis():
     fig, ax = plot_gather(_time_trace(), A=1.0)
 
@@ -942,6 +983,59 @@ def _write_multi_source_strain_vtu(tmp_path):
     path = tmp_path / "multi_source_strain.vtu"
     mesh.save(path, binary=False)
     return path
+
+
+def test_plot_vtu_named_files_and_lines(tmp_path):
+    path = _write_sample_vtu(tmp_path)
+    plotter, meshes = plot_vtu(
+        {"First": path, "Second": read_vtu(path)},
+        "pressure",
+        ncols=1,
+        lines={"Boundary": {"coords": [[0, 0], [1, 1]], "color": "red"}},
+        scalar_bar={"title": "Pressure"},
+        show=False,
+        return_mesh=True,
+    )
+    try:
+        assert plotter.shape == (2, 1)
+        assert list(meshes) == ["First", "Second"]
+        for i, name in enumerate(meshes):
+            plotter.subplot(i, 0)
+            assert plotter.scalar_bars[name].GetTitle() == "Pressure"
+            lines = [
+                actor.mapper.dataset
+                for actor in plotter.actors.values()
+                if getattr(actor, "mapper", None) is not None
+                and getattr(actor.mapper.dataset, "n_lines", 0)
+            ]
+            assert len(lines) == 1
+            np.testing.assert_allclose(lines[0].points, [[0, 0, 0], [1, 1, 0]])
+    finally:
+        plotter.close()
+
+
+def test_plot_vtu_named_bounds_preserve_the_source_mesh(tmp_path):
+    path = _write_sample_vtu(tmp_path)
+    mesh = read_vtu(path)
+    views = {"Full": (0, 1, 0, 1, 0, 1), "Corner": (0, 0.5, 0, 0.5, 0, 0.5)}
+    plotter, meshes = plot_vtu(
+        mesh, "pressure", bounds=views, scalar_bar=False, show=False, return_mesh=True
+    )
+    try:
+        assert list(meshes) == list(views)
+        assert plotter.shape == (1, 2)
+        assert meshes["Full"] is not meshes["Corner"]
+        assert mesh.n_points == 4
+    finally:
+        plotter.close()
+
+
+def test_plot_vtu_rejects_ambiguous_panel_options(tmp_path):
+    path = _write_sample_vtu(tmp_path)
+    with pytest.raises(ValueError, match="either"):
+        plot_vtu({"First": path}, bounds={"View": (0, 1, 0, 1)})
+    with pytest.raises(ValueError, match="at least two"):
+        plot_vtu(path, lines=[[0, 0]], show=False)
 
 
 def test_vtu_helpers_read_fields_and_plot(tmp_path):

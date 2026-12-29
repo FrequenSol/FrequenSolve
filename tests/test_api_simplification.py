@@ -6523,7 +6523,13 @@ def test_derivative_channel_hermite_reports_missing_next_order(tmp_path):
 
 
 def test_vtk_output_validates_execute_on():
-    output = VtkOutput.domain(name="m", execute_on="Adapt")
-    assert output.to_fs()["execute_on"] == "adapt"
+    output = VtkOutput.domain(name="m", execute_on="Solve")
+    assert output.to_fs()["execute_on"] == "solve"
+    for value in ("Adapt", "every_pass"):
+        with pytest.raises(ValueError, match="execute_on must be one of"):
+            VtkOutput.domain(name="m", execute_on=value)
     with pytest.raises(ValueError, match="execute_on must be one of"):
-        VtkOutput.domain(name="m", execute_on="every_pass")
+        VtkOutput.from_fs({**output.to_fs(), "execute_on": "adapt"})
+    output.extra["execute_on"] = "adapt"
+    with pytest.raises(ValueError, match="execute_on must be one of"):
+        output.to_fs()

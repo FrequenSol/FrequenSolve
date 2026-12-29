@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from frequensolve._optional import optional_dependency_error
+from frequensolve.plotting._panels import panel_shape
 
 if TYPE_CHECKING:
     import pyvista as pv
@@ -967,26 +968,34 @@ def _in_mesh_units(value: Any, units: str) -> np.ndarray:
 _POINT_COLORS = ("red", "deepskyblue", "orange", "limegreen", "magenta")
 
 
-def _add_vtu_points(
-    plotter: pv.Plotter, points: Any, point_size: float, units: str
+def _add_vtu_overlays(
+    plotter: pv.Plotter, data: Any, units: str, *, point_size: float | None = None
 ) -> None:
-    """Overlay labelled point sets given in the mesh's units or as Pint values."""
+    """Overlay point sets or connected lines in mesh units or as Pint values."""
 
-    groups = points if isinstance(points, Mapping) else {None: points}
+    groups = data if isinstance(data, Mapping) else {None: data}
     for index, (label, value) in enumerate(groups.items()):
         style = dict(value) if isinstance(value, Mapping) else {"coords": value}
         coords = _in_mesh_units(style.pop("coords"), units)
         coords = np.atleast_2d(coords)
+        if coords.ndim != 2 or coords.shape[1] not in (2, 3):
+            kind = "lines" if point_size is None else "points"
+            raise ValueError(f"{kind} must be (n, 2) or (n, 3) coordinates")
         if coords.shape[1] == 2:
             coords = np.column_stack([coords, np.zeros(len(coords))])
-        if coords.shape[1] != 3:
-            raise ValueError("points must be (n, 2) or (n, 3) coordinates")
-        style.setdefault("color", _POINT_COLORS[index % len(_POINT_COLORS)])
-        style.setdefault("point_size", point_size)
-        style.setdefault("render_points_as_spheres", True)
         if label is not None:
             style.setdefault("label", str(label))
-        plotter.add_points(coords, **style)
+        if point_size is None:
+            if len(coords) < 2:
+                raise ValueError("Each line needs at least two points")
+            style.setdefault("color", "black")
+            style.setdefault("line_width", 2)
+            plotter.add_mesh(_pyvista().lines_from_points(coords), **style)
+        else:
+            style.setdefault("color", _POINT_COLORS[index % len(_POINT_COLORS)])
+            style.setdefault("point_size", point_size)
+            style.setdefault("render_points_as_spheres", True)
+            plotter.add_points(coords, **style)
 
 
 def _set_vtu_view(plotter: pv.Plotter, view: str | None) -> None:
@@ -1259,8 +1268,9 @@ def _frame_box(
     *,
     exaggeration: float,
     scalar_bar_args: Mapping[str, Any] | None,
+    title: str | None,
 ) -> None:
-    """Frame a planar box with a parallel projection, clear of the colour bar."""
+    """Frame a planar box clear of the panel title and colour bar."""
 
     camera = plotter.camera
     plotter.enable_parallel_projection()
@@ -1278,9 +1288,10 @@ def _frame_box(
 
     viewport = plotter.renderer.GetViewport()
     window = plotter.window_size
-    aspect = ((viewport[2] - viewport[0]) * window[0]) / max(
-        (viewport[3] - viewport[1]) * window[1], 1e-12
-    )
+    panel_height = max((viewport[3] - viewport[1]) * window[1], 1)
+    aspect = ((viewport[2] - viewport[0]) * window[0]) / panel_height
+    # PyVista draws the title in screen pixels regardless of the panel height.
+    top = min(0.25, 28 / panel_height) if title else 0.0
     reserve_x = reserve_y = 0.0
     if scalar_bar_args is not None:
         if scalar_bar_args.get("vertical"):
@@ -1297,9 +1308,9 @@ def _frame_box(
     scale = (
         0.5
         * margin
-        * max(height / (1.0 - reserve_y), width / (aspect * (1.0 - reserve_x)))
+        * max(height / (1.0 - reserve_y - top), width / (aspect * (1.0 - reserve_x)))
     )
-    focal = center - reserve_y * scale * up + reserve_x * scale * aspect * right
+    focal = center + (top - reserve_y) * scale * up + reserve_x * scale * aspect * right
     position = focal - direction * np.linalg.norm(
         np.asarray(camera.position) - np.asarray(camera.focal_point)
     )
@@ -1324,7 +1335,8 @@ def plot_vtu(
     clim_percentile: float | None = None,
     vmin: float | None = None,
     vmax: float | None = None,
-    bounds: Sequence[Any] | None = None,
+    bounds: Sequence[Any] | Mapping[str, Sequence[Any]] | None = None,
+    ncols: int | None = None,
     vertical_exaggeration: float | None = None,
     show_edges: bool = False,
     edge_color: str = "black",
@@ -1339,6 +1351,7 @@ def plot_vtu(
     show: bool = True,
     plotter=None,
     return_mesh: bool = False,
+    lines: Any = None,
     points: Any = None,
     point_size: float = 10.0,
     title: str | None = None,
@@ -1350,6 +1363,7 @@ def plot_vtu(
         vtu: Path to a VTK output file (``.vtu``, ``.pvtu``, ``.vtr``,
             ``.pvtr``) or a PyVista dataset. 2D grids are shown in the same
             x-depth view as 2D meshes, whichever plane the file uses.
+            Pass a mapping from panel titles to files or datasets to compare meshes.
         field: VTU data array to plot. If omitted, the first available field is
             used.
         component: Optional component for vector/tensor fields. Integers use
@@ -1390,6 +1404,9 @@ def plot_vtu(
             if none); Pint quantities are converted to them. Cells that reach into
             the window are kept whole, and 2D views are framed on the window
             with a parallel projection, leaving room for the colour bar.
+            With one mesh, pass a mapping from titles to windows to compare views.
+        ncols: Columns for titled panels, which default to one row. Panels
+            create their own plotter and use the mapping keys as titles.
         vertical_exaggeration: Stretch the depth axis by this factor (the
             second coordinate of 2D outputs, ``z`` in 3D) for display.
         show_edges: If true, overlay edges from ``extract_all_edges()`` on the
@@ -1414,7 +1431,10 @@ def plot_vtu(
         plotter: Existing PyVista plotter to draw into, for example one
             subplot of a multi-panel figure. ``plot_vtu`` draws into its
             active renderer and never closes it.
-        return_mesh: Whether to return ``(plotter, mesh)``.
+        return_mesh: Whether to return ``(plotter, mesh)``. For panels, ``mesh`` is a
+            mapping from panel titles to displayed meshes.
+        lines: Connected points to draw over each panel, in the same format as
+            ``points``. Line styles accept ``color`` and ``line_width``.
         points: Points to overlay, such as sources and receivers: an
             ``(n, 2)``/``(n, 3)`` array, or a mapping from label to array (or
             to ``{"coords": array, **add_points_kwargs}``). 2D points are
@@ -1434,112 +1454,172 @@ def plot_vtu(
         ``plotter=`` passed in is left open and ``None`` is returned.
     """
 
-    pv = _pyvista()
-    mesh = _x_depth_copy(_as_vtu_mesh(vtu))
-
-    fields = _vtu_field_names(mesh, association)
-    if not fields:
-        raise ValueError("VTU file does not contain point or cell data arrays")
-    field = field or fields[0]
-    scalar_name, _ = _resolve_vtu_scalar(
-        mesh,
-        field,
-        association=association,
-        component=component,
-        part=part,
-        source=source,
-        label=label,
-        units=units,
-    )
-    display_mesh = _apply_vtu_slice(mesh, slice)
-    box = None
-    if bounds is not None:
-        box = _vtu_box(display_mesh, bounds)
-        display_mesh = _crop_to_box(display_mesh, box)
-    if clim_percentile is not None:
-        if clim is not None or vmin is not None or vmax is not None:
-            raise ValueError(
-                "clim_percentile cannot be combined with clim, vmin or vmax"
-            )
-        clim = _area_weighted_clim(display_mesh, scalar_name, clim_percentile, box)
-    if clim is None and (vmin is not None or vmax is not None):
-        scalar_data, _ = _select_vtu_data(display_mesh, scalar_name, "auto")
-        scalar_values = np.asarray(scalar_data[scalar_name])
-        clim = (
-            float(np.nanmin(scalar_values)) if vmin is None else float(vmin),
-            float(np.nanmax(scalar_values)) if vmax is None else float(vmax),
-        )
-
-    show_scalar_bar, scalar_bar_args = _scalar_bar_args(
-        scalar_bar,
-        add_mesh_kwargs.pop("scalar_bar_args", None),
-        title=scalar_name,
-    )
-
-    mesh_kwargs = {
-        "scalars": scalar_name,
-        "cmap": cmap,
-        "clim": clim,
-        "show_scalar_bar": show_scalar_bar,
-        **add_mesh_kwargs,
-    }
-    if show_scalar_bar:
-        mesh_kwargs["scalar_bar_args"] = scalar_bar_args
+    pyvista = _pyvista()
+    items: list[tuple[str, Any, Sequence[Any] | None]] | None = None
+    if isinstance(bounds, Mapping):
+        if isinstance(vtu, Mapping):
+            raise ValueError("Supply a mapping for either vtu or bounds, not both")
+        common = _as_vtu_mesh(vtu)
+        items = [(name, common, box) for name, box in bounds.items()]
+    elif isinstance(vtu, Mapping):
+        items = [(name, mesh, bounds) for name, mesh in vtu.items()]
+    if items is not None and (title is not None or plotter is not None):
+        raise ValueError("Titled panels supply their own titles and plotter")
 
     owns_plotter = plotter is None
-    if owns_plotter:
-        plotter = pv.Plotter(window_size=window_size, notebook=True)
-    plotter.set_background(background)
-    actors = [plotter.add_mesh(_tessellated(display_mesh), **mesh_kwargs)]
-    _set_vtu_view(plotter, view)
+    bar_options = add_mesh_kwargs.pop("scalar_bar_args", None)
 
-    if show_edges:
-        edge_mesh = display_mesh.extract_all_edges()
-        # VTK extracts no additional edges from valid 1D interface cells.
-        if edge_mesh.n_points and edge_mesh.n_cells:
-            overlay_kwargs = {
-                "color": edge_color,
-                "line_width": edge_width,
-                **dict(edge_kwargs or {}),
-            }
-            actors.append(plotter.add_mesh(edge_mesh, **overlay_kwargs))
+    def draw(
+        vtu: Any,
+        bounds: Sequence[Any] | None,
+        title: str | None,
+        field: str | None,
+        clim: tuple[float, float] | None,
+    ) -> pv.DataSet:
+        mesh = _x_depth_copy(_as_vtu_mesh(vtu))
 
-    exaggeration = 1.0
-    if vertical_exaggeration is not None:
-        exaggeration = float(vertical_exaggeration)
-        if not exaggeration > 0.0:
-            raise ValueError("vertical_exaggeration must be positive")
-        planar = np.ptp(np.asarray(display_mesh.points)[:, 2]) == 0
-        plotter.set_scale(**{"yscale" if planar else "zscale": exaggeration})
-    if box is not None:
-        planar = box[4] == box[5]
-        scale = (1.0, exaggeration, 1.0) if planar else (1.0, 1.0, exaggeration)
-        _clip_actors_to_box(actors, box, scale)
-        if planar:
-            _frame_box(
-                plotter,
-                box,
-                exaggeration=exaggeration,
-                scalar_bar_args=scalar_bar_args if show_scalar_bar else None,
-            )
-        else:
-            scaled = list(box)
-            scaled[4:] = [box[4] * exaggeration, box[5] * exaggeration]
-            plotter.reset_camera(bounds=scaled)
-
-    if points is not None:
-        _add_vtu_points(plotter, points, point_size, _vtu_length_units(mesh))
-    if title is not None:
-        title_actor = plotter.add_text(
-            str(title), position="upper_edge", font_size=10, color="black"
+        fields = _vtu_field_names(mesh, association)
+        if not fields:
+            raise ValueError("VTU file does not contain point or cell data arrays")
+        field = field or fields[0]
+        scalar_name, _ = _resolve_vtu_scalar(
+            mesh,
+            field,
+            association=association,
+            component=component,
+            part=part,
+            source=source,
+            label=label,
+            units=units,
         )
-        title_actor.prop.background_color = "white"
-        title_actor.prop.background_opacity = 0.85
+        display_mesh = _apply_vtu_slice(mesh, slice)
+        box = None
+        if bounds is not None:
+            box = _vtu_box(display_mesh, bounds)
+            display_mesh = _crop_to_box(display_mesh, box)
+        if clim_percentile is not None:
+            if clim is not None or vmin is not None or vmax is not None:
+                raise ValueError(
+                    "clim_percentile cannot be combined with clim, vmin or vmax"
+                )
+            clim = _area_weighted_clim(display_mesh, scalar_name, clim_percentile, box)
+        if clim is None and (vmin is not None or vmax is not None):
+            scalar_data, _ = _select_vtu_data(display_mesh, scalar_name, "auto")
+            scalar_values = np.asarray(scalar_data[scalar_name])
+            clim = (
+                float(np.nanmin(scalar_values)) if vmin is None else float(vmin),
+                float(np.nanmax(scalar_values)) if vmax is None else float(vmax),
+            )
 
-    if zoom is not None:
-        if zoom <= 0:
-            raise ValueError("zoom must be positive")
-        plotter.camera.zoom(float(zoom))
+        show_scalar_bar, scalar_bar_args = _scalar_bar_args(
+            scalar_bar,
+            bar_options,
+            title=scalar_name,
+        )
+
+        mesh_kwargs = {
+            "scalars": scalar_name,
+            "cmap": cmap,
+            "clim": clim,
+            "show_scalar_bar": show_scalar_bar,
+            **add_mesh_kwargs,
+        }
+        if show_scalar_bar and scalar_bar_args is not None:
+            # PyVista merges bars with the same title, including across renderers.
+            mesh_kwargs["scalar_bar_args"] = (
+                dict(scalar_bar_args, title=title)
+                if items is not None
+                else scalar_bar_args
+            )
+
+        plotter.set_background(background)
+        actors = [plotter.add_mesh(_tessellated(display_mesh), **mesh_kwargs)]
+        if items is not None and show_scalar_bar and scalar_bar_args is not None:
+            plotter.scalar_bars[title].SetTitle(scalar_bar_args["title"])
+        _set_vtu_view(plotter, view)
+
+        if show_edges:
+            edge_mesh = display_mesh.extract_all_edges()
+            # VTK extracts no additional edges from valid 1D interface cells.
+            if edge_mesh.n_points and edge_mesh.n_cells:
+                overlay_kwargs = {
+                    "color": edge_color,
+                    "line_width": edge_width,
+                    **dict(edge_kwargs or {}),
+                }
+                actors.append(plotter.add_mesh(edge_mesh, **overlay_kwargs))
+
+        exaggeration = 1.0
+        if vertical_exaggeration is not None:
+            exaggeration = float(vertical_exaggeration)
+            if not exaggeration > 0.0:
+                raise ValueError("vertical_exaggeration must be positive")
+            planar = np.ptp(np.asarray(display_mesh.points)[:, 2]) == 0
+            plotter.set_scale(**{"yscale" if planar else "zscale": exaggeration})
+        if box is not None:
+            planar = box[4] == box[5]
+            scale = (1.0, exaggeration, 1.0) if planar else (1.0, 1.0, exaggeration)
+            _clip_actors_to_box(actors, box, scale)
+            if planar:
+                _frame_box(
+                    plotter,
+                    box,
+                    exaggeration=exaggeration,
+                    scalar_bar_args=scalar_bar_args if show_scalar_bar else None,
+                    title=title,
+                )
+            else:
+                scaled = list(box)
+                scaled[4:] = [box[4] * exaggeration, box[5] * exaggeration]
+                plotter.reset_camera(bounds=scaled)
+
+        if lines is not None:
+            _add_vtu_overlays(plotter, lines, _vtu_length_units(mesh))
+        if points is not None:
+            _add_vtu_overlays(
+                plotter, points, _vtu_length_units(mesh), point_size=point_size
+            )
+        if title is not None:
+            title_actor = plotter.add_text(
+                str(title), position="upper_edge", font_size=10, color="black"
+            )
+            title_actor.prop.background_color = "white"
+            title_actor.prop.background_opacity = 0.85
+
+        if zoom is not None:
+            if zoom <= 0:
+                raise ValueError("zoom must be positive")
+            plotter.camera.zoom(float(zoom))
+
+        return display_mesh
+
+    if items is not None:
+        rows, cols = panel_shape(len(items), ncols)
+        plotter = pyvista.Plotter(
+            shape=(rows, cols),
+            border=False,
+            notebook=True,
+            window_size=window_size or (600 * cols, 375 * rows),
+        )
+    else:
+        if ncols is not None:
+            raise ValueError("ncols requires a mapping of meshes or bounds")
+        if owns_plotter:
+            plotter = pyvista.Plotter(window_size=window_size, notebook=True)
+
+    try:
+        if items is not None:
+            display_mesh = {}
+            for i, (name, data, box) in enumerate(items):
+                plotter.subplot(*divmod(i, cols))
+                display_mesh[name] = draw(data, box, str(name), field, clim)
+        else:
+            assert not isinstance(bounds, Mapping)
+            display_mesh = draw(vtu, bounds, title, field, clim)
+    except Exception:
+        if owns_plotter:
+            plotter.close()
+        raise
 
     if screenshot is not None:
         plotter.screenshot(str(screenshot))

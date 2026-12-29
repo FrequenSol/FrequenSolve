@@ -63,7 +63,15 @@ Survey Receivers
 
 A :term:`receiver device` owns one or more :term:`components <component>`.
 Device names are optional; the receiver group name is the public survey
-identifier.
+identifier. For a hydrophone, map the recorded component name to the field
+it measures. The key ``p`` is the name to request when reading traces.
+
+.. code-block:: python
+
+   hydrophone = fs.ReceiverNode(components={"p": "pressure"})
+
+Use ``add_component`` or a list of ``ReceiverComponent`` objects when specifying
+directions, units or instrument responses.
 
 .. code-block:: python
 
@@ -98,6 +106,88 @@ samples solid motion. The qualified name ``elastic:displacement`` selects the
 same field. Use pressure or particle velocity in the fluid. The acoustic
 receiver registry does not expose particle displacement. Receiver support
 is independent of the fields available to a volume writer.
+
+Radial and tangential receivers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A named coordinate axis follows the receiver position. For a ring in the
+2D x–z plane, centre a cylindrical frame on the source. With its local x
+axis pointing east and y axis pointing up, positive angles run
+counterclockwise from the right on a depth plot.
+
+.. code-block:: python
+
+   polar = fs.CoordinateSystem.cylindrical(
+       "polar", origin=source_point, axis_alignment={"x": "east", "y": "up"}
+   )
+   sim.add_coordinate_system(polar)
+   ring = fs.ReceiverNode()
+   ring.add_component("radial", "velocity", direction=polar.r)
+   ring.add_component("tangential", "velocity", direction=polar.theta)
+   coords = fs.CoordsArray(
+       coordinates=[[400, angle] for angle in range(0, 360, 5)],
+       units=["m", "deg"],
+       system=polar,
+   )
+   acq.add_receiver_group("ring", ring, coords=coords)
+
+The radial channel is positive outward. The tangential channel is positive
+in the direction of increasing angle. Both measure total velocity here.
+For separate P and S waves, use ``p_velocity`` and ``s_velocity`` with the
+same directions, as in tutorial 5.2. The frame stays centred on its
+declared origin for every shot.
+
+Surface and geographic receivers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When a geophone follows the ground, use the same surface to place the
+station and orient its channels. The solver evaluates the directions at
+each receiver. For the 2D hill in tutorial 3.4, positive normal motion
+points into the ground and positive tangential motion follows increasing x.
+
+.. code-block:: python
+
+   ground = sim.model_surface("topography", normal="down")
+   geophone = fs.ReceiverNode()
+   geophone.add_component("vn", "velocity", direction=ground.normal)
+   geophone.add_component("vt", "velocity", direction=ground.tangent)
+   acq.add_receiver_group("surface", geophone, coords=ground.on(line_x))
+
+The default ``normal="up"`` points out of the ground. In 3D,
+``ground.tangent_x`` is the same as ``ground.tangent``, the projection of the
+local x axis onto the surface. The other tangent, ``ground.tangent_y``, is
+the cross product of the normal with the first tangent. Reversing the
+normal also reverses this second tangent.
+
+Use the frame's direction properties when the frame is already registered
+on the simulation.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
+
+   * - Frame
+     - Receiver directions
+   * - Cartesian
+     - ``local.x``, ``local.y``, ``local.z``
+   * - Cylindrical
+     - ``polar.r``, ``polar.theta``, ``polar.z``
+   * - Spherical
+     - ``sphere.r``, ``sphere.theta`` (azimuth), ``sphere.phi`` (polar angle)
+   * - Geographic
+     - ``geo.east``, ``geo.north``, ``geo.down``, ``geo.up``
+
+Geographic points use longitude, latitude and depth. For a vertical
+geophone, choose ``geo.up`` for positive motion away from the Earth's centre
+or ``geo.down`` for positive motion toward it. Both directions follow the
+local vertical at each station.
+
+.. code-block:: python
+
+   geo = fs.CoordinateSystem.geographic("stations")
+   sim.add_coordinate_system(geo)
+   geophone = fs.ReceiverNode()
+   geophone.add_component("vu", "velocity", direction=geo.up)
 
 Typed Fields and Material Expressions
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -571,6 +661,36 @@ Traces are responses to this physical strength, not to a unit source. Trace
 reads record it in ``source_strength``, ``source_strength_units`` and
 ``source_strength_origin``; see :doc:`traces_paraview_outputs`.
 
+Writing SPS survey files
+------------------------
+
+Use ``Survey.to_sps`` to share a Cartesian acquisition as source, receiver and
+relation files. This spread records receivers within 600 m of each shot.
+Channels restart at one for each shot, in receiver order.
+
+.. code-block:: python
+
+   spread = fs.Survey.offset_domain(
+       sources=[[0, 10], [1000, 10]],
+       receivers=[[0, 50], [500, 50], [1000, 50]],
+       units="m",
+       max=600 * fs.ureg.m,
+   )
+   paths = spread.to_sps("line", field_records=[101, 102])
+   survey = fs.Survey.from_sps(*paths, units="m")
+
+The returned paths are ``line.s``, ``line.r`` and ``line.x``. Export uses metres by
+default and rounds coordinates to a tenth of the output unit. Supply both
+catalogs in the same Cartesian frame. The final coordinate keeps its sign
+and is written as elevation with zero point depth. For 3D, pass
+``dimension=3`` when reading the files.
+
+Export assigns source and receiver IDs as station numbers on lines 1 and 2.
+Reimport assigns IDs in file order. Existing relations keep their field
+records and channels, but original line names and station labels are not
+preserved. Use the imported survey for
+:doc:`SEG-Y trace matching <traces_paraview_outputs>`.
+
 Sparse Survey Layouts
 ---------------------
 
@@ -644,15 +764,24 @@ backends reject it rather than silently reinterpret the source.
 Compact spatial sources
 -----------------------
 
-Cartesian acoustic/elastic ``TransientJob`` uses compact Gaussian point loads by
-default. Sauce chooses a physical width from the local material sizing speed and
-``time.f_max`` (or the larger of the mesh and source bandwidth). The default
-homogeneous-Gaussian transfer is 0.98 at that frequency: approximately
-``sigma = 0.032 * c_min / f_max``. It reports the resolved width and clipping.
-This preserves total strength and leaves the time wavelet unchanged. Explicit
-supports take precedence; ``TransientJob(..., point_source="dirac")`` opts out.
-Frequency-domain and axisymmetric defaults remain unchanged. Bandwidth-based
-smoothing does not replace adequate mesh resolution.
+Omit ``support`` to use a compact Gaussian with automatic width on new
+Cartesian seismic forward jobs. The job supplies the bandwidth and Sauce
+samples the local material speed at each source. The same acquisition can
+therefore serve several jobs without storing a guessed width.
+
+- ``TransientJob`` uses ``time.f_max`` or, when omitted, the larger of
+  the mesh and source bandwidths. The nominal transfer of 0.98 gives
+  approximately ``sigma = 0.032 * c_min / f_max`` throughout the run.
+- ``FrequencyDomainJob`` and standard ``TimeDomainJob`` sweeps use the
+  same frequency-domain rule. The nominal transfer defaults to 0.99.
+  Each task uses the largest of its absolute real frequency, ``f_low``
+  and ``f_adapt``. With no positive frequency it keeps the original load.
+
+Pass ``point_source="dirac"`` to the job for singular point loads.
+Explicit supports always take precedence. Automatic sizing does not apply
+to frequency derivatives, axisymmetric or 2.5D sweeps. See
+:doc:`projects_jobs_sites` for details. Check mesh resolution near the
+source even when the width is selected automatically.
 
 ``GaussianSupport`` attaches a finite spatial profile to one physical source.
 Its width has physical units and remains unchanged when the mesh is refined::
@@ -665,8 +794,9 @@ Its width has physical units and remains unchanged when the mesh is refined::
     geometry = fs.SourceGeometry.inline(kind="force", sources=[source], domain=2)
     simulation.acquisition.set_sources(geometry)
 
-``SourceGeometry.points(..., support=fs.GaussianSupport(...))`` applies the same
-profile to every source without combining their identities. Time functions and
+``simulation.acquisition.add_sources(..., support=fs.GaussianSupport(...))``
+and ``SourceGeometry.points(..., support=fs.GaussianSupport(...))`` apply the same
+profile to each new source without combining their identities. Time functions and
 source encoding are authored normally. The installed Sauce solver must support
 the spatial-support contract; older solvers must not be used with this option.
 

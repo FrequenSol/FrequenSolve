@@ -292,15 +292,11 @@ are defined.
 
 .. code-block:: python
 
-   import xarray as xr
-
-   fluid_radius = xr.DataArray(
-       [0.035, 0.040, 0.032],
-       dims=["z"],
-       coords={"z": [0.0, 0.25, 0.5]},
-       attrs={"units": "m"},
+   fluid_radius = fs.DataArray(
+       [0.035, 0.040, 0.032] * u.m,
+       dims="z",
+       coords={"z": [0.0, 0.25, 0.5] * u.km},
    )
-   fluid_radius.coords["z"].attrs["units"] = "km"
 
    model.add_borehole(
        name="bh_variable",

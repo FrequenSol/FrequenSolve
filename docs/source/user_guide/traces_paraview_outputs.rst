@@ -89,6 +89,17 @@ sources, so they report ``source_encoding`` and only the properties their
 sources share. Outputs written before the solver recorded source strength have
 no ``source_strength`` attributes.
 
+Comparing time gathers
+~~~~~~~~~~~~~~~~~~~~~~
+
+Pass a dictionary of titles and gathers to ``plot_gather``. By default the
+panels appear side by side. Use ``ncols=1`` to stack them. Set ``A`` for a shared
+amplitude limit, or ``clip_percentile`` to scale each gather independently.
+
+.. code-block:: python
+
+   fig, axes = fs.plot_gather({"Vertical": vz, "Horizontal": vx}, A=limit, cmap="gray")
+
 Converting observed traces for Sauce
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -161,8 +172,35 @@ Differing per-trace intervals or delays are rejected;
 align those recordings explicitly before conversion. Coordinates and amplitudes
 are not rescaled. Verify that SEG-Y channel identifiers match the acquisition's
 receiver numbering, especially when channel numbers restart for each shot.
-``source_ids`` and ``receiver_ids`` can override SEG-Y header IDs with the
-matching solver identifiers without modifying the input file.
+
+If you have SPS geometry, pass the same survey used for the acquisition.
+Each SEG-Y field record and channel number together identify one source
+and receiver pair.
+
+.. code-block:: python
+
+   survey = fs.Survey.from_sps("line.s", "line.r", "line.x", units="m")
+   observed = fs.convert_traces(
+       "line.sgy", "observed.h5", survey=survey, component="p"
+   )
+
+The traces can be a subset or arrive in a different order. Trace IDs start
+at one in SEG-Y file order. Unmatched headers or duplicate keys in the
+survey raise an error. To select alternate field record and channel headers,
+use the ``source_id`` and ``receiver_id`` entries in ``segy_headers``, respectively.
+Without a survey, ``source_ids`` and ``receiver_ids`` can supply explicit IDs.
+
+To write a synthetic recording for the same spread, supply one row of real
+samples per survey relation, in relation order, with a uniform time axis.
+The writer takes the positions, field records and channel numbers from
+the survey.
+
+.. code-block:: python
+
+   recorded = fs.DataArray(
+       samples * fs.ureg.Pa, dims=("trace", "time"), coords={"time": t * fs.ureg.s}
+   )
+   fs.write_segy(recorded, "synthetic.sgy", survey=survey)
 
 Conversion streams bounded blocks with a 64 MiB working-buffer target
 (``batch_bytes``). NumPy files use contiguous block reads in their stored order;
@@ -428,16 +466,48 @@ Configured requests are available as ``job.outputs.vtk``. ``job.vtk_outputs``
 maps each request name to the folder it writes into. Requests share the default
 ``ParaView`` folder unless they set ``path=``, and the solver names every file
 after its request: ``<name>_<index>.vtu`` (or ``.vtr``) for each frequency or
-snapshot, plus ``<name>.pvd`` listing the snapshots of a transient job. Use
-``output_files(base=name)`` on the run result to list one request's files.
-Sites use the same vocabulary when results need to be transferred explicitly:
+snapshot, plus ``<name>.pvd`` listing the snapshots of a transient job.
+
+Use ``result.output_file(name)`` when one file should match. For example, to
+open a wavefield requested at a single frequency:
 
 .. code-block:: python
 
-   result = site.submit(job).wait()
-   site.fetch_vtk(job)
-   folder = job.vtk_outputs["pv"]          # shared ParaView/ folder by default
-   files = result.output_files(base="pv", existing=True)
+   run = site.submit(job)
+   result = run.wait()
+   path = result.output_file("pv")
+   mesh = fs.read_vtu(path)
+
+The result asks the site to fetch missing files on demand. Pass
+``fetch_missing=False`` to check only the local copy. If no file is available,
+the call raises ``FileNotFoundError``. If several files match, it raises
+``ValueError``, even when only one has been downloaded.
+
+A survey can produce multiple files at one frequency when the solver
+processes the shots in batches. For a static property grid, choose one
+shot for the output and request the desired units directly:
+
+.. code-block:: python
+
+   velocity = fs.VtkOutput.grid(
+       name="velocity",
+       grid=grid,
+       items=[fs.output_property("vp", units="km/s")],
+       sources=[1],
+   )
+
+This selects which results to write. The simulation still uses the full survey.
+
+For a transient output named ``"pulse"``, select the collection by suffix
+or list all the snapshots:
+
+.. code-block:: python
+
+   collection = result.output_file("pulse", suffix=".pvd")
+   snapshots = result.output_files(base="pulse", suffix=".vtu")
+
+For an existing project, ``job.run_metadata.output_file("pv")``
+checks the saved inventory and requires the file to be local.
 
 Besides material properties, two element labels can be requested:
 ``Domain`` is the model domain (layer or material region) id of each element,
@@ -456,16 +526,12 @@ vertical axis along y, so they overlay in ParaView. Grids written by older
 solvers lie in the x-z plane instead; ``plot_vtu`` shows either layout in the
 same x-depth view.
 
-``execute_on`` chooses when a domain output is written: ``"solve"`` (the
-default, also ``"final"``) after each solve, or ``"adapt"`` once per mesh
-adaptation pass. With ``"adapt"`` the first file shows the root mesh, already
-including the PML refinement when ``show_pml=True``, and the last file shows the
-final mesh. ``"initial"``, ``"special"`` and ``"none"`` are also accepted; any
-other value is rejected when the output is created.
+A domain output writes the result of each solve by default. The following
+request saves the final mesh with the P-wave speed on it.
 
 .. code-block:: python
 
-   fs.VtkOutput.domain(name="mesh_passes", properties=["Vp"], execute_on="adapt")
+   fs.VtkOutput.domain(name="mesh", properties=["vp"], show_pml=False)
 
 ``order`` controls the :term:`polynomial order` used when exporting fields for
 visualization. The domain and surface helpers accept ``upscale`` values from 0
@@ -482,8 +548,7 @@ files and of the ``.vtr`` rectilinear grids written by ``VtkOutput.grid``:
 
 .. code-block:: python
 
-   files = result.output_files(suffix=".vtu", existing=True)
-   mesh = fs.read_vtu(files[0])
+   mesh = fs.read_vtu(result.output_file("pv"))
    fs.vtu_fields(mesh)
    fs.plot_vtu(mesh, field="pressure", part="real", scalar_bar=True)
 
@@ -493,18 +558,19 @@ picture is drawn in the end colours; values count by the area they cover, so
 the small cells around sources and receivers do not decide the scale. To show
 part of the model, pass ``bounds=(xmin, xmax, zmin, zmax)`` in the file's
 coordinate units (metres) or as Pint quantities, and ``vertical_exaggeration``
-to stretch depth. ``points=`` overlays sources and receivers (a mapping from
-label to coordinates, in the same units) and ``title=`` labels a panel; pass a
-``pyvista.Plotter`` with subplots as ``plotter=`` for multi-panel figures. To
-put several panels on one colour scale, compute the limits once with
-``fs.vtu_clim``:
+to stretch depth. Use ``points`` for sources or receivers and ``lines`` for
+interfaces. Both accept coordinates in mesh units or as Pint quantities.
+
+Pass a dictionary of titles and files to compare meshes. To compare regions
+of a single mesh, pass a dictionary of titles and extents as ``bounds``.
+Use ``clim`` to give all panels the same colour scale.
 
 .. code-block:: python
 
    fs.plot_vtu(mesh, "pressure", clim_percentile=98, bounds=(2000, 6000, 0, 1500))
-   clim = fs.vtu_clim(files[0], "pressure", percentile=98)
-   for path in files:
-       fs.plot_vtu(path, "pressure", clim=clim)
+   clim = fs.vtu_clim(mesh, "pressure", percentile=98)
+   fs.plot_vtu({"Baseline": baseline, "Monitor": monitor}, "pressure", clim=clim)
+   fs.plot_vtu(mesh, "vp", bounds={"Full": (0, 6000, 0, 1500), "Detail": (2000, 3000, 0, 250)})
 
 :term:`ParaView` remains the recommended application for large meshes, multiple
 datasets, and interactive analysis. :term:`PyVista` is best for lightweight notebook

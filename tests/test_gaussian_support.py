@@ -82,6 +82,20 @@ def test_bulk_convenience_preserves_source_names_and_defaults():
     assert data["defaults"]["amplitude"]["value"] == 1e6
 
 
+def test_add_sources_applies_support_only_to_new_points():
+    import frequensolve as fs
+
+    acquisition = fs.Acquisition()
+    force = dict(kind="force", units="km", direction=[0, 1], amplitude=1e6 * ureg.N)
+    acquisition.add_sources(**force, coords=[[0, 0]])
+    support = fs.GaussianSupport(sigma=2 * ureg.km)
+    names = acquisition.add_sources(**force, coords=[[1, 0], [2, 0]], support=support)
+    points = acquisition.source_geometry.to_fs()["sources"]
+    assert names == ["source_000002", "source_000003"]
+    assert "support" not in points[0]
+    assert [p["support"] for p in points[1:]] == [support.to_fs()] * 2
+
+
 def test_transient_auto_bandwidth_and_dirac_optout(tmp_path):
     import frequensolve as fs
 
@@ -146,7 +160,8 @@ def test_lightweight_sampling_default_and_explicit_adaptive_tolerance():
     assert GaussianSupport.from_fs(accurate.to_fs()).to_fs() == accurate.to_fs()
 
 
-def test_frequency_width_policy_round_trip_and_task_identity(tmp_path):
+@pytest.mark.parametrize("sweep", [False, True], ids=["frequencies", "time_sweep"])
+def test_frequency_width_policy_round_trip_and_task_identity(tmp_path, sweep):
     import frequensolve as fs
 
     project = fs.Project(name="forward", path=tmp_path / "project")
@@ -154,18 +169,24 @@ def test_frequency_width_policy_round_trip_and_task_identity(tmp_path):
     sim.acquisition.add_sources(kind="vector", coords=[[0.5, 0.5]])
     sim.save()
     original = sim.acquisition.sources.to_fs()
-    job = fs.FrequencyDomainJob("harmonic", sim, [5, 12])
+    job = (
+        fs.TimeDomainJob("sweep", sim, f_max=12, df=3)
+        if sweep
+        else fs.FrequencyDomainJob("harmonic", sim, [5, 12])
+    )
     job.save()
     data = job.to_fs()
     assert data["point_source"] == {"type": "gaussian", "amplitude_ratio": 0.99}
     fingerprint = job.task_fingerprint(1)
     restored = fs.BaseJob.load(job.job_file)
+    assert type(restored) is type(job)
     assert restored.point_source == "auto"
     assert restored.to_fs() == data
     assert restored.task_fingerprint(1) == fingerprint
     job.gaussian_amplitude_ratio = 0.995
     assert job.task_fingerprint(1) != fingerprint
     assert job.to_fs()["point_source"]["amplitude_ratio"] == 0.995
+    assert fs.BaseJob.load(job.save()).to_fs() == job.to_fs()
     job.point_source = "dirac"
     assert "point_source" not in job.to_fs()
     assert job.task_fingerprint(1) != fingerprint
@@ -201,6 +222,65 @@ def test_frequency_automatic_source_scope(
     sim.save()
     job = fs.FrequencyDomainJob("freq", sim, [8], phase_derivatives=derivatives)
     assert ("point_source" in job.to_fs()) is automatic
+    sweep = fs.TimeDomainJob("sweep", sim, f_max=8, df=2, phase_derivatives=derivatives)
+    assert sweep.to_fs().get("point_source") == job.to_fs().get("point_source")
+
+
+def test_time_sweep_microseismic_support_is_job_owned(tmp_path):
+    import frequensolve as fs
+
+    project = fs.Project(name="global", path=tmp_path / "global")
+    earth = fs.EarthModel.prem()
+    sim = project.new_simulation("globe", dimension=3, physics=earth.physics)
+    sim += earth
+    sim += earth.mesh_generator()
+    band = 0.0044 * ureg.Hz
+    sim.mesh.set_adapt(order=4, epw=1, f_adapt=band)
+    for lon, support in [(145, None), (150, GaussianSupport(150 * ureg.km))]:
+        sim.acquisition.add_sources(
+            kind="tensor",
+            coords=earth.cartesian(latitude=[0], longitude=lon, depth=550 * ureg.km),
+            mechanism={"type": "microseismic", "iso": {"weight": 1.0}},
+            amplitude=1e20 * ureg.N * ureg.m,
+            support=support,
+        )
+    sim.save()
+    geometry = sim.acquisition.source_geometry.to_fs()
+    assert "support" not in geometry["sources"][0]
+    assert geometry["sources"][1]["support"]["sigma"] == {"value": 150, "units": "km"}
+    sweep = fs.TimeDomainJob("sweep", sim, f_max=band, df=0.0011 * ureg.Hz)
+    assert sweep.to_fs()["point_source"]["type"] == "gaussian"
+    transient = fs.TransientJob(
+        "pulse",
+        sim,
+        time=fs.TimeIntegration.explicit(0 * ureg.s, 2280 * ureg.s, f_max=band),
+        source=fs.TimeFunction.ricker(0.002 * ureg.Hz),
+    )
+    assert transient.to_fs()["Time"]["point_source"] == {
+        "type": "gaussian",
+        "f_max": 0.0044,
+        "amplitude_ratio": 0.98,
+    }
+    assert sim.acquisition.source_geometry.to_fs() == geometry
+
+
+def test_time_sweep_source_policy_validation_and_exclusions(tmp_path):
+    import frequensolve as fs
+
+    project = fs.Project(name="policy", path=tmp_path / "project")
+    sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
+    sim.save()
+    with pytest.raises(ValueError, match="point_source"):
+        fs.TimeDomainJob("invalid", sim, f_max=10, df=1, point_source="invalid")
+    with pytest.raises(ValueError, match="amplitude_ratio"):
+        fs.TimeDomainJob("invalid", sim, f_max=10, df=1, gaussian_amplitude_ratio=1)
+    for options in (
+        {"reconstruction": "hermite"},
+        {"high_frequency_taper": True},
+        {"simulation_overrides": {"axisymmetric": True}},
+    ):
+        sweep = fs.TimeDomainJob("sweep", sim, f_max=10, df=1, **options)
+        assert "point_source" not in sweep.to_fs()
 
 
 def test_frequency_point_source_validation_and_overrides(tmp_path):

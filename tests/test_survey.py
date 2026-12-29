@@ -532,3 +532,24 @@ def test_survey_load_dispatches_supported_inputs(tmp_path):
 
     assert Survey.load((sps, spr, spx)).kind == "SPSFiles"
     assert Survey.load(sps, spr, spx).receiver_ids.tolist() == [1]
+
+
+def test_point_receiver_mapping_keeps_component_order_and_serialization():
+    fields = {"p": "pressure", "rate": "strain-rate"}
+    device = ReceiverNode(name="node", components=fields, sampling_interval=0.003)
+    expected = ReceiverNode(name="node", sampling_interval=0.003)
+    expected.add_component("p", "pressure")
+    expected.add_component("rate", "strain-rate")
+    fields.clear()
+    assert device.to_fs() == expected.to_fs()
+    assert [c.name for c in device.components] == ["p", "rate"]
+    device.add_component("vz", "velocity", direction=[0, 1])
+    assert ReceiverNode.from_fs(device.to_fs()).to_fs() == device.to_fs()
+
+
+@pytest.mark.parametrize(
+    "bad", [{"": "pressure"}, {"p": ""}, {"p": None}, {5: "pressure"}]
+)
+def test_point_receiver_mapping_checks_names(bad):
+    with pytest.raises(ValueError, match="nonempty strings"):
+        ReceiverNode(components=bad)

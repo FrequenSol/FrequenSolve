@@ -31,6 +31,7 @@ from frequensolve.seismic.source_signature import SourceSignature
 from frequensolve.seismic.sources import (
     _SOURCE_KINDS,
     EncodedSource,
+    GaussianSupport,
     PointSource,
     SourceEncoding,
     SourceGeometry,
@@ -618,12 +619,17 @@ class Acquisition(UnitInputs, ExtraFieldsMixin):
         direction: Optional[Any] = None,
         amplitude: Optional[Any] = None,
         mechanism: Optional[Any] = None,
+        support: Optional[GaussianSupport] = None,
         defaults: Optional[Mapping[str, Any]] = None,
     ) -> List[str]:
         """Append physical point sources and return their stable names.
 
         Use ``kind="force"`` with a unit ``direction`` and an amplitude in newtons
         for a point force. Existing calls with ``kind="vector"`` remain valid.
+        Omit ``support`` for automatic Gaussian sizing on ordinary Cartesian
+        seismic forward jobs. Use ``support=GaussianSupport(sigma=...)`` for
+        a fixed physical width or ``point_source="dirac"`` on the job for
+        singular loads. An explicit width takes precedence over the job policy.
         """
 
         existing = self.source_point_count()
@@ -637,6 +643,7 @@ class Acquisition(UnitInputs, ExtraFieldsMixin):
             direction=direction,
             amplitude=amplitude,
             mechanism=mechanism,
+            support=support,
             defaults=defaults,
         )
         if names is None:

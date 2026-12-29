@@ -226,14 +226,13 @@ feature set.
        ],
    )
 
-   pv_result = site_fd.submit(pv_job).wait()
-   pv_result.output_files(base="pv", suffix=".vtu", existing=True)
+   pv_run = site_fd.submit(pv_job)
+   pv_result = pv_run.wait()
+   path = pv_result.output_file("pv")
 
-Expected output: ``output_files(...)`` returns the generated ``.vtu`` files for
-the ``pv`` :term:`output request`. Here ``base="pv"`` filters the output name,
-such as ``pv_00000.vtu``; it is not a directory. Open those files in ParaView for interactive
-inspection, or use the ``visual`` extra for lightweight PyVista checks in
-Python.
+The argument ``"pv"`` names the :term:`output request`. The result retrieves the
+file if needed and returns its local path. Open it in ParaView or use the
+``visual`` extra for PyVista inspection in Python.
 
 Next Steps
 ----------

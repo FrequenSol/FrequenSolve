@@ -751,6 +751,47 @@ class RunResult:
             return None
         return max(sizes.values()) if sizes else None
 
+    def output_file(
+        self,
+        base: Optional[Union[str, Path]] = None,
+        *,
+        kind: Optional[str] = None,
+        suffix: Optional[Union[str, tuple[str, ...]]] = None,
+        fetch_missing: bool = True,
+    ) -> Path:
+        """Return the unique local file for an output request.
+
+        For example, ``result.output_file("wavefield")`` returns the path for
+        a single snapshot. Use ``suffix=".pvd"`` to select the index of a
+        transient series, or :meth:`output_files` for all its members.
+
+        Args:
+            base: Request name or filename stem. Omit for a unique match by
+                kind or suffix.
+            kind: Optional artifact kind.
+            suffix: Optional filename suffix or suffixes.
+            fetch_missing: Ask the site to retrieve missing files if supported.
+
+        Raises:
+            FileNotFoundError: No matching file is available locally after retrieval.
+            ValueError: Multiple outputs match, even if only one is local.
+        """
+        from frequensolve.simulation.jobs.artifacts import _unique_output_file
+
+        self.raise_for_status()
+        files = self.output_files(
+            base=base, kind=kind, suffix=suffix, fetch_missing=False
+        )
+        try:
+            return _unique_output_file(files, base)
+        except FileNotFoundError:
+            if not fetch_missing or not self._fetch_output_files(kind, suffix):
+                raise
+        files = self.output_files(
+            base=base, kind=kind, suffix=suffix, fetch_missing=False
+        )
+        return _unique_output_file(files, base)
+
     def output_files(
         self,
         *,
@@ -787,30 +828,30 @@ class RunResult:
             if metadata is not None
             else []
         )
-        if files or self.site is None or not fetch_missing:
+        if files or not fetch_missing or not self._fetch_output_files(kind, suffix):
             return files
+        return self.run_metadata.output_files(
+            kind=kind, suffix=suffix, base=base, existing=existing
+        )
 
-        fetch_output_files = getattr(self.site, "fetch_output_files", None)
-        if not callable(fetch_output_files):
-            return files
-
-        fetch_output_files(self.job, kind=kind, suffix=suffix)
+    def _fetch_output_files(
+        self, kind: Optional[str], suffix: Optional[Union[str, tuple[str, ...]]]
+    ) -> bool:
+        """Fetch site outputs and refresh the inventory used by both lookups."""
+        fetch = getattr(self.site, "fetch_output_files", None)
+        if not callable(fetch):
+            return False
+        fetch(self.job, kind=kind, suffix=suffix)
         metadata = getattr(self.job, "run_metadata", None) or self.run_metadata
-        self.run_metadata = metadata
         if metadata is None:
             result_path = getattr(self.job, "_result_path", None)
             if result_path is None:
-                return []
+                return False
             from frequensolve.simulation.jobs.artifacts import RunMetadata
 
             metadata = RunMetadata(result_path=Path(result_path))
-            self.run_metadata = metadata
-        return metadata.output_files(
-            kind=kind,
-            suffix=suffix,
-            base=base,
-            existing=existing,
-        )
+        self.run_metadata = metadata
+        return True
 
     def logs(self, **kwargs: Any) -> Any:
         """Return or fetch run logs.

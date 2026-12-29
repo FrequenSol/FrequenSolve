@@ -376,6 +376,9 @@ class LayeredSamplingMixin:
                 ``True`` for static views and ``False`` for interactive views.
             **kwargs: Plotting options forwarded to
                 ``frequensolve.plotting.layered.plot_layered_model``.
+                With a 2D ``acquisition``, source stars shrink to fit the
+                typical shot spacing. Use ``scatter_kwargs={"s": 36}`` to
+                fix the source and receiver marker area in points squared.
 
         Returns:
             The object returned by the layered-model plotting helper.

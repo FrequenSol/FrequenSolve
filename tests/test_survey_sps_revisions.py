@@ -2,8 +2,10 @@
 
 import warnings
 
+import numpy as np
 import pytest
 
+from frequensolve import ureg as u
 from frequensolve.seismic import ReceiverNode, Survey
 
 POINT = {
@@ -146,3 +148,85 @@ def test_undetectable_revision_warns_and_reads_2_1(tmp_path):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         Survey.from_sps(*files, revision="1.0")
+
+
+@pytest.mark.parametrize("revision", ["1.0", "2.1"])
+def test_sps_round_trip_preserves_catalogs_and_trace_keys(tmp_path, revision):
+    original = Survey.from_sps(*_files(tmp_path, revision), dimension=3)
+    paths = original.to_sps(tmp_path / "copy")
+    assert [p.name for p in paths] == ["copy.s", "copy.r", "copy.x"]
+    assert all(
+        len(line) == 80 for p in paths for line in p.read_text().splitlines()[1:]
+    )
+    loaded = Survey.from_sps(*paths, dimension=3)
+    assert loaded.sps_revision == revision
+    np.testing.assert_equal(loaded.sources, original.sources)
+    np.testing.assert_equal(loaded.receivers, original.receivers)
+    np.testing.assert_equal(loaded.relations, original.relations)
+
+
+def test_sps_offset_spreads_follow_live_channels_and_units(tmp_path):
+    survey = Survey.offset_domain(
+        sources=[[0, 10], [200, 10]] * u.m,
+        receivers=[[0.1, 0.03], [0.3, 0.03], [0.0, 0.03]] * u.km,
+        max=0.1 * u.km,
+    )
+    files = survey.to_sps(tmp_path / "line", field_records=[101, 203])
+    result = Survey.from_sps(*files, units="m")
+    np.testing.assert_equal(result.receivers, [[100, 30], [300, 30], [0, 30]])
+    rows = result.relations
+    np.testing.assert_equal(rows["source_id"], [1, 1, 2, 2])
+    np.testing.assert_equal(rows["receiver_id"], [1, 3, 1, 2])
+    np.testing.assert_equal(rows["field_record"], [101, 101, 203, 203])
+    np.testing.assert_equal(rows["channel_number"], [1, 2, 1, 2])
+    assert len(files[2].read_text().splitlines()) == 4  # header + three contiguous runs
+    with pytest.raises(FileExistsError):
+        survey.to_sps(tmp_path / "line")
+    with pytest.raises(ValueError, match="one integer"):
+        survey.to_sps(tmp_path / "line", field_records=[1], overwrite=True)
+    assert Survey.from_sps(*files).relations.tolist() == rows.tolist()
+
+
+@pytest.mark.parametrize(
+    ("metric", "opts", "want"),
+    [("euclidean", {}, [2]), ("axis", {"axis": [2, 0], "absolute": False}, [2, 3])],
+)
+def test_sps_signed_and_euclidean_selection(tmp_path, metric, opts, want):
+    survey = Survey.offset_domain(
+        sources=[[0, 0]],
+        receivers=[[-4, 0], [1, 0], [2, 4]],
+        metric=metric,
+        min=0,
+        max=2,
+        **opts,
+    )
+    rows = Survey.from_sps(*survey.to_sps(tmp_path / "line")).relations
+    np.testing.assert_equal(rows["receiver_id"], want)
+
+
+def test_dense_sps_uses_catalog_order_and_checks_column_width(tmp_path):
+    survey = Survey.dense(
+        sources=[[2, 3]],
+        receivers=[[1, 0], [4, 0]],
+        source_ids=[32],
+        receiver_ids=[71, 82],
+    )
+    line = tmp_path / "dense"
+    paths = survey.to_sps(line)
+    rows = Survey.from_sps(*paths).relations
+    np.testing.assert_equal(rows["field_record"], [32, 32])
+    np.testing.assert_equal(rows["receiver_id"], [1, 2])
+    before = [p.read_bytes() for p in paths]
+    with pytest.raises(ValueError, match="exceeds columns"):
+        survey.to_sps(line, field_records=[123456789], overwrite=True)
+    assert [p.read_bytes() for p in paths] == before
+
+
+def test_sps_rejects_empty_spreads_and_missing_station_ids(tmp_path):
+    empty = Survey.offset_domain(sources=[[10, 0]], receivers=[[0, 0]], max=1)
+    with pytest.raises(ValueError, match="No source-receiver"):
+        empty.to_sps(tmp_path / "empty")
+    survey = Survey.from_sps(*_files(tmp_path, "2.1"))
+    survey.relations["receiver_id"][1] = 900
+    with pytest.raises(ValueError, match="unknown receiver_id"):
+        survey.to_sps(tmp_path / "copy")

@@ -214,7 +214,8 @@ class ReceiverComponent:
         field: Physical field being measured. ``strain`` is dimensionless;
             ``strain_rate`` is its time derivative, with default units ``1/s``.
             Elastic-qualified names and tensor component suffixes are supported.
-        direction: Optional measurement direction for vector fields.
+        direction: Constant vector or a named coordinate axis evaluated at
+            each receiver. Typed expressions require a constant vector.
         units: Optional output units for this component.
         time_derivative: Integer power of the time derivative, from -2 to 2.
         weight: Optional constant complex weight applied to the component.
@@ -597,7 +598,7 @@ class ReceiverDevice(UnitInputs, TypeTaggedMixin, ABC):
         self,
         name: str,
         field: Union[str, "ReceiverExpression"],
-        direction: Optional[List[float]] = None,
+        direction: Optional[Union[List[float], Direction]] = None,
         *,
         units: Optional[str] = None,
         time_derivative: int = 0,
@@ -609,7 +610,9 @@ class ReceiverDevice(UnitInputs, TypeTaggedMixin, ABC):
         Args:
             name: Component name used in trace output.
             field: String field name or typed physical field/expression to measure.
-            direction: Optional measurement direction for vector fields.
+            direction: Constant vector or a named axis such as ``polar.r``
+                or ``polar.theta`` for a field specified by name. Typed
+                expressions require a constant vector.
             units: Optional output units.
             time_derivative: Integer power of the time derivative, from -2 to 2.
             weight: Optional constant complex component weight.
@@ -1529,9 +1532,37 @@ class ReceiverNodeArray(ReceiverArray):
 
 
 @register_class
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, init=False)
 class ReceiverNode(ReceiverDevice):
-    """Point receiver device evaluated at each receiver coordinate."""
+    """Point receiver with components given as a list or a label-to-field mapping."""
+
+    def __init__(
+        self,
+        *,
+        name: Optional[str] = None,
+        components: Optional[Union[List[ReceiverComponent], Mapping[str, str]]] = None,
+        transfer: Optional[ReceiverTransferFunction] = None,
+        response: Optional[Any] = None,
+        sampling_interval: float | None = None,
+    ) -> None:
+        if isinstance(components, Mapping):
+            fields = []
+            for label, value in components.items():
+                if not isinstance(label, str) or not label.strip():
+                    raise ValueError(
+                        "Receiver component names must be nonempty strings"
+                    )
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError("Receiver field names must be nonempty strings")
+                fields.append(ReceiverComponent(name=label, field=value))
+            components = fields
+        super().__init__(
+            name=name,
+            components=[] if components is None else components,
+            transfer=transfer,
+            response=response,
+            sampling_interval=sampling_interval,
+        )
 
     def to_fs(self, ctx: Optional[ExportContext] = None) -> dict:
         """Serialize this point receiver device for solver input."""

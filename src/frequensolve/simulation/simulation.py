@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple, Union
 
 import numpy as np
 
-from frequensolve.geometry.frame import CoordinateSystem, _frames_in_scope
+from frequensolve.geometry.frame import CoordinateSystem, Direction, _frames_in_scope
 from frequensolve.mesh.boundary_conditions import (
     BoundaryCondition,
     BoundaryConditions,
@@ -600,7 +600,12 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         normal: str = "up",
         **kwargs,
     ) -> "_SimulationSurface":
-        """Return a registered model-surface helper for surface-relative points.
+        """Return a registered model surface for points and receiver directions.
+
+        Use ``ground.normal`` for the oriented normal and ``ground.tangent`` for
+        motion along the surface in the local x direction. Both follow the
+        surface at each receiver. In 3D, ``ground.tangent_x`` and
+        ``ground.tangent_y`` select the two tangents.
 
         Args:
             surface: Model surface name or index.
@@ -1013,6 +1018,23 @@ class _SimulationSurface:
         """Registered coordinate system used by this helper."""
 
         return self._system
+
+    @property
+    def normal(self) -> Direction:
+        """Surface normal oriented by the positive depth axis of this frame."""
+        return self._system._receiver_axis(2)
+
+    @property
+    def tangent(self) -> Direction:
+        """Local x direction projected onto the tangent plane at each receiver."""
+        return self._system._receiver_axis(0)
+
+    tangent_x = tangent
+
+    @property
+    def tangent_y(self) -> Direction:
+        """Second 3D tangent, the cross product of the normal and first tangent."""
+        return self._system._receiver_axis(1)
 
     def points(
         self,

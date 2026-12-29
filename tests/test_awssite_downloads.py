@@ -362,6 +362,21 @@ def test_fetch_image_normalizes_missing_output_after_credential_refresh(
     assert s3_client.attempts == 2
 
 
+@pytest.mark.parametrize("suffix", [None, ".vtp", ".vtu"])
+def test_fetch_implicit_visualizations_without_vtk_requests(tmp_path, suffix):
+    site = AWSSite.__new__(AWSSite)
+    site._result_job = lambda job: job
+    calls = []
+    site.fetch_paraview = calls.append
+    job = SimpleNamespace(
+        _result_path=tmp_path,
+        outputs=SimpleNamespace(paraview=[]),
+        run_metadata=SimpleNamespace(artifacts=[SimpleNamespace(role="visualization")]),
+    )
+    site.fetch_output_files(job, suffix=suffix)
+    assert calls == [job]
+
+
 def test_fetch_output_files_downloads_paraview_outputs(tmp_path):
     site = AWSSite.__new__(AWSSite)
     site._result_job = lambda job: job
@@ -391,10 +406,13 @@ def test_fetch_output_files_downloads_paraview_outputs(tmp_path):
         ("xdmf", None),
         (None, ".xmf"),
         (" XDMF ", ".XMF"),
+        (None, ".pvd"),
+        ("vtk", ".pvtu"),
+        ("pvtu", None),
         (None, (".h5", ".xmf")),
     ],
 )
-def test_fetch_output_files_downloads_xdmf_outputs(tmp_path, kind, suffix):
+def test_fetch_output_files_downloads_visualization_outputs(tmp_path, kind, suffix):
     site = AWSSite.__new__(AWSSite)
     site._result_job = lambda job: job
     site._snapshot_run_job = lambda job, run_id: job

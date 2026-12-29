@@ -448,17 +448,12 @@ trace variables in the authoring API:
 
 .. code-block:: python
 
-   pressure = xr.DataArray(
-       pressure_values,
+   u = fs.ureg
+   pressure = fs.DataArray(
+       pressure_values * u.Pa,
        dims=("source", "x", "frequency"),
-       coords={
-           "source": ["wind_sea", "swell"],
-           "x": xr.DataArray(x, dims="x", attrs={"units": "m"}),
-           "frequency": xr.DataArray(
-               frequencies, dims="frequency", attrs={"units": "Hz"}
-           ),
-       },
-       attrs={"units": "Pa", "system": "global"},
+       coords={"source": ["wind_sea", "swell"], "x": x * u.m, "frequency": frequencies * u.Hz},
+       attrs={"system": "global"},
    )
 
    sim += fs.GravitySurfaceBC(

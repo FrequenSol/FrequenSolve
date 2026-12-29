@@ -403,6 +403,37 @@ def test_validation_accepts_grid_dimensions_from_registered_frame(tmp_path):
     assert report.ok
 
 
+@pytest.mark.parametrize(
+    "axes, expected",
+    [
+        (("longitude", "latitude"), None),
+        (("lon", "lat"), None),
+        (("latitude", "lon"), None),
+        (("longitude", "lon"), "grid.dims.duplicate"),
+        (("east", "north"), "grid.axis.unsupported"),
+    ],
+)
+def test_geographic_wavefield_grid_axes(tmp_path, axes, expected):
+    sim = SeismicSimulation(
+        name="region", physics="acoustic", dimension=3, project_path=tmp_path
+    )
+    sim.add_coordinate_system(CoordinateSystem.geographic("geo"))
+    job = FrequencyDomainJob(name="wave", simulation=sim, f_list=[1.0])
+    job += WavefieldOutput(
+        field="pressure",
+        system="geo",
+        coords={
+            axes[0]: [0] * ureg.deg,
+            axes[1]: [1] * ureg.deg,
+            "depth": [5] * ureg.km,
+        },
+    )
+    codes = [
+        issue.code for issue in job.validate().errors if issue.code.startswith("grid.")
+    ]
+    assert codes == ([] if expected is None else [expected])
+
+
 def test_validation_accepts_fixed_axis_wavefield_plane_in_3d(tmp_path):
     acquisition = Acquisition()
     acquisition.add_sources(kind="scalar", coords=[[0.5, 0.5, 0.5]])

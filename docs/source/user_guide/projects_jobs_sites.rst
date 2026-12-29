@@ -284,16 +284,21 @@ and is the normal place to request :term:`ParaView output`:
 Spatial point sources
 ~~~~~~~~~~~~~~~~~~~~~
 
-New Cartesian acoustic, elastic, coupled and poroelastic
-``FrequencyDomainJob`` forward solves use compact Gaussian point loads.
+New Cartesian acoustic, elastic, coupled and poroelastic forward solves
+use compact Gaussian point loads for both ``FrequencyDomainJob`` and
+standard ``TimeDomainJob`` sweeps. Omit ``support`` on the source for
+automatic sizing.
 Sauce recomputes the width at each task from the slowest local source speed
 and the largest of the absolute real frequency, ``mesh.adapt.f_low`` and
 ``mesh.adapt.f_adapt``. Mesh settings cap the radius for low frequencies.
-Explicit supports and footprints retain their physical dimensions.
+For constant source geometry across a sweep, pass an explicit
+``support=fs.GaussianSupport(sigma=...)``. Explicit supports and footprints
+retain their physical dimensions.
 
 Use ``point_source="dirac"`` to keep singular loads. Jobs saved without a
 point-source policy retain that behavior. A zero-frequency task with no
 positive mesh frequency also keeps the original load. Frequency derivatives,
+including Hermite reconstruction and high-frequency taper, as well as
 imaging, axisymmetric and 2.5D jobs keep their existing source handling.
 
 The default ``gaussian_amplitude_ratio=0.99`` sets the nominal transfer of an

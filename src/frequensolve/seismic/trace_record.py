@@ -321,29 +321,14 @@ class TraceAccessor:
             Path to the written SEG-Y file.
         """
 
-        import datetime
-        import warnings
-
         import pint
 
-        try:
-            import segyio
-        except ModuleNotFoundError as exc:
-            raise optional_dependency_error(
-                "SEG-Y trace export",
-                extra="seismic-io",
-                dependencies=("segyio",),
-                error=exc,
-            ) from exc
-
         trace = self._trace
-        coordinates = {"length": 1, "arcseconds": 2, "degrees": 3, "DMS": 4}
 
         t_max = kwargs.get("T_max", None)
         preview = kwargs.get("preview", False)
         td = trace.sel(time=slice(None, t_max)) if t_max is not None else trace
         td = td.transpose("time", "receiver")
-        n_samples = td.shape[0]
 
         ureg: pint.UnitRegistry = pint.UnitRegistry()
         coordinate_units, output_unit = _segy_output_unit(units_out, ureg)
@@ -362,94 +347,130 @@ class TraceAccessor:
             receiver_ids = np.arange(1, n_traces + 1)
         field_record = int(kwargs.get("field_record", _source_index(trace)))
 
-        time_samples = np.asarray(td.coords["time"].values, dtype=float)
-        t0 = float(time_samples[0])
-        dt = float(np.mean(np.diff(time_samples)))
-        if not np.allclose(np.diff(time_samples), dt, rtol=1e-6, atol=0.0):
-            raise ValueError("SEG-Y export requires uniformly sampled time")
-        sample_interval = int(round(dt * 1e6))
-        from frequensolve.seismic.trace_conversion import _segy_delay
-
-        delay_ms, delay_scalar = _segy_delay(t0)
-        if abs(sample_interval - dt * 1e6) > 1e-6 * max(1.0, dt * 1e6):
-            warnings.warn(
-                f"SEG-Y stores whole microseconds; the {dt:g} s sample interval "
-                f"is written as {sample_interval} us.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-
-        positions = np.concatenate(
-            [np.asarray(source_coords, dtype=float).ravel(), receiver_coords.ravel()]
+        return _write_segy_traces(
+            file,
+            td,
+            np.broadcast_to(source_coords, (n_traces, len(source_coords))),
+            receiver_coords,
+            np.full(n_traces, field_record),
+            receiver_ids,
+            coordinate_units,
+            preview=preview,
         )
-        scalar, factor = _segy_coordinate_scalar(positions)
 
-        def scaled(value: float) -> int:
-            return int(round(float(value) * factor))
 
-        three_d = receiver_coords.shape[1] == 3
-        now = datetime.datetime.now()
-        source_x = scaled(source_coords[0])
-        source_y = scaled(source_coords[1]) if len(source_coords) == 3 else 0
-        source_depth = scaled(source_coords[-1])
+def _write_segy_traces(
+    file: str | Path,
+    td: DataArray,
+    source_coords: np.ndarray,
+    receiver_coords: np.ndarray,
+    field_records: np.ndarray,
+    channels: np.ndarray,
+    coordinate_units: int,
+    *,
+    preview: bool = False,
+) -> Path:
+    """Write a time-by-trace array with one row of geometry per trace."""
+    import datetime
+    import warnings
 
-        spec = segyio.spec()
-        spec.format = 5
-        spec.samples = time_samples * 1e3
-        spec.sample_rate = sample_interval
-        spec.tracecount = n_traces
+    try:
+        import segyio
+    except ModuleNotFoundError as exc:
+        raise optional_dependency_error(
+            "SEG-Y trace export",
+            extra="seismic-io",
+            dependencies=("segyio",),
+            error=exc,
+        ) from exc
 
-        file = Path(file)
-        with segyio.create(str(file), spec) as f:
-            f.bin[segyio.BinField.MeasurementSystem] = coordinate_units
-            f.bin[segyio.BinField.Interval] = sample_interval
+    from frequensolve.seismic.trace_conversion import _axis, _segy_delay
 
-            for itrace in range(n_traces):
-                receiver = receiver_coords[itrace]
-                f.header[itrace].update(
-                    {
-                        segyio.TraceField.TRACE_SEQUENCE_LINE: itrace + 1,
-                        segyio.TraceField.TRACE_SEQUENCE_FILE: itrace + 1,
-                        segyio.TraceField.FieldRecord: field_record,
-                        segyio.TraceField.TraceNumber: int(receiver_ids[itrace]),
-                        segyio.TraceField.TRACE_SAMPLE_COUNT: n_samples,
-                        segyio.TraceField.TRACE_SAMPLE_INTERVAL: sample_interval,
-                        segyio.TraceField.CoordinateUnits: coordinates["length"],
-                        segyio.TraceField.SourceGroupScalar: scalar,
-                        segyio.TraceField.ElevationScalar: scalar,
-                        segyio.TraceField.DelayRecordingTime: delay_ms,
-                        segyio.TraceField.ScalarTraceHeader: delay_scalar,
-                        segyio.TraceField.SourceX: source_x,
-                        segyio.TraceField.SourceY: source_y,
-                        segyio.TraceField.SourceDepth: source_depth,
-                        segyio.TraceField.GroupX: scaled(receiver[0]),
-                        segyio.TraceField.GroupY: (
-                            scaled(receiver[1]) if three_d else 0
-                        ),
-                        segyio.TraceField.ReceiverGroupElevation: scaled(receiver[-1]),
-                        segyio.TraceField.YearDataRecorded: now.year,
-                        segyio.TraceField.DayOfYear: now.timetuple().tm_yday,
-                        segyio.TraceField.HourOfDay: now.hour,
-                        segyio.TraceField.MinuteOfHour: now.minute,
-                        segyio.TraceField.SecondOfMinute: now.second,
-                    }
-                )
-                f.trace[itrace] = np.asarray(
-                    td.isel(receiver=itrace).values, dtype=np.float32
-                )
+    n_samples, n_traces = td.shape
+    if n_samples < 2 or n_traces == 0:
+        raise ValueError("SEG-Y needs at least one trace with two or more samples")
+    time_samples = _axis(td.coords["time"], "time")
+    t0 = float(time_samples[0])
+    dt = float(np.mean(np.diff(time_samples)))
+    if not np.allclose(np.diff(time_samples), dt, rtol=1e-6, atol=0.0):
+        raise ValueError("SEG-Y export requires uniformly sampled time")
+    sample_interval = int(round(dt * 1e6))
+    if not 1 <= sample_interval <= 65535:
+        raise ValueError("SEG-Y sample interval must fit 1 to 65535 microseconds")
 
-        if preview:
-            with segyio.open(str(file), mode="r", strict=False) as sgy:
-                print(
-                    {
-                        "file": file,
-                        "size_kb": Path(file).stat().st_size / 1024,
-                        "tracecount": sgy.tracecount,
-                        "samples": sgy.samples,
-                        "sample_interval_us": sgy.bin[segyio.BinField.Interval],
-                    }
-                )
-        return file
+    delay_ms, delay_scalar = _segy_delay(t0)
+    if abs(sample_interval - dt * 1e6) > 1e-6 * max(1.0, dt * 1e6):
+        warnings.warn(
+            f"SEG-Y stores whole microseconds; the {dt:g} s sample interval "
+            f"is written as {sample_interval} us.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+    positions = np.concatenate(
+        [np.asarray(source_coords, dtype=float).ravel(), receiver_coords.ravel()]
+    )
+    scalar, factor = _segy_coordinate_scalar(positions)
+
+    def scaled(value: float) -> int:
+        return int(round(float(value) * factor))
+
+    three_d = receiver_coords.shape[1] == 3
+    now = datetime.datetime.now()
+    spec = segyio.spec()
+    spec.format = 5
+    spec.samples = time_samples * 1e3
+    spec.sample_rate = sample_interval
+    spec.tracecount = n_traces
+
+    file = Path(file)
+    with segyio.create(str(file), spec) as f:
+        f.bin[segyio.BinField.MeasurementSystem] = coordinate_units
+        f.bin[segyio.BinField.Interval] = sample_interval
+
+        for itrace in range(n_traces):
+            source = source_coords[itrace]
+            receiver = receiver_coords[itrace]
+            f.header[itrace].update(
+                {
+                    segyio.TraceField.TRACE_SEQUENCE_LINE: itrace + 1,
+                    segyio.TraceField.TRACE_SEQUENCE_FILE: itrace + 1,
+                    segyio.TraceField.FieldRecord: int(field_records[itrace]),
+                    segyio.TraceField.TraceNumber: int(channels[itrace]),
+                    segyio.TraceField.TRACE_SAMPLE_COUNT: n_samples,
+                    segyio.TraceField.TRACE_SAMPLE_INTERVAL: sample_interval,
+                    segyio.TraceField.CoordinateUnits: 1,
+                    segyio.TraceField.SourceGroupScalar: scalar,
+                    segyio.TraceField.ElevationScalar: scalar,
+                    segyio.TraceField.DelayRecordingTime: delay_ms,
+                    segyio.TraceField.ScalarTraceHeader: delay_scalar,
+                    segyio.TraceField.SourceX: scaled(source[0]),
+                    segyio.TraceField.SourceY: scaled(source[1]) if three_d else 0,
+                    segyio.TraceField.SourceDepth: scaled(source[-1]),
+                    segyio.TraceField.GroupX: scaled(receiver[0]),
+                    segyio.TraceField.GroupY: (scaled(receiver[1]) if three_d else 0),
+                    segyio.TraceField.ReceiverGroupElevation: scaled(receiver[-1]),
+                    segyio.TraceField.YearDataRecorded: now.year,
+                    segyio.TraceField.DayOfYear: now.timetuple().tm_yday,
+                    segyio.TraceField.HourOfDay: now.hour,
+                    segyio.TraceField.MinuteOfHour: now.minute,
+                    segyio.TraceField.SecondOfMinute: now.second,
+                }
+            )
+            f.trace[itrace] = np.asarray(td[:, itrace].values, dtype=np.float32)
+
+    if preview:
+        with segyio.open(str(file), mode="r", strict=False) as sgy:
+            print(
+                {
+                    "file": file,
+                    "size_kb": Path(file).stat().st_size / 1024,
+                    "tracecount": sgy.tracecount,
+                    "samples": sgy.samples,
+                    "sample_interval_us": sgy.bin[segyio.BinField.Interval],
+                }
+            )
+    return file
 
 
 def array_to_segy(

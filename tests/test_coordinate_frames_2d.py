@@ -140,6 +140,114 @@ def test_validation_follows_the_solver_plane_of_each_frame(tmp_path):
     ]
 
 
+def test_polar_receiver_directions_round_trip():
+    polar = fs.CoordinateSystem.cylindrical(
+        "ring", origin=[600, 600] * u.m, axis_alignment={"x": "east", "y": "up"}
+    )
+    node = fs.ReceiverNode()
+    node.add_component("radial", "p_velocity", direction=polar.r)
+    node.add_component("tangential", "s_velocity", direction=polar.theta)
+
+    saved = node.to_fs()
+    assert [c["direction"] for c in saved["components"]] == [
+        {"type": "coordinate_axis", "system": "ring", "axis": axis}
+        for axis in ("r", "theta")
+    ]
+    assert fs.ReceiverNode.from_fs(saved).to_fs() == saved
+    assert fs.CoordinateSystem.from_fs(polar.to_fs()).theta == polar.theta
+
+
+def test_coordinate_directions_require_a_named_frame_and_matching_axis():
+    local = fs.CoordinateSystem.cartesian("survey")
+    assert [local.x, local.y, local.z] == [
+        fs.Direction.axis_direction(axis, system="survey") for axis in "xyz"
+    ]
+    assert fs.CoordinateSystem.spherical("earth").phi == fs.Direction.axis_direction(
+        "phi", system="earth"
+    )
+    with pytest.raises(AttributeError, match="has no 'r' axis"):
+        _ = local.r
+    with pytest.raises(ValueError, match="named coordinate system"):
+        _ = fs.CoordinateSystem().x
+
+
+@pytest.mark.parametrize("positive", ["up", "down"])
+def test_model_surface_receiver_directions(tmp_path, positive):
+    sim = fs.Project(name="line", path=tmp_path / "line").new_simulation(
+        name="hill", physics="elastic", dimension=2
+    )
+    ground = sim.model_surface("hilltop", name="ground", normal=positive)
+    frame = ground.coordinate_system
+    assert frame.normal == positive
+    assert ground.normal == frame.z
+    assert ground.tangent == frame.x
+
+    device = fs.ReceiverNode()
+    device.add_component("vn", "velocity", direction=ground.normal)
+    device.add_component("vt", "velocity", direction=ground.tangent)
+    saved = device.to_fs()
+    assert [c["direction"] for c in saved["components"]] == [
+        {"type": "coordinate_axis", "system": "ground", "axis": name}
+        for name in ("z", "x")
+    ]
+    assert fs.ReceiverNode.from_fs(saved).to_fs() == saved
+
+
+def test_surface_directions_follow_renamed_axes_in_3d(tmp_path):
+    from frequensolve.geometry.frame import Axis
+
+    sim = fs.Project(name="field", path=tmp_path / "field").new_simulation(
+        name="slope", physics="elastic", dimension=3
+    )
+    ground = sim.model_surface(
+        "top",
+        axes=[
+            Axis("inline", direction="x"),
+            Axis("crossline", direction="y"),
+            Axis("height", direction="z", positive="up"),
+        ],
+    )
+    assert ground.tangent_x == ground.tangent
+    assert [d.axis for d in (ground.tangent_x, ground.tangent_y, ground.normal)] == [
+        "inline",
+        "crossline",
+        "height",
+    ]
+
+
+def test_geographic_receiver_directions_use_physical_axes(tmp_path):
+    sim = fs.Project(name="earth", path=tmp_path / "earth").new_simulation(
+        name="region", physics="acoustic", dimension=3
+    )
+    geo = fs.CoordinateSystem.geographic("region")
+    sim += geo
+    assert geo.storage_axis_names() == ["lon", "lat", "depth"]
+    node = fs.ReceiverNode()
+    directions = (geo.east, geo.north, geo.down, geo.up)
+    for name, direction in zip(("ve", "vn", "vd", "vu"), directions):
+        node.add_component(name, "velocity", direction=direction)
+    assert [c["direction"] for c in node.to_fs()["components"]] == [
+        {"type": "coordinate_axis", "system": "region", "axis": name}
+        for name in ("east", "north", "down", "up")
+    ]
+    restored = fs.ReceiverNode.from_fs(node.to_fs())
+    assert restored.components[-1].direction == geo.up
+    assert fs.CoordinateSystem.from_fs(geo.to_fs()).north == geo.north
+    acq = fs.Acquisition()
+    acq.add_sources(kind="pressure_monopole", coords=[[0, 0, 0]] * u.km)
+    acq.add_receiver_group("stations", node, coords=[[1, 0, 0]] * u.km)
+    sim += acq
+    assert _codes(sim) == []
+    node.add_component(
+        "bad",
+        "velocity",
+        direction=fs.Direction.axis_direction("depth", system="region"),
+    )
+    assert _codes(sim) == ["direction.axis.unsupported"]
+    with pytest.raises(AttributeError, match="has no 'east' axis"):
+        _ = fs.CoordinateSystem.cartesian("local").east
+
+
 def test_surface_frame_receiver_axes_follow_the_surface(tmp_path):
     surface = fs.CoordinateSystem.surface("seafloor", "sea")
     assert _codes(_simulation(tmp_path / "a", surface, "x", "z", "down")[0]) == []

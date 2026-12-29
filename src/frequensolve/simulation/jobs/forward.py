@@ -64,8 +64,95 @@ def _phase_derivative_order(value: int) -> int:
     return order
 
 
+def _reconstruction_method(value: str) -> Literal["standard", "hermite"]:
+    method = str(value).lower()
+    if method == "standard":
+        return "standard"
+    if method == "hermite":
+        return "hermite"
+    raise ValueError("reconstruction must be 'standard' or 'hermite'")
+
+
+class _SpectralForwardJob(BaseJob):
+    """Shared spatial loading for individual frequencies and reconstructed traces."""
+
+    point_source: Literal["auto", "dirac"]
+    gaussian_amplitude_ratio: float
+
+    @staticmethod
+    def _read_point_source(d: dict) -> tuple[Literal["auto", "dirac"], float]:
+        # Old forward jobs omitted this policy and used singular point loads.
+        policy = d.get("point_source", {"type": "dirac"})
+        if (
+            not isinstance(policy, dict)
+            or policy.get("type") not in ("dirac", "gaussian")
+            or policy.keys() - {"type", "amplitude_ratio"}
+        ):
+            raise ValueError("Invalid frequency-domain point_source policy")
+        return (
+            "auto" if policy["type"] == "gaussian" else "dirac",
+            policy.get("amplitude_ratio", 0.99),
+        )
+
+    def _validate_point_source(self) -> None:
+        if self.point_source not in ("auto", "dirac"):
+            raise ValueError("point_source must be auto or dirac")
+        ratio = self.gaussian_amplitude_ratio
+        if not isinstance(ratio, (int, float, np.floating)) or not 0 < ratio < 1:
+            raise ValueError(
+                "gaussian_amplitude_ratio must lie strictly between 0 and 1"
+            )
+
+    def _automatic_point_sources(self) -> bool:
+        """Limit the policy to Cartesian forward workflows with volume support."""
+        self._validate_point_source()
+        if self.point_source == "dirac" or self.workflow != "forward":
+            return False
+        sim = cast("SeismicSimulation", self.simulation)
+        overrides = self.simulation_overrides
+        return (
+            overrides.get("dimension", sim.dimension) in (2, 3)
+            and not overrides.get("axisymmetric", sim.axisymmetric)
+            and overrides.get("physics", sim.physics)
+            in {
+                "acoustic",
+                "anisotropic_acoustic",
+                "elastic",
+                "coupled",
+                "coupled_aep",
+                "poroelastic",
+            }
+        )
+
+    def to_fs(
+        self, ctx: Optional[ExportContext] = None, *, project_relative: bool = False
+    ) -> dict:
+        """Apply the same spatial load policy to both kinds of frequency sweep."""
+
+        payload = super().to_fs(ctx, project_relative=project_relative)
+        if self._automatic_point_sources():
+            payload["point_source"] = {
+                "type": "gaussian",
+                "amplitude_ratio": float(self.gaussian_amplitude_ratio),
+            }
+        return payload
+
+    @staticmethod
+    def _fingerprint_job_payload(
+        job_data: dict[str, Any], *, include_frequencies: bool = False
+    ) -> dict[str, Any]:
+        payload = BaseJob._fingerprint_job_payload(
+            job_data, include_frequencies=include_frequencies
+        )
+        if "point_source" in job_data:
+            payload["point_source"] = job_data["point_source"]
+        if "patches" in job_data:
+            payload["patches"] = job_data["patches"]
+        return payload
+
+
 @register_class
-class FrequencyDomainJob(BaseJob):
+class FrequencyDomainJob(_SpectralForwardJob):
     """Forward job that solves explicitly requested frequency samples.
 
     Args:
@@ -345,47 +432,12 @@ class FrequencyDomainJob(BaseJob):
         result["Acquisition"] = copy.deepcopy(self._motion_compilation[1])
         return result
 
-    def _validate_point_source(self) -> None:
-        if self.point_source not in ("auto", "dirac"):
-            raise ValueError("point_source must be auto or dirac")
-        ratio = self.gaussian_amplitude_ratio
-        if not isinstance(ratio, (int, float, np.floating)) or not 0 < ratio < 1:
-            raise ValueError(
-                "gaussian_amplitude_ratio must lie strictly between 0 and 1"
-            )
-
-    def _automatic_point_sources(self) -> bool:
-        """Limit the policy to Cartesian forward workflows with volume support."""
-        self._validate_point_source()
-        if self.point_source == "dirac" or self.workflow != "forward":
-            return False
-        sim = cast("SeismicSimulation", self.simulation)
-        overrides = self.simulation_overrides
-        return (
-            overrides.get("dimension", sim.dimension) in (2, 3)
-            and not overrides.get("axisymmetric", sim.axisymmetric)
-            and overrides.get("physics", sim.physics)
-            in {
-                "acoustic",
-                "anisotropic_acoustic",
-                "elastic",
-                "coupled",
-                "coupled_aep",
-                "poroelastic",
-            }
-        )
-
     def to_fs(
         self, ctx: Optional[ExportContext] = None, *, project_relative: bool = False
     ) -> dict:
         """Serialize the requested derivative order using Sauce's job contract."""
 
         payload = super().to_fs(ctx, project_relative=project_relative)
-        if self._automatic_point_sources():
-            payload["point_source"] = {
-                "type": "gaussian",
-                "amplitude_ratio": float(self.gaussian_amplitude_ratio),
-            }
         if self.phase_derivatives:
             payload["derivative_order"] = self.phase_derivatives
             payload["source_derivative"] = self.source_derivative
@@ -491,14 +543,7 @@ class FrequencyDomainJob(BaseJob):
 
         moving = d.get("source_motion")
         acquisition_motion = d.get("acquisition_motion", {})
-        # Old forward jobs omitted this policy and used singular point loads.
-        policy = d.get("point_source", {"type": "dirac"})
-        if (
-            not isinstance(policy, dict)
-            or policy.get("type") not in ("dirac", "gaussian")
-            or policy.keys() - {"type", "amplitude_ratio"}
-        ):
-            raise ValueError("Invalid frequency-domain point_source policy")
+        point_source, ratio = cls._read_point_source(d)
         job = cls(
             name=d["name"],
             simulation=sim,
@@ -509,8 +554,8 @@ class FrequencyDomainJob(BaseJob):
             k_units=d.get("k_units"),
             phase_derivatives=phase_derivatives,
             source_derivative=d.get("source_derivative", "total"),
-            point_source="auto" if policy["type"] == "gaussian" else "dirac",
-            gaussian_amplitude_ratio=policy.get("amplitude_ratio", 0.99),
+            point_source=point_source,
+            gaussian_amplitude_ratio=ratio,
             receiver_times=acquisition_motion.get("receiver_times"),
             source=None if moving is None else TimeFunction.from_fs(moving["source"]),
             source_motion=(
@@ -539,22 +584,9 @@ class FrequencyDomainJob(BaseJob):
 
         return PatchSet.from_dict(payload)
 
-    @staticmethod
-    def _fingerprint_job_payload(
-        job_data: dict[str, Any], *, include_frequencies: bool = False
-    ) -> dict[str, Any]:
-        payload = BaseJob._fingerprint_job_payload(
-            job_data, include_frequencies=include_frequencies
-        )
-        if "point_source" in job_data:
-            payload["point_source"] = job_data["point_source"]
-        if "patches" in job_data:
-            payload["patches"] = job_data["patches"]
-        return payload
-
 
 @register_class
-class TimeDomainJob(BaseJob):
+class TimeDomainJob(_SpectralForwardJob):
     """Forward job defined by a uniform frequency sweep for time traces.
 
     Args:
@@ -592,6 +624,13 @@ class TimeDomainJob(BaseJob):
             from zero through four. Hermite reconstruction and a nonzero
             ``high_frequency_taper`` require at least first order and enable it
             automatically.
+        point_source: Use automatic compact Gaussian support for ordinary
+            Cartesian seismic sweeps. Use ``"dirac"`` for singular point loads.
+            Explicit source supports take precedence. Derivative workflows
+            (including Hermite and high-frequency taper) keep their own loads.
+        gaussian_amplitude_ratio: Nominal Gaussian transfer at the shortest
+            wavelength. The solver sizes the support at each frequency with
+            the same mesh frequency floor as ``FrequencyDomainJob``.
 
     Frequencies (``f_max``, ``f_min``, ``df``, ``laplace`` and
     ``high_frequency_taper``) and times (``T_max`` and ``interpolation_time_shift``)
@@ -626,13 +665,16 @@ class TimeDomainJob(BaseJob):
         interpolation_time_shift: float = 0.0,
         phase_derivatives: int = 0,
         *,
+        point_source: Literal["auto", "dirac"] = "auto",
+        gaussian_amplitude_ratio: float = 0.99,
         preserve_task_outputs: bool = False,
-        simulation_overrides=None,
-    ):
+        simulation_overrides: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.point_source = point_source
+        self.gaussian_amplitude_ratio = gaussian_amplitude_ratio
+        self._validate_point_source()
         if damping_factor is not None and laplace is not None:
             raise ValueError("Specify only one of damping_factor or laplace")
-        if df is None and T_max is None:
-            raise ValueError("TimeDomainJob requires either df or T_max")
         # The sweep is derived from these inputs, so it has units exactly when
         # each nonzero input that shapes it had units.
         sweep_has_units = not any(
@@ -652,14 +694,14 @@ class TimeDomainJob(BaseJob):
             if T_max <= 0:
                 raise ValueError("T_max must be positive")
             df = 1.0 / T_max
+        if df is None:
+            raise ValueError("TimeDomainJob requires either df or T_max")
         if df <= 0:
             raise ValueError("df must be positive")
         if f_max <= f_min:
             raise ValueError("f_max must be greater than f_min")
         phase_derivatives = _phase_derivative_order(phase_derivatives)
-        reconstruction = str(reconstruction).lower()
-        if reconstruction not in {"standard", "hermite"}:
-            raise ValueError("reconstruction must be 'standard' or 'hermite'")
+        reconstruction = _reconstruction_method(reconstruction)
         if sample_every is None:
             sample_every = 4 if reconstruction == "hermite" else 1
         if isinstance(sample_every, bool) or not isinstance(sample_every, Integral):
@@ -728,7 +770,7 @@ class TimeDomainJob(BaseJob):
                 [_known(f) for f in f_list.tolist()] if sweep_has_units else f_list
             ),
             simulation_overrides=(
-                {} if simulation_overrides is None else simulation_overrides
+                {} if simulation_overrides is None else dict(simulation_overrides)
             ),
             outputs=JobOutputs(outputs),
             k_list=k_list,
@@ -798,7 +840,7 @@ class TimeDomainJob(BaseJob):
         f_min = float(np.real(f_list[0]))
         f_max = float(np.real(f_list[-1]))
         reconstruction = d.get("time_reconstruction") or {}
-        method = str(reconstruction.get("method", "standard"))
+        method = _reconstruction_method(reconstruction.get("method", "standard"))
         workflow = str(d.get("workflow", "forward"))
         phase_derivatives = (
             int(d.get("derivative_order", 1)) if workflow == "forward_df" else 0
@@ -814,9 +856,7 @@ class TimeDomainJob(BaseJob):
         df = float(reconstruction.get("target_df", np.real(f_list[1] - f_list[0])))
         laplace = float(np.imag(f_list[0]))
         if method == "standard":
-            expected = np.arange(f_min, f_max + df / 2, df)
-            if laplace != 0.0:
-                expected = expected + 1j * laplace
+            expected = np.arange(f_min, f_max + df / 2, df) + 1j * laplace
             if not np.allclose(f_list, expected):
                 raise ValueError("Frequency list does not appear to be uniform")
 
@@ -826,8 +866,11 @@ class TimeDomainJob(BaseJob):
             project_path=project_path or d.get("project_path"),
             source_project=d.get("project_path"),
         )
+        point_source, ratio = cls._read_point_source(d)
         job = cls(
             name=d["name"],
+            point_source=point_source,
+            gaussian_amplitude_ratio=ratio,
             simulation=sim,
             f_min=f_min,
             f_max=f_max,

@@ -11,6 +11,7 @@ import xarray as xr
 
 from frequensolve.geometry.frame import (
     _AXIS_ALIASES,
+    _GEOGRAPHIC_RECEIVER_AXES,
     Axis,
     CoordinateSystem,
     CoordinateValue,
@@ -403,6 +404,19 @@ def _validate_grid_axes(
     ctx: _ValidationContext,
 ) -> None:
     allowed = _active_axes(ctx, system)
+    frame = _coordinate_system_for_axes(ctx, system)
+    if frame is not None and frame.type == "geographic":
+        # Accept the storage names as well as the long geographic grid names.
+        aliases = {"lon": "longitude", "lat": "latitude"}
+        names = [aliases.get(axis, axis) for axis in axes]
+        if len(set(names)) < len(set(axes)):
+            ctx.report.error(
+                "grid.dims.duplicate",
+                "A geographic grid cannot use both names for the same axis.",
+                path=f"{path}.dims",
+            )
+        axes = names
+        allowed = [aliases.get(axis, axis) for axis in allowed]
     unsupported = [axis for axis in axes if _axis_index(allowed, axis) is None]
     if unsupported:
         ctx.report.error(
@@ -945,7 +959,15 @@ def _validate_direction_axis(
     channels read as the hoop direction.
     """
 
-    frame = ctx.systems.get(str(system)) if system not in {None, "", "global"} else None
+    frame = _coordinate_system_for_axes(ctx, system)
+    if isinstance(frame, CoordinateSystem) and frame.type == "geographic":
+        if axis.lower() not in _GEOGRAPHIC_RECEIVER_AXES:
+            ctx.report.error(
+                "direction.axis.unsupported",
+                f"Geographic receiver direction {axis!r} must be east, north, down or up.",
+                path=f"{path}.axis",
+            )
+        return
     if not isinstance(frame, CoordinateSystem) or frame.type not in {
         "cartesian",
         "cylindrical",

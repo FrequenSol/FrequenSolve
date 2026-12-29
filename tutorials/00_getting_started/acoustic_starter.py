@@ -56,9 +56,8 @@ def build_starter(directory: Path):
 
     acquisition = fs.Acquisition()
     acquisition.add_sources(kind="scalar", coords=[[0.5, 0.025]] * u.km)
-    receiver = fs.ReceiverNode(name="hydrophone")
-    receiver.add_component(name="p", field="pressure")
-    receiver_coordinates = [[x, 0.05] for x in np.linspace(0.0, 1.0, 101)]
+    receiver = fs.ReceiverNode(name="hydrophone", components={"p": "pressure"})
+    receiver_coordinates = np.linspace([0, 0.05], [1, 0.05], 101)
     acquisition.add_receiver_group(
         name="surface",
         device=receiver,
@@ -107,8 +106,7 @@ def submit(directory: Path, profile: str):
         )
         return result
     print("Run completed.")
-    for output in result.output_files(base="pressure", suffix=".vtu", existing=True):
-        print(output)
+    print(result.output_file("pressure"))
     return result
 
 

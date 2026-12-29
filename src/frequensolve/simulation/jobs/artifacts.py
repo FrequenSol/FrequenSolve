@@ -255,6 +255,23 @@ class RunMetadata:
         ]
         return paths
 
+    def output_file(
+        self,
+        base: Optional[Union[str, Path]] = None,
+        *,
+        kind: Optional[str] = None,
+        suffix: Optional[Union[str, Sequence[str]]] = None,
+    ) -> Path:
+        """Return one local output, using the filters of :meth:`output_files`.
+
+        Raises:
+            ValueError: More than one reported file matches.
+            FileNotFoundError: No match is available locally. Use the run
+                result's ``output_file`` to retrieve a remote output.
+        """
+        files = self.output_files(base=base, kind=kind, suffix=suffix)
+        return _unique_output_file(files, base)
+
     def output_files(
         self,
         *,
@@ -1806,6 +1823,23 @@ def _relative_to(path: Path, base: Optional[Path]) -> str:
         return str(path)
 
 
+def _unique_output_file(
+    files: Sequence[Path], base: Optional[Union[str, Path]]
+) -> Path:
+    """Check the full inventory before checking local availability."""
+    label = f"output {str(base)!r}" if base is not None else "output"
+    if len(files) > 1:
+        raise ValueError(
+            f"Found {len(files)} files matching {label}. "
+            "Narrow the selection with kind or suffix, or use output_files()."
+        )
+    if not files or not files[0].is_file():
+        raise FileNotFoundError(
+            f"No local file matching {label}. Check the request and output_files()."
+        )
+    return files[0]
+
+
 def _normalize_base(base: Optional[Union[str, Path]]) -> Optional[str]:
     if base is None:
         return None
@@ -1832,20 +1866,55 @@ def _normalize_kind(kind: Optional[str]) -> Optional[str]:
     return normalized or None
 
 
+_VTK_SUFFIXES = (
+    ".vtk",
+    ".vtu",
+    ".vtr",
+    ".vtp",
+    ".vts",
+    ".pvd",
+    ".pvtu",
+    ".pvtr",
+    ".pvtp",
+    ".pvts",
+)
+
+
+def _matches_visualization_output(
+    job: Any, kind: Optional[str], suffix: Optional[Union[str, tuple[str, ...]]]
+) -> bool:
+    """Whether the requested filters allow visualization output retrieval."""
+    normalized = _normalize_kind(kind)
+    available = _VTK_SUFFIXES + (".xmf",)
+    if (
+        normalized not in {None, "visualization", "xdmf"}
+        and f".{normalized}" not in available
+    ):
+        return False
+    suffixes = (suffix,) if isinstance(suffix, str) else suffix
+    if suffixes and not any(not s or s.lower().endswith(available) for s in suffixes):
+        return False
+    # Acquisition geometry and regional time-step meshes are visualization
+    # products even when the job has no explicit VtkOutput requests.
+    if (
+        normalized
+        or suffixes
+        or getattr(getattr(job, "outputs", None), "paraview", None)
+    ):
+        return True
+    metadata = getattr(job, "run_metadata", None)
+    return any(a.role == "visualization" for a in getattr(metadata, "artifacts", ()))
+
+
 def _kind_suffixes(kind: Optional[str]) -> tuple[str, ...]:
     normalized = _normalize_kind(kind)
     if normalized is None:
         return ()
     if normalized == "vtk":
-        return (".vtk", ".vtu", ".vtr", ".vtp", ".vts")
+        return _VTK_SUFFIXES
     if normalized == "xdmf":
         return (".xmf",)
-    if normalized in {
-        "vtu",
-        "vtr",
-        "vtp",
-        "vts",
-        "vtk",
+    if f".{normalized}" in _VTK_SUFFIXES or normalized in {
         "h5",
         "hdf5",
         "json",

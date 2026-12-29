@@ -1566,7 +1566,7 @@ def test_transient_paraview_roundtrip(tmp_path, format):
         (fs.VtkOutput(), "explicit fields"),
         (fs.VtkOutput(fields=["pressure"], parts=["im"]), "real"),
         (fs.VtkOutput(fields=["pressure"], post_process=True), "post_process"),
-        (fs.VtkOutput(fields=["pressure"], execute_on="adapt"), "TimeOutput"),
+        (fs.VtkOutput(fields=["pressure"], execute_on="special"), "TimeOutput"),
         (fs.VtkOutput(fields=["pressure"], format="vtr"), "VTU and XDMF"),
     ],
 )
