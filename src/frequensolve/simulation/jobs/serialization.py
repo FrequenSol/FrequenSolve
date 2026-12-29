@@ -366,6 +366,9 @@ class JobSerializationMixin:
             [
                 "Outputs",
                 "Eikonal",
+                "Gravity",
+                "reference_model",
+                "_gravity_input",
                 "Time",
                 "Image",
                 "control_sensitivities",

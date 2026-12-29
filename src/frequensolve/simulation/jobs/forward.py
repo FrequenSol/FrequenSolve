@@ -22,6 +22,8 @@ from typing import (
     cast,
 )
 
+from frequensolve.model.model import ModelBase
+
 if TYPE_CHECKING:
     from xarray import DataArray
 
@@ -155,6 +157,10 @@ class _SpectralForwardJob(BaseJob):
 class FrequencyDomainJob(_SpectralForwardJob):
     """Forward job that solves explicitly requested frequency samples.
 
+    With ``reference_model``, local runs solve a second fixed model with the
+    same acquisition. Open the job's traces to read the physical difference.
+    Both solves use the stationary point loads of the imaging operator.
+
     Args:
         name: Job name used in project paths and serialized payloads.
         simulation: Simulation object to run.
@@ -165,6 +171,7 @@ class FrequencyDomainJob(_SpectralForwardJob):
         k_list: Optional signed physical Fourier wavenumbers for 2.5D jobs.
         k_weights: Optional quadrature weights paired with ``k_list``.
         k_units: Optional units for ``k_list`` and ``k_weights``.
+        reference_model: Optional fixed model for differential receiver traces.
         patches: Optional ``PatchSet`` dispatched by ``site.run`` into ordinary
             child jobs. The returned composite exposes ``jobs`` and ``runs``.
         source: Temporal multiplier for one moving physical source. Supply with
@@ -216,6 +223,7 @@ class FrequencyDomainJob(_SpectralForwardJob):
         source: TimeFunction | None = None,
         source_motion: SourceMotion | None = None,
         receiver_times: Any = None,
+        reference_model: Optional[ModelBase] = None,
     ) -> None:
         from frequensolve.simulation.source_motion import SourceMotion, _motion_array
         from frequensolve.simulation.time import TimeFunction
@@ -249,6 +257,21 @@ class FrequencyDomainJob(_SpectralForwardJob):
                 raise TypeError("patches must be a PatchSet")
             if simulation.mesh is not None and simulation.mesh.root_patch is not None:
                 raise ValueError("Patch forward jobs require the parent simulation")
+        if reference_model is not None:
+            if (
+                not isinstance(reference_model, ModelBase)
+                or reference_model.dimension != simulation.dimension
+            ):
+                raise ValueError("Select a reference model of the simulation dimension")
+            if patches is not None or source_motion is not None:
+                raise ValueError(
+                    "Use a fixed acquisition and full survey with a reference model"
+                )
+        # Differential data must use the same stationary source support as
+        # the imaging operator, for both the current and reference surveys.
+        if reference_model is not None:
+            self.point_source = "dirac"
+        self.reference_model = reference_model
         self.patches = patches
 
         workflow = "forward_df" if phase_derivatives else "forward"
@@ -438,6 +461,10 @@ class FrequencyDomainJob(_SpectralForwardJob):
         """Serialize the requested derivative order using Sauce's job contract."""
 
         payload = super().to_fs(ctx, project_relative=project_relative)
+        if self.reference_model is not None:
+            payload["reference_model"] = self.reference_model.to_fs(
+                ctx.child("reference") if ctx else None
+            )
         if self.phase_derivatives:
             payload["derivative_order"] = self.phase_derivatives
             payload["source_derivative"] = self.source_derivative
@@ -460,6 +487,30 @@ class FrequencyDomainJob(_SpectralForwardJob):
                 ),
             }
         return payload
+
+    def _reference_job(self):
+        """Use identical acquisition, solver settings, and frequency samples."""
+        if self.reference_model is None:
+            raise ValueError("No fixed reference model")
+        sim = copy.deepcopy(self.simulation)
+        sim.name = f"{sim.name}__{self.name}__reference"
+        sim._file = sim._save_path()
+        sim.model = copy.deepcopy(self.reference_model)
+        return FrequencyDomainJob(
+            self.name,
+            sim,
+            self.f_list,
+            outputs=copy.deepcopy(self.outputs),
+            k_list=self.k_list,
+            k_weights=self.k_weights,
+            k_units=self.k_units,
+            phase_derivatives=self.phase_derivatives,
+            source_derivative=self.source_derivative,
+            point_source=self.point_source,
+            gaussian_amplitude_ratio=self.gaussian_amplitude_ratio,
+            simulation_overrides=copy.deepcopy(self.simulation_overrides),
+            receiver_times=self.receiver_times,
+        )
 
     def _run_composite(
         self,
@@ -557,6 +608,11 @@ class FrequencyDomainJob(_SpectralForwardJob):
             point_source=point_source,
             gaussian_amplitude_ratio=ratio,
             receiver_times=acquisition_motion.get("receiver_times"),
+            reference_model=(
+                ModelBase.from_fs(d["reference_model"])
+                if "reference_model" in d
+                else None
+            ),
             source=None if moving is None else TimeFunction.from_fs(moving["source"]),
             source_motion=(
                 None if moving is None else SourceMotion.from_fs(moving["motion"])
@@ -565,6 +621,10 @@ class FrequencyDomainJob(_SpectralForwardJob):
                 None if d.get("patches") is None else cls._restore_patches(d["patches"])
             ),
         )
+        if job.reference_model is not None:
+            from frequensolve.simulation.simulation import _bind_property_project_root
+
+            _bind_property_project_root(job.reference_model, job.project_path)
         job._restore_simulation_overrides(d)
         if moving is not None:
             job.simulation_overrides = copy.deepcopy(moving.get("base_overrides", {}))

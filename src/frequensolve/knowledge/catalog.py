@@ -127,6 +127,7 @@ _EXPECTED_MATERIAL_REQUIREMENTS = {
     "poroelastic": _POROELASTIC_MATERIAL,
     "poroelastic_axisym": _POROELASTIC_MATERIAL,
     "em": ("not-cataloged", None, ()),
+    "gravity": ("cataloged", "gravity", ("rho",)),
 }
 
 __all__ = [

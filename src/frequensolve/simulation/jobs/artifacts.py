@@ -1246,11 +1246,9 @@ class TraceOutputHandle:
 
         from frequensolve.seismic.traces import TraceDataset
 
-        manifest = TraceManifest.from_job(
-            self.job,
-            project_path=project_path,
+        return TraceDataset.from_job(
+            self.job, upscale=upscale, project_path=project_path
         )
-        return TraceDataset.from_manifest(manifest, upscale=upscale)
 
     def to_fs(self) -> Dict[str, Any]:
         """Serialize the current receiver trace manifest.

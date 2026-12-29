@@ -222,7 +222,7 @@ class HVProblem:
     receiver lines, and grid/profile or frozen meshed material controls. No source
     controls, spectral derivatives, preprocessing or receiver projections are
     supported. The native receiver adapter validates line geometry. Gradients
-    use frozen DPG Gram matrices. Use Galerkin for a full discretized derivative.
+    use frozen Gram matrices with the default frequency solver.
     Frequency weights multiply both values and covectors.
     """
 

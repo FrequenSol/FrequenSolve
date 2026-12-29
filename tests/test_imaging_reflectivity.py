@@ -340,7 +340,7 @@ def test_capabilities_reject_galerkin_and_accept_relaxed_assembly(tmp_path, fake
     _rejected(
         tmp_path,
         fake,
-        r"Discretization\(method='DPG'\) \(got 'Galerkin'\)",
+        "default discretization",
         prepare=galerkin,
     )
 

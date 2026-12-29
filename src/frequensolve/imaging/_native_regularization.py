@@ -658,6 +658,15 @@ def bind_workflow_regularization(
             spec = NativeRegularization(spec)
         if isinstance(spec, (Tikhonov, TV)) and spec.alpha == 0:
             return
+        if isinstance(spec, Tikhonov) and getattr(
+            problem, "propagation_domain", None
+        ) in ("steady", "joint"):
+            from frequensolve.units import using_unit_defaults
+
+            from ._steady_problem import stationary_tikhonov
+
+            with using_unit_defaults(problem.simulation.unit_defaults()):
+                spec = stationary_tikhonov(spec, space)
         if isinstance(spec, (Tikhonov, TV, TGV)):
             reference = getattr(spec, "reference", None)
             if reference is not None and not isinstance(reference, ControlState):

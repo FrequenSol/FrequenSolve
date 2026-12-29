@@ -98,6 +98,7 @@ class UnitRegistryProxy:
     def _load(self) -> "pint.UnitRegistry":
         if self._registry is None:
             self._registry = _load_pint().UnitRegistry()
+            self._registry.define("Eotvos = 1e-9 / second ** 2 = Eötvös")
         return self._registry
 
     def __getattr__(self, name: str) -> Any:

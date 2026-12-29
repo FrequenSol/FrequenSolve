@@ -142,10 +142,10 @@ def _validate_formulation(
         }
     if physics not in supported:
         report.error(
-            "discretization.method.incompatible",
-            f"Galerkin discretization is not supported by physics {physics!r}.",
-            path="discretization.method",
-            hint="Use acoustic, elastic, or coupled physics, or use TransientJob for Biot Galerkin.",
+            "discretization.incompatible",
+            f"The discretization override is incompatible with physics {physics!r}.",
+            path="discretization",
+            hint="Remove the override to use the default discretization.",
         )
 
     # With the default Solver/solver "auto" the backend selects MUMPS and a
@@ -648,7 +648,21 @@ def _validate_acquisition(acquisition: Any, ctx: _ValidationContext) -> None:
                 f"Receiver group references unknown survey {survey!r}.",
                 path=f"acquisition.receiver_groups[{index}].sampling.survey",
             )
-    if source_geometry is None:
+    if ctx.simulation.physics == "gravity":
+        if (
+            source_geometry is not None
+            or getattr(acquisition, "boundary_loadings", None)
+            or any(
+                key in acquisition.extra
+                for key in ("impedance_sources", "equivalent_sources")
+            )
+            or ctx.simulation.BCs
+        ):
+            ctx.report.error(
+                "gravity.loading",
+                "Free-space gravity uses density alone. Remove sources and boundary conditions.",
+            )
+    elif source_geometry is None:
         if not getattr(acquisition, "boundary_loadings", None) and not getattr(
             acquisition, "extra", {}
         ).get("impedance_sources"):

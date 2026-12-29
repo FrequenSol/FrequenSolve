@@ -1191,8 +1191,125 @@ class MeshPropertySpace:
         return spaces
 
 
+@dataclass
+class _VolumeNodes:
+    """Local nodal basis on a fixed volume mesh, evaluated by the integration tree."""
+
+    nodes: np.ndarray
+    connectivity: list
+    coefficients: np.ndarray
+    constraints: list = field(default_factory=list)
+    kind: str = field(default="volume_nodes", init=False)
+    coordinate_system: str = field(default="global", init=False)
+
+    def __post_init__(self):
+        self.nodes = np.asarray(self.nodes, dtype=float)
+        self.coefficients = np.asarray(self.coefficients, dtype=float)
+        self.constraints = [
+            (int(i), tuple((int(k), float(w)) for k, w in terms))
+            for i, terms in self.constraints
+        ]
+        if (
+            self.nodes.shape != (self.coefficients.size + len(self.constraints), 3)
+            or self.coefficients.ndim != 1
+            or not self.coefficients.size
+        ):
+            raise ValueError("Expected one coefficient per xyz material node")
+        if (
+            not np.isfinite(self.nodes).all()
+            or not np.isfinite(self.coefficients).all()
+        ):
+            raise ValueError("Material nodes and coefficients must be finite")
+        self.connectivity = [np.asarray(b, dtype=np.int64) for b in self.connectivity]
+        if not self.connectivity or any(
+            b.ndim != 2
+            or b.shape[1] not in (4, 5, 6, 8)
+            or not b.size
+            or b.min() < 0
+            or b.max() >= len(self.nodes)
+            for b in self.connectivity
+        ):
+            raise ValueError("Invalid material mesh connectivity")
+
+        last = -1
+        for i, terms in self.constraints:
+            if (
+                i <= last
+                or i >= len(self.nodes)
+                or any(k < 0 or k >= i or not w > 0 for k, w in terms)
+                or not np.isclose(sum(w for k, w in terms), 1.0)
+            ):
+                raise ValueError("Invalid hanging-node constraint")
+            last = i
+
+    @property
+    def size(self):
+        return len(self.coefficients)
+
+    @property
+    def free(self):
+        mask = np.ones(len(self.nodes), dtype=bool)
+        for i, _ in self.constraints:
+            mask[i] = False
+        return mask
+
+    def prolongation(self):
+        """Map independent coefficients to all nodes including coarse traces."""
+        from scipy.sparse import csr_matrix, eye
+
+        if not self.constraints:
+            return eye(self.size, format="csr")
+        constrained = dict(self.constraints)
+        entries = []
+        col = 0
+        for i in range(len(self.nodes)):
+            if i not in constrained:
+                entries.append({col: 1.0})
+                col += 1
+            else:
+                row = {}
+                for k, w in constrained[i]:
+                    for j, b in entries[k].items():
+                        row[j] = row.get(j, 0.0) + w * b
+                entries.append(row)
+        indices = [k for row in entries for k in row]
+        weights = [v for row in entries for v in row.values()]
+        return csr_matrix(
+            (weights, indices, np.cumsum([0] + list(map(len, entries)))),
+            shape=(len(self.nodes), self.size),
+        )
+
+    def with_coefficients(self, coefficients):
+        return replace(self, coefficients=coefficients)
+
+    def to_fs(self):
+        return dict(
+            kind=self.kind,
+            nodes=self.nodes.tolist(),
+            constraints=[
+                [i, [list(pair) for pair in row]] for i, row in self.constraints
+            ],
+            connectivity=[b.tolist() for b in self.connectivity],
+            coefficients=self.coefficients.tolist(),
+        )
+
+    @classmethod
+    def from_fs(cls, data):
+        return cls(
+            data["nodes"],
+            data["connectivity"],
+            data["coefficients"],
+            data.get("constraints", []),
+        )
+
+
 PropertyControl = Union[
-    HatControl, BSplineControl, TensorHatControl, TensorBSplineControl, MeshControl
+    HatControl,
+    BSplineControl,
+    TensorHatControl,
+    TensorBSplineControl,
+    MeshControl,
+    _VolumeNodes,
 ]
 
 _CONTROL_KINDS = {
@@ -1201,6 +1318,7 @@ _CONTROL_KINDS = {
     "tensor_hat": TensorHatControl,
     "tensor_bspline": TensorBSplineControl,
     "mesh": MeshControl,
+    "volume_nodes": _VolumeNodes,
 }
 
 
@@ -1340,7 +1458,9 @@ class ParameterizedProperty(Property):
             raise NotImplementedError(
                 "mesh controls require solver-backed materialization"
             )
-        if isinstance(self.control, TensorBSplineControl):
+        if isinstance(self.control, _VolumeNodes):
+            update = context.attrs["_volume_basis"] @ self.control.coefficients
+        elif isinstance(self.control, TensorBSplineControl):
             # Row-wise Khatri-Rao product of the per-axis B-spline maps.
             update = TensorControlRepresentation(self.control).evaluate(
                 np.asarray(self.control.coefficients), context
@@ -1402,6 +1522,12 @@ class ParameterizedProperty(Property):
             raise NotImplementedError(
                 "mesh controls require solver-backed materialization"
             )
+        if isinstance(self.control, _VolumeNodes):
+            if "_volume_basis" not in grid.attrs:
+                raise ValueError(
+                    "Nodal material controls require their bound integration mesh"
+                )
+            return grid
         axes = (
             self.control.axes
             if isinstance(self.control, (TensorHatControl, TensorBSplineControl))

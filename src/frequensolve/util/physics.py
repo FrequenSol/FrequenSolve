@@ -40,6 +40,7 @@ _PHYSICS_ALIASES = {
     "electro-magnetic": "em",
     "electro_magnetic": "em",
     "maxwell": "em",
+    "gravity": "gravity",
 }
 
 _AXISYMMETRIC_PHYSICS = {
@@ -109,6 +110,8 @@ def supported_dimensions_for_physics(
     """
 
     canonical = canonical_physics(physics)
+    if canonical == "gravity":
+        return (3,)
     if canonical in _AXISYMMETRIC_PHYSICS or canonical == "anisotropic_acoustic":
         return (2,)
     return (2, 2.5, 3)
@@ -158,6 +161,12 @@ def normalize_simulation_physics(
     """
 
     canonical = canonical_physics(physics)
+    if (
+        canonical == "gravity"
+        and dimension is not None
+        and canonical_dimension(dimension) != 3
+    ):
+        raise ValueError("Gravity requires a 3D simulation")
     explicit_axisym = canonical in _AXISYMMETRIC_PHYSICS
     axisymmetric = bool(axisymmetric or explicit_axisym)
 

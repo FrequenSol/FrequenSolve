@@ -112,9 +112,7 @@
     "coarse_solver": "MUMPS",
     "grids": 1
   },
-  "Discretization": {
-    "method": "DPG"
-  },
+  "Discretization": {},
   "schema": "fs-simulation-1",
   "Units": {
     "defaults": {

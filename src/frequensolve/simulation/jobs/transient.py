@@ -125,7 +125,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
     ``n_modes=N`` creates N independent axisymmetric acoustic tasks, for angular
     orders 0 through N-1. Omit it for the legacy single-trajectory workflow.
 
-    Unset settings resolve to Galerkin and lossless attenuation through job overrides.
+    The job selects its discretization automatically and defaults to lossless attenuation.
     Cartesian 2D/3D and axisymmetric 2D (azimuthal mode 0 for elastic and coupled
     physics) also support explicitly configured GSLS attenuation.
     Supply a positive mesh ``f_adapt`` or ``time.f_max``. Source geometry and strengths remain
@@ -1436,7 +1436,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 )
         if sim.acquisition.extra.get("equivalent_sources") is not None:
             raise ValueError(
-                "Huygens equivalent sources currently support frequency-domain DPG only"
+                "Huygens equivalent sources require a frequency-domain job"
             )
         sim._validate_azimuthal_mode()
         if self.source_motion is not None:
@@ -1508,7 +1508,9 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                 "TransientJob supports Cartesian 2D/3D acoustic, elastic, poroelastic and coupled physics; axisymmetric acoustic, elastic, poroelastic and coupled jobs require 2D"
             )
         if sim.discretization.to_fs().get("method", "").lower() != "galerkin":
-            raise ValueError("TransientJob requires Discretization(method='Galerkin')")
+            raise ValueError(
+                "TransientJob requires the default discretization. Remove the override."
+            )
         if physics == "anisotropic_acoustic" and (sim.dimension != 2 or axisymmetric):
             raise ValueError("Anisotropic acoustics requires Cartesian 2D")
         if physics in {"poroelastic", "coupled_aep"} and axisymmetric:
@@ -2496,7 +2498,7 @@ def _validate_fields(
 ) -> Any:
     """Reject harmonic-only receiver operations, including nested expressions."""
     if isinstance(value, Mapping):
-        if value.get("_type") == "ReceiverNode":
+        if value.get("_type") in {"ReceiverNode", "PointProbe"}:
             for component in value.get("components", []):
                 if (
                     component.get("field")

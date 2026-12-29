@@ -85,6 +85,7 @@ __all__ = [
     "EncodedReceiver",
     "ReceiverWeightTable",
     "ReceiverNodeArray",
+    "PointProbe",
     "ReceiverNode",
     "ReceiverFiber",
     "ReceiverSampling",
@@ -1533,18 +1534,30 @@ class ReceiverNodeArray(ReceiverArray):
 
 @register_class
 @dataclass(kw_only=True, init=False)
-class ReceiverNode(ReceiverDevice):
-    """Point receiver with components given as a list or a label-to-field mapping."""
+class PointProbe(ReceiverDevice):
+    """Sample fields independently at each receiver coordinate.
+
+    Supply a field name, several names or a label-to-field mapping, such as
+    ``PointProbe("pressure")``, ``PointProbe(["gz", "gzz"])`` or
+    ``PointProbe({"p": "pressure"})``. The electric and magnetic shorthands
+    expand to the six Cartesian EM station channels. A list of
+    ``ReceiverComponent`` objects and ``add_component`` also support directions,
+    units, and instrument response.
+    """
 
     def __init__(
         self,
+        components: Optional[
+            Union[str, Sequence[Union[str, ReceiverComponent]], Mapping[str, str]]
+        ] = None,
         *,
         name: Optional[str] = None,
-        components: Optional[Union[List[ReceiverComponent], Mapping[str, str]]] = None,
         transfer: Optional[ReceiverTransferFunction] = None,
         response: Optional[Any] = None,
         sampling_interval: float | None = None,
     ) -> None:
+        if isinstance(components, str):
+            components = [components]
         if isinstance(components, Mapping):
             fields = []
             for label, value in components.items():
@@ -1556,6 +1569,26 @@ class ReceiverNode(ReceiverDevice):
                     raise ValueError("Receiver field names must be nonempty strings")
                 fields.append(ReceiverComponent(name=label, field=value))
             components = fields
+        elif components is not None:
+            fields = []
+            for item in components:
+                if isinstance(item, ReceiverComponent):
+                    fields.append(item)
+                elif not isinstance(item, str) or not item.strip():
+                    raise TypeError(
+                        "Expected a nonempty field name or ReceiverComponent"
+                    )
+                elif item in ("electric", "magnetic"):
+                    prefix = "e" if item == "electric" else "h"
+                    fields.extend(
+                        ReceiverComponent(name=f"{prefix}{i}", field=f"{item}_{axis}")
+                        for i, axis in enumerate("xyz", 1)
+                    )
+                else:
+                    fields.append(ReceiverComponent(name=item, field=item))
+            components = fields
+        if components and len({c.name for c in components}) != len(components):
+            raise ValueError("PointProbe component names must be unique")
         super().__init__(
             name=name,
             components=[] if components is None else components,
@@ -1567,10 +1600,11 @@ class ReceiverNode(ReceiverDevice):
     def to_fs(self, ctx: Optional[ExportContext] = None) -> dict:
         """Serialize this point receiver device for solver input."""
 
-        return {"_type": self.__class__.__name__, **super().to_fs(ctx)}
+        # Preserve the existing solver tag and saved-job identity.
+        return {"_type": "ReceiverNode", **super().to_fs(ctx)}
 
     @classmethod
-    def from_fs(cls, data: dict) -> "ReceiverNode":
+    def from_fs(cls, data: dict) -> "PointProbe":
         """Deserialize a point receiver device payload."""
 
         return cls(
@@ -1580,6 +1614,10 @@ class ReceiverNode(ReceiverDevice):
             response=data.get("response"),
             sampling_interval=data.get("sampling_interval"),
         )
+
+
+ReceiverNode = PointProbe
+class_registry["ReceiverNode"] = PointProbe
 
 
 # ----------------------------------------------------------------------

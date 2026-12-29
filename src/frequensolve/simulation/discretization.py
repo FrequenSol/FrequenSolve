@@ -17,9 +17,10 @@ class Discretization(ExtraFieldsMixin):
         **kwargs: Optional solver-facing discretization settings. The default
             discretization requires no explicit fields.
 
-    ``Discretization(method="Galerkin", quadrature="ainsworth")`` selects
-    Ainsworth-Wajid volume quadrature on quadrilaterals and hexahedra in
-    supporting backends. Other element shapes and boundary integrals retain
+    The solver chooses the formulation for the simulation and job.
+    ``Discretization(quadrature="ainsworth")`` selects Ainsworth-Wajid
+    volume quadrature on supported quadrilaterals and hexahedra.
+    Other element shapes and boundary integrals retain
     their existing rules. The default is ``quadrature="gauss"``.
 
     With meshed material properties, frequency-domain Gauss integration

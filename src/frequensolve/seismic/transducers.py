@@ -36,8 +36,8 @@ class CircularTransducerArray:
     each half-aperture occupied by a raised-cosine edge taper. Phase follows a
     plane wave along the inward normal at each element center. The circle must
     coincide with an internal acoustic/acoustic mesh interface; the injection
-    remains transparent to returning waves. This experimental provider supports
-    frequency-domain DPG only, not Galerkin or physical-time jobs.
+    remains transparent to returning waves. This experimental provider requires
+    a frequency-domain job with the default discretization.
 
     Pressure is a reference incident amplitude, not a piezoelectric calibration.
     A 2D aperture represents an infinitely extended axial strip.

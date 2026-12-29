@@ -6,6 +6,7 @@ _FAMILY_COMPONENTS = {
         ("normal_stress", "pressure_horizontal", "pressure_axial"),
         ("pressure",),
     ),
+    "gravity": (("gx", "gy", "gz"), ("gxx", "gyy", "gzz", "gxy", "gxz", "gyz")),
     "electromagnetic": (("electric", "magnetic"), ()),
     "elastic": (
         ("velocity", "stress"),
@@ -29,6 +30,7 @@ _FAMILY_COMPONENTS = {
 }
 
 _PHYSICS_FAMILIES = {
+    "gravity": "gravity",
     "acoustic": "acoustic",
     "acoustic_axisym": "acoustic",
     "anisotropic_acoustic": "anisotropic-acoustic",

@@ -20,6 +20,7 @@ __all__ = [
     "CoupledAEPComponents",
     "PoroelasticComponents",
     "EMComponents",
+    "GravityComponents",
     "canonical_physics",
     "canonical_dimension",
     "model_dimension",
@@ -89,6 +90,13 @@ class AnisotropicAcousticComponents(ValidComponents):
     secondary = ["pressure"]
 
 
+class GravityComponents(ValidComponents):
+    """Cartesian accelerations and independent acceleration gradients."""
+
+    primary = list(family_components("gravity")[0])
+    secondary = list(family_components("gravity")[1])
+
+
 class EMComponents(ValidComponents):
     """Valid output components for electromagnetic simulations."""
 
@@ -138,6 +146,7 @@ _COMPONENTS_BY_PHYSICS = {
     "poroelastic": PoroelasticComponents,
     "poroelastic_axisym": PoroelasticComponents,
     "em": EMComponents,
+    "gravity": GravityComponents,
 }
 
 

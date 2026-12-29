@@ -492,6 +492,12 @@ def _job_trace_stem(job: Any) -> Path:
     names.  Jobs that have not run yet fall back to the trace root.
     """
 
+    if getattr(job, "reference_model", None) is not None and hasattr(
+        job, "_reference_job"
+    ):
+        from frequensolve.simulation.jobs._reference import difference_path
+
+        return difference_path(job)
     try:
         packed = job.trace_manifest.packed_file
     except Exception:
@@ -512,7 +518,9 @@ def _sorted_f_map(metadata: Mapping[str, Any]) -> List[Any]:
 class _ObservedSource:
     """Normalized form of one observed-data argument."""
 
-    kind: Literal["job", "stem", "mapping", "dataset", "ref", "zero", "transient"]
+    kind: Literal[
+        "job", "stem", "mapping", "dataset", "ref", "zero", "transient", "steady"
+    ]
     stem: Optional[Path] = None
     ref: Optional[TraceStoreRef] = None
     groups: Mapping[str, ObservedRef] = field(default_factory=dict)
@@ -582,6 +590,12 @@ def _normalize_source(value: Any, *, label: str) -> _ObservedSource:
         return _ObservedSource(kind="zero")
     if isinstance(value, ObservedData):
         raise TypeError(f"{label} cannot be another ObservedData")
+    import xarray as xr
+
+    from frequensolve.simulation.jobs.steady import SteadyJob
+
+    if isinstance(value, (SteadyJob, xr.Dataset)):
+        return _ObservedSource(kind="steady", job=value)
     if _is_transient_job(value):
         groups = tuple(
             str(group.name)
@@ -660,6 +674,7 @@ class ObservedData:
 
     * ``None`` for zero observed data with explicitly scaled waveform terms
       (legacy objectives retain their unit-adjoint sensitivity behavior);
+    * a static gravity job or its station-indexed xarray dataset for steady imaging,
     * a FrequenSolve forward job: its packed trace product (or, before it has
       run, its trace output directory) is the observed path stem and its
       ``f_list`` gives the frequencies;
@@ -679,6 +694,9 @@ class ObservedData:
 
     Args:
         source: Observed data in one of the forms above.
+        uncertainty: Optional station standard deviations for steady data,
+            a scalar or a mapping from channel to scalar or station array.
+            A waveform survey uses its misfit noise scales.
         derivatives: Mapping from derivative axis (``"df"``) to a source in
             the same forms. A forward job or path stem is read as a packed
             trace root and the ``<group>_df`` dataset is referenced. Omit it
@@ -697,8 +715,16 @@ class ObservedData:
         source_basis: Optional[SourceBasis] = None,
         missing: Optional[MissingPolicy] = None,
         frequencies: Optional[Iterable[Any]] = None,
+        uncertainty: Any = None,
     ) -> None:
         self._source = _normalize_source(source, label="observed")
+        if uncertainty is not None and self._source.kind != "steady":
+            raise ValueError("Use Misfit.l2(noise_std=...) for waveform observations")
+        self.uncertainty = uncertainty
+        if self._source.kind == "steady" and any(
+            v is not None for v in (derivatives, source_basis, missing, frequencies)
+        ):
+            raise ValueError("Waveform options do not apply to stationary observations")
         if self._source.kind == "transient" and (
             derivatives or frequencies is not None
         ):
@@ -735,7 +761,7 @@ class ObservedData:
         return None if self._frequencies is None else list(self._frequencies)
 
     @property
-    def domain(self) -> Literal["time", "frequency"]:
+    def domain(self) -> Literal["time", "frequency", "steady"]:
         """Return ``"time"`` for time traces, ``"frequency"`` for spectra.
 
         Time traces come from a :class:`~frequensolve.TransientJob` or from a
@@ -744,6 +770,8 @@ class ObservedData:
         time-sample store: Sauce transforms it at the solved frequencies.
         """
 
+        if self._source.kind == "steady":
+            return "steady"
         if self._source.kind == "transient":
             return "time"
         if self._frequencies is None:

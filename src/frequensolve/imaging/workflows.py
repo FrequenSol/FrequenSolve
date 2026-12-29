@@ -143,6 +143,7 @@ from frequensolve.util.atomic import atomic_output_path
 
 __all__ = [
     "FWI",
+    "Inversion",
     "FWIIteration",
     "GaussNewton",
     "LBFGS",
@@ -236,6 +237,15 @@ def _mechanism_scaling(problem: Any) -> Dict[str, float]:
 
 def _frequency_pairs(values: Sequence[Any]) -> List[List[float]]:
     return [[complex(v).real, complex(v).imag] for v in values]
+
+
+def _stage_frequency_json(stage):
+    values = stage.frequencies
+    return json.dumps(
+        {k: _frequency_pairs(v) for k, v in values.items()}
+        if isinstance(values, Mapping)
+        else _frequency_pairs(values)
+    )
 
 
 def _state_epoch(state: ControlStateFile, bases: Optional[str] = None) -> str:
@@ -462,13 +472,16 @@ class Stage(UnitInputs):
         penalty: WRI wave-equation weight for this stage (``problem.wri(...)``
             problems only); ``None`` keeps the previous stage's. Continuation
             increases it, e.g. ``penalty=[0.1, 1, 10]``.
+        datasets: Names of surveys active in this joint stage. By default all
+            surveys contribute. Select frequencies with a mapping keyed by
+            spectral survey name and omit stationary surveys from that mapping.
         band: Time-trace passband ``(low, high)`` of a time-domain (transient)
             stage, a frequency quantity such as ``(2, 8) * u.Hz`` or numbers in
             Hz; the time-domain twin of ``frequencies``. ``None`` compares the
             full band. Stages of one problem may switch ``misfit``.
     """
 
-    frequencies: Tuple[Any, ...] = ()
+    frequencies: Union[Tuple[Any, ...], Mapping[str, Tuple[Any, ...]]] = ()
     iterations: int = 0
     active: Optional[Tuple[str, ...]] = None
     loss: Optional[Loss] = None
@@ -490,6 +503,7 @@ class Stage(UnitInputs):
     curvature: Optional[CurvatureTransfer] = None
     penalty: Optional[float] = None
     band: Any = None
+    datasets: Optional[Tuple[str, ...]] = None
 
     _unit_inputs = {"mesh_smoothing_length": "length"}
 
@@ -529,7 +543,24 @@ class Stage(UnitInputs):
             from frequensolve.imaging.time_window import passband_hz
 
             object.__setattr__(self, "band", passband_hz(self.band, "Stage band"))
-        if _no_frequencies(self.frequencies):
+        if self.datasets is not None:
+            names = (
+                (self.datasets,)
+                if isinstance(self.datasets, str)
+                else tuple(self.datasets)
+            )
+            if not names or len(set(names)) != len(names):
+                raise ValueError("datasets must name distinct surveys")
+            object.__setattr__(self, "datasets", names)
+        if isinstance(self.frequencies, Mapping):
+            if self.band is not None or self.weights is not None:
+                raise ValueError("Use dataset misfits with named frequency selections")
+            object.__setattr__(
+                self,
+                "frequencies",
+                {k: _stage_frequencies(v) for k, v in self.frequencies.items()},
+            )
+        elif _no_frequencies(self.frequencies):
             # A time-domain stage selects a passband (or the full band) instead.
             object.__setattr__(self, "frequencies", ())
         else:
@@ -812,6 +843,20 @@ class Stage(UnitInputs):
             if not getattr(problem, "_accepts_stage_penalty", False):
                 raise ValueError(_PENALTY_ERROR)
             kwargs["penalty"] = self.penalty
+        if getattr(problem, "propagation_domain", None) == "joint":
+            return problem.restrict(
+                frequencies=self.frequencies,
+                active=self.active,
+                datasets=self.datasets,
+                band=self.band,
+                **kwargs,
+            )
+        if self.datasets is not None or isinstance(self.frequencies, Mapping):
+            raise ValueError("Named survey selections require a joint problem")
+        if getattr(problem, "propagation_domain", "frequency") == "steady":
+            if self.frequencies or self.band is not None:
+                raise ValueError("A steady stage takes no frequency or time band")
+            return problem.restrict(active=self.active, support="refresh", **kwargs)
         if getattr(problem, "propagation_domain", "frequency") == "time":
             if self.frequencies:
                 raise ValueError(
@@ -841,6 +886,13 @@ class Stage(UnitInputs):
             **kwargs,
         )
 
+    def _frequency_values(self):
+        if isinstance(self.frequencies, Mapping):
+            return tuple(
+                dict.fromkeys(f for values in self.frequencies.values() for f in values)
+            )
+        return self.frequencies
+
     def to_continuation_stage(self, index: int = 0) -> ContinuationStage:
         """Return the :class:`ContinuationStage` used by :func:`run_continuation`."""
 
@@ -858,14 +910,19 @@ class Stage(UnitInputs):
             )
         return ContinuationStage(
             self.label(index),
-            tuple(complex(v) for v in self.frequencies),
+            tuple(complex(v) for v in self._frequency_values()),
             max_iterations=self.iterations,
             metadata=metadata,
-            domain="frequency" if self.frequencies else "time",
+            domain="frequency" if self._frequency_values() else "time",
             band_hz=self.band,
         )
 
     def __repr__(self) -> str:
+        if isinstance(self.frequencies, Mapping) or self.datasets is not None:
+            return (
+                f"Stage(frequencies={self.frequencies!r}, datasets={self.datasets!r}, "
+                f"iterations={self.iterations}, active={self.active!r}, name={self.name!r})"
+            )
         if not self.frequencies:
             return (
                 f"Stage(band={self.band}, iterations={self.iterations}, "
@@ -2555,7 +2612,7 @@ class FWI:
         return {
             "stage": stage.label(index),
             "stage_index": int(index),
-            "frequencies": json.dumps(_frequency_pairs(stage.frequencies)),
+            "frequencies": _stage_frequency_json(stage),
             **({"band_hz": json.dumps(list(stage.band))} if stage.band else {}),
             "active": ",".join(space.blocks),
             "optimizer": getattr(optimizer, "kind", type(optimizer).__name__),
@@ -2597,7 +2654,7 @@ class FWI:
             "stage_iterations": int(stage.iterations),
             "stage_completed": bool(completed),
             "active": ",".join(space.blocks),
-            "frequencies": json.dumps(_frequency_pairs(stage.frequencies)),
+            "frequencies": _stage_frequency_json(stage),
             **({"band_hz": json.dumps(list(stage.band))} if stage.band else {}),
             "support": support,
             "history_iteration": history.iteration_count,
@@ -3075,7 +3132,7 @@ class FWI:
                 f"checkpoint stage {index} activates {meta.get('active')!r}; the "
                 f"configured stage activates {expected_active!r}"
             )
-        expected_frequencies = json.dumps(_frequency_pairs(stage.frequencies))
+        expected_frequencies = _stage_frequency_json(stage)
         if meta.get("frequencies") != expected_frequencies:
             raise ValueError(
                 f"checkpoint stage {index} frequencies {meta.get('frequencies')} "
@@ -3203,7 +3260,7 @@ class FWI:
         return StageResult(
             index=index,
             name=stage.label(index),
-            frequencies=stage.frequencies,
+            frequencies=stage._frequency_values(),
             band_hz=stage.band,
             active=view.space.blocks,
             iterations=0,
@@ -3936,7 +3993,7 @@ class FWI:
         stage_result = StageResult(
             index=index,
             name=label,
-            frequencies=stage.frequencies,
+            frequencies=stage._frequency_values(),
             band_hz=stage.band,
             active=space.blocks,
             iterations=int(result.iterations),
@@ -4218,7 +4275,7 @@ class FWI:
         result = StageResult(
             index=index,
             name=label,
-            frequencies=stage.frequencies,
+            frequencies=stage._frequency_values(),
             band_hz=stage.band,
             active=space.blocks,
             iterations=0,
@@ -5408,3 +5465,7 @@ def sensitivity_kernel(
     )
     problem.backend.run(job)
     return job.load_images()
+
+
+# The same staged optimizer also serves stationary and joint objectives.
+Inversion = FWI

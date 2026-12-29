@@ -31,6 +31,7 @@ __all__ = [
     "SchedulePhase",
     "InitialState",
     "ReservoirModel",
+    "load_reservoir_frames",
 ]
 
 SCHEMA = "fs-reservoir-model-1"
@@ -684,3 +685,171 @@ class ReservoirModel:
             initial_state=InitialState.from_fs(data["initial_state"]),
             numerics=data.get("numerics"),
         )
+
+
+def load_reservoir_frames(path, *, width=None):
+    """Use a Sauce PVD time series as a model for gravity monitoring.
+
+    Times are in days. Supply the cross-line width of a 2D x-z section,
+    centred at y=0. A 3D run supplies all three lengths. Coordinates retain
+    the axes of the reservoir export. Only changes in pore-fluid mass are
+    included, assuming stationary rock. Mesh topology may change between epochs.
+    """
+    from pathlib import Path
+
+    from frequensolve.model.model import ModelBase
+    from frequensolve.units import Q_, default_units
+
+    path = Path(path).expanduser().resolve(strict=True)
+    if path.suffix.lower() != ".pvd":
+        raise ValueError("Expected a Sauce .pvd collection")
+    if width is not None:
+        if isinstance(width, Real):
+            width = Q_(width, default_units("length"))
+        width = _scalar_in_units(width, "m", "width")
+        if not math.isfinite(width) or width <= 0:
+            raise ValueError("width must be positive")
+    return ModelBase(
+        dimension=3,
+        name="reservoir",
+        extra={"reservoir_frames": {"path": str(path), "width": width}},
+    )
+
+
+def _reservoir_cells(grid, width, tree=None, grading=None):
+    import numpy as np
+
+    def field(key):
+        values = np.asarray(grid.point_data[key], float).reshape(-1)
+        if values.size != grid.n_points or not np.isfinite(values).all():
+            raise ValueError(f"Invalid reservoir field {key}")
+        return values
+
+    phi = field("porosity")
+    mass = np.zeros_like(phi)
+    total = np.zeros_like(phi)
+    for phase in ("water", "oil", "gas"):
+        sat = field(phase + "_saturation")
+        rho = field(phase + "_density_kg_m3")
+        if np.any(sat < -1.0e-6) or np.any(rho < 0):
+            raise ValueError("Invalid reservoir saturation or density")
+        mass += sat * rho
+        total += sat
+    if np.any((phi < 0) | (phi > 1)) or not np.allclose(
+        total, 1.0, atol=1.0e-6, rtol=0
+    ):
+        raise ValueError("Invalid reservoir porosity or saturation sum")
+    mass *= phi
+
+    from frequensolve.mesh._volume import VTK, volume_weights
+    from frequensolve.simulation.jobs._gravity_mesh import _leaves, _pack
+
+    # Keep the tensor-product mass rule for rectangular bi- and triquadratic
+    # output. Other curved elements are tessellated with their nodal mass.
+    if set(grid.celltypes) - {5, 9, *VTK}:
+        if set(grid.celltypes) <= {28, 29}:
+            kind = grid.celltypes[0]
+            if len(set(grid.celltypes)) != 1 or (kind == 28) != (width is not None):
+                raise ValueError("Specify width only for 2D reservoir sections")
+            ids = grid.cells_dict[kind]
+            ndim = 2 if kind == 28 else 3
+            points = np.asarray(grid.points[ids], float)[:, :, :ndim]
+            lo, hi = points.min(axis=1), points.max(axis=1)
+            if not np.all(hi > lo):
+                raise ValueError("Degenerate reservoir cells")
+            index = 2 * (points - lo[:, None]) / (hi - lo)[:, None]
+            nearest = np.rint(index)
+            number = np.sum(nearest * 3 ** np.arange(ndim), axis=2)
+            if np.allclose(index, nearest, atol=1.0e-5, rtol=0) and np.all(
+                np.sort(number, axis=1) == np.arange(3**ndim)
+            ):
+                weights = np.prod(np.where(nearest == 1, 4.0, 1.0), axis=2)
+                density = (mass[ids] * weights).sum(axis=1) / weights.sum(axis=1)
+                bounds = np.stack([lo, hi], axis=2).reshape(len(ids), -1)
+                if ndim == 2:
+                    bounds = np.column_stack(
+                        [
+                            bounds[:, :2],
+                            np.tile([-width / 2, width / 2], (len(ids), 1)),
+                            bounds[:, 2:],
+                        ]
+                    )
+                yield bounds, density
+                return
+        grid = grid.copy(deep=False)
+        grid.point_data["_gravity_mass"] = mass
+        grid = grid.tessellate(max_n_subdivide=2)
+        mass = np.asarray(grid.point_data["_gravity_mass"])
+    for kind, ids in grid.cells_dict.items():
+        if kind not in {5, 9, *VTK}:
+            raise ValueError("Expected reservoir area or volume elements")
+        if (kind in (5, 9)) != (width is not None):
+            raise ValueError("Specify width only for 2D reservoir sections")
+        if kind == 11:
+            ids = ids[:, [0, 1, 3, 2, 4, 5, 7, 6]]
+        p = np.asarray(grid.points[ids], float)
+        if width is not None:
+            if np.any(p[:, :, 2] != 0):
+                raise ValueError(
+                    "A Sauce section uses x and depth in the first two coordinates"
+                )
+            p = p[:, :, [0, 2, 1]]
+            p = np.concatenate([p - [0, width / 2, 0], p + [0, width / 2, 0]], axis=1)
+            ids = np.tile(ids, (1, 2))
+        if tree is None:
+            yield _pack(p), (volume_weights(p) * mass[ids]).sum(axis=1)
+        else:
+            varying = bool(np.any(np.ptp(mass[ids], axis=1) > 0))
+            for points, (columns, weights), _ in _leaves(
+                p, ids, tree, grading, varying, np.inf
+            ):
+                yield _pack(points), np.sum(weights * mass[columns], axis=1)
+
+
+def _frame_density(path, width, *, sim=None):
+    from pathlib import Path
+    from xml.etree import ElementTree
+
+    import numpy as np
+    import pyvista as pv
+    from scipy.spatial import cKDTree
+
+    from frequensolve.mesh._volume import combine
+    from frequensolve.simulation.jobs._gravity import stations
+
+    tree = cKDTree(stations(sim)[0]) if sim is not None else None
+    grading = (
+        getattr(sim.mesh.adapt, "receiver_grading", None) if sim is not None else None
+    )
+    root = Path(path).parent
+    times = []
+    cells = []
+    values = []
+    frame = []
+    for entry in ElementTree.parse(path).iter("DataSet"):
+        t = float(entry.attrib["timestep"])
+        if (
+            not math.isfinite(t)
+            or (times and t <= times[-1])
+            or entry.get("part", "0") != "0"
+        ):
+            raise ValueError("Expected one reservoir frame per increasing finite time")
+        source = (root / entry.attrib["file"]).resolve()
+        if source.suffix.lower() != ".vtu" or not source.is_relative_to(root):
+            raise ValueError("Expected a local .vtu frame in the reservoir collection")
+        grid = pv.read(source)
+        if not grid.n_cells:
+            raise ValueError("Empty reservoir frame")
+        for bounds, mass in _reservoir_cells(grid, width, tree, grading):
+            cells.append(bounds)
+            values.append(mass)
+            frame.extend([len(times)] * len(bounds))
+        times.append(t)
+    if len(times) < 2:
+        raise ValueError("Monitoring requires at least two reservoir frames")
+    # On remeshing, integrate each epoch on its own cells. Absent cells
+    # have zero contribution to that epoch.
+    bounds, idx = np.unique(combine(cells), axis=0, return_inverse=True)
+    density = np.zeros((len(times), len(bounds)))
+    np.add.at(density, (frame, idx.ravel()), np.concatenate(values))
+    return bounds, density, np.array(times)

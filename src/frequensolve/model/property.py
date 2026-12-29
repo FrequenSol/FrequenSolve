@@ -2320,7 +2320,10 @@ def _resolve_property_units(item: Dict[str, Any], key: str, prop: Any) -> None:
     units = property_default_units(key)
     if units is None or "units" in item:
         return
-    if _is_controlled(prop):
+    # SDK volume nodes are sampled before staging. Preserve the original units
+    # on save to avoid changing the integrated density on round trips.
+    control_kind = getattr(getattr(prop, "control", None), "kind", None)
+    if _is_controlled(prop) and control_kind != "volume_nodes":
         # Sauce keeps control coefficients, states and covectors in the
         # property's registered units; until it reads controls in authored
         # units, a bare controlled property is written in those: its

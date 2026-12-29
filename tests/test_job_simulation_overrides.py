@@ -65,10 +65,11 @@ def test_transient_mesh_and_job_override_precedence(tmp_path):
     assert transient(sim, "base").effective_simulation.mesh.adapt.f_adapt == 6.4
     job.override_simulation(Mesh={"adapt": {"order": 4}})
     assert job.effective_simulation.mesh.adapt.order == 4
-    with pytest.raises(ValueError, match="Galerkin"):
+    with pytest.raises(ValueError, match="default discretization") as error:
         transient(
             sim, "bad", simulation_overrides={"Discretization": {"method": "DPG"}}
         )
+    assert "Galerkin" not in str(error.value) and "DPG" not in str(error.value)
 
 
 def test_generic_overrides_roundtrip_and_invalidate_fingerprints(tmp_path):

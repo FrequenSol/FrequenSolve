@@ -292,7 +292,7 @@ def test_validation_allows_backend_grid_selection_for_galerkin(tmp_path, grids):
 def test_validation_accepts_coupled_galerkin(tmp_path, physics):
     job = _simple_job(tmp_path, physics=physics)
     job.simulation.discretization = Discretization(method="Galerkin")
-    assert "discretization.method.incompatible" not in _codes(job.validate())
+    assert "discretization.incompatible" not in _codes(job.validate())
 
 
 def test_validation_accepts_source_on_exposed_pinching_surface(tmp_path):

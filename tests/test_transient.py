@@ -592,7 +592,7 @@ def test_roundtrip_and_time_fingerprints(tmp_path):
         (lambda s: setattr(s.mesh.adapt, "f_adapt", None), "f_adapt"),
         (
             lambda s: setattr(s, "discretization", fs.Discretization(method="DPG")),
-            "Galerkin",
+            "default discretization",
         ),
     ],
 )
@@ -1357,7 +1357,7 @@ def test_preflight_allows_coupled_displacement_and_native_velocity(tmp_path):
     )
     report = job.validate()
     assert not any(
-        e.code in {"discretization.method.incompatible", "field.unsupported"}
+        e.code in {"discretization.incompatible", "field.unsupported"}
         for e in report.errors
     )
     job += fs.WavefieldOutput(
@@ -2132,7 +2132,7 @@ def test_transient_configures_unset_defaults_and_preserves_explicit_choices(tmp_
         2e-4,
     )
     sim.discretization = fs.Discretization(method="DPG")
-    with pytest.raises(ValueError, match="Galerkin"):
+    with pytest.raises(ValueError, match="default discretization"):
         fs.TransientJob("invalid", sim, time=job.time, source=job.source)
 
 

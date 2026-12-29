@@ -18,7 +18,7 @@ from frequensolve.geometry.frame import (
     CoordinateValue,
     _simulation_frames,
 )
-from frequensolve.seismic import Acquisition, ReceiverNode
+from frequensolve.seismic import Acquisition, PointProbe
 from frequensolve.units import ureg
 
 MU0 = 4e-7 * np.pi
@@ -68,10 +68,7 @@ def _points(points: Any) -> np.ndarray:
 
 
 def _stations(survey: Acquisition, coordinates: np.ndarray, group: str) -> Acquisition:
-    device = ReceiverNode(name="em_station")
-    for index, label in enumerate(_CHANNELS):
-        field = "electric" if index < 3 else "magnetic"
-        device.add_component(name=label, field=field + "_" + "xyz"[index % 3])
+    device = PointProbe(["electric", "magnetic"], name="em_station")
     survey.add_receiver_group(name=group, device=device, coords=coordinates)
     return survey
 

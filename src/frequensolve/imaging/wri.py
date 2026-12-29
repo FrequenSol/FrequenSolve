@@ -715,9 +715,7 @@ class WRIProblem:
         )
         if method.strip().upper() != "DPG":
             errors.append(
-                f"{prefix}: WRI reconstructs wavefields with the DPG Gram metric; the "
-                f"simulation uses Discretization(method={method!r}): remove the method "
-                "to use DPG"
+                f"{prefix}: WRI requires the default discretization. Remove the override."
             )
         for block in problem.full_space.resolved_blocks:
             if block.kind in _MATERIAL_KINDS:

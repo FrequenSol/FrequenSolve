@@ -145,6 +145,12 @@ class TraceDataset:
 
         from frequensolve.seismic.transient import TransientOutputHandle
 
+        if getattr(job, "reference_model", None) is not None and hasattr(
+            job, "_reference_job"
+        ):
+            from frequensolve.simulation.jobs._reference import difference_path
+
+            return cls.open(difference_path(job, project_path), upscale=upscale)
         handle = getattr(job, "traces", None)
         if isinstance(handle, TransientOutputHandle):
             return handle.open(upscale=upscale, project_path=project_path)

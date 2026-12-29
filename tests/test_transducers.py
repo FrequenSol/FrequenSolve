@@ -58,7 +58,7 @@ def test_transient_rejects_huygens_before_running(tmp_path):
     project = fs.Project(name="p", path=tmp_path / "p")
     sim = project.new_simulation(name="water", dimension=2, physics="acoustic")
     sim += array().acquisition()
-    with pytest.raises(ValueError, match="frequency-domain DPG only"):
+    with pytest.raises(ValueError, match="require a frequency-domain job"):
         fs.TransientJob(
             "pulse",
             sim,

@@ -1131,6 +1131,8 @@ class _BindContext:
         that is both a coordinate system and a surface is ambiguous.
         """
 
+        if datum == "top" and self.has_volume_mesh and not self.is_layered:
+            return _Datum("z", "global", "z", "z", True)
         if datum == "top":
             layer = self.layer(subdomain)
             return _Datum(
@@ -1192,6 +1194,8 @@ class _BindContext:
     def profile_extent(self, subdomain: str, datum: "_Datum") -> Tuple[float, float]:
         """Return the subdomain's span in the datum frame."""
 
+        if self.has_volume_mesh and datum.surface is None:
+            return self.bounding_box(subdomain)["z"]
         layer = self.layer(subdomain)
         upper = self._surface_extrema(layer.upper)
         lower = self._surface_extrema(layer.lower)
@@ -1215,7 +1219,33 @@ class _BindContext:
                 return surface
         raise KeyError(f"model has no surface {ref!r}")
 
+    @property
+    def has_volume_mesh(self):
+        return (
+            self.simulation.physics == "gravity"
+            and self.simulation.mesh.file is not None
+        )
+
     def bounding_box(self, subdomain: Optional[str]) -> Dict[str, Tuple[float, float]]:
+        if self.has_volume_mesh:
+            from frequensolve.simulation.jobs._gravity_mesh import roots
+
+            points = [
+                p.reshape(-1, 3)
+                for domain, batches in roots(self.simulation, self.model)
+                if subdomain is None or domain.name == subdomain
+                for p in batches
+            ]
+            if not points:
+                raise ValueError(f"No volume elements for {subdomain!r}")
+            scale = Q_(1, "m").to(self.length_units).magnitude
+            return {
+                k: (
+                    min(a[:, i].min() for a in points) * scale,
+                    max(a[:, i].max() for a in points) * scale,
+                )
+                for i, k in enumerate("xyz")
+            }
         box = {"x": self.lateral_extent("x")}
         if self.dimension == 3:
             box["y"] = self.lateral_extent("y")
@@ -1229,9 +1259,13 @@ class _BindContext:
     ) -> Property:
         target = self.subdomain(subdomain)
         key = canonical_property_name(prop)
-        if key not in target.properties:
+        collection = target.properties
+        if key not in collection:
+            collection = getattr(target, "fields", {})
+            key = prop
+        if key not in collection:
             raise KeyError(f"subdomain {subdomain!r} has no property {prop!r}")
-        existing = target.properties[key]
+        existing = collection[key]
         if isinstance(existing, ParameterizedProperty):
             if existing.id != block_id:
                 raise ValueError(
@@ -1245,7 +1279,10 @@ class _BindContext:
                 reference.units = existing.units
             existing = reference
         for other in self.model.subdomains:
-            for name, candidate in other.properties.items():
+            for name, candidate in (
+                *other.properties.items(),
+                *getattr(other, "fields", {}).items(),
+            ):
                 if isinstance(candidate, ParameterizedProperty) and (
                     candidate.id == block_id and (other is not target or name != key)
                 ):
@@ -1253,7 +1290,7 @@ class _BindContext:
         parameterized = ParameterizedProperty(
             copy.deepcopy(existing), id=block_id, control=control, transform=transform
         )
-        target.properties[key] = parameterized
+        collection[key] = parameterized
         return existing
 
     # -- reference evaluation -----------------------------------------------
@@ -1272,6 +1309,14 @@ class _BindContext:
         """
 
         reference = self._loaded_reference(reference)
+        if getattr(control, "kind", None) == "volume_nodes":
+            from frequensolve.simulation.jobs._gravity import _points, sampler
+
+            points = _points(**dict(zip("xyz", control.nodes[control.free].T)))
+            values = sampler(self.simulation, self.model)._property_values_on_samples(
+                reference, points
+            )
+            return np.asarray(values), np.asarray(values)
         if isinstance(control, _TENSOR_CONTROLS):
             values = self._lattice_reference(subdomain, prop, reference, control)
             return values, values
@@ -1669,7 +1714,10 @@ class _BindContext:
 
     def material_control(self, basis: str) -> Any:
         for subdomain in self.model.subdomains:
-            for prop in subdomain.properties.values():
+            for prop in (
+                *subdomain.properties.values(),
+                *getattr(subdomain, "fields", {}).values(),
+            ):
                 if isinstance(prop, ParameterizedProperty) and prop.id == basis:
                     return prop.control
         raise KeyError(f"no parameterized property has block id {basis!r}")
@@ -2539,6 +2587,7 @@ class GridParameters(_BlockSpec):
                         s
                         for s in targets
                         if canonical_property_name(prop) in s.properties
+                        or prop in getattr(s, "fields", {})
                     ]
                     if len(owners) != 1:
                         raise ValueError(
@@ -2594,7 +2643,8 @@ class GridParameters(_BlockSpec):
 class MeshParameters(_BlockSpec):
     """First-order nodal controls on a frozen mesh property space.
 
-    The coefficient count is fixed by Sauce when it writes the property-space
+    Gravity without frequency or epw uses the initial volume mesh nodes.
+    For waves, the coefficient count is fixed by Sauce when it writes the property-space
     artifact; until a :class:`ControlRegistryManifest` is supplied the block
     has no size.
 
@@ -2611,8 +2661,8 @@ class MeshParameters(_BlockSpec):
 
     prop: str
     subdomain: str
-    frequency: Any
-    epw: Any
+    frequency: Any = None
+    epw: Any = None
     artifact: Optional[str] = None
     transform: str = "identity"
     limits: Any = None
@@ -2624,7 +2674,8 @@ class MeshParameters(_BlockSpec):
         if not self.prop or not self.subdomain:
             raise ValueError("MeshParameters requires prop and subdomain")
         # Validate frequency and epw eagerly through the contract class.
-        MeshPropertySpace("probe.h5", self.frequency, self.epw)
+        if self.frequency is not None or self.epw is not None:
+            MeshPropertySpace("probe.h5", self.frequency, self.epw)
         if self.artifact is not None:
             artifact = str(self.artifact).strip()
             if not artifact.endswith(".h5"):
@@ -2650,6 +2701,93 @@ class MeshParameters(_BlockSpec):
         if ctx is None:
             raise UnresolvedControlError("MeshParameters needs a simulation")
         block_id = self.block_id(key)
+        if ctx.simulation.physics == "gravity" and (
+            self.frequency is not None or self.epw is not None
+        ):
+            raise ValueError(
+                "Gravity uses the initial volume mesh. Omit frequency and epw."
+            )
+        if self.frequency is None and self.epw is None:
+            if ctx.simulation.physics != "gravity" or self.artifact is not None:
+                raise ValueError(
+                    "Only gravity can use the initial volume mesh without frequency and epw"
+                )
+            from frequensolve.mesh.mesh_generators import TetMeshGenerator
+            from frequensolve.model.parameterization import _VolumeNodes
+            from frequensolve.simulation.jobs._gravity_mesh import (
+                counts,
+                material_tree,
+                roots,
+            )
+
+            layer = ctx.subdomain(self.subdomain)
+            if (
+                ctx.simulation.mesh.file
+                or not ctx.is_layered
+                or getattr(ctx.simulation.mesh.adapt, "receiver_grading", None)
+                or isinstance(ctx.simulation.mesh.mesh, TetMeshGenerator)
+                or any(
+                    not surface.depth.is_constant
+                    for surface in (
+                        ctx.model.upper_surface(layer),
+                        ctx.model.lower_surface(layer),
+                    )
+                )
+            ):
+                batches = next(
+                    (
+                        b
+                        for domain, b in roots(ctx.simulation, ctx.model)
+                        if domain is layer
+                    ),
+                    None,
+                )
+                if batches is None:
+                    raise ValueError(f"No volume elements for {layer.name!r}")
+                xyz, ids, constraints = material_tree(ctx.simulation, batches)
+                control = _VolumeNodes(
+                    xyz, ids, np.zeros(len(xyz) - len(constraints)), constraints
+                )
+                reference = ctx.install_property(
+                    self.subdomain, self.prop, block_id, control, self.transform
+                )
+                lower, upper = _material_bounds(
+                    ctx,
+                    f"model.{block_id}",
+                    self.subdomain,
+                    self.prop,
+                    reference,
+                    self.transform,
+                    self.limits,
+                    control,
+                )
+                return [
+                    ResolvedBlock(
+                        name=f"model.{block_id}",
+                        key=key,
+                        address=key,
+                        size=control.size,
+                        kind="volume_nodes",
+                        control=control,
+                        transform=self.transform,
+                        lower=lower,
+                        upper=upper,
+                        prop=self.prop,
+                        subdomain=self.subdomain,
+                        baseline=control.coefficients,
+                        value_units=_coefficient_units(
+                            ctx, self.prop, reference, self.transform
+                        ),
+                    )
+                ]
+            return GridParameters(
+                self.prop,
+                self.subdomain,
+                shape=tuple(n + 1 for n in counts(ctx.simulation)),
+                transform=self.transform,
+                limits=self.limits,
+                id=self.id,
+            ).resolve(key, ctx)
         ctx.register_property_space(block_id, self.property_space(key))
         control = MeshControl(space=block_id)
         existing = ctx.install_property(

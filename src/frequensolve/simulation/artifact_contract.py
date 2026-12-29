@@ -44,6 +44,7 @@ OPERATION_NAMES = frozenset(
         "validate",
         "init",
         "eikonal",
+        "gravity",
         "transient",
         "patch_prepare",
     }

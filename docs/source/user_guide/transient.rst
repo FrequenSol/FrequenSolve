@@ -8,8 +8,8 @@ For acoustic angular sweeps, ``n_modes`` creates one task per mode. Both use
 native time samples with no frequency packing step.
 
 For an existing Cartesian 2D/3D or axisymmetric 2D simulation ``sim``,
-``TransientJob`` supplies unset Galerkin and lossless attenuation settings as
-job-specific simulation overrides. Explicit settings are preserved and incompatible choices
+``TransientJob`` chooses its discretization automatically and defaults to
+lossless attenuation. Explicit settings are preserved and incompatible choices
 are rejected. Set a physical bandwidth using ``time.f_max`` or an existing
 ``mesh.adapt.f_adapt``:
 
@@ -1097,7 +1097,7 @@ Each inline field supports up to 1,000,000 samples across all spatial and time
 axes. Reduce the spatial grid or select fewer time frames before exporting a
 larger field.
 
-Use fixed-step Newmark, Galerkin, attenuation ``none``, resolved fluid volumes,
+Use fixed-step Newmark, attenuation ``none``, resolved fluid volumes,
 and the monolithic iterative solver. Density, sound speed, slowness, bulk modulus
 or compressibility can vary within their existing parameter spaces; ordinary
 expressions use the current auxiliary fields. The PML exterior must remain static.

@@ -530,6 +530,10 @@ def _validate_bounds(
             path=path,
         )
         return
+    if ctx.simulation.physics == "gravity" and path.startswith(
+        "acquisition.receiver_groups"
+    ):
+        return  # Free-space stations can lie outside the attracting body.
     domain = ctx.domain
     if domain is None or not _same_system(system, domain.system):
         return

@@ -369,7 +369,9 @@ class Acquisition(UnitInputs, ExtraFieldsMixin):
         ]
         for group in self.receiver_groups:
             group.resolve_expressions(ctx)
-        self._validate_export_contract(all_boundary_loadings)
+        self._validate_export_contract(
+            all_boundary_loadings, passive=getattr(ctx, "physics", None) == "gravity"
+        )
 
         ctx = ctx or ExportContext()
 
@@ -422,7 +424,10 @@ class Acquisition(UnitInputs, ExtraFieldsMixin):
         return merge_extra(payload, self.extra, "Acquisition")
 
     def _validate_export_contract(
-        self, boundary_loadings: Optional[Sequence[Any]] = None
+        self,
+        boundary_loadings: Optional[Sequence[Any]] = None,
+        *,
+        passive: bool = False,
     ) -> None:
         """Reject incomplete or inconsistent acquisition-v2 exports."""
 
@@ -487,7 +492,7 @@ class Acquisition(UnitInputs, ExtraFieldsMixin):
         if geometry is None:
             if self.source_encoding is not None:
                 raise ValueError("source_encoding requires source_geometry")
-            if not loadings and impedance is None:
+            if not passive and not loadings and impedance is None:
                 raise ValueError(
                     "fs-acquisition-2 requires source_geometry, boundary_loadings, or impedance_sources"
                 )

@@ -355,12 +355,14 @@
     },
     {
       "id": "receiver-node",
-      "symbol": "ReceiverNode",
-      "import_path": "frequensolve.ReceiverNode",
-      "aliases": [],
+      "symbol": "PointProbe",
+      "import_path": "frequensolve.PointProbe",
+      "aliases": [
+        "ReceiverNode"
+      ],
       "kind": "class",
       "category": "acquisition",
-      "summary": "Define a point-receiver device and the physical components it records.",
+      "summary": "Sample fields at point coordinates for seismic, EM and gravity surveys.",
       "related_glossary": [
         "receiver-group"
       ]
@@ -425,6 +427,19 @@
       "related_glossary": [
         "job",
         "frequency-domain"
+      ]
+    },
+    {
+      "id": "steady-job",
+      "symbol": "SteadyJob",
+      "import_path": "frequensolve.SteadyJob",
+      "aliases": [],
+      "kind": "class",
+      "category": "jobs",
+      "summary": "Predict attraction and gravity gradients from density, optionally relative to a fixed model or a monitoring epoch.",
+      "related_glossary": [
+        "job",
+        "receiver-group"
       ]
     },
     {
@@ -1137,9 +1152,42 @@
         "electric",
         "magnetic"
       ]
+    },
+    {
+      "id": "gravity",
+      "aliases": [
+        "gravity"
+      ],
+      "summary": "Stationary attraction and gravity gradients at Cartesian point probes.",
+      "supported_dimensions": [
+        3
+      ],
+      "property_requirements": "cataloged",
+      "material_profile": "gravity",
+      "required_properties": [
+        "rho"
+      ],
+      "output_components": [
+        "gx",
+        "gy",
+        "gz",
+        "gxx",
+        "gyy",
+        "gzz",
+        "gxy",
+        "gxz",
+        "gyz"
+      ]
     }
   ],
   "validation_codes": [
+    {
+      "code": "gravity.loading",
+      "severity": "error",
+      "path": "acquisition",
+      "explanation": "Free-space gravity uses the mass distribution as its source.",
+      "remediation": "Remove external sources and boundary conditions from the steady simulation."
+    },
     {
       "code": "acquisition.receiver_coordinates.file_invalid",
       "severity": "error",
@@ -1393,11 +1441,11 @@
       "remediation": "Use s_projection=complement for axisymmetric P/S velocity decomposition."
     },
     {
-      "code": "discretization.method.incompatible",
+      "code": "discretization.incompatible",
       "severity": "error",
-      "path": "discretization.method",
+      "path": "discretization",
       "explanation": "The selected finite-element discretization is unavailable for the simulation physics.",
-      "remediation": "Use a discretization supported by the physics; Galerkin supports acoustic, elastic, their axisymmetric variants, and coupled_axisym; transient coupled is also supported."
+      "remediation": "Remove the override to use the default discretization."
     },
     {
       "code": "model.attenuation.gsls.unsupported",
@@ -2138,8 +2186,8 @@
       "code": "model.fracture.solve.unsupported",
       "severity": "error",
       "path": "model.surfaces[*].fracture_model",
-      "explanation": "Reduced fracture seismic solves require native transient Galerkin coupling.",
-      "remediation": "Use a supported Cartesian or axisymmetric native TransientJob with Galerkin coupling. Match fracture geometry, solver and parallel settings to the paired Sauce build; frequency-domain reduced-fracture solves are not supported."
+      "explanation": "Reduced fracture seismic solves require native transient coupling.",
+      "remediation": "Use a supported Cartesian or axisymmetric native TransientJob. Match fracture geometry, solver and parallel settings to the paired Sauce build; frequency-domain reduced-fracture solves are not supported."
     },
     {
       "code": "model.property.coordinate_units.invalid",
