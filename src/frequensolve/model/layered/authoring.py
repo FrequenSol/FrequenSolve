@@ -36,6 +36,7 @@ from frequensolve.model.implicit_geometry import (
 )
 from frequensolve.model.model import ModelBase, ModelSubdomain
 from frequensolve.model.regions import ModelRegion
+from frequensolve.model.stiffness import Orientation
 from frequensolve.util.named_list import NamedList
 
 from ._utils import _convert_units, _surface_units
@@ -78,6 +79,7 @@ class LayeredAuthoringMixin:
         units: Optional[Any] = None,
         system: Optional[str] = None,
         fields: Optional[dict] = None,
+        orientation: Orientation | str | None = None,
         **kwargs,
     ) -> None:
         """Add one stratigraphic material layer to the model.
@@ -99,6 +101,10 @@ class LayeredAuthoringMixin:
                 ``mu``), not a solid-grain bulk modulus; poroelastic grain
                 and fluid moduli are ``k_solid`` and ``k_fluid``. Mixing sets,
                 such as ``vp, mu, rho``, matches no parameterization.
+            orientation: Material frame as an Orientation, or "radial" to align
+                material z with the local radius. Supply named stiffness
+                coefficients or ``properties=dict(rho=..., stiffness=C)`` for
+                elastic:anisotropic or elastic:orthorhombic.
             fields: Mapping of independent named data fields referenced by
                 property-expression ``field`` nodes.
             grid: Default xarray grid metadata used when coercing file-backed
@@ -139,6 +145,7 @@ class LayeredAuthoringMixin:
             name=name,
             mesh_block_id=mesh_block_id,
             physics=physics,
+            orientation=orientation,
             properties=properties,
             fields=fields,
             grid=grid,

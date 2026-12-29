@@ -13,6 +13,11 @@ from typing import Any, Sequence
 import h5py
 import numpy as np
 
+from frequensolve.geometry.frame import (
+    CoordinateSystem,
+    CoordinateValue,
+    _simulation_frames,
+)
 from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.units import ureg
 
@@ -312,15 +317,113 @@ class DataWhitening:
         return self._apply(dual, True)
 
 
+def _station_frame(
+    system: Any, stations: Any, simulation: Any
+) -> CoordinateSystem | None:
+    if system is None and isinstance(stations, CoordinateValue):
+        system = stations.system
+    if isinstance(system, str):
+        frame = _simulation_frames(simulation).get(system)
+        if frame is None:
+            raise ValueError(
+                f"Register {system!r} on the simulation and pass simulation=, or pass a CoordinateSystem"
+            )
+        return frame
+    if system is not None and not isinstance(system, CoordinateSystem):
+        raise TypeError("system must be a registered name or a CoordinateSystem")
+    return system
+
+
+def _mt_rotation(
+    dimension: int,
+    system: CoordinateSystem | None,
+    stations: Any,
+    components: Sequence[str] | None,
+) -> np.ndarray:
+    if system is None:
+        if stations is not None or components is not None:
+            raise ValueError("Specify a coordinate system for station transforms")
+        if dimension == 2:
+            return np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])
+        return np.eye(3)
+    if dimension != 3:
+        raise ValueError("Station frame transforms require 3D Cartesian field vectors")
+    rows = system.local_basis(stations).swapaxes(-1, -2)
+    if system.type == "geographic":
+        axes = ("east", "north", "down")
+        default = ("north", "east", "down")
+    else:
+        axes = default = ("x", "y", "z")
+    names = tuple(components) if components is not None else default
+    if (
+        len(names) != 3
+        or set(names[:2]) != set(axes[:2])
+        or names[2] not in (axes[2], "up" if system.type == "geographic" else "-z")
+    ):
+        raise ValueError(
+            f"Use both horizontal axes and a vertical component in {system.type} coordinates"
+        )
+    result = rows[..., [axes.index(names[0]), axes.index(names[1]), 2], :]
+    if names[2] != axes[2]:
+        result[..., 2, :] *= -1
+    return result
+
+
+def local_fields(
+    fields: Any,
+    *,
+    system: CoordinateSystem | str | None = None,
+    stations: Any = None,
+    simulation: Any = None,
+    components: Sequence[str] | None = None,
+) -> np.ndarray:
+    """Project solver E and mu0 H to local components, retaining SI units.
+
+    Takes (..., 6, source) data from read_fields, including a single event.
+    Pass matching (longitude, latitude[, depth]) rows for a geographic frame.
+    Geographic axes default to north, east, down. A named frame must be
+    registered on the supplied simulation.
+    """
+    values = np.asarray(fields)
+    if values.ndim < 2 or values.shape[-2] != 6 or not np.isfinite(values).all():
+        raise ValueError("Expected finite (..., 6, source) EM fields")
+    frame = _station_frame(system, stations, simulation)
+    if frame is None:
+        raise ValueError("Specify a coordinate system for station transforms")
+    rotation = _mt_rotation(3, frame, stations, components)
+    if np.broadcast_shapes(rotation.shape[:-2], values.shape[:-2]) != values.shape[:-2]:
+        raise ValueError("Station coordinates must match the leading field dimensions")
+    return np.concatenate(
+        (rotation @ values[..., :3, :], rotation @ values[..., 3:, :]), axis=-2
+    )
+
+
 class MTResponse:
     """Full complex impedance and downward tipper from two incident polarizations.
 
     Supply SI fields as returned by read_fields. The derivative acts on this
     same array and returns (..., 3, 2), stacking the tipper below Z. The
     transpose uses the real part of the complex inner product.
+
+    For Earth-centred vectors pass a geographic ``system`` and station rows
+    (longitude, latitude, optional depth). Supply the registered frame or use
+    ``system="geo", simulation=sim``. Both fields are projected at each site
+    before forming the transfer. Geographic components default to north,
+    east, down. A Cartesian frame uses its local x, y, z axes. With no frame
+    the conventional flat 2D and 3D solver conventions are unchanged.
     """
 
-    def __init__(self, fields: Any, *, frequency_hz: float, dimension: int):
+    def __init__(
+        self,
+        fields: Any,
+        *,
+        frequency_hz: float,
+        dimension: int,
+        stations: Any = None,
+        system: CoordinateSystem | str | None = None,
+        components: Sequence[str] | None = None,
+        simulation: Any = None,
+    ):
         if dimension not in (2, 3):
             raise ValueError("MT requires Cartesian dimension 2 or 3")
         if (
@@ -330,12 +433,16 @@ class MTResponse:
         ):
             raise ValueError("MT requires a positive real frequency")
         self.frequency_hz = float(frequency_hz)
-        self._rotation = (
-            np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])
-            if dimension == 2
-            else np.eye(3)
-        )
+        frame = _station_frame(system, stations, simulation)
+        self._rotation = _mt_rotation(dimension, frame, stations, components)
         self._shape = np.shape(fields)
+        if (
+            np.broadcast_shapes(self._rotation.shape[:-2], self._shape[:-2])
+            != self._shape[:-2]
+        ):
+            raise ValueError(
+                "Station coordinates must match the leading field dimensions"
+            )
         top, h = self._split(fields)
         self._scale = np.max(np.abs(h), axis=-2, keepdims=True)
         if np.any(self._scale == 0):
@@ -386,8 +493,8 @@ class MTResponse:
         result[..., :2, :] = lhs[..., :2, :]
         result[..., 3:5, :] = rhs
         result[..., 5, :] = lhs[..., 2, :]
-        result[..., :3, :] = self._rotation.T @ result[..., :3, :]
-        result[..., 3:, :] = self._rotation.T @ result[..., 3:, :] / MU0
+        result[..., :3, :] = self._rotation.swapaxes(-1, -2) @ result[..., :3, :]
+        result[..., 3:, :] = self._rotation.swapaxes(-1, -2) @ result[..., 3:, :] / MU0
         return result
 
 
@@ -406,6 +513,10 @@ class MTObjective:
         *,
         frequency_hz: float,
         dimension: int,
+        stations: Any = None,
+        system: CoordinateSystem | str | None = None,
+        components: Sequence[str] | None = None,
+        simulation: Any = None,
         floor: Any = None,
         relative: Any = None,
         covariance: Any = None,
@@ -417,6 +528,9 @@ class MTObjective:
         self.observed.flags.writeable = False
         self.frequency_hz = frequency_hz
         self.dimension = dimension
+        self.system = _station_frame(system, stations, simulation)
+        self.stations = stations
+        self.components = components
 
         def channels(values: Any) -> np.ndarray | None:
             if values is None:
@@ -436,7 +550,12 @@ class MTObjective:
     def linearize(self, fields: Any) -> MTLinearization:
         """Freeze the transfer Jacobian at the supplied pair of SI wavefields."""
         response = MTResponse(
-            fields, frequency_hz=self.frequency_hz, dimension=self.dimension
+            fields,
+            frequency_hz=self.frequency_hz,
+            dimension=self.dimension,
+            system=self.system,
+            stations=self.stations,
+            components=self.components,
         )
         if response.transfer.shape != self.observed.shape:
             raise ValueError("Incompatible station dimensions")

@@ -5,6 +5,13 @@ prepared.
 
 ## 0.9.2 (unreleased)
 
+- **Reusable model presets.** Start with folded layers, Marmousi or PREM
+  through `fs.presets.models`. Use `fs.presets.properties` to work with
+  individual velocity fields or the Püthe conductivity profile, and
+  `fs.presets.topography.earth_relief()` for bundled geographic relief.
+  Marmousi requires an explicit `download=True` on first use. Existing
+  Earth constructors and saved projects remain supported.
+
 - **More inputs follow the default units and reach the solver in them.**
   **Breaking for bare numbers** that relied on these per-input conventions:
   - `MeshManager.set_adapt(hmax=, hmin=, geometry_error=)` lengths are

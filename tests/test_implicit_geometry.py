@@ -380,3 +380,17 @@ def test_base_model_round_trips_implicit_surfaces_and_pass_through_surfaces():
     mixed = ModelBase.from_fs({**payload, "surfaces": [graph] + payload["surfaces"]})
     assert mixed.extra["surfaces"] == [graph]
     assert mixed.to_fs()["surfaces"] == [graph] + payload["surfaces"]
+
+
+def test_preview_wendland_field_preserves_point_shape_and_units():
+    from frequensolve.units import ureg as u
+
+    surface = RBFSurface("lens", 2, [[0, 0], [2, 0]], [-2, -1], bias=1, units="km")
+    xy = np.array([[[0, 0], [1000, 0]], [[2000, 0], [4000, 0]]]) * u.m
+    np.testing.assert_allclose(
+        surface.evaluate(xy).to("km").magnitude, [[-1, 1 - 3 * 0.1875], [0, 1]]
+    )
+    assert surface.evaluate([0, 0]) == -1 * u.km
+    for bad in ([0, 0, 0], [0, np.inf], 0):
+        with pytest.raises(ValueError, match="finite points"):
+            surface.evaluate(bad)

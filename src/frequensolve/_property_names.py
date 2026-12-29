@@ -32,6 +32,8 @@ def canonical_property_name(name: Any) -> str:
 # units, so these registrations only name the dimension. Dimensionless
 # properties (Q, Thomsen parameters, porosity, ...) are absent.
 PROPERTY_UNITS = {
+    **{f"c{i}{j}": "GPa" for i in range(1, 7) for j in range(i, 7)},
+    "roll": "rad",
     "beta": "1/GPa",
     "biot_frequency": "Hz",
     "biot_modulus": "GPa",

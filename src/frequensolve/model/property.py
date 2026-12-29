@@ -18,7 +18,6 @@ from typing import (
     Optional,
     Tuple,
     Union,
-    cast,
 )
 
 import numpy as np
@@ -42,6 +41,7 @@ from frequensolve.geometry.frame import (
     _resolve_frame,
 )
 from frequensolve.geometry.grids import CartesianGrid
+from frequensolve.model import _interpolation
 from frequensolve.model.dispersion import DispersionScaling
 from frequensolve.units import (
     UnitInputs,
@@ -579,7 +579,7 @@ def _interp_holding_edges(
     data: xr.DataArray,
     coords: Mapping[str, Any],
 ) -> xr.DataArray:
-    """Interpolate linearly, holding the edge values outside the data span.
+    """Apply spatial interpolation rules and hold edge values outside the data span.
 
     Each query coordinate is clamped into the data's coordinate span, as the
     solver does when it evaluates gridded data, so points outside the data take
@@ -587,6 +587,9 @@ def _interp_holding_edges(
     multi-dimensional interpolation. Points that are still undefined because
     the data hold NaNs take the nearest data value.
     """
+
+    if "interpolation" in data.attrs:
+        return _interpolation.sample(data, coords)
 
     out = data.interp(coords=coords, method="linear")
     if not np.isnan(out.values).any():
@@ -2639,6 +2642,10 @@ class Property:
         self.format = format if data_is_sympy else format or _infer_file_format(data)
         self.absolute = bool(absolute)
         self.extra = dict(kwargs)
+        if "interpolation" in self.extra:
+            self.extra["interpolation"] = _interpolation.validate(
+                self.extra["interpolation"]
+            )
         self.file_path: Optional[Union[Path, str]] = None
         self.file_grid = grid
         self.darr: Optional[xr.DataArray] = None
@@ -2751,9 +2758,21 @@ class Property:
         else:
             raise ValueError(f"Unknown property type: {type(data)}")
 
+        if self.darr is not None:
+            self._bind_interpolation(self.darr)
+
         if self.scale != 1.0 and self.darr is not None and self.file_path is None:
             self.darr = self.darr.copy(deep=True)
             self.darr.values = self.darr.values * self.scale
+
+    def _bind_interpolation(self, data: xr.DataArray) -> None:
+        """Keep solver descriptors and in-memory sampling on the same axis rules."""
+        if "interpolation" in self.extra or "interpolation" in data.attrs:
+            mode = self.extra.get("interpolation", data.attrs.get("interpolation"))
+            mode = _interpolation.validate(mode, data)
+            data.attrs["interpolation"] = mode
+            if self.darr is not None:
+                self.extra.pop("interpolation", None)
 
     @classmethod
     def file(
@@ -3035,6 +3054,7 @@ class Property:
         data = Property.read(f"{path}:{dataset}" if dataset else path, grid=grid)
         if self.scale != 1.0:
             data = data * self.scale
+        self._bind_interpolation(data)
         self._file_data = data
         return data
 
@@ -3100,8 +3120,9 @@ class Property:
 
         Args:
             grid: Optional target xarray grid. Constants are broadcast to this
-                grid; gridded data are linearly interpolated to matching
-                coordinate names with nearest extrapolation used for edge NaNs.
+                grid. Gridded data follow the DataArray's ``interpolation``
+                attribute. The default is linear, with edge values held outside
+                the data range.
 
         Returns:
             A scalar value or ``xarray.DataArray`` on the requested grid.
@@ -3128,13 +3149,11 @@ class Property:
         constant = len(data.coords) == 0
 
         if grid is None:
-            if constant:
-                return data.values
-            coords = data.coords
-        else:
-            coords = grid.coords
-
-        if _coords_compatible(coords, data.coords):
+            return data.values if constant else data
+        coords = grid.coords
+        if "interpolation" not in data.attrs and _coords_compatible(
+            coords, data.coords
+        ):
             result = data
         else:
             if constant:
@@ -3151,6 +3170,9 @@ class Property:
                     coordinate_units,
                 )
                 out = _interp_holding_edges(data, coords2)
+                if "interpolation" in data.attrs:
+                    # Unit conversion is private to lookup. Keep the caller's labels.
+                    out = out.assign_coords({dim: coords[dim] for dim in coords2})
                 if len(coords.keys()) != len(out.coords.keys()):
                     out = out.broadcast_like(grid)
                 result = out
@@ -3223,6 +3245,10 @@ class Property:
         elif self.is_constant:
             value = self.get()
             payload = {"value": value.tolist() if hasattr(value, "tolist") else value}
+        elif self.darr is None:
+            raise ValueError(
+                "A gridded property needs in-memory data or a file reference"
+            )
         else:
             if (
                 ctx is not None
@@ -3236,16 +3262,16 @@ class Property:
                     attrs["system"] = self.system
                 ref = ctx.store.put_dataarray(
                     dataset,
-                    _with_axis_units(cast(xr.DataArray, self.darr), self.system),
+                    _with_axis_units(self.darr, self.system),
                     attrs=attrs,
                 )
                 payload = ref.to_fs()
             elif file is None:
                 payload = {"value": self.darr.values.tolist()}
-                if preserve_inline_coordinates:
+                if preserve_inline_coordinates or "interpolation" in self.darr.attrs:
                     payload.update(
                         _inline_dataarray_coordinates_to_fs(
-                            _with_axis_units(cast(xr.DataArray, self.darr), self.system)
+                            _with_axis_units(self.darr, self.system)
                         )
                     )
             else:
@@ -3256,7 +3282,7 @@ class Property:
                 payload = {"file": rel}
                 if self.file_grid is None:
                     grid = CartesianGrid.from_xarray(
-                        _with_axis_units(cast(xr.DataArray, self.darr), self.system)
+                        _with_axis_units(self.darr, self.system)
                     )
                 else:
                     grid = self.grid
@@ -3270,6 +3296,10 @@ class Property:
             payload["fill_invalid"] = self.fill_invalid
         if self.valid_range is not None:
             payload["valid_range"] = copy.deepcopy(self.valid_range)
+        if self.darr is not None and "interpolation" in self.darr.attrs:
+            payload["interpolation"] = _interpolation.validate(
+                self.darr.attrs["interpolation"], self.darr
+            )
         return merge_extra(payload, self.extra, "Property")
 
     def _file_payload(self, ctx: Optional[ExportContext] = None) -> Dict[str, Any]:
@@ -3337,15 +3367,20 @@ class Property:
                 f"Cannot perform addition on file property: {self.file_path}"
             )
 
+        rule = self.darr.attrs.get("interpolation")
         if isinstance(other, float):
             self.darr = self.darr + other
         elif isinstance(other, xr.DataArray):
-            if self.is_constant or _coords_compatible(self.darr.coords, other.coords):
+            if rule is not None:
+                self.darr = self.get(other) + other
+            elif self.is_constant or _coords_compatible(self.darr.coords, other.coords):
                 self.darr = self.darr + other
             else:
                 self.darr = self.darr.interp(other.coords) + other
         else:
             raise ValueError(f"Unknown type for addition: {type(other)}")
+        if rule is not None:
+            self.darr.attrs["interpolation"] = rule
         return self
 
     def __add__(self, other: Union[float, xr.DataArray]) -> "Property":
@@ -3579,7 +3614,15 @@ class Property:
             else:
                 dims = f["coords"].attrs["dims"]
                 coords = {dim: f["coords"][dim][()] for dim in dims}
-            return xr.DataArray(dset_obj[()], coords=coords, dims=dims)
+            data = xr.DataArray(dset_obj[()], coords=coords, dims=dims)
+            if "axis_units" in dset_obj.attrs:
+                axis_units = np.atleast_1d(dset_obj.attrs["axis_units"])
+                for dim, unit in zip(dims, axis_units):
+                    if unit:
+                        data[dim].attrs["units"] = (
+                            unit.decode() if isinstance(unit, bytes) else str(unit)
+                        )
+            return data
 
     @staticmethod
     def _netcdf_reader(file: Path, **kwargs) -> xr.DataArray:
@@ -3633,6 +3676,8 @@ class Property:
     def _like(self, da: xr.DataArray) -> xr.DataArray:
         if self.is_remote or self.darr is None:
             raise ValueError(f"Cannot interpolate file property: {self.file_path}")
+        if "interpolation" in self.darr.attrs:
+            return self.get(da)
         dims = set(self.darr.dims).intersection(set(da.dims))
         coords = {dim: da.coords[dim] for dim in dims}
         return self.darr.interp(
@@ -3694,7 +3739,7 @@ class Property:
         kept = {
             key: value
             for key, value in self.darr.attrs.items()
-            if key.startswith("frequensolve_bare_")
+            if key == "interpolation" or key.startswith("frequensolve_bare_")
         }
         if type == "additive":
             self.darr = base + da

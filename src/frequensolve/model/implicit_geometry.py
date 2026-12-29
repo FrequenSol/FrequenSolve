@@ -2,8 +2,8 @@
 
 These classes author, serialize and round-trip the ``fs-implicit-geometry-1``
 surface registry entries that a material model lists under ``surfaces``
-alongside its ordered graph surfaces. They do not evaluate geometry; Sauce
-owns the signed-distance evaluators.
+alongside its ordered graph surfaces. The SDK can preview RBF fields at
+Cartesian points. Sauce evaluates the geometry during a solve.
 
 Radial-basis surfaces (``rbf`` and ``rbf_level_set``) are the only kinds whose
 coefficients can be optimized. Their optional :class:`ImplicitSurfaceControl`
@@ -349,7 +349,7 @@ class RBFSurface(UnitInputs):
         if np.iscomplexobj(array):
             raise ValueError("rbf surface coefficients must be real-valued")
         array = np.asarray(array, dtype=np.float64)
-        if array.ndim != 1 or array.size != self.centers.shape[0]:
+        if array.ndim != 1 or array.size != np.asarray(self.centers).shape[0]:
             raise ValueError("rbf surface coefficients must have one value per center")
         if not np.all(np.isfinite(array)):
             raise ValueError("rbf surface coefficients must be finite")
@@ -379,6 +379,23 @@ class RBFSurface(UnitInputs):
 
         return np.array(self.centers, copy=True)
 
+    def evaluate(self, points: Any) -> Any:
+        """Evaluate the signed RBF field at Cartesian points of shape (..., ndim).
+
+        Bare coordinates use the surface's length unit. The returned quantity
+        is negative inside. Its magnitude need not equal distance to the surface.
+        """
+        units = _units_or_default(self.units, "length")
+        xyz = np.asarray(_magnitude_in(points, units, "points"), dtype=float)
+        if xyz.ndim == 0 or xyz.shape[-1] != self.ndim or not np.isfinite(xyz).all():
+            raise ValueError(f"Expected finite points with final dimension {self.ndim}")
+        field = np.full(xyz.shape[:-1], self.bias)
+        # Accumulate one compact Wendland C2 kernel at a time to bound memory.
+        for center, weight in zip(self.coordinates, np.asarray(self.coefficients)):
+            q = np.linalg.norm(xyz - center, axis=-1) / self.support_radius
+            field += weight * np.maximum(1 - q, 0) ** 4 * (4 * q + 1)
+        return ureg.Quantity(field, units)
+
     def with_coefficients(self, coefficients: ArrayLike) -> "RBFSurface":
         """Return a copy with a replacement coefficient vector."""
 
@@ -404,6 +421,7 @@ class RBFSurface(UnitInputs):
         }
         units = _units_or_default(self.units, "length")
         if self.control is not None:
+            assert isinstance(self.control, ImplicitSurfaceControl)
             payload["control"] = self.control.to_fs(units)
         payload["units"] = units
         return merge_extra(payload, self.extra, "RBFSurface")

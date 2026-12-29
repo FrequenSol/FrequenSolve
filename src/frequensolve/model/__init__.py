@@ -9,6 +9,7 @@ from frequensolve.model.builder import ModelBuilder as ModelBuilder
 from frequensolve.model.builder import Region as Region
 from frequensolve.model.dispersion import *  # noqa: F403
 from frequensolve.model.dispersion import __all__ as _dispersion_all
+from frequensolve.model.earth import EarthModel as EarthModel
 from frequensolve.model.implicit_geometry import *  # noqa: F403
 from frequensolve.model.implicit_geometry import __all__ as _implicit_geometry_all
 from frequensolve.model.layered import *  # noqa: F403
@@ -25,11 +26,21 @@ from frequensolve.model.regions import *  # noqa: F403
 from frequensolve.model.regions import __all__ as _regions_all
 from frequensolve.model.representation import *  # noqa: F403
 from frequensolve.model.representation import __all__ as _representation_all
+from frequensolve.model.stiffness import Orientation as Orientation
+from frequensolve.model.stiffness import Stiffness as Stiffness
+from frequensolve.model.topography import Topography as Topography
 
 __all__ = unique_exports(
     _attenuation_all,
     _blend_all,
-    ("ModelBuilder", "Region"),
+    (
+        "ModelBuilder",
+        "Region",
+        "EarthModel",
+        "Topography",
+        "Stiffness",
+        "Orientation",
+    ),
     _dispersion_all,
     _model_all,
     _layered_all,

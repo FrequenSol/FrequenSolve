@@ -49,10 +49,7 @@ from frequensolve.units import (
     value_and_units_to_fs,
 )
 from frequensolve.util.class_registry import register_class
-from frequensolve.util.mixins import (
-    ExportContext,
-    merge_extra,
-)
+from frequensolve.util.mixins import ExportContext
 from frequensolve.util.named_list import NamedList
 from frequensolve.util.physics import model_dimension
 
@@ -702,32 +699,36 @@ class LayeredModel(LayeredAuthoringMixin, LayeredSamplingMixin, ModelBase):  # t
         # Implicit surfaces follow the ordered graph surfaces so layer
         # interval bookkeeping and 1-based graph surface ids are unchanged.
         surfaces.extend(surface.to_fs(ctx) for surface in self.implicit_surfaces)
-        base_dict.update(
-            {
-                "_type": self.__class__.__name__,
-                # Bare limits are read in Model/units, the default length.
-                "x_limits": value_and_units_to_fs(self.x_limits, self._x_units),
-                **(
-                    {"y_limits": value_and_units_to_fs(self.y_limits, self._y_units)}
-                    if self.y_limits is not None
-                    else {}
-                ),
-                **(
-                    {"reduced_borehole": {"reduction": self.borehole_reduction}}
-                    if self.borehole_reduction is not None
-                    else {}
-                ),
-                "ordering": self.ordering,
-                "surfaces": surfaces,
-                **(
-                    {"boreholes": [borehole.to_fs(ctx) for borehole in self.boreholes]}
-                    if self.boreholes
-                    else {}
-                ),
-            }
-        )
-        extra = {key: value for key, value in self.extra.items() if key != "units"}
-        return merge_extra(base_dict, extra, "LayeredModel")
+        layered = {
+            # Bare limits are read in Model/units, the default length.
+            "x_limits": value_and_units_to_fs(self.x_limits, self._x_units),
+            **(
+                {"y_limits": value_and_units_to_fs(self.y_limits, self._y_units)}
+                if self.y_limits is not None
+                else {}
+            ),
+            **(
+                {"reduced_borehole": {"reduction": self.borehole_reduction}}
+                if self.borehole_reduction is not None
+                else {}
+            ),
+            "ordering": self.ordering,
+            "surfaces": surfaces,
+            **(
+                {"boreholes": [borehole.to_fs(ctx) for borehole in self.boreholes]}
+                if self.boreholes
+                else {}
+            ),
+        }
+        # ModelBase has already serialized the extra fields. Only the
+        # layered fields added here can still collide with them.
+        collisions = sorted(layered.keys() & self.extra.keys())
+        if collisions:
+            raise ValueError(
+                f"LayeredModel extra field(s) collide with typed field(s): {', '.join(collisions)}"
+            )
+        base_dict.update(layered)
+        return base_dict
 
     def upper_surface(
         self, layer: Optional[Union[str, int, ModelSubdomain]] = None

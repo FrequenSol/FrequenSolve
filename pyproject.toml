@@ -149,6 +149,7 @@ include = ["frequensolve*"]
 
 [tool.setuptools.package-data]
 "frequensolve" = ["solver_compatibility.json"]
+"frequensolve.model" = ["earth_relief_01d_g.grd"]
 "frequensolve.knowledge" = ["*.json"]
 "frequensolve.mcp_server" = ["contracts/*.json"]
 "frequensolve.workflow" = ["templates/*.json", "contracts/*.json"]

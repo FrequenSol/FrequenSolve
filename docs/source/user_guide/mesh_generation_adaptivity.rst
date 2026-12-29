@@ -35,6 +35,47 @@ models with boreholes currently keep one row per layer.
 The current external mesh path supports FrequenSolve's :term:`GMP` mesh format. Public
 support for other mesh formats can be added as needed.
 
+Earth models
+------------
+
+The 3D solver generates curved hexahedra from the model's radial interfaces.
+Start with a geographic window and let the wave-resolution settings drive
+refinement. No external mesh file is needed.
+
+.. code-block:: python
+
+   import frequensolve as fs
+
+   earth = fs.presets.models.prem(
+       latitude=(27, 31), longitude=(83, 89), max_depth=100 * fs.ureg.km,
+       topography=fs.presets.topography.earth_relief(),
+   )
+   sim = project.new_simulation("range", dimension=3, physics=earth.physics)
+   sim += earth
+   sim.mesh.set_adapt(order=4, epw=2)
+
+Omit both angle ranges for a complete spherical shell. Omit the depth as
+well to include the centre. The default whole PREM globe starts with 67
+roots, six per radial layer and one cube at the centre. Each window starts
+with one column per patch spanning at most 45 degrees in each direction.
+Use ``earth.root_count()`` to check the starting size. Saving the simulation
+adds the coarse Earth generator if you supplied no mesh. An explicit mesh file
+or generator takes priority. To increase the starting size, use
+``sim += earth.mesh_generator(n=2)`` or give a regional pair in latitude,
+longitude order, then configure adaptation.
+The solver needs at least one root per MPI rank.
+
+The outer boundary is ``surface``. A truncated model also has ``bottom``, and
+a window has ``south``, ``east``, ``north`` and ``west``. The generator stores
+references to the curved surfaces, so refinement can resolve features between
+the root corners. Check the resolution of short-wavelength relief and small
+material inclusions independently of the wave criterion.
+
+See :download:`Earth models <../../../tutorials/03_models_and_materials/06_earth_models.ipynb>`
+for the coordinate conventions, data sources, and a worked example of
+local grading around a low-velocity inclusion. The same grading accepts the
+name of a surface registered with ``earth.add_rbf_inclusion``.
+
 Boolean volumes and curved blocks
 ---------------------------------
 

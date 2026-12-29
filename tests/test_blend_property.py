@@ -62,3 +62,12 @@ def test_blend_common_property_units():
         BlendProperty(
             "salt", width=0.02, inside=4200 * u.m / u.s, outside=2.5 * u.km / u.s
         )
+
+
+def test_blend_optional_upper_surface():
+    args = dict(width=0.1, inside=0.01, outside=3.2)
+    assert "upper_surface" not in BlendProperty("base", **args).to_fs()["blend"]
+    data = BlendProperty("base", upper_surface="top", **args).to_fs()
+    assert Property.from_value(data).to_fs() == data
+    with pytest.raises(ValueError, match="upper_surface"):
+        BlendProperty("base", upper_surface=" ", **args)

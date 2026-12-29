@@ -14,10 +14,13 @@ from __future__ import annotations
 
 import importlib
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from frequensolve._exports import unique_exports
 from frequensolve._version import get_versions
+
+if TYPE_CHECKING:
+    from frequensolve import presets as presets
 
 _PUBLIC_MODULE_ORDER = (
     "_loading",
@@ -83,6 +86,7 @@ def _load_public_api() -> None:
         __all__ = [
             "__version__",
             "physics",
+            "presets",
             *unique_exports(
                 *(exports[name] for name in _PUBLIC_EXPORT_ORDER),
                 _COLORMAP_EXPORTS,
@@ -92,8 +96,8 @@ def _load_public_api() -> None:
 
 
 def __getattr__(name: str) -> Any:
-    if name == "physics":
-        return importlib.import_module("frequensolve.physics")
+    if name in ("physics", "presets"):
+        return importlib.import_module(f"frequensolve.{name}")
     if name in _COLORMAP_EXPORTS:
         try:
             colormaps = importlib.import_module("frequensolve.util.colormaps")

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Literal, Mapping, Optional, Tuple, Union
 
+import numpy as np
 import xarray as xr
 
 from frequensolve._property_names import PROPERTY_UNITS
@@ -25,6 +26,7 @@ from frequensolve.model.property import (
     canonical_property_name,
 )
 from frequensolve.model.regions import ModelRegion
+from frequensolve.model.stiffness import material_properties, pack_stiffness
 from frequensolve.units import UnitInputs, _is_unitless, default_units
 from frequensolve.util.class_registry import class_registry, register_class
 from frequensolve.util.mixins import (
@@ -105,7 +107,7 @@ class ModelSubdomain(UnitInputs, ExtraFieldsMixin):
         mesh_block_id: int,
         name: Optional[str] = None,
         physics: Optional[str] = None,
-        properties: Optional[Dict[str, Union[float, str, Path, xr.DataArray]]] = None,
+        properties: Optional[Mapping[str, Any]] = None,
         grid: Optional[xr.DataArray] = None,
         units: Optional[Any] = None,
         system: Optional[str] = None,
@@ -129,6 +131,18 @@ class ModelSubdomain(UnitInputs, ExtraFieldsMixin):
         self.mesh_block_id = mesh_block_id
         self.name = name
         self.physics = physics
+        self._stiffness_rank = 0
+        orientation = kwargs.pop("orientation", None)
+        if orientation is not None or (physics or "").lower() in {
+            "elastic:anisotropic",
+            "elastic:orthorhombic",
+        }:
+            raw = (properties or {}).get("stiffness")
+            if isinstance(raw, Mapping):
+                raw = raw.get("value")
+            if raw is not None:
+                self._stiffness_rank = np.ndim(getattr(raw, "magnitude", raw))
+            properties = material_properties(physics, properties, orientation)
         self.properties = PropertyMap(
             properties or {},
             grid=grid,
@@ -219,6 +233,10 @@ class ModelSubdomain(UnitInputs, ExtraFieldsMixin):
         payload = self.fields.to_fs(
             ctx=ctx, preserve_inline_coordinates=True, **factories
         )
+        for item in payload.values():
+            # Sauce accepts "1" for a dimensionless independent field.
+            if isinstance(item, dict) and item.get("units") == "dimensionless":
+                item["units"] = "1"
         for name, (units, _) in _expression_field_units(self.properties).items():
             item = payload.get(name)
             if isinstance(item, dict) and "units" not in item:
@@ -255,7 +273,7 @@ class ModelSubdomain(UnitInputs, ExtraFieldsMixin):
         def field_dataset(key: str, prop: Property) -> str:
             return f"inputs/model/subdomains/{self.mesh_block_id}/fields/{key}"
 
-        payload = {
+        payload: Dict[str, Any] = {
             "mesh_block_id": self.mesh_block_id,
             "name": self.name,
             **({"physics": self.physics} if self.physics is not None else {}),
@@ -276,6 +294,10 @@ class ModelSubdomain(UnitInputs, ExtraFieldsMixin):
                 else {}
             ),
         }
+        if self._stiffness_rank:
+            pack_stiffness(
+                payload["properties"], self._stiffness_rank, self.physics or ""
+            )
         return merge_extra(payload, self.extra, "Subdomain")
 
     @classmethod
@@ -300,7 +322,14 @@ class ModelSubdomain(UnitInputs, ExtraFieldsMixin):
                     grid = CartesianGrid.from_fs(value["grid"]).as_xarray()
                 except Exception:
                     grid = None
-            props[prop] = _saved_property_payload(prop, value)
+            if prop == "stiffness":
+                props[prop] = (
+                    value
+                    if isinstance(value, dict)
+                    else {"value": value, "units": "GPa"}
+                )
+            else:
+                props[prop] = _saved_property_payload(prop, value)
 
         data.pop("frame", None)
         return cls(

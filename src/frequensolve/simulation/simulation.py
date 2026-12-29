@@ -19,8 +19,9 @@ from frequensolve.mesh.boundary_conditions import (
     BoundaryConditions,
     GravitySurfaceBC,
 )
-from frequensolve.mesh.mesh_generators import BaseMeshGenerator
+from frequensolve.mesh.mesh_generators import BaseMeshGenerator, EarthMeshGenerator
 from frequensolve.mesh.mesh_manager import MeshManager
+from frequensolve.model.earth import EarthModel
 from frequensolve.model.model import ModelBase
 from frequensolve.seismic.acquisition import Acquisition
 from frequensolve.seismic.receivers import CoordsArray
@@ -283,6 +284,12 @@ class BaseSimulation(SimulationConfig):
             ),
         }
         mesh = payload.get("Mesh")
+        if isinstance(self.model, EarthModel):
+            # Resolve at export so choosing a model never replaces user mesh settings.
+            if mesh is None:
+                mesh = payload["Mesh"] = MeshManager().to_fs(ctx)
+            if "generator" not in mesh and "file" not in mesh:
+                mesh["generator"] = EarthMeshGenerator().to_fs(ctx)
         adapt_hp = None
         if isinstance(mesh, dict) and isinstance(mesh.get("adapt"), dict):
             adapt_hp = mesh["adapt"].pop("hp", None)

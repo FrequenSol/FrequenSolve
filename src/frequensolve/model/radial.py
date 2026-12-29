@@ -13,6 +13,7 @@ from numpy.typing import NDArray
 from frequensolve.model.implicit_geometry import ImplicitSurface
 from frequensolve.model.model import ModelBase, ModelSubdomain
 from frequensolve.model.property import Property, PropertyExpression, coord, var
+from frequensolve.model.stiffness import Orientation
 from frequensolve.units import (
     Q_,
     _as_unit_defaults,
@@ -195,7 +196,11 @@ class RadialModel(ModelBase):
             raise
 
     def _material(
-        self, name: str, properties: Mapping[str, Any] | None, physics: str | None
+        self,
+        name: str,
+        properties: Mapping[str, Any] | None,
+        physics: str | None,
+        orientation: Orientation | str | None = None,
     ) -> ModelSubdomain:
         if not name or name in {s.name for s in self.subdomains}:
             raise ValueError("Material region names must be nonempty and unique")
@@ -203,6 +208,7 @@ class RadialModel(ModelBase):
             mesh_block_id=self._next_available_mesh_block_id(),
             name=name,
             properties=None if properties is None else dict(properties),
+            orientation=orientation,
             physics=physics,
         )
         return domain
@@ -215,8 +221,10 @@ class RadialModel(ModelBase):
         radius: Any = None,
         thickness: Any = None,
         physics: str | None = None,
+        orientation: Orientation | str | None = None,
     ) -> ModelSubdomain:
         """Append a disk or annular layer; return its material subdomain."""
+
         if (radius is None) == (thickness is None):
             raise ValueError("Specify exactly one of radius or thickness")
         with self._length_state():
@@ -233,7 +241,7 @@ class RadialModel(ModelBase):
                 radii = previous + radii
             if np.any(radii <= previous):
                 raise ValueError("Each layer must strictly enclose the previous layer")
-            material = self._material(name, properties, physics)
+            material = self._material(name, properties, physics, orientation)
             self.layers.append(
                 dict(
                     name=name,

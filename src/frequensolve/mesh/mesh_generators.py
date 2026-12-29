@@ -28,6 +28,7 @@ from ..util.physics import model_dimension
 __all__ = [
     "BaseMeshGenerator",
     "BlockMeshGenerator",
+    "EarthMeshGenerator",
     "HorizontalSpacing",
     "HorizontalSpacingControl",
     "HexMeshGenerator",
@@ -149,6 +150,49 @@ class BaseMeshGenerator(UnitInputs, TypeTaggedMixin, ABC):
         """
 
         return cls.dispatch_from_fs(data, class_registry)
+
+
+@register_class
+@dataclass(kw_only=True)
+class EarthMeshGenerator(BaseMeshGenerator):
+    """Native coarse roots for a 3D EarthModel, independent of wave resolution.
+
+    A scalar minimum count is used along both tangents of each cube face.
+    On geographic windows a pair specifies (latitude, longitude) counts.
+    """
+
+    n: Any = 1
+    path: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        counts = self.n if isinstance(self.n, (list, tuple)) else (self.n, self.n)
+        if len(counts) != 2 or any(
+            isinstance(i, bool) or not isinstance(i, (int, np.integer)) or i < 1
+            for i in counts
+        ):
+            raise ValueError(
+                "n must be a positive integer or a pair of positive integers"
+            )
+        self.n = tuple(map(int, counts))
+
+    @classmethod
+    def from_fs(cls, data: Mapping[str, Any]) -> "EarthMeshGenerator":
+        """Read the optional minimum counts from a simulation."""
+        return cls(**{k: v for k, v in data.items() if k != "_type"})
+
+    def to_fs(self, ctx: Optional[ExportContext] = None) -> Dict[str, Any]:
+        """Serialize the generator alongside the model-owned radial surfaces."""
+        if (
+            ctx is not None
+            and ctx.dimension is not None
+            and model_dimension(ctx.dimension) != 3
+        ):
+            raise ValueError("EarthMeshGenerator requires a 3D simulation")
+        return {
+            "_type": type(self).__name__,
+            "n": list(self.n),
+            "path": str(ctx.rel_path if ctx is not None else self.path or "."),
+        }
 
 
 @register_class

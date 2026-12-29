@@ -16,6 +16,8 @@ a class by task, start here:
      - :doc:`frequensolve.knowledge`
    * - Build simulations and request outputs
      - :doc:`frequensolve.simulation`
+   * - Start from a model, material property or topographic surface
+     - :doc:`frequensolve.presets`
    * - Define materials, layers, surfaces, and boreholes
      - :doc:`frequensolve.model`
    * - Configure meshes and boundary conditions
@@ -65,6 +67,7 @@ reference when you need constructor arguments, method names, or class members.
    frequensolve.knowledge
    frequensolve.mesh
    frequensolve.model
+   frequensolve.presets
    frequensolve.orchestrator
    frequensolve.plotting
    frequensolve.project
