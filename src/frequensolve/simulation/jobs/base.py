@@ -600,7 +600,12 @@ class BaseJob(
                     payload = merge_simulation_overrides(payload, value)
                 else:
                     payload = copy.deepcopy(value)
-                setattr(simulation, attribute, cls.from_fs(payload))
+                load = (
+                    Discretization._from_native
+                    if cls is Discretization
+                    else cls.from_fs
+                )
+                setattr(simulation, attribute, load(payload))
             elif key in unit_keys:
                 unit_overrides[key] = value
             elif key in {

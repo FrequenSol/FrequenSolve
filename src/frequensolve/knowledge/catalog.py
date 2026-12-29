@@ -2311,9 +2311,9 @@ def _validate_authoring_rules(
     discretization = rules.discretization
     if discretization.default_payload:
         raise CatalogValidationError("default discretization payload must be empty")
-    if discretization.rejected_fields != ("order",):
+    if discretization.rejected_fields != ("order", "method"):
         raise CatalogValidationError(
-            "discretization must reject the relocated order field"
+            "discretization must reject mesh order and job-selected formulation"
         )
     if discretization.mesh_adapt_order_path != "mesh.adapt.order":
         raise CatalogValidationError(

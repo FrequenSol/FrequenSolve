@@ -223,7 +223,7 @@ def test_validation_catches_receiver_field_typos(tmp_path):
 @pytest.mark.parametrize("field", ["strain_rate", "strain-rate_zz", "strain_rate_all"])
 def test_validation_accepts_native_strain_rate(tmp_path, method, field):
     job = _simple_job(tmp_path, physics="elastic", receiver_field=field)
-    job.simulation.discretization = Discretization(method=method)
+    job.simulation.discretization = Discretization._from_native({"method": method})
 
     report = job.validate()
 
@@ -250,7 +250,7 @@ def test_validation_accepts_galerkin_elastic_velocity_observable(tmp_path):
         source_kind="vector",
         receiver_field="velocity_z",
     )
-    job.simulation.discretization = Discretization(method="Galerkin")
+    job.simulation.discretization = Discretization._from_native({"method": "Galerkin"})
     job.simulation.solver = SolverConfig(grids=1)
 
     report = job.validate()
@@ -269,7 +269,7 @@ def test_validation_rejects_unavailable_field_for_galerkin_elastic(tmp_path):
         source_kind="vector",
         receiver_field="stress",
     )
-    job.simulation.discretization = Discretization(method="Galerkin")
+    job.simulation.discretization = Discretization._from_native({"method": "Galerkin"})
 
     report = job.validate()
 
@@ -279,7 +279,7 @@ def test_validation_rejects_unavailable_field_for_galerkin_elastic(tmp_path):
 @pytest.mark.parametrize("grids", [None, 1, 2])
 def test_validation_allows_backend_grid_selection_for_galerkin(tmp_path, grids):
     job = _simple_job(tmp_path)
-    job.simulation.discretization = Discretization(method="galerkin")
+    job.simulation.discretization = Discretization._from_native({"method": "galerkin"})
     job.simulation.solver = SolverConfig(**({} if grids is None else {"grids": grids}))
 
     report = job.validate()
@@ -291,7 +291,7 @@ def test_validation_allows_backend_grid_selection_for_galerkin(tmp_path, grids):
 @pytest.mark.parametrize("physics", ["coupled", "coupled_axisym"])
 def test_validation_accepts_coupled_galerkin(tmp_path, physics):
     job = _simple_job(tmp_path, physics=physics)
-    job.simulation.discretization = Discretization(method="Galerkin")
+    job.simulation.discretization = Discretization._from_native({"method": "Galerkin"})
     assert "discretization.incompatible" not in _codes(job.validate())
 
 
@@ -1239,7 +1239,7 @@ def test_validation_rejects_volume_injection_in_elastic_physics(tmp_path):
 )
 def test_axisymmetric_galerkin_helmholtz_fields(tmp_path, physics):
     job = _simple_job(tmp_path, physics=physics, receiver_field="p_velocity_r")
-    job.simulation.discretization = Discretization(method="Galerkin")
+    job.simulation.discretization = Discretization._from_native({"method": "Galerkin"})
     job.simulation.extra["helmholtz_projection"] = {"parts": ["p", "s"]}
     job += VtkOutput(name="split", fields=["velocity", "p_velocity", "s_velocity"])
     report = job.validate()
@@ -1253,7 +1253,7 @@ def test_validation_rejects_unavailable_field_for_galerkin_axisymmetric(
     tmp_path, physics
 ):
     job = _simple_job(tmp_path, physics=physics, receiver_field="stress")
-    job.simulation.discretization = Discretization(method="Galerkin")
+    job.simulation.discretization = Discretization._from_native({"method": "Galerkin"})
 
     assert "field.unsupported" in _codes(job.validate())
 

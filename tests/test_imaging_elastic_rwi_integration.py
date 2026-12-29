@@ -114,7 +114,7 @@ def _case(
             coords=[[x, 0.05] for x in receiver_x],
         )
         sim += acquisition
-        sim += Discretization(method="DPG", form_execution="compiled")
+        sim += Discretization(form_execution="compiled")
         sim += SolverConfig(
             precision=precision,
             max_iter=600,

@@ -24,7 +24,6 @@ def create_job(project_path: Path) -> fs.TransientJob:
         name="cased_borehole", physics="coupled_axisym", dimension=2
     )
     sim.axisymmetric = True
-    sim += fs.Discretization(method="Galerkin")
     sim += fs.SolverConfig(
         grids=2,
         tolerance=1e-4,

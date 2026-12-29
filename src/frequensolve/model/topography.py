@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from importlib.resources import files
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 import numpy as np
 import xarray as xr
 from numpy.typing import NDArray
 
 from frequensolve.units import Q_, is_quantity
+
+if TYPE_CHECKING:
+    from matplotlib.axes import Axes
 
 __all__ = ["Topography"]
 
@@ -145,3 +148,9 @@ class Topography:
             )
         grid = RegularGridInterpolator((self.latitude, self.longitude), self.elevation)
         return Q_(grid((y.clip(south, north), x.clip(west, east))), "m")
+
+    def plot(self, *, ax: Axes | None = None) -> Axes:
+        """Show shaded elevations in metres on the grid's latitude and longitude axes."""
+        from frequensolve.plotting.earth import plot_topography
+
+        return plot_topography(self, ax=ax)

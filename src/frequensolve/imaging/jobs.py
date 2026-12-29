@@ -702,6 +702,34 @@ def _kernel_window_fingerprint(
     return {"receiver_windows": inputs}
 
 
+def _check_material_controls(simulation, selected, *, all_materials=False):
+    """Validate active material bases for every domain before solver submission."""
+    if os.environ.get("FS_INTERNAL_GRID_CONTROLS") == "1":
+        return
+    from frequensolve.model.parameterization import (
+        ParameterizedProperty,
+        TensorBSplineControl,
+        TensorHatControl,
+    )
+
+    model = getattr(simulation, "model", None)
+    for layer in getattr(model, "subdomains", ()):
+        for prop in (
+            *layer.properties.values(),
+            *getattr(layer, "fields", {}).values(),
+        ):
+            if (
+                isinstance(prop, ParameterizedProperty)
+                and (all_materials or prop.id in selected)
+                and isinstance(prop.control, (TensorHatControl, TensorBSplineControl))
+            ):
+                raise ValueError(
+                    "GridParameters are disabled for extended imaging and inversion. "
+                    "Use Cartesian RTM (ImageKernelJob) for sampled images or "
+                    f"MeshParameters for derivatives. Control {prop.id!r}."
+                )
+
+
 class _ImagingJobBase(BaseJob):
     """Shared serialization behavior for the imaging job family."""
 
@@ -734,29 +762,9 @@ class _ImagingJobBase(BaseJob):
             all_materials = self.active is None
         else:
             return
-        if os.environ.get("FS_INTERNAL_GRID_CONTROLS") == "1":
-            return
-        from frequensolve.model.parameterization import (
-            ParameterizedProperty,
-            TensorBSplineControl,
-            TensorHatControl,
+        _check_material_controls(
+            self.effective_simulation, selected, all_materials=all_materials
         )
-
-        model = getattr(self.effective_simulation, "model", None)
-        for layer in getattr(model, "subdomains", ()):
-            for prop in layer.properties.values():
-                if (
-                    isinstance(prop, ParameterizedProperty)
-                    and (all_materials or prop.id in selected)
-                    and isinstance(
-                        prop.control, (TensorHatControl, TensorBSplineControl)
-                    )
-                ):
-                    raise ValueError(
-                        "GridParameters are disabled for extended imaging and inversion. "
-                        "Use Cartesian RTM (ImageKernelJob) for sampled images or "
-                        f"MeshParameters for derivatives. Control {prop.id!r}."
-                    )
 
     def save(self) -> Path:
         """Validate active material bases even when optional preflight is skipped."""
@@ -4526,8 +4534,8 @@ class SmoothJob(_ImagingJobBase):
 
     postprocess_only: ClassVar[bool] = True
     supports_trace_packing: ClassVar[bool] = False
-    #: Whether a :class:`~frequensolve.TransientJob` may be the source.
-    _transient_sources: ClassVar[bool] = False
+    #: Whether a frequency-independent material job may be the source.
+    _frequency_independent_sources: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -4539,26 +4547,29 @@ class SmoothJob(_ImagingJobBase):
         gradient: Optional[Union[str, Path]] = None,
         name: Optional[str] = None,
     ) -> None:
+        from frequensolve.simulation.jobs.steady import SteadyJob
         from frequensolve.simulation.jobs.transient import TransientJob
 
-        transient = isinstance(source_job, TransientJob)
-        if transient and not self._transient_sources:
+        frequency_independent = isinstance(source_job, (TransientJob, SteadyJob))
+        if frequency_independent and not self._frequency_independent_sources:
             raise TypeError(
-                "a TransientJob source takes native regularization callbacks only "
+                "a frequency-independent source takes native regularization callbacks only "
                 "(RegularizationJob)"
             )
         if isinstance(source_job, ImageKernelJob):
             mode = "image"
-        elif transient or isinstance(source_job, (FWIOperatorJob, ControlGradientJob)):
+        elif frequency_independent or isinstance(
+            source_job, (FWIOperatorJob, ControlGradientJob)
+        ):
             mode = "control"
         else:
             raise TypeError(
                 "SmoothJob requires an FWIOperatorJob, ControlGradientJob, "
-                "ImageKernelJob or TransientJob"
+                "ImageKernelJob, SteadyJob or TransientJob"
             )
-        if transient and input_vector is None:
+        if frequency_independent and input_vector is None:
             raise ValueError(
-                "a transient source job writes one covector; smooth it with input_vector"
+                "Supply input_vector to smooth a frequency-independent covector"
             )
         if smoothing is None:
             raise ValueError("SmoothJob requires a smoothing configuration")
@@ -4577,15 +4588,15 @@ class SmoothJob(_ImagingJobBase):
             raise ValueError(
                 "weights are ignored when input_vector is given; omit them"
             )
-        if transient:
-            # No frequency tasks: Sauce weights wavelengths at the source job's
-            # trace passband top (else Mesh/adapt/f_adapt) instead of f_list.
+        if frequency_independent:
             self.frequency_independent = True
         super().__init__(
             name or f"{source_job.name}_smooth",
             source_job.simulation,
             source_job.workflow,
-            [] if transient else _normalized_frequencies(list(source_job.f_list)),
+            []
+            if frequency_independent
+            else _normalized_frequencies(list(source_job.f_list)),
             source_job.outputs,
             k_list=source_job.k_list,
             k_weights=source_job.k_weights,
@@ -5001,7 +5012,7 @@ class RegularizationJob(SmoothJob):
     else at the simulation's fixed ``Mesh/adapt/f_adapt``.
     """
 
-    _transient_sources: ClassVar[bool] = True
+    _frequency_independent_sources: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -5153,6 +5164,8 @@ class RegularizationJob(SmoothJob):
         request.update(
             {k: _job_path(v, ctx, False) for k, v in self.regularization_inputs.items()}
         )
+        if getattr(self, "_joint_materials", False):
+            request["joint_materials"] = True
         controls["Regularization"] = request
         if self.fractional_scales:
             request["fractional_scales"] = dict(self.fractional_scales)
@@ -5188,6 +5201,7 @@ class RegularizationJob(SmoothJob):
         controls = data["control_sensitivities"]
         request = dict(controls["Regularization"])
         fractional_scales = request.pop("fractional_scales", None)
+        joint_materials = request.pop("joint_materials", False)
 
         def resolve(value: Union[str, Path]) -> Path:
             path = _resolve_saved_job_path(
@@ -5222,5 +5236,6 @@ class RegularizationJob(SmoothJob):
             name=data["name"],
             **options,
         )
+        job._joint_materials = joint_materials
         cls._finish_load(job, data)
         return job

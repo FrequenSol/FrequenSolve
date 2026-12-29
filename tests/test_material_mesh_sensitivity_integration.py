@@ -43,8 +43,8 @@ def test_independent_material_mesh_gradient(
         )
         simulation.mesh.set_adapt(elems_per_wave=4.0, order=3, adapt_order=False)
         options = {"material_quadrature": "wavefield"} if wavefield_only else {}
-        simulation += Discretization(
-            method="Galerkin", form_execution="compiled", **options
+        simulation += Discretization._from_native(
+            {"method": "Galerkin", "form_execution": "compiled", **options}
         )
         simulation += SolverConfig(
             tolerance=1e-10,

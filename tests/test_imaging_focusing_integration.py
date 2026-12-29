@@ -88,7 +88,9 @@ def test_native_aperture_gradients_with_physical_shot_observations(tmp_path, met
             ]
         )
         simulation.mesh.set_adapt(elems_per_wave=0.05, order=3, adapt_order=False)
-        simulation += Discretization(method=method, form_execution="compiled")
+        simulation += Discretization._from_native(
+            {"method": method, "form_execution": "compiled"}
+        )
         simulation += SolverConfig(
             grids=1,
             tolerance=1e-10,

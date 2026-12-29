@@ -122,7 +122,6 @@ def test_invalid_sampled_payload(payload):
 def test_sampled_roundtrip_and_job_fingerprint(tmp_path):
     project = fs.Project(name="p", path=tmp_path / "p")
     sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
-    sim.discretization = fs.Discretization(method="Galerkin")
     sim.model.attenuation_model = "none"
     sim.mesh.set_adapt(elems_per_wave=1, f_adapt=20)
     job = fs.TransientJob(

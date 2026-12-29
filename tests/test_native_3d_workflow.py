@@ -21,7 +21,6 @@ from frequensolve.simulation.artifact_contract import (
     ArtifactCatalog,
     load_operation_result,
 )
-from frequensolve.simulation.discretization import Discretization
 from frequensolve.simulation.jobs import BaseJob, FrequencyDomainJob
 from frequensolve.simulation.solver import SolverConfig
 from frequensolve.solver import (
@@ -65,7 +64,6 @@ def _author_3d_job(root):
     )
     sim += acquisition
     sim += SolverConfig(coarse_solver="MUMPS", max_iter=300, tolerance=1e-6, grids=1)
-    sim += Discretization(method="DPG")
     return FrequencyDomainJob(name="frequency", simulation=sim, f_list=[2.0])
 
 

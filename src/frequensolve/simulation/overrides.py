@@ -7,6 +7,8 @@ import hashlib
 from pathlib import Path
 from typing import Any, Mapping
 
+from .discretization import _check_discretization_fields
+
 
 def expand_simulation_override_paths(overrides: Mapping) -> dict:
     """Expand object-member paths into Sauce's nested override representation."""
@@ -44,6 +46,9 @@ def expand_simulation_override_paths(overrides: Mapping) -> dict:
         for token in reversed(tokens):
             patch = {token: patch}
         result = merge_simulation_overrides(result, patch)
+    settings = result.get("Discretization")
+    if isinstance(settings, Mapping):
+        _check_discretization_fields(settings)
     return result
 
 

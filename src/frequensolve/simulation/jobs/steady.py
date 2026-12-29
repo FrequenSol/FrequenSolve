@@ -76,7 +76,6 @@ class SteadyJob(OperationJob):
             only for time-indexed density or imported reservoir frames.
     """
 
-    requires_mesh = False
     max_ranks_per_task = 1
     config_key = "Gravity"
 
@@ -106,6 +105,7 @@ class SteadyJob(OperationJob):
         self.reference_model = reference_model
         self.baseline = baseline
         self._objective = None
+        self._controls = None
 
     def validate_outputs(self):
         """Validate passive station sampling before staging."""
@@ -113,7 +113,9 @@ class SteadyJob(OperationJob):
 
     def to_fs(self, ctx=None, *, project_relative=False):
         data = super().to_fs(ctx, project_relative=project_relative)
-        cfg, arrays = _gravity.inputs(self)
+        cfg, arrays = _gravity.inputs(self, ctx)
+        if self._controls is not None:
+            data["control_sensitivities"] = self._controls
         digest = _digest(arrays)
         path = self._local_path / "gravity.h5"
         if ctx is not None:
@@ -151,6 +153,7 @@ class SteadyJob(OperationJob):
 
             _bind_property_project_root(job.reference_model, job.project_path)
         job._restore_simulation_overrides(data)
+        job._controls = data.get("control_sensitivities")
         if cfg["action"] == "objective":
             with h5py.File(job.project_path / cfg["input"], "r") as h:
                 job._objective = {k: h[k][()] for k in ("observed", "uncertainty")}
@@ -159,6 +162,10 @@ class SteadyJob(OperationJob):
     @property
     def result_manifest_file(self):
         return operation_result_path(self._result_path, self.workflow)
+
+    def _artifact(self, name):
+        result = load_operation_result(self._result_path, self.workflow)
+        return next(item.path for item in result.artifacts if item.id == name)
 
     @property
     def result_hdf5_file(self):

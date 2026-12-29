@@ -1,4 +1,4 @@
-"""Prepare gravity cells from physical model geometry and ordinary point probes."""
+"""Serialize gravity point probes, observations and material snapshots."""
 
 from __future__ import annotations
 
@@ -7,14 +7,11 @@ import copy
 import numpy as np
 import xarray as xr
 
-from frequensolve.mesh._volume import combine
-from frequensolve.model.layered.model import LayeredModel
 from frequensolve.model.property import Property
 from frequensolve.seismic.receivers import PointProbe
 from frequensolve.simulation.physics import GravityComponents
 from frequensolve.units import Q_, default_units
 
-from ._gravity_mesh import integration
 
 CHANNELS = GravityComponents.allowed_components()
 
@@ -104,13 +101,6 @@ def stations(sim):
     return np.concatenate(points), fields, labels, groups
 
 
-def _points(**axes):
-    coords = {axis: ("cell", np.ravel(x), {"units": "m"}) for axis, x in axes.items()}
-    return xr.DataArray(
-        np.zeros(np.size(next(iter(axes.values())))), dims="cell", coords=coords
-    )
-
-
 def material_dependencies(layer, roots):
     """Collect properties and auxiliary fields by following expression operands."""
     pending = list(roots)
@@ -178,67 +168,32 @@ def _snapshot(layer, t):
     return frozen
 
 
-def sampler(sim, model):
-    # The layered sampler also evaluates fields on arbitrary physical coordinates.
-    if isinstance(model, LayeredModel):
-        result = copy.copy(model)
-    else:
-        from frequensolve.model.layered.sampling import LayeredSamplingMixin
-
-        result = LayeredSamplingMixin()
-        result.__dict__.update(vars(model))
-    result._coordinate_systems = sim.coordinate_systems
-    return result
-
-
-def material(sim, model):
-    """Return independent cells, epoch-by-cell densities in SI and optional days."""
+def inputs(job, ctx=None):
+    """Stage observations and epoch models. Sauce owns the volume mesh and field evaluation."""
+    sim = job.effective_simulation
+    xyz, fields, _, _ = stations(sim)
+    model = sim.model
+    arrays = {"stations": xyz}
+    cfg = {"components": fields, "action": "forward"}
+    times = _epochs(model)
     if "reservoir_frames" in model.extra:
         from frequensolve.simulation.reservoir import _frame_density
 
-        return _frame_density(sim=sim, **model.extra["reservoir_frames"])
-    if model.dimension != 3:
-        raise ValueError("Gravity requires a 3D model")
-    model = sampler(sim, model)
-    times = _epochs(model)
-    cells = []
-    densities = []
-    for layer, bounds, points in integration(sim, model):
-        cells.append(bounds)
-        frames = []
-        for t in [None] if times is None else range(len(times)):
-            values = model._materialize_subdomain_property(
-                _snapshot(layer, t), "rho", points
-            )
-            units = values.attrs.get("units") or default_units("density")
-            frames.append(Q_(values.values, units).to("kg/m^3").magnitude)
-        densities.append(np.stack(frames))
-    density = np.concatenate(densities, axis=1)
-    if not np.isfinite(density).all():
-        raise ValueError("Gravity requires finite density throughout the model")
-    return combine(cells), density, times
-
-
-def inputs(job):
-    sim = job.effective_simulation
-    xyz, fields, labels, groups = stations(sim)
-    cells, density, times = material(sim, sim.model)
-    if job.reference_model is not None:
-        if times is not None:
-            raise ValueError(
-                "Use baseline for a time series, or reference_model for static gravity"
-            )
-        reference, background, epochs = material(sim, job.reference_model)
-        if epochs is not None:
-            raise ValueError("A fixed reference model must be static")
-        if np.array_equal(cells, reference):
-            density = density - background
-        else:
-            cells = combine([cells, reference])
-            density = np.hstack([density, -background])
-    geometry = "cells" if cells.shape[1] == 6 else "elements"
-    arrays = {"stations": xyz, geometry: cells, "density": density}
-    cfg = {"components": fields, "action": "forward"}
+        times, frames = _frame_density(
+            **model.extra["reservoir_frames"], ctx=ctx, arrays=arrays
+        )
+        cfg["models"] = frames
+    elif times is not None:
+        cfg["models"] = []
+        for i in range(len(times)):
+            frame = copy.deepcopy(model)
+            for layer in frame.subdomains:
+                snapshot = _snapshot(layer, i)
+                layer.properties = snapshot.properties
+                layer.fields = snapshot.fields
+            cfg["models"].append(frame.to_fs(ctx.child(f"epoch_{i}") if ctx else None))
+    if job.reference_model is not None and _epochs(job.reference_model) is not None:
+        raise ValueError("A fixed reference model must be static")
     if times is not None:
         if job.baseline is None or job.baseline >= len(times):
             raise ValueError(
@@ -252,6 +207,5 @@ def inputs(job):
         if times is not None:
             raise ValueError("Density inversion requires static gravity data")
         arrays.update(job._objective)
-        arrays["initial"] = arrays.pop("density")[0]
         cfg.update(action="objective")
     return cfg, arrays

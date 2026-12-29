@@ -137,7 +137,6 @@ def test_receiver_fields_validate_where_sauce_samples_them(
     acquisition.add_receiver_group(name="r", device=node, coords=[[0.4, 0.4]])
     sim += acquisition
     if transient:
-        sim.discretization = fs.Discretization(method="Galerkin")
         sim.mesh.set_adapt(elems_per_wave=1, f_adapt=20)
         job = fs.TransientJob(
             "t",

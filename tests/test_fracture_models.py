@@ -144,7 +144,6 @@ def test_transient_job_rejects_reduced_fracture_without_elasticity(tmp_path, kin
 
     project = fs.Project(name="p", path=tmp_path / "p")
     sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
-    sim.discretization = fs.Discretization(method="Galerkin")
     model = make_model()
     model.add_fracture("f", depth=0.5, gap={"value": 0.01}, fracture_model=kind)
     model.add_surface(name="bottom", depth=1)
@@ -228,7 +227,6 @@ def test_native_transient_fracture_authoring(
 
     project = fs.Project(name="p", path=tmp_path / "p")
     sim = project.new_simulation(name="wave", physics=physics, dimension=dimension)
-    sim.discretization = fs.Discretization(method="Galerkin")
     model = make_model()
     if dimension == 3:
         model = LayeredModel(dimension=3, x_limits=[0, 1], y_limits=[0, 1])

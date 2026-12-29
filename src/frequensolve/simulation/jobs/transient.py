@@ -20,6 +20,7 @@ from frequensolve.simulation.artifact_contract import (
     operation_result_path,
     task_result_path,
 )
+from frequensolve.simulation.discretization import _imported_method
 from frequensolve.simulation.jobs.artifacts import RunMetadata
 from frequensolve.simulation.jobs.base import BaseJob, _in_simulation_units
 from frequensolve.simulation.jobs.forward import _simulation_length_units
@@ -561,8 +562,6 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
         explicit = super()._simulation_overrides_payload()
         simulation: Any = self._simulation_with_overrides(explicit)
         defaults: dict[str, Any] = {}
-        if "method" not in simulation.discretization.to_fs():
-            defaults["Discretization"] = {"method": "Galerkin"}
         # Sauce infers the required P/S parts from output and receiver fields.
         # Its legacy time-domain default is displacement; select velocity here
         # without enabling projection for jobs that do not request it.
@@ -1187,6 +1186,17 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
                         project_path=project_path or data.get("project_path"),
                         source_project=data.get("project_path"),
                     )
+        overrides = copy.deepcopy(
+            data.get("acquisition_motion", {}).get(
+                "base_overrides", reference_overrides(data.get("simulation"))
+            )
+        )
+        # Earlier SDK versions wrote the transient default into every job.
+        settings = overrides.get("Discretization")
+        if isinstance(settings, dict) and settings.get("method") == "Galerkin":
+            del settings["method"]
+            if not settings:
+                del overrides["Discretization"]
         job = cls(
             data["name"],
             sim,
@@ -1205,9 +1215,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             mass_damping=mass_damping,
             restart=restart.get("path"),
             control_sensitivities=controls,
-            simulation_overrides=data.get("acquisition_motion", {}).get(
-                "base_overrides", reference_overrides(data.get("simulation"))
-            ),
+            simulation_overrides=overrides,
         )
         job._job_id = data.get("job_id")
         job._imported_point_source = copy.deepcopy(point_source_config)
@@ -1512,7 +1520,7 @@ class TransientJob(_LegacyTransientJobAPI, BaseJob):
             raise ValueError(
                 "TransientJob supports Cartesian 2D/3D acoustic, elastic, poroelastic and coupled physics; axisymmetric acoustic, elastic, poroelastic and coupled jobs require 2D"
             )
-        if sim.discretization.to_fs().get("method", "").lower() != "galerkin":
+        if _imported_method(sim) not in {"", "galerkin"}:
             raise ValueError(
                 "TransientJob requires the default discretization. Remove the override."
             )

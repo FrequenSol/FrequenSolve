@@ -372,7 +372,6 @@ def test_elastic_sdk_fits_all_coordinates_and_reduces_joint_normal(tmp_path, cha
     from frequensolve.model.layered import LayeredModel
     from frequensolve.project import Project
     from frequensolve.seismic import Acquisition, ReceiverNode
-    from frequensolve.simulation import Discretization
     from tests.imaging_fakes import FakeImagingSite
 
     project = Project(name="elastic", path=tmp_path / "project", load_if_exists=False)
@@ -393,7 +392,6 @@ def test_elastic_sdk_fits_all_coordinates_and_reduces_joint_normal(tmp_path, cha
     receiver.add_component(name="vz", field="velocity", direction=[0, 1])
     acquisition.add_receiver_group(name="surface", device=receiver, coords=[[0.2, 0.1]])
     simulation += acquisition
-    simulation += Discretization(method="DPG")
     simulation.save()
     names = ["vp", "vs", "ip"] if chart == "vp_vs_ip" else ["ip", "is", "rho"]
     fake = FakeImagingSite(

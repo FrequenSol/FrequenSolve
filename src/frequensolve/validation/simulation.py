@@ -23,6 +23,7 @@ from frequensolve.seismic.receivers import (
     ReceiverGroup,
 )
 from frequensolve.seismic.sources import _EM_SOURCE_KINDS
+from frequensolve.simulation.discretization import _imported_method
 from frequensolve.units import unit_expression
 from frequensolve.util.physics import canonical_dimension, canonical_physics
 
@@ -116,10 +117,7 @@ def _validate_simulation_identity(simulation: Any, report: ValidationReport) -> 
 def _validate_formulation(
     simulation: Any, report: ValidationReport, *, workflow: Optional[str] = None
 ) -> None:
-    discretization = getattr(simulation, "discretization", None)
-    settings = getattr(discretization, "extra", {}) or {}
-    method = str(settings.get("method", "DPG")).strip().lower()
-    if method != "galerkin":
+    if _imported_method(simulation) != "galerkin":
         return
 
     physics = str(getattr(simulation, "physics", ""))

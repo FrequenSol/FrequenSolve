@@ -72,7 +72,7 @@ def test_pressure_hydrophone_reciprocity(tmp_path, lower_density, method):
     )
     acq.add_receiver_group(name="pair", device=hydrophone, coords=points)
     sim += acq
-    sim += Discretization(method=method)
+    sim += Discretization._from_native({"method": method})
     sim += SolverConfig(
         precision="single" if str(solver).endswith("_s") else "double",
         tolerance=1e-6 if str(solver).endswith("_s") else 1e-8,

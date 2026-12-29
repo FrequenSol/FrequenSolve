@@ -716,7 +716,8 @@ def load_reservoir_frames(path, *, width=None):
     )
 
 
-def _reservoir_cells(grid, width, tree=None, grading=None):
+def _fluid_density(grid):
+    """Pore-fluid mass per bulk volume at the exported reservoir nodes."""
     import numpy as np
 
     def field(key):
@@ -739,93 +740,24 @@ def _reservoir_cells(grid, width, tree=None, grading=None):
         total, 1.0, atol=1.0e-6, rtol=0
     ):
         raise ValueError("Invalid reservoir porosity or saturation sum")
-    mass *= phi
-
-    from frequensolve.mesh._volume import VTK, volume_weights
-    from frequensolve.simulation.jobs._gravity_mesh import _leaves, _pack
-
-    # Keep the tensor-product mass rule for rectangular bi- and triquadratic
-    # output. Other curved elements are tessellated with their nodal mass.
-    if set(grid.celltypes) - {5, 9, *VTK}:
-        if set(grid.celltypes) <= {28, 29}:
-            kind = grid.celltypes[0]
-            if len(set(grid.celltypes)) != 1 or (kind == 28) != (width is not None):
-                raise ValueError("Specify width only for 2D reservoir sections")
-            ids = grid.cells_dict[kind]
-            ndim = 2 if kind == 28 else 3
-            points = np.asarray(grid.points[ids], float)[:, :, :ndim]
-            lo, hi = points.min(axis=1), points.max(axis=1)
-            if not np.all(hi > lo):
-                raise ValueError("Degenerate reservoir cells")
-            index = 2 * (points - lo[:, None]) / (hi - lo)[:, None]
-            nearest = np.rint(index)
-            number = np.sum(nearest * 3 ** np.arange(ndim), axis=2)
-            if np.allclose(index, nearest, atol=1.0e-5, rtol=0) and np.all(
-                np.sort(number, axis=1) == np.arange(3**ndim)
-            ):
-                weights = np.prod(np.where(nearest == 1, 4.0, 1.0), axis=2)
-                density = (mass[ids] * weights).sum(axis=1) / weights.sum(axis=1)
-                bounds = np.stack([lo, hi], axis=2).reshape(len(ids), -1)
-                if ndim == 2:
-                    bounds = np.column_stack(
-                        [
-                            bounds[:, :2],
-                            np.tile([-width / 2, width / 2], (len(ids), 1)),
-                            bounds[:, 2:],
-                        ]
-                    )
-                yield bounds, density
-                return
-        grid = grid.copy(deep=False)
-        grid.point_data["_gravity_mass"] = mass
-        grid = grid.tessellate(max_n_subdivide=2)
-        mass = np.asarray(grid.point_data["_gravity_mass"])
-    for kind, ids in grid.cells_dict.items():
-        if kind not in {5, 9, *VTK}:
-            raise ValueError("Expected reservoir area or volume elements")
-        if (kind in (5, 9)) != (width is not None):
-            raise ValueError("Specify width only for 2D reservoir sections")
-        if kind == 11:
-            ids = ids[:, [0, 1, 3, 2, 4, 5, 7, 6]]
-        p = np.asarray(grid.points[ids], float)
-        if width is not None:
-            if np.any(p[:, :, 2] != 0):
-                raise ValueError(
-                    "A Sauce section uses x and depth in the first two coordinates"
-                )
-            p = p[:, :, [0, 2, 1]]
-            p = np.concatenate([p - [0, width / 2, 0], p + [0, width / 2, 0]], axis=1)
-            ids = np.tile(ids, (1, 2))
-        if tree is None:
-            yield _pack(p), (volume_weights(p) * mass[ids]).sum(axis=1)
-        else:
-            varying = bool(np.any(np.ptp(mass[ids], axis=1) > 0))
-            for points, (columns, weights), _ in _leaves(
-                p, ids, tree, grading, varying, np.inf
-            ):
-                yield _pack(points), np.sum(weights * mass[columns], axis=1)
+    return mass * phi
 
 
-def _frame_density(path, width, *, sim=None):
+def _frame_density(path, width, *, ctx, arrays):
     from pathlib import Path
     from xml.etree import ElementTree
 
     import numpy as np
     import pyvista as pv
-    from scipy.spatial import cKDTree
 
-    from frequensolve.mesh._volume import combine
-    from frequensolve.simulation.jobs._gravity import stations
+    from frequensolve.mesh._volume import stage_volume
+    from frequensolve.model.model import ModelBase, ModelSubdomain
 
-    tree = cKDTree(stations(sim)[0]) if sim is not None else None
-    grading = (
-        getattr(sim.mesh.adapt, "receiver_grading", None) if sim is not None else None
-    )
+    material = ModelBase(dimension=3)
+    material.add_subdomain(ModelSubdomain(1, name="fluid", properties={"rho": 0.0}))
     root = Path(path).parent
     times = []
-    cells = []
-    values = []
-    frame = []
+    frames = []
     for entry in ElementTree.parse(path).iter("DataSet"):
         t = float(entry.attrib["timestep"])
         if (
@@ -840,16 +772,15 @@ def _frame_density(path, width, *, sim=None):
         grid = pv.read(source)
         if not grid.n_cells:
             raise ValueError("Empty reservoir frame")
-        for bounds, mass in _reservoir_cells(grid, width, tree, grading):
-            cells.append(bounds)
-            values.append(mass)
-            frame.extend([len(times)] * len(bounds))
+        if (width is None) != (max(c.dimension for c in grid.cell) == 3):
+            raise ValueError("Specify width only for 2D reservoir sections")
+        density = _fluid_density(grid)
+        mesh_file, used = stage_volume(
+            grid, ctx, f"frame_{len(times)}", blocks=np.ones(grid.n_cells), width=width
+        )
+        arrays[f"vertex_density_{len(times)}"] = density[used % grid.n_points]
+        frames.append(dict(material.to_fs(), mesh_file=mesh_file))
         times.append(t)
     if len(times) < 2:
         raise ValueError("Monitoring requires at least two reservoir frames")
-    # On remeshing, integrate each epoch on its own cells. Absent cells
-    # have zero contribution to that epoch.
-    bounds, idx = np.unique(combine(cells), axis=0, return_inverse=True)
-    density = np.zeros((len(times), len(bounds)))
-    np.add.at(density, (frame, idx.ravel()), np.concatenate(values))
-    return bounds, density, np.array(times)
+    return np.array(times), frames

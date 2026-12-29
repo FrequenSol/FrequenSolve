@@ -11,23 +11,24 @@ import numpy as np
 import xarray as xr
 
 from frequensolve.model.parameterization import ParameterizedProperty
-from frequensolve.model.representation import (
-    ControlRepresentation,
-    TensorControlRepresentation,
-)
 from frequensolve.simulation.jobs import _gravity
 from frequensolve.simulation.jobs.steady import SteadyJob
 from frequensolve.units import (
     Q_,
-    default_units,
     is_quantity,
-    simulation_unit_defaults,
     using_unit_defaults,
 )
 
-from .controls import ControlVector, _model_coefficient_factor
+from ._artifacts import (
+    ControlVectorFile,
+    ControlRegistryManifest,
+    ControlStateFile,
+    unqualified_block_name,
+)
+from .controls import ControlVector
+from .jobs import _check_material_controls
 from .misfit import Misfit
-from .problem import ImagingProblem, _Shared
+from .problem import ImagingProblem, _Shared, _control_file, _vector_from_file
 
 
 @dataclass
@@ -114,87 +115,6 @@ def _observations(sim, data, misfit, uncertainty=None):
     return {"observed": obs, "uncertainty": errors}
 
 
-def _density_partials(model, layer, points):
-    # Each material expression acts pointwise. Perturb the sampled independent
-    # values together to obtain its diagonal derivative in two evaluations.
-    properties = {}
-    fields = {}
-    density = model._materialize_subdomain_property(
-        layer, "rho", points, cache=properties, field_cache=fields
-    )
-    scale = (
-        Q_(1, density.attrs.get("units") or default_units("density"))
-        .to("kg/m^3")
-        .magnitude
-    )
-    for catalog, samples, key in (
-        (layer.properties, properties, "cache"),
-        (layer.fields, fields, "field_cache"),
-    ):
-        for name, array in samples.items():
-            prop = catalog[name]
-            if not isinstance(prop, ParameterizedProperty):
-                continue
-            if name == "rho" and catalog is layer.properties:
-                yield name, prop, array.values, scale
-                continue
-            step = np.cbrt(np.finfo(float).eps) * np.maximum(1.0, np.abs(array.values))
-
-            def evaluate(delta):
-                value = array.copy(data=array.values + delta)
-                return model._materialize_subdomain_property(
-                    layer, "rho", points, **{key: {name: value}}
-                ).values
-
-            yield name, prop, array.values, scale * (
-                evaluate(step) - evaluate(-step)
-            ) / (2 * step)
-
-
-def _density_gradient(sim, space, covector):
-    """Pull the cell covector back through the actual interpolation and transform."""
-    model = _gravity.sampler(sim, sim.model)
-    gradient = np.zeros(space.full_size)
-    offset = 0
-    for layer, bounds, points in _gravity.integration(sim, model):
-        grad = covector[offset : offset + len(bounds)]
-        offset += len(bounds)
-        for name, prop, m, scale in _density_partials(model, layer, points):
-            if "model." + prop.id not in space.blocks:
-                continue
-            sl = space.full_slices["model." + prop.id]
-            coords = points
-            system = prop.control.coordinate_system
-            if system != "global":
-                coords = model._coordinate_system_samples(
-                    model._coordinate_system(system), points
-                )
-            if prop.control.kind == "volume_nodes":
-                op = points.attrs["_volume_basis"]
-            else:
-                op = _sampling_operator(prop, coords)
-            scale *= _model_coefficient_factor(
-                name, prop.reference, prop.transform, simulation_unit_defaults(sim)
-            )
-            derivative = {
-                "identity": 1.0,
-                "log": m,
-                "inverse": -m * m,
-                "logit": m * (1.0 - m),
-            }[prop.transform]
-            gradient[sl] += op.T @ (grad * scale * derivative)
-    return space.from_sauce_vector(gradient)._as_gradient()
-
-
-def _sampling_operator(prop, coords):
-    rep = (
-        TensorControlRepresentation
-        if hasattr(prop.control, "axes")
-        else ControlRepresentation
-    )(prop.control)
-    return rep.sampling_operator(prop.evaluation_context(coords))
-
-
 class SteadyImagingProblem(ImagingProblem):
     propagation_domain = "steady"
 
@@ -237,6 +157,9 @@ class SteadyImagingProblem(ImagingProblem):
         self._init_view()
         if self.observed_data.domain != "steady":
             raise TypeError("Expected gravity observations")
+        _check_material_controls(
+            self.simulation, {unqualified_block_name(k) for k in self.space.blocks}
+        )
         supported = {
             "model." + p.id
             for layer in self.simulation.model.subdomains
@@ -255,13 +178,32 @@ class SteadyImagingProblem(ImagingProblem):
         source = self.observed_data._source.job
         return source.results if isinstance(source, SteadyJob) else source
 
-    def forward(self, v=None):
+    def _discover_registry(self):
+        self.linearize()
+
+    def _job(self, name, state, *, discover=False):
+        import hashlib
+
         job = SteadyJob(
-            "forward",
-            self.simulation_at(v),
-            reference_model=self._shared.forward.reference_model,
+            name, self.simulation, reference_model=self._shared.forward.reference_model
         )
-        self.site.run(job, check=True, **self._shared.submit_options)
+        controls = {
+            "active": [unqualified_block_name(k) for k in self._shared.space.blocks],
+            "gradient": "gradient.h5",
+        }
+        if discover:
+            controls.update(state_output="baseline.h5", manifest="registry.json")
+        elif state is not None:
+            key = hashlib.sha256(state.values.tobytes()).hexdigest()[:16]
+            path = self.backend.staging_dir(key) / "current.h5"
+            _control_file(self._shared.space, state.values).write(path)
+            controls["current"] = str(path)
+        job._controls = controls
+        return job
+
+    def forward(self, v=None):
+        job = self._job("forward", self._state_at(v))
+        self.backend.run(job)
         return job.results
 
     def residual(self, v=None):
@@ -298,92 +240,45 @@ class SteadyImagingProblem(ImagingProblem):
             )
             config, arrays = _gravity.inputs(job)
         return {
+            **super().identity(),
+            "reference": job.reference_model.to_fs() if job.reference_model else None,
             "config": config,
             "inputs": _digest(arrays),
             "active": self.space.blocks,
         }
 
     def linearize(self, v=None, *, gradient=True):
-        state = self._state_at(v)
-        point = state.vector(self.space)
-        sim = self.simulation_at(state)
-        template = self._shared.forward
-        data = self.observed_vector()
-        job = SteadyJob("objective", sim, reference_model=template.reference_model)
-        with using_unit_defaults(sim.unit_defaults()):
+        shared = self._shared
+        state = self._linearization_point(v)
+        discover = shared.baseline is None and shared.sauce_owned
+        job = self._job("objective", state, discover=discover)
+        with using_unit_defaults(self.simulation.unit_defaults()):
             job._objective = _observations(
-                sim, data, self.misfit, self.observed_data.uncertainty
+                self.simulation,
+                self.observed_vector(),
+                self.misfit,
+                self.observed_data.uncertainty,
             )
             job.save()
-            key = (job.fingerprint(), self.space.blocks, state.values.tobytes())
+            key = (job.fingerprint(), self.space.blocks)
             previous = getattr(self, "_last_station", None)
             if previous is not None and key == previous[0]:
                 return previous[1]
-            self.site.run(job, check=True, **self._shared.submit_options)
+            self.backend.run(job)
+            if discover:
+                shared.adopt_baseline(
+                    ControlStateFile.read(job._artifact("control_state")),
+                    ControlRegistryManifest.load(job._artifact("control_registry")),
+                )
+                state = shared.authored
             with h5py.File(job.result_hdf5_file, "r") as h:
                 value = float(h["history"][0, 0])
-                covector = _density_gradient(sim, self.space, h["gradient"][()].ravel())
+            artifact = ControlVectorFile.read(
+                job._artifact("control_gradient"), native=True
+            )
+            covector = _vector_from_file(artifact, self.space)._as_gradient()
             result = StationLinearization(
-                state, point, value, covector, job, job.results
+                state, state.vector(self.space), value, covector, job, job.results
             )
             self._last_station = (key, result)
             return result
-
-
-def _axis_quadrature(axis, order):
-    """Exact integration of products of basis derivatives on each knot span."""
-    from scipy.sparse import diags
-
-    from frequensolve.model.representation import EvaluationContext
-
-    left, right = np.unique(axis.knots)[:-1], np.unique(axis.knots)[1:]
-    node, weight = np.polynomial.legendre.leggauss(axis.degree + 1)
-    half = (right - left)[:, None] / 2
-    positions = (left[:, None] + half * (node + 1)).ravel()
-    context = EvaluationContext(
-        {axis.axis: positions}, coordinate_system=axis.coordinate_system
-    )
-    scale = Q_(1, axis.control.units or default_units("length")).to("km").magnitude
-    root = diags(np.sqrt((half * weight * scale).ravel()))
-    return [
-        root @ axis.sampling_operator(context, derivative_order=k) / scale**k
-        for k in (0, order)
-    ]
-
-
-def stationary_tikhonov(spec, space):
-    """Use the actual control basis for stationary and shared model penalties."""
-    from scipy.sparse import block_diag, kron, vstack
-
-    from .regularization import Quadratic
-
-    if not space.support.all():
-        raise ValueError("Stationary Tikhonov requires full control support")
-    pieces = []
-    for block in space.resolved_blocks:
-        c = block.control
-        if c.kind == "volume_nodes":
-            from frequensolve.mesh._volume import gradient_matrix
-
-            if spec.order != 1:
-                raise ValueError(
-                    "Linear material elements require first-order Tikhonov regularization"
-                )
-            pieces.append(gradient_matrix(c))
-            continue
-        axes = (
-            TensorControlRepresentation(c).axes_1d
-            if hasattr(c, "axes")
-            else [ControlRepresentation(c)]
-        )
-        rules = [_axis_quadrature(a, spec.order) for a in axes]
-        derivatives = []
-        for i in range(len(axes)):
-            matrix = rules[0][int(i == 0)]
-            for j, rule in enumerate(rules[1:], start=1):
-                matrix = kron(rule[int(i == j)], matrix, format="csr")
-            derivatives.append(matrix)
-        pieces.append(vstack(derivatives))
-    return Quadratic(
-        block_diag(pieces, format="csr"), weight=spec.alpha, reference=spec.reference
-    )

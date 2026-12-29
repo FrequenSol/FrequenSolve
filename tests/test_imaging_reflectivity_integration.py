@@ -104,7 +104,7 @@ def _simulation(project: Project, name: str, vp_lower: float):
     # Sauce's joint reflectivity e2e fixture: first-order acoustic DPG with
     # compiled Forms, unrelaxed assembly and fp64 Schur complements so the
     # adjoint comparison is not limited by the local factors.
-    simulation += Discretization(method="DPG", form_execution="compiled")
+    simulation += Discretization(form_execution="compiled")
     simulation += SolverConfig(
         max_iter=600,
         tolerance=1.0e-4,
@@ -261,7 +261,7 @@ def _recovery_case(root, solver, *, precision, tolerance):
             coords=[[x, 0.05] for x in np.linspace(0.1, 0.9, 17)],
         )
         sim += acquisition
-        sim += Discretization(method="DPG", form_execution="compiled")
+        sim += Discretization(form_execution="compiled")
         sim += SolverConfig(
             max_iter=600,
             precision=precision,

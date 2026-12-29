@@ -34,7 +34,7 @@ def test_axisymmetric_physical_velocity_projection(tmp_path, physics, method):
     sim = simulation(tmp_path / "project", physics)
     sim.physics = physics + "_axisym"
     sim.axisymmetric = True
-    sim.discretization = fs.Discretization(method=method)
+    sim.discretization = fs.Discretization._from_native({"method": method})
     sim.mesh.set_adapt(order=3, elems_per_wave=1, f_adapt=8, adapt_sources=0)
     sim.BCs = fs.BoundaryConditions(
         [

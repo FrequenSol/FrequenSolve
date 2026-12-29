@@ -68,6 +68,7 @@ from frequensolve.imaging.problem import (
     _resolve_path,
     _Shared,
     _smoothing_identity,
+    _control_file,
     _vector_from_file,
 )
 from frequensolve.imaging.time_window import passband_hz
@@ -1382,23 +1383,6 @@ class TransientRegularization:
         self._context_path.write_text(json.dumps(previous))
         self.context = self._context_path
         self.context_identity = dict(previous)
-
-
-def _control_file(
-    space: ControlSpace, values: np.ndarray, names: Optional[List[str]] = None
-) -> ControlVectorFile:
-    """Return the native control file of a complete state's (selected) blocks."""
-
-    blocks = {}
-    spaces = {}
-    for block, sl in zip(space.resolved_blocks, space.full_slices.values()):
-        name = unqualified_block_name(block.name)
-        if names is not None and name not in names:
-            continue
-        blocks[name] = np.asarray(values[sl], dtype=float)
-        if block.basis_identity:
-            spaces[name] = block.basis_identity
-    return ControlVectorFile(blocks, native=True, control_spaces=spaces)
 
 
 def _template(

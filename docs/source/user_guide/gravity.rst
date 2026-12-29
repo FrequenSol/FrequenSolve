@@ -48,7 +48,8 @@ axes and datum throughout a project.
 * Accelerations ``gx``, ``gy``, ``gz`` are in mGal (10⁻⁵ m/s²).
 * Derivatives ``gxx``, ``gyy``, ``gzz``, ``gxy``, ``gxz``, ``gyz`` are in
   Eötvös (10⁻⁹ s⁻²). For instance ``gxz`` differentiates ``gx`` along z.
-  Keep gradient probes off cell edges, corners and warped interfaces.
+  Place gradient probes outside the material volume. The integral assumes
+  a positive distance from the mass for spatial derivatives.
 * Use the same channels in each station group. A label mapping such as
   ``fs.PointProbe({"vertical": "gz"})`` names the corresponding data variable.
   Existing ``ReceiverNode`` objects and their saved representation are supported.
@@ -58,12 +59,10 @@ axes and datum throughout a project.
 Volume meshes and local refinement
 ----------------------------------
 
-A gravity job runs on one rank with threaded integration. Use the layered
-model's hex or tetrahedral generator or supply an existing 3D mesh. The
-default layered mesh starts with eight columns per horizontal axis and one
-interval per layer. The solver integrates flat constant-density boxes
-analytically. Sloping layers follow the horizon values at the corners of
-each column. Check that the initial mesh resolves relief between those corners.
+A gravity job uses one rank with OpenMP threads. Use the layered model's
+mesh generator or supply an existing 3D mesh. The default starts with
+one column through the layers. Use a finer initial mesh to capture
+lateral variation or to fit more independent density coefficients.
 
 For a reservoir, intrusion or borehole with a conforming volume mesh, use the
 usual mesh file and assign a material to each block. This example assumes a
@@ -88,30 +87,26 @@ mesh containing two blocks numbered 1 and 2.
    controls = im.MeshParameters("density", "reservoir")
 
 Tetrahedra, pyramids, triangular prisms and hexahedra can share a mesh.
-The solver integrates planar faces and adapts quadrature on warped
-bilinear faces. Use a vertex-defined GMP v2 mesh, a VTU file with PyVista
-or a Gmsh file with meshio installed. Set ``format`` to ``"gmp"``, ``"vtu"``
-or ``"Gmsh"``, respectively. GMP coordinates use the file's length unit
-when supplied. Otherwise coordinates use the simulation's length unit.
-VTU cell data can supply ``mesh_block_id`` and Gmsh physical groups supply
-the corresponding integer tags. An untagged mesh needs a single material.
-Higher-order VTK cells are tessellated. Export a conforming volume mesh
-for implicit or curved GMP entities before running gravity. On imported
-meshes a reference model assigns background materials to the same blocks.
+Sauce maps quadrature points and weights through each element's geometry
+and evaluates the material at those points. Native GMP files retain
+curved geometry. For VTU files install PyVista and use ``format="vtu"``.
+For Gmsh files install meshio as well and use ``format="Gmsh"``. VTU
+``mesh_block_id`` cell data and Gmsh physical groups select the material.
+An untagged mesh needs a single material. The importer preserves the
+volume cells and represents quadratic edges by GMP curves. Use native GMP
+for geometry with independent face or interior curvature. Reference
+materials on a file mesh use the same block numbers.
 
-Receiver grading is optional. In this example the target refinement factor
-decreases from four to one between 50 and 300 metres from the probes. Each
-local split halves the reference intervals. Axis-specific factors use the
-largest requested factor for an isotropic split. With ``MeshParameters``,
-grading acts on the initial material mesh once. Hanging nodes interpolate
-neighboring coarse values, so the coefficient count stays fixed throughout
-the fit. First-order Tikhonov regularization integrates physical gradients
-on that mesh.
+Sauce refines near the probes to resolve the gravity kernel. Optional
+receiver grading increases refinement near selected distances. In the
+example above the grading factor decreases from four to one between
+50 and 300 metres. To check near-field accuracy, compare predictions
+after increasing grading or refining the initial mesh.
 
-Spatially varying density gets additional integration cells where probes
-are close or material samples are closely spaced, up to three automatic
-levels. These cells add no free parameters. For accuracy checks, compare the
-predicted fields under increased grading or a finer input mesh.
+``MeshParameters`` uses the initial mesh before this integration refinement.
+Refining around a station leaves the number of density coefficients fixed.
+The usual control registry, gradient and regularization workflows use
+that same material space.
 
 Monitoring
 ----------
@@ -135,8 +130,9 @@ the PVD and its VTU frames.
 A 2D x-depth section extends across the given width centred at y=0.
 A triangle extrudes to a prism and a quadrilateral to a hexahedron.
 Omit ``width`` for 3D. The import uses each epoch's own volume cells.
-The importer integrates the nodal product of porosity and the sum of phase
-saturations times phase densities. This assumes constant rock mass. For
+Sauce interpolates the pore-fluid mass per bulk volume from the root
+vertices. At each vertex this equals the porosity times the sum of the
+phase saturations multiplied by their respective densities. This assumes constant rock mass. For
 compaction or moving rock, supply bulk density instead.
 
 Controls and observations
@@ -166,8 +162,9 @@ initial model leaves the reference unchanged.
 Use fixed standard deviations in the displayed units. For varying station
 errors, pass ``im.ObservedData(observations, uncertainty={"gz": sigma_z,
 "gzz": sigma_zz})`` as the observations and omit the misfit scale. A completed steady job
-can also supply ``observed``. Other choices include ``im.GridParameters`` and
-``im.MeshParameters("density", "reservoir")`` on the material mesh. Control vectors represent updates in each block's units. Recover the
+can also supply ``observed``. For lateral variation use
+``im.MeshParameters("density", "reservoir")`` on the initial mesh.
+Control vectors represent updates in each block's units. Recover the
 physical model with ``problem.simulation_at(fit.state)``.
 
 Multiple surveys
@@ -210,16 +207,15 @@ By default all datasets contribute, including steady observations. To select
 a subset use ``datasets=["seismic", "gravity"]`` and give frequencies only
 for active wave surveys. Check individual survey residuals and gradients,
 since large signals can hide errors in the other contributions. For ordinary
-acoustic, elastic and EM waveform fits with profile or grid controls, joint
+acoustic, elastic and EM waveform fits with profile controls, joint
 and differential problems include the effect of material changes on the
 wave solver's test norm.
 
 The seismic and gravity data share density in this
 example. Conductivity remains independent unless a physical relationship links
 it to density. A shared auxiliary field referenced by material expressions
-can link gravity and EM. For gravity, the local expression derivative uses
-centred differences and the interpolation transpose maps cell derivatives to
-the coefficients. Choose smooth relationships over the admissible range.
+can link gravity and EM. Sauce propagates the station residuals through the same quadrature,
+material expressions and control stencils used for the prediction. Choose smooth relationships over the admissible range.
 
 
 For example, the following illustrative linear laws make both a density

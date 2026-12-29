@@ -80,7 +80,8 @@
     "discretization": {
       "default_payload": {},
       "rejected_fields": [
-        "order"
+        "order",
+        "method"
       ],
       "mesh_adapt_order_path": "mesh.adapt.order",
       "additional_fields_status": "contract-dependent"

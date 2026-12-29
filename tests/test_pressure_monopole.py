@@ -27,7 +27,6 @@ def test_pressure_monopole_transient_export(tmp_path, physics):
     sim = project.new_simulation(
         name="wave", physics=physics, dimension=2, axisymmetric=True
     )
-    sim.discretization = fs.Discretization(method="Galerkin")
     sim.model.attenuation_model = "none"
     sim.mesh.set_adapt(elems_per_wave=2, order=4, f_adapt=200)
     acq = fs.Acquisition()
@@ -60,7 +59,6 @@ def test_legacy_source_kinds_preserved(kind):
 def test_direct_forcing_accepts_quiet_step(tmp_path, kind):
     project = fs.Project(name="p", path=tmp_path / "p")
     sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
-    sim.discretization = fs.Discretization(method="Galerkin")
     sim.model.attenuation_model = "none"
     sim.mesh.set_adapt(elems_per_wave=2, f_adapt=200)
     sim.acquisition.add_sources(kind=kind, coords=[[0.0, 2.0]])

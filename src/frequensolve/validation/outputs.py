@@ -8,6 +8,7 @@ import numpy as np
 
 from frequensolve.model.layered.surfaces import Fracture
 from frequensolve.model.property import canonical_property_name
+from frequensolve.simulation.discretization import _imported_method
 from frequensolve.simulation.outputs import (
     JobOutputs,
     VtkItem,
@@ -405,9 +406,7 @@ def _validate_field(
     except Exception:
         return
     allowed = set(registry.allowed_components())
-    discretization = getattr(ctx.simulation, "discretization", None)
-    settings = getattr(discretization, "extra", {}) or {}
-    if str(settings.get("method", "DPG")).strip().lower() == "galerkin":
+    if _imported_method(ctx.simulation) == "galerkin":
         physics = str(ctx.simulation.physics).strip().lower()
         if physics in {"acoustic", "acoustic_axisym"}:
             allowed &= {"pressure", "velocity", "p_velocity", "s_velocity"}

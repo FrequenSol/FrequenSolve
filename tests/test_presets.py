@@ -187,3 +187,65 @@ def test_marmousi_xdr_layout_and_density(monkeypatch):
     assert vp.x[-1] == 9200 and vp.z[-1] == 3000
     assert model.extra["preset"]["vp_revision"] == vp.attrs["revision"]
     np.testing.assert_allclose(model.sample_uniform([2, 2], properties="rho").rho, 1000)
+
+
+def test_volcanic_island_shares_reservoir_across_physics_and_date_line():
+    island = presets.models.volcanic_island()
+    terrain = presets.topography.volcanic_island()
+    assert island.physics == "elastic"
+    assert island.max_depth == 30
+    # At the eastern end the two sills are separated by intact host rock.
+    for model in (island, fs.EarthModel.from_fs(island.to_fs())):
+        for lon in (-179.96, 180.04):
+            line = dict(latitude=0, longitude=lon)
+            assert model.elevation(**line) == terrain(**line)
+            line["depth"] = [6, 9, 12] * u.km
+            np.testing.assert_allclose(
+                model.sample("vp", **line).m_as("km/s"), [4.3, 5.8, 4.3]
+            )
+            np.testing.assert_allclose(
+                model.sample("conductivity", **line).m_as("S/m"), [0.5, 0.001814, 0.5]
+            )
+        # The feeder connects to the upper sill but stops below the caldera.
+        chimney = dict(latitude=0, longitude=180.008)
+        assert model.sample("vp", **chimney).m_as("km/s") == pytest.approx(5.8)
+        vs = model.sample("vs", **chimney, depth=np.linspace(0, 6, 31) * u.km)
+        assert np.max(vs.m_as("km/s")) < 2.2
+
+
+def test_volcanic_island_reservoir_can_inherit_host_properties():
+    island = presets.models.volcanic_island(reservoir={"Vp": 4100 * u.m / u.s})
+    site = dict(latitude=0, longitude=180, depth=6 * u.km)
+    assert island.sample("vp", **site).m_as("km/s") == pytest.approx(4.1)
+    assert island.sample("vs", **site).m_as("km/s") == pytest.approx(3.2)
+    assert island.sample("conductivity", **site).m_as("S/m") == pytest.approx(0.001814)
+
+
+def test_topography_map_uses_geographic_axes_and_elevation():
+    import matplotlib.pyplot as plt
+
+    relief = presets.topography.volcanic_island()
+    fig, ax = plt.subplots()
+    try:
+        assert relief.plot(ax=ax) is ax
+        fig.canvas.draw()
+        np.testing.assert_allclose(ax.get_xlim(), [179.75, 180.25])
+        np.testing.assert_allclose(ax.get_ylim(), [-0.25, 0.25])
+        assert ax.xaxis.get_major_formatter()(180.1) == "-179.9°"
+        np.testing.assert_allclose(
+            fig.axes[1].get_ylim(), [relief.elevation.min(), relief.elevation.max()]
+        )
+    finally:
+        plt.close(fig)
+
+
+def test_flat_topography_can_plot_without_an_elevation_range():
+    import matplotlib.pyplot as plt
+
+    relief = fs.Topography(latitude=[-1, 0, 2], longitude=[10, 11], elevation=0)
+    ax = relief.plot()
+    try:
+        ax.figure.canvas.draw()
+        assert np.isfinite(ax.collections[0].get_facecolors()).all()
+    finally:
+        plt.close(ax.figure)

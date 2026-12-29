@@ -284,6 +284,31 @@ class BaseSimulation(SimulationConfig):
             ),
         }
         mesh = payload.get("Mesh")
+        if (
+            getattr(self, "physics", None) == "gravity"
+            and mesh
+            and ctx.path is not None
+        ):
+            if str(mesh.get("format", "")).lower() in {
+                "vtk",
+                "vtu",
+                "pvtu",
+                "gmsh",
+                "msh",
+            }:
+                from frequensolve.mesh._volume import read_volume, stage_volume
+
+                source = ctx.project_path / mesh["file"]
+                grid = read_volume(source)
+                domains = {s.mesh_block_id for s in self.model.subdomains}
+                filename, _ = stage_volume(
+                    grid,
+                    ctx,
+                    "volume",
+                    domains=domains,
+                    units=ctx.default_length_units or "m",
+                )
+                mesh.update(file=filename, format="gmp")
         if isinstance(self.model, EarthModel):
             # Resolve at export so choosing a model never replaces user mesh settings.
             if mesh is None:
@@ -480,7 +505,7 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         if "Solver" in data:
             sim.solver = SolverConfig.from_fs(data.pop("Solver"))
         if "Discretization" in data:
-            sim.discretization = Discretization.from_fs(data.pop("Discretization"))
+            sim.discretization = Discretization._from_native(data.pop("Discretization"))
         data.pop("Outputs", None)
         if "Acquisition" in data:
             sim.acquisition = Acquisition.from_fs(data.pop("Acquisition"))

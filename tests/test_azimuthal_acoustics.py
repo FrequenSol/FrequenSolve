@@ -61,7 +61,6 @@ def modal_simulation(tmp_path, mode=2):
         axisymmetric=True,
         azimuthal_mode=mode,
     )
-    sim.discretization = fs.Discretization(method="Galerkin")
     sim.model.attenuation_model = "none"
     sim.mesh.set_adapt(elems_per_wave=2, f_adapt=20)
     return sim

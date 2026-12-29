@@ -329,7 +329,7 @@ def _rejected(tmp_path, fake, match, *, controls=None, prepare=None, **kwargs):
 
 def test_capabilities_reject_galerkin_and_accept_relaxed_assembly(tmp_path, fake):
     def galerkin(sim):
-        sim.discretization = Discretization(method="Galerkin")
+        sim.discretization = Discretization._from_native({"method": "Galerkin"})
 
     def relaxed(sim):
         sim.solver = SolverConfig(relaxed_assembly=True)
@@ -345,7 +345,7 @@ def test_capabilities_reject_galerkin_and_accept_relaxed_assembly(tmp_path, fake
     )
 
     def explicit(sim):
-        sim.discretization = Discretization(method="DPG", form_execution="compiled")
+        sim.discretization = Discretization(form_execution="compiled")
         sim.solver = SolverConfig(mode="fast", relaxed_assembly=False)
 
     # Relaxed assembly (explicit or via fast mode) is an accepted approximation.

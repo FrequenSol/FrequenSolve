@@ -256,11 +256,32 @@ class BoundNativeRegularization(BoundRegularization):
         source = getattr(linearization, "regularization_job", None)
         if source is None:
             source = linearization.job
+        # A joint fit supplies survey jobs keyed by dataset. Regularize the
+        # combined material model once in the joint control units.
+        joint = isinstance(source, Mapping)
+        if joint:
+            # A frequency job supplies the length scale for wavelength weights.
+            source = next(
+                (
+                    job
+                    for job in source.values()
+                    if not getattr(job, "frequency_independent", False)
+                ),
+                next(iter(source.values())),
+            )
+        self.joint_materials = joint and not getattr(
+            source, "frequency_independent", False
+        )
         self.source = copy.copy(source)
         # The native basis and the stage wavespeed v(x) behind the local
         # smoothing length L(x) = lambda*v(x)/f belong to this stage, not the
         # mutable simulation last installed by a rejected PDE trial.
-        self.source.simulation = copy.deepcopy(self.source.simulation)
+        self.source.simulation = copy.deepcopy(source.simulation)
+        if self.joint_materials:
+            self.source.simulation.model = copy.deepcopy(problem.simulation.model)
+            self.source.simulation.coordinate_systems = copy.deepcopy(
+                problem.simulation.coordinate_systems
+            )
         self.source.simulation.name = problem.backend.job_name("regularization_model")
         self.source.simulation.save()
         self._value_cache: dict[tuple, float] = {}
@@ -414,6 +435,7 @@ class BoundNativeRegularization(BoundRegularization):
             absolute_tolerance=spec.absolute_tolerance,
             name=self.problem.backend.job_name("regularization_" + operation),
         )
+        job._joint_materials = self.joint_materials
         job._assumed_units = (*job._assumed_units, *self._assumed_units)
         self.problem.backend.run(job, postprocess_only=True)
         return job
@@ -658,15 +680,6 @@ def bind_workflow_regularization(
             spec = NativeRegularization(spec)
         if isinstance(spec, (Tikhonov, TV)) and spec.alpha == 0:
             return
-        if isinstance(spec, Tikhonov) and getattr(
-            problem, "propagation_domain", None
-        ) in ("steady", "joint"):
-            from frequensolve.units import using_unit_defaults
-
-            from ._steady_problem import stationary_tikhonov
-
-            with using_unit_defaults(problem.simulation.unit_defaults()):
-                spec = stationary_tikhonov(spec, space)
         if isinstance(spec, (Tikhonov, TV, TGV)):
             reference = getattr(spec, "reference", None)
             if reference is not None and not isinstance(reference, ControlState):

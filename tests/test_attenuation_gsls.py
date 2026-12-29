@@ -259,7 +259,6 @@ def test_model_from_fs_roundtrips_gsls_band():
 def _transient_job(tmp_path, attenuation_model, band=None):
     project = fs.Project(name="p", path=tmp_path / "p")
     sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
-    sim.discretization = fs.Discretization(method="Galerkin")
     sim.model.attenuation_model = attenuation_model
     if band is not None:
         sim.model._attenuation_extra = dict(band)

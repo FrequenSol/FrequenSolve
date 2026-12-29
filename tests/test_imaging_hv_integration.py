@@ -85,7 +85,9 @@ def _exercise_hv(tmp_path, curved, meshed, solver, *, expect_rejection=False):
             ]
         )
         sim.mesh.set_adapt(elems_per_wave=0.05, order=3, adapt_order=False)
-        sim += Discretization(method="Galerkin", form_execution="compiled")
+        sim += Discretization._from_native(
+            {"method": "Galerkin", "form_execution": "compiled"}
+        )
         sim += SolverConfig(
             grids=1,
             tolerance=1e-10,

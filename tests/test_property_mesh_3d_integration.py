@@ -19,12 +19,14 @@ from frequensolve.orchestrator.sites.local import LocalSite
 from frequensolve.project import Project
 from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
+from tests.native_solver_fixture import native_candidate_solver
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(600)]
 
 
 def _simulation(project, name, vp):
     simulation = project.new_simulation(name=name, physics="acoustic", dimension=3)
+    simulation.units.defaults.update(length="km", velocity="km/s", density="g/cm^3")
     model = LayeredModel(dimension=3, x_limits=[0, 1], y_limits=[0, 0.6])
     model.add_surface(name="top", depth=0)
     model.add_layer(name="sediment", properties={"vp": vp, "rho": 2.0})
@@ -68,13 +70,16 @@ def test_3d_mesh_observations_gradient_transfer_and_vtu(tmp_path):
     )
     truth = _simulation(project, "truth", 2.5)
     initial = _simulation(project, "initial", 2.2)
-    with LocalSite(
-        solver=solver,
-        n_workers=1,
-        threads_per_worker=2,
-        shutdown_on_completion=False,
-        solver_policy="warn",
-    ) as site:
+    with (
+        native_candidate_solver(Path(solver)),
+        LocalSite(
+            solver=solver,
+            n_workers=1,
+            threads_per_worker=2,
+            shutdown_on_completion=False,
+            solver_policy="warn",
+        ) as site,
+    ):
         observed = FrequencyDomainJob("observed", truth, [2.0])
         assert site.run(observed, check=True).successful
         spec = im.MeshParameters(

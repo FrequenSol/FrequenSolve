@@ -54,7 +54,9 @@ def test_native_awi_gradient_checkpoint_reuse_and_lbfgs(
             ]
         )
         sim.mesh.set_adapt(elems_per_wave=0.05, order=3, adapt_order=False)
-        sim += Discretization(method=method, form_execution="compiled")
+        sim += Discretization._from_native(
+            {"method": method, "form_execution": "compiled"}
+        )
         sim += SolverConfig(
             grids=1,
             tolerance=1e-10,

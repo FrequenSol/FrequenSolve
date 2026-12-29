@@ -8,8 +8,63 @@ import numpy as np
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
+    from matplotlib.colors import LinearSegmentedColormap
 
     from frequensolve.model.earth import EarthModel
+    from frequensolve.model.topography import Topography
+
+
+def _relief_palettes() -> tuple[LinearSegmentedColormap, LinearSegmentedColormap]:
+    from matplotlib.colors import LinearSegmentedColormap
+
+    sea = LinearSegmentedColormap.from_list(
+        "ocean", ["#071837", "#124d7e", "#2285a3", "#67bcc1"]
+    )
+    land = LinearSegmentedColormap.from_list(
+        "land", ["#428169", "#a0ad66", "#c59a5c", "#966049", "#fcf4dd"]
+    )
+    return sea, land
+
+
+def _longitude(value: float, _: int | None = None) -> str:
+    wrapped = (value + 180) % 360 - 180
+    return f"{180 if wrapped == -180 else wrapped:g}°"
+
+
+def plot_topography(terrain: Topography, *, ax: Axes | None = None) -> Axes:
+    """Plot the native relief grid with light from the northwest."""
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import ListedColormap, Normalize
+    from matplotlib.ticker import FuncFormatter
+
+    if ax is None:
+        _, ax = plt.subplots(layout="constrained")
+    x, y, z = terrain.longitude, terrain.latitude, terrain.elevation
+    sea, land = _relief_palettes()
+    lo, hi = min(z.min(), 0), max(z.max(), 0)
+    if lo == hi:
+        hi = 1.0
+    levels = np.linspace(lo, hi, 512)
+    colors = np.where(
+        (levels < 0)[:, None],
+        sea(1 + levels / max(1, -lo)),
+        land(levels / max(1, hi)),
+    )
+    scale = plt.cm.ScalarMappable(Normalize(lo, hi), ListedColormap(colors))
+    # Use the actual grid spacing even for a nonuniform geographic grid.
+    dy, dx = np.gradient(z, y, x)
+    shade = (dx - dy) / max(1, np.percentile(np.hypot(dx, dy), 98))
+    rgb = scale.to_rgba(z)[:, :, :3] * (0.95 + 0.38 * np.tanh(shade[:, :, None]))
+    ax.pcolormesh(x, y, np.clip(rgb, 0, 1), shading="nearest", rasterized=True)
+    ax.set(
+        xlim=(x[0], x[-1]), ylim=(y[0], y[-1]), xlabel="Longitude", ylabel="Latitude"
+    )
+    ax.locator_params(axis="x", nbins=4)
+    ax.xaxis.set_major_formatter(FuncFormatter(_longitude))
+    ax.yaxis.set_major_formatter("{x:g}°")
+    ax.set_aspect("equal")
+    ax.figure.colorbar(scale, ax=ax, pad=0.025, aspect=26, label="Elevation (m)")
+    return ax
 
 
 def plot_globe(
@@ -53,14 +108,13 @@ def plot_globe(
     # Relief colour and illumination on the reference sphere. The plot
     # keeps the outline circular to avoid vertical exaggeration.
     h = np.zeros(disk.shape)
-    terrain = model.topography if model.has_reduced_water else model.elevation
+    terrain = (
+        model.topography
+        if model.has_reduced_water and model.topography is not None
+        else model.elevation
+    )
     h[disk] = terrain(latitude=lat, longitude=lon).magnitude
-    sea = LinearSegmentedColormap.from_list(
-        "ocean", ["#071837", "#124d7e", "#2285a3", "#67bcc1"]
-    )
-    land = LinearSegmentedColormap.from_list(
-        "land", ["#428169", "#a0ad66", "#c59a5c", "#966049", "#fcf4dd"]
-    )
+    sea, land = _relief_palettes()
     rgb = np.where(
         (h[disk] < 0)[:, None], sea((h[disk] + 7000) / 7000), land(h[disk] / 5100)
     )[:, :3]
@@ -150,7 +204,7 @@ def plot_section(
     ax.plot(lon, levels[0], color="#202538", lw=1.3)
     ax.set_ylim(depth[-1], depth[0] - 0.04 * np.ptp(depth))
     ax.set_xlim(lon[0], lon[-1])
-    ax.xaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{(x+180)%360-180:g}°"))
+    ax.xaxis.set_major_formatter(FuncFormatter(_longitude))
     ax.set_xlabel(f"Longitude at {y:g}° latitude")
     ax.set_ylabel("Depth below reference sphere (km)")
     bar = ax.figure.colorbar(mesh, ax=ax, pad=0.025, aspect=26)

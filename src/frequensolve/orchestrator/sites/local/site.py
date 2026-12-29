@@ -2176,45 +2176,40 @@ class LocalSite(BaseSite):
 
         futures = []
 
-        # Passive integral operators have no initialization or mesh task.
         mesh_only = getattr(job, "frequency_independent", False)
         operation = getattr(job, "workflow", None) if mesh_only else None
-        mesh_result = None
-        if getattr(job, "requires_mesh", True):
-            init_threads = self._current_threads_per_worker()
-            future = client.submit(
-                run_task,
-                job_file,
-                MESH_TASK_ID,
-                executable,
-                self.env,
-                n_ranks=1,
-                n_threads=init_threads,
-                stdout_dir=stdout_dir,
-                fresh=fresh_run,
-                mesh_only=mesh_only,
-                resources={"CPU": init_threads},
-            )
-            try:
-                mesh_result = future.result()
-                if not _task_result_successful(mesh_result):
-                    log_path = mesh_result.get("stdout")
-                    message = f"Mesh task failed: {mesh_result.get('error')}"
-                    if log_path:
-                        message = f"{message}. Log: {log_path}"
-                    try:
-                        job.write_run_state(
-                            status="failed",
-                            mesh=mesh_result,
-                            errors=[mesh_result],
-                        )
-                    except Exception:
-                        logger.debug(
-                            "Could not write failed mesh run state", exc_info=True
-                        )
-                    raise RuntimeError(message)
-            finally:
-                self._release_futures([future])
+        init_threads = self._current_threads_per_worker()
+        future = client.submit(
+            run_task,
+            job_file,
+            MESH_TASK_ID,
+            executable,
+            self.env,
+            n_ranks=1,
+            n_threads=init_threads,
+            stdout_dir=stdout_dir,
+            fresh=fresh_run,
+            mesh_only=mesh_only,
+            resources={"CPU": init_threads},
+        )
+        try:
+            mesh_result = future.result()
+            if not _task_result_successful(mesh_result):
+                log_path = mesh_result.get("stdout")
+                message = f"Mesh task failed: {mesh_result.get('error')}"
+                if log_path:
+                    message = f"{message}. Log: {log_path}"
+                try:
+                    job.write_run_state(
+                        status="failed",
+                        mesh=mesh_result,
+                        errors=[mesh_result],
+                    )
+                except Exception:
+                    logger.debug("Could not write failed mesh run state", exc_info=True)
+                raise RuntimeError(message)
+        finally:
+            self._release_futures([future])
 
         if frequency_groups > 1:
             future = client.submit(

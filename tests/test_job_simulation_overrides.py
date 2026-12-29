@@ -28,6 +28,78 @@ def transient(sim, name="pulse", f_max=8, **kwargs):
     )
 
 
+def test_wave_jobs_share_a_simulation_without_pinning_a_formulation(tmp_path):
+    sim = simulation_at(tmp_path)
+    sim += fs.Discretization(quadrature="gauss")
+    frequency = fs.FrequencyDomainJob("frequency", sim, [8])
+    pulse = transient(sim)
+    for job in (frequency, pulse):
+        job.save()
+        assert job.effective_simulation.discretization.to_fs() == {
+            "quadrature": "gauss"
+        }
+        payload = job.to_fs()
+        reference = payload["simulation"]
+        if isinstance(reference, dict):
+            assert "Discretization" not in reference.get("overrides", {})
+        assert fs.BaseJob.load(job.job_file).to_fs() == payload
+    assert json.loads(sim._file.read_text())["Discretization"] == {
+        "quadrature": "gauss"
+    }
+    assert pulse.to_fs()["Time"]["method"] == pulse.time.method_name
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"Discretization": {"method": "Galerkin"}},
+        {"/Discretization/method": "DPG"},
+    ],
+)
+def test_wave_jobs_reject_formulation_overrides(tmp_path, overrides):
+    sim = simulation_at(tmp_path)
+    with pytest.raises(ValueError, match="automatically"):
+        fs.FrequencyDomainJob("bad", sim, [8], simulation_overrides=overrides)
+    with pytest.raises(ValueError, match="automatically"):
+        transient(sim, simulation_overrides=overrides)
+    job = fs.FrequencyDomainJob("good", sim, [8])
+    with pytest.raises(ValueError, match="automatically"):
+        job.override_simulation(overrides)
+    assert job.simulation_overrides == {}
+
+
+def test_reload_prior_transient_default_preserves_quadrature(tmp_path):
+    job = transient(simulation_at(tmp_path))
+    job.save()
+    payload = json.loads(job.job_file.read_text())
+    payload["simulation"]["overrides"]["Discretization"] = {
+        "method": "Galerkin",
+        "quadrature": "gauss",
+    }
+    job.job_file.write_text(json.dumps(payload))
+    loaded = fs.BaseJob.load(job.job_file)
+    assert loaded.effective_simulation.discretization.to_fs() == {"quadrature": "gauss"}
+    assert loaded.simulation_overrides["Discretization"] == {"quadrature": "gauss"}
+
+
+def test_quadrature_override_preserves_imported_native_document(tmp_path):
+    payload = simulation_at(tmp_path).to_fs()
+    payload["Discretization"] = {"method": "Galerkin"}
+    simulation = fs.SeismicSimulation.from_fs(payload)
+    job = fs.FrequencyDomainJob(
+        "frequency",
+        simulation,
+        [8],
+        simulation_overrides={"Discretization/quadrature": "gauss"},
+    )
+    assert job.effective_simulation.discretization.to_fs() == {
+        "method": "Galerkin",
+        "quadrature": "gauss",
+    }
+    assert simulation.discretization.to_fs() == payload["Discretization"]
+    assert job.simulation_overrides == {"Discretization": {"quadrature": "gauss"}}
+
+
 def test_transient_jobs_share_definition_but_resolve_own_defaults(tmp_path):
     sim = simulation_at(tmp_path)
     original = copy.deepcopy(sim.to_fs())

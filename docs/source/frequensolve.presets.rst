@@ -65,8 +65,37 @@ xarray DataArray in S/m with the depth of each interval top in km. Its
 ``interpolation`` attribute is ``"floor"``. Assign a replacement with
 ``earth.conductivity = field`` or override a single layer with
 ``earth.layers["upper_crust"].conductivity = 0.003 * u.S / u.m``.
-These presets work offline. The :download:`Earth models tutorial <../../tutorials/03_models_and_materials/06_earth_models.ipynb>`
-also shows how to substitute a local surface.
+These presets work offline.
+
+Volcanic island
+---------------
+
+``fs.presets.models.volcanic_island()`` builds a synthetic, 30 km deep
+PREM window across the date line. Two inclined sills join beneath a
+caldera with a narrow chimney. The default reservoir has Vp 4.3 km/s,
+Vs 1.8 km/s and conductivity 0.5 S/m. Its density comes from the upper
+crust. The same geometry applies to seismic and electrical properties.
+The surface follows the land and seafloor without a water layer.
+
+Supply a replacement mapping to change the reservoir. Omitted properties
+retain their background values. For example, change only the shear speed
+and conductivity relative to the host rock.
+
+.. code-block:: python
+
+   import frequensolve as fs
+
+   u = fs.ureg
+   island = fs.presets.models.volcanic_island(
+       reservoir={"vs": 2.2 * u.km / u.s, "conductivity": 0.2 * u.S / u.m}
+   )
+   island.plot_section(latitude=0, property="vs", units="km/s")
+
+To use the relief on its own, call ``fs.presets.topography.volcanic_island()``.
+Call its ``plot()`` method to see a shaded elevation map. Latitude runs
+from −0.25° to 0.25° and longitude from 179.75° to
+180.25°. See the :download:`Earth models tutorial <../../tutorials/03_models_and_materials/06_earth_models.ipynb>`
+for a simulation with the default reservoir.
 
 Marmousi
 --------

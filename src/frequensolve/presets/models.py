@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
 import xarray as xr
 
 from frequensolve.model.earth import EarthModel
+from frequensolve.model.implicit_geometry import RBFSurface
 from frequensolve.model.layered import LayeredModel
 from frequensolve.units import Q_
 
-from . import properties
+from . import properties, topography
 
-__all__ = ["folded_layers", "marmousi", "prem"]
+__all__ = ["folded_layers", "marmousi", "prem", "volcanic_island"]
 
 prem = EarthModel.prem
 
@@ -115,3 +117,74 @@ def marmousi(
     model.add_surface(name="bottom", depth=Q_(3000.0, "m"))
     model.extra["preset"] = _metadata("marmousi", velocity)
     return model
+
+
+def volcanic_island(
+    *,
+    name: str = "island",
+    reservoir: Mapping[str, Any] | None = None,
+) -> EarthModel:
+    """Build a synthetic volcanic island with a connected sill and feeder system.
+
+    The 0.5° window crosses the date line at the equator and extends 30 km
+    below the reference sphere. It uses solid PREM layers, volcanic relief
+    and the Püthe et al. (2015) background conductivity. No ocean is added.
+    By default, the reservoir has Vp 4.3 km/s, Vs 1.8 km/s and conductivity
+    0.5 S/m. Pass a replacement property mapping to change its composition.
+    Any property missing from the mapping is inherited from the upper crust.
+    """
+    island = prem(
+        name=name,
+        latitude=(-0.25, 0.25),
+        longitude=(179.75, -179.75),
+        max_depth=Q_(30, "km"),
+        topography=topography.volcanic_island(),
+        conductivity=properties.puthe2015(),
+    )
+    if reservoir is None:
+        reservoir = {
+            "vp": Q_(4.3, "km/s"),
+            "vs": Q_(1.8, "km/s"),
+            "conductivity": Q_(0.5, "S/m"),
+        }
+    island.add_rbf_inclusion(
+        _reservoir_surface(island),
+        layer="upper_crust",
+        width=Q_(0.32, "km"),
+        properties=reservoir,
+    )
+    return island
+
+
+def _reservoir_surface(island: EarthModel) -> RBFSurface:
+    """Place two overlapping sills and their feeder in local kilometres."""
+    # Overlap broad kernels on a dipping sheet. Its centreline bends north
+    # and steps up under the caldera before thinning towards the east.
+    x, y = np.meshgrid(np.arange(-10, 11, 2), [-2.5, 0, 2.5])
+    north = y + 0.9 * np.sin(0.42 * x)
+    depth = 8.1 - 0.026 * x**2 - 1.8 * np.tanh((x + 3) / 1.3) + 0.25 * y
+    weight = 0.85 + 0.28 * np.exp(-((x / 3.4) ** 2)) - 0.04 * np.sin(x * 0.9)
+
+    # A deeper sill diverges from the west end of the upper sheet.
+    x2, y2 = np.meshgrid(np.arange(-4, 11, 2), [-2.5, 0, 2.5])
+    depth2 = 11.8 + 0.9 * np.tanh((x2 + 2) / 2.9) - 0.014 * x2**2 - 0.16 * y2
+    weight2 = 0.85 - 0.0008 * x2**2
+
+    # The feeder rises from the upper sill towards the floor of the caldera.
+    east = np.r_[x.ravel(), x2.ravel(), 1.1, -0.2]
+    north = np.r_[north.ravel(), (y2 - 0.13 * x2).ravel(), 0, 0]
+    depth = np.r_[depth.ravel(), depth2.ravel(), -0.7, 2.5]
+    weight = np.r_[weight.ravel(), weight2.ravel(), 3.16, 2.19]
+    km_per_degree = np.pi * island.radius / 180
+    centers = island.cartesian(
+        latitude=north / km_per_degree,
+        longitude=180 + east / km_per_degree,
+        depth=Q_(depth, "km"),
+    )
+    return RBFSurface(
+        "reservoir",
+        centers=centers,
+        support_radius=Q_(7.5, "km"),
+        coefficients=Q_(-weight, "km"),
+        bias=Q_(3.51, "km"),
+    )

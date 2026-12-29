@@ -45,6 +45,8 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from frequensolve.simulation.discretization import _imported_method
+
 from ._artifacts import ControlVectorFile, unqualified_block_name
 from ._backend import fingerprint, reduce_covectors
 from .controls import ControlState, ControlVector
@@ -709,11 +711,7 @@ class WRIProblem:
                 f"{prefix}: WRI does not support 2.5-D simulations (dimension "
                 f"{dimension}); use a 2D or 3D simulation"
             )
-        discretization = getattr(simulation, "discretization", None)
-        method = str(
-            (getattr(discretization, "extra", None) or {}).get("method", "DPG")
-        )
-        if method.strip().upper() != "DPG":
+        if _imported_method(simulation) not in {"", "dpg"}:
             errors.append(
                 f"{prefix}: WRI requires the default discretization. Remove the override."
             )

@@ -142,6 +142,7 @@ from frequensolve.orchestrator.sites.base import BaseSite
 from frequensolve.orchestrator.sites.execution import resolve_execution
 from frequensolve.seismic.sources import _canonical_source_kind
 from frequensolve.seismic.trace_conversion import _frequency_indices, _ordered_weights
+from frequensolve.simulation.discretization import _imported_method
 from frequensolve.solver import (
     KERNEL_DERIVATIVE_NORMAL_DIRECTIONS,
     solver_backend_selection,
@@ -228,7 +229,7 @@ _UNSET: Any = _Unset()
 
 # Block kinds whose authored baseline FrequenSolve installs in the simulation;
 # the baseline of every other kind is Sauce's (``controls.state_output``).
-_FRS_AUTHORED_KINDS = frozenset({"profile", "grid", "interface", "volume_nodes"})
+_FRS_AUTHORED_KINDS = frozenset({"profile", "grid", "interface"})
 
 
 # ---------------------------------------------------------------------------
@@ -332,6 +333,23 @@ def _project_path(simulation: Any) -> Path:
 def _resolve_path(value: Any, project: Path) -> Path:
     path = Path(value)
     return path if path.is_absolute() else project / path
+
+
+def _control_file(
+    space: ControlSpace, values: np.ndarray, names: Optional[List[str]] = None
+) -> ControlVectorFile:
+    """Return the native control file of a complete state's (selected) blocks."""
+
+    blocks = {}
+    spaces = {}
+    for block, sl in zip(space.resolved_blocks, space.full_slices.values()):
+        name = unqualified_block_name(block.name)
+        if names is not None and name not in names:
+            continue
+        blocks[name] = np.asarray(values[sl], dtype=float)
+        if block.basis_identity:
+            spaces[name] = block.basis_identity
+    return ControlVectorFile(blocks, native=True, control_spaces=spaces)
 
 
 def _vector_from_file(file: ControlVectorFile, space: ControlSpace) -> ControlVector:
@@ -1828,7 +1846,7 @@ class ImagingProblem:
         if (
             sim.physics not in {"acoustic", "em", "elastic"}
             or getattr(sim, "_axisymmetric", False)
-            or sim.discretization.extra.get("method", "DPG").lower() != "dpg"
+            or _imported_method(sim) not in {"", "dpg"}
             or self.kernel_derivative is not None
             or self.misfit.explicit_terms is not None
             or self.misfit.comparison.kind != "waveform"
@@ -2662,7 +2680,7 @@ class ImagingProblem:
         factors: Dict[int, complex] = {}
         for block, sl in zip(full.resolved_blocks, full.full_slices.values()):
             values = np.array(state.values[sl], copy=True)
-            if block.kind in {"profile", "grid", "volume_nodes"}:
+            if block.kind in {"profile", "grid"}:
                 _install_material(
                     simulation, unqualified_block_name(block.name), values
                 )
@@ -2818,11 +2836,7 @@ class ImagingProblem:
             errors.append(
                 f"reflectivity requires a 2D or 3D simulation (dimension {dimension!r})"
             )
-        discretization = getattr(simulation, "discretization", None)
-        method = str(
-            (getattr(discretization, "extra", None) or {}).get("method", "DPG")
-        )
-        if method.strip().upper() != "DPG":
+        if _imported_method(simulation) not in {"", "dpg"}:
             errors.append(
                 "Reflectivity requires the default discretization. Remove the override."
             )
@@ -2913,11 +2927,7 @@ class ImagingProblem:
                 errors.append(
                     "kernel_derivative requires fixed sources and no extension or reflectivity"
                 )
-            discretization = getattr(self.simulation, "discretization", None)
-            method = str(
-                (getattr(discretization, "extra", None) or {}).get("method", "DPG")
-            )
-            if method.upper() != "DPG":
+            if _imported_method(self.simulation) not in {"", "dpg"}:
                 errors.append(
                     "kernel_derivative requires the default discretization. Remove the override."
                 )

@@ -132,7 +132,7 @@ Models and Materials
      - Configured site and ``visual``.
      - :download:`05_anisotropic_media.ipynb <../../../tutorials/03_models_and_materials/05_anisotropic_media.ipynb>`
    * - 3.6 Earth Models
-     - A PREM globe, a regional volcano across the date line, buried relief and native coarse meshes.
+     - Model a PREM globe and a volcanic island, then follow a seismic pulse through each.
      - ``visual``. Runs offline.
      - :download:`06_earth_models.ipynb <../../../tutorials/03_models_and_materials/06_earth_models.ipynb>`
 

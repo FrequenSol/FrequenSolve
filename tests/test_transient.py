@@ -17,7 +17,6 @@ from frequensolve.orchestrator.sites.local.site import _read_task_result
 def job_at(tmp_path, scheme=None, setup=None, **kwargs):
     project = fs.Project(name="p", path=tmp_path / "p")
     sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
-    sim.discretization = fs.Discretization(method="Galerkin")
     sim.model.attenuation_model = "none"
     sim.mesh.set_adapt(elems_per_wave=1, f_adapt=20)
     if setup is not None:
@@ -591,7 +590,9 @@ def test_roundtrip_and_time_fingerprints(tmp_path):
         (lambda s: setattr(s.model, "attenuation_model", "kolsky"), "attenuation"),
         (lambda s: setattr(s.mesh.adapt, "f_adapt", None), "f_adapt"),
         (
-            lambda s: setattr(s, "discretization", fs.Discretization(method="DPG")),
+            lambda s: setattr(
+                s, "discretization", fs.Discretization._from_native({"method": "DPG"})
+            ),
             "default discretization",
         ),
     ],
@@ -624,7 +625,6 @@ def test_supported_physics_validation(tmp_path, change, match):
 def test_explicit_wave_job_roundtrip(tmp_path, scheme, physics, dimension):
     project = fs.Project(name="rk", path=tmp_path / "rk")
     sim = project.new_simulation(name="wave", physics=physics, dimension=dimension)
-    sim.discretization = fs.Discretization(method="Galerkin")
     sim.model.attenuation_model = "none"
     sim.mesh.set_adapt(elems_per_wave=1, f_adapt=20)
     job = fs.TransientJob(
@@ -693,7 +693,6 @@ def test_explicit_checkpoint_resume_job(tmp_path):
 def test_explicit_coupled_job_with_impedance_roundtrip(tmp_path, scheme):
     project = fs.Project(name="marine", path=tmp_path / "marine")
     sim = project.new_simulation(name="wave", physics="coupled", dimension=3)
-    sim.discretization = fs.Discretization(method="Galerkin")
     sim.model.attenuation_model = "none"
     sim.mesh.set_adapt(elems_per_wave=1, f_adapt=2)
     sim += fs.BoundaryCondition(boundaries=["z_min"], conditions="free")
@@ -2109,7 +2108,6 @@ def test_transient_configures_unset_defaults_and_preserves_explicit_choices(tmp_
     effective = job.effective_simulation
     assert effective.discretization.to_fs() == {
         "geometry_tolerance": 1e-5,
-        "method": "Galerkin",
     }
     assert sim.model.attenuation_model is None
     assert sim.mesh.adapt is None
@@ -2131,7 +2129,7 @@ def test_transient_configures_unset_defaults_and_preserves_explicit_choices(tmp_
         4,
         2e-4,
     )
-    sim.discretization = fs.Discretization(method="DPG")
+    sim.discretization = fs.Discretization._from_native({"method": "DPG"})
     with pytest.raises(ValueError, match="default discretization"):
         fs.TransientJob("invalid", sim, time=job.time, source=job.source)
 

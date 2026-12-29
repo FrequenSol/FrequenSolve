@@ -87,7 +87,7 @@ def _run(tmp_path, method, density, source_units, airgun=None, line_length=None)
     )
     acq.add_receiver_group(name="line", device=node, coords=[[0.45, 0.5], [0.65, 0.5]])
     sim += acq
-    sim += Discretization(method=method)
+    sim += Discretization._from_native({"method": method})
     sim += SolverConfig(
         precision="single" if str(solver).endswith("_s") else "double",
         tolerance=1e-6 if str(solver).endswith("_s") else 1e-8,

@@ -11,7 +11,7 @@ import xarray as xr
 
 import frequensolve as fs
 from frequensolve import imaging as im
-from frequensolve.imaging._steady_problem import _density_gradient, _observations
+from frequensolve.imaging._steady_problem import _observations
 from frequensolve.simulation.jobs import _gravity
 from frequensolve.units import ureg as u
 
@@ -64,13 +64,10 @@ def test_gravity_reference_and_reload(tmp_path):
     layer = sim.model.layers[0]
     assert layer.properties["density"] is layer.properties["rho"]
     with h5py.File(path.with_name("gravity.h5")) as h:
-        np.testing.assert_allclose(h["density"][()], 50.0)
+        assert set(h) == {"stations"}
         assert h["stations"].shape == (2, 3)
     ref.surfaces[-1].depth = fs.Property(180.0)
-    _, arrays = _gravity.inputs(job)
-    assert np.min(arrays["density"]) == pytest.approx(-2400.0)
-    assert np.max(arrays["density"]) == pytest.approx(2450.0)
-    assert job.to_fs()["_gravity_input"] != restored.to_fs()["_gravity_input"]
+    assert job.to_fs()["reference_model"] != restored.to_fs()["reference_model"]
 
 
 def test_time_series_and_validation(tmp_path):
@@ -87,7 +84,9 @@ def test_time_series_and_validation(tmp_path):
     job = fs.SteadyJob("monitor", sim, baseline=1)
     cfg, arrays = _gravity.inputs(job)
     np.testing.assert_allclose(arrays["times"], [0.0, 2.0, 3.0])
-    np.testing.assert_allclose(arrays["density"][:, 0], rho)
+    np.testing.assert_allclose(
+        [m["subdomains"][0]["properties"]["rho"]["value"] for m in cfg["models"]], rho
+    )
     assert cfg["baseline"] == 1
     assert sim.model.layers[0].properties["rho"].data.dims == ("time",)
     job.save()
@@ -101,12 +100,53 @@ def test_time_series_and_validation(tmp_path):
         job.validate_outputs()
 
 
-def test_reservoir_section(tmp_path):
+@pytest.mark.integration
+def test_native_reference_geometry_and_epochs(tmp_path):
+    exe = os.environ.get("FS_SAUCE_EXECUTABLE_3D")
+    if not exe or not Path(exe).is_file():
+        pytest.skip("Provide a local 3D Sauce solver")
+    sim = gravity(tmp_path)
+    background = gravity(tmp_path, 2400.0, "shorter")
+    background.model.surfaces[-1].depth = fs.Property(120.0)
+    survey = fs.SteadyJob("survey", sim)
+    reference = fs.SteadyJob("background", background)
+    difference = fs.SteadyJob("difference", sim, reference_model=background.model)
+    rho = xr.DataArray(
+        [2100.0, 2200.0, 2150.0],
+        dims="time",
+        coords={"time": ("time", [0.0, 24.0, 48.0], {"units": "hour"})},
+        attrs={"units": "kg/m^3"},
+    )
+    series = fs.SteadyJob("series", gravity(tmp_path, rho, "series"), baseline=1)
+    with fs.LocalSite(
+        solver=exe,
+        n_workers=1,
+        threads_per_worker=2,
+        shutdown_on_completion=False,
+        solver_policy="off",
+    ) as site:
+        for job in (survey, reference, difference, series):
+            site.run(job, check=True)
+    actual = survey.results.to_array().values
+    expected = actual - reference.results.to_array().values
+    assert np.max(abs(expected)) > 1.0
+    np.testing.assert_allclose(difference.results.to_array(), expected, rtol=1.0e-7)
+    np.testing.assert_allclose(
+        series.results.to_array(),
+        actual[:, None, :] * np.array([-100.0, 0.0, -50.0])[None, :, None] / 2450.0,
+        rtol=2.0e-6,
+    )
+    np.testing.assert_array_equal(series.results.time, [0.0, 1.0, 2.0])
+
+
+def reservoir_section(tmp_path):
     pv = pytest.importorskip("pyvista")
     points = np.array([[0.0, 0, 0], [5.0, 0.0, 0], [5.0, 3.0, 0], [0.0, 3.0, 0]])
-    grid = pv.UnstructuredGrid([4, 0, 1, 2, 3], [9], points)
     frames = []
-    for t in range(2):
+    # Remesh the same section between epochs, from one quad to two triangles.
+    cells = [([4, 0, 1, 2, 3], [9]), ([3, 0, 1, 2, 3, 0, 2, 3], [5, 5])]
+    for t, (connectivity, kinds) in enumerate(cells):
+        grid = pv.UnstructuredGrid(connectivity, kinds, points)
         grid["porosity"] = np.full(4, 0.2)
         for phase, sat, rho in (
             ("water", 0.5 + t * 0.1, 1000.0),
@@ -116,7 +156,7 @@ def test_reservoir_section(tmp_path):
             grid[phase + "_saturation"] = np.full(4, sat)
             grid[phase + "_density_kg_m3"] = np.full(4, rho)
         grid.save(tmp_path / f"{t}.vtu")
-        frames.append(f'<DataSet timestep="{t*10}" file="{t}.vtu"/>')
+        frames.append(f'<DataSet timestep="{t * 10}" file="{t}.vtu"/>')
     path = tmp_path / "run.pvd"
     path.write_text(
         "<VTKFile><Collection>" + "".join(frames) + "</Collection></VTKFile>"
@@ -127,11 +167,46 @@ def test_reservoir_section(tmp_path):
     with pytest.raises(ValueError, match="width"):
         _gravity.inputs(job)
     sim.model = fs.load_reservoir_frames(path, width=0.1 * u.km)
-    _, arrays = _gravity.inputs(job)
-    np.testing.assert_allclose(arrays["cells"], [[0, 5, -50, 50, 0, 3]])
-    np.testing.assert_allclose(np.diff(arrays["density"], axis=0), 4.0)
+    return job
+
+
+def test_reservoir_section(tmp_path):
+    job = reservoir_section(tmp_path)
+    cfg, arrays = _gravity.inputs(job)
+    np.testing.assert_allclose(
+        arrays["vertex_density_1"] - arrays["vertex_density_0"], np.full(8, 4.0)
+    )
+    assert len(cfg["models"]) == 2
     job.save()
     assert job.load_saved().to_fs()["_gravity_input"] == job.to_fs()["_gravity_input"]
+
+
+@pytest.mark.integration
+def test_native_reservoir_section(tmp_path):
+    exe = os.environ.get("FS_SAUCE_EXECUTABLE_3D")
+    if not exe or not Path(exe).is_file():
+        pytest.skip("Provide a local 3D Sauce solver")
+    job = reservoir_section(tmp_path)
+    box = fs.LayeredModel(dimension=3, x_limits=[0, 5], y_limits=[-50, 50])
+    box.add_surface(name="top", depth=0)
+    box.add_layer(name="fluid", properties={"rho": 4.0})
+    box.add_surface(name="bottom", depth=3)
+    sim = gravity(tmp_path, name="change")
+    sim.model = box
+    change = fs.SteadyJob("change", sim)
+    with fs.LocalSite(
+        solver=exe,
+        n_workers=1,
+        threads_per_worker=2,
+        shutdown_on_completion=False,
+        solver_policy="off",
+    ) as site:
+        site.run(job, check=True)
+        site.run(change, check=True)
+    np.testing.assert_array_equal(job.results.to_array().isel(time=0), 0.0)
+    np.testing.assert_allclose(
+        job.results.to_array().isel(time=1), change.results.to_array(), rtol=1.0e-6
+    )
 
 
 def data():
@@ -154,10 +229,11 @@ def test_station_units_and_identity(tmp_path):
     [
         im.DepthProfile("density", "rock", count=3),
         im.DepthProfile("water_saturation", "rock", count=2),
-        im.GridParameters("rho", "rock", shape=[3, 3, 3], transform="log"),
+        im.DepthProfile("rho", "rock", count=3, transform="log"),
         im.MeshParameters("density", "rock"),
     ],
 )
+@pytest.mark.integration
 def test_material_transpose(tmp_path, control):
     sim = gravity(tmp_path)
     if getattr(control, "prop", None) == "water_saturation":
@@ -168,18 +244,35 @@ def test_material_transpose(tmp_path, control):
             "water_saturation"
         )
     job = fs.SteadyJob("forward", sim)
-    problem = im.ImagingProblem.from_forward(job, controls=control, observed=data())
-    direction = problem.space.random(seed=4).values
+    exe = os.environ.get("FS_SAUCE_EXECUTABLE_3D")
+    if not exe or not Path(exe).is_file():
+        pytest.skip("Provide a local 3D Sauce solver")
+    with fs.LocalSite(
+        solver=exe,
+        n_workers=1,
+        threads_per_worker=2,
+        shutdown_on_completion=False,
+        solver_policy="off",
+    ) as site:
+        problem = im.ImagingProblem.from_forward(
+            job, controls=control, observed=data(), site=site
+        )
+        grad = problem.gradient()
+        direction = problem.space.random(seed=4).values
+        h = 1.0e-5
+        fd = (problem.value(h * direction) - problem.value(-h * direction)) / (2 * h)
+        np.testing.assert_allclose(direction @ grad.values, fd, rtol=1.0e-6)
 
-    def density(step):
-        current = problem.simulation_at(direction * step)
-        return _gravity.material(current, current.model)[1][0]
 
-    a = np.random.default_rng(3).normal(size=density(0).size)
-    gradient = _density_gradient(problem.simulation_at(), problem.space, a)
-    h = 1.0e-5
-    fd = a @ (density(h) - density(-h)) / (2 * h)
-    np.testing.assert_allclose(direction @ gradient.values, fd, rtol=1.0e-7)
+def test_steady_control_validation(tmp_path, monkeypatch):
+    monkeypatch.delenv("FS_INTERNAL_GRID_CONTROLS", raising=False)
+    job = fs.SteadyJob("forward", gravity(tmp_path))
+    with pytest.raises(ValueError, match="GridParameters are disabled"):
+        im.ImagingProblem.from_forward(
+            job,
+            controls=im.GridParameters("density", "rock", shape=[2, 2, 2]),
+            observed=data(),
+        )
 
 
 def test_joint_stage_selection(tmp_path):
@@ -522,6 +615,18 @@ def test_native_joint_gradients_by_survey(tmp_path):
             assert abs(fd) > 1.0e-5
             np.testing.assert_allclose(projected, fd, rtol=0.002)
             projections.append(projected)
+        linearization = problem.linearize()
         np.testing.assert_allclose(
-            problem.gradient().values @ step, sum(projections), rtol=1.0e-6
+            linearization.gradient.values @ step, sum(projections), rtol=1.0e-6
         )
+        # The seismic job has no active conductivity. The joint prior must
+        # still act on the electrical block as well as the shared density.
+        from frequensolve.imaging._native_regularization import (
+            bind_workflow_regularization,
+        )
+
+        _, prior = bind_workflow_regularization(
+            im.Tikhonov(0.01), problem.space, problem, linearization
+        )
+        assert prior.value(np.array([0.01, -0.01, 0.0, 0.0])) > 0
+        assert prior.value(np.array([0.0, 0.0, 0.01, -0.01])) > 0
