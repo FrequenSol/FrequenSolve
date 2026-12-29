@@ -16,7 +16,7 @@ assume the rest of their section.
 | 0 Getting started | `00_getting_started` | A minimal first-run script and notebook. |
 | 1 Modeling basics | `01_modeling_basics` | One model, step by step: acoustic, elastic, poroelastic, and coupled media; 2D, 2.5D, 3D, and axisymmetric models. |
 | 2 Sites | `02_sites` | Running on the cloud, on HPC clusters, and locally; saving and reloading projects and jobs. |
-| 3 Models and materials | `03_models_and_materials` | Units, material parameterizations, building models, coordinate systems, and anisotropy. |
+| 3 Models and materials | `03_models_and_materials` | Units, material parameterizations, building models, coordinate systems, anisotropy, and [Earth models](03_models_and_materials/06_earth_models.ipynb). |
 | 4 Meshing | `04_meshing` | Adaptive meshing from coarse starting meshes, a coastal wedge, gradings, and borehole meshes. |
 | 5 Acquisition | `05_acquisition` | Receivers and DAS, sources and moment-tensor mechanisms, moving acquisition, and instrument response. |
 | 6 Time domain | `06_time_domain` | Frequency-domain versus transient modeling, PMLs, time-integration schemes, explicit versus implicit cost, local time stepping, and attenuation. |
@@ -27,7 +27,8 @@ assume the rest of their section.
 
 ## Running the notebooks
 
-1. Install FrequenSolve with the extras the notebook needs, for example `pip install "frequensolve[visual]"`.
+1. Install the extras for your site and plots. For local runs with Matplotlib and PyVista, use
+   `pip install "frequensolve[parallel,visual]"`. Sections 8.1 and 9.6 also use `seismic-io`.
 2. Configure a default execution site (Section 2). Ordinary notebooks submit through `fs.Site()`. Only the
    site tutorials name a specific backend.
 3. Run the cells in order. Each notebook writes its project under `./scratch/<name>` next to the notebook. If a solver
