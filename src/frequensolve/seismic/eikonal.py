@@ -173,6 +173,11 @@ class EikonalResults:
                 return candidate.resolve()
         return candidates[0].resolve()
 
+    @property
+    def mode(self) -> Optional[str]:
+        """Pure P or S mode for elastic jobs, None for acoustic data."""
+        return self.metadata.get("mode")
+
     @cached_property
     def metadata(self) -> Dict[str, Any]:
         """Scalar metadata including units and logical counts."""
@@ -270,7 +275,8 @@ class EikonalResults:
 
         if self.receiver_count == 0:
             return np.empty((self.source_count, 0), dtype=float)
-        data = self._read_group("receiver_times")["travel_time"]
+        with h5py.File(self.hdf5_file) as h5:
+            data = h5["receiver_times/travel_time"][:]
         return self._source_major(
             data, self.receiver_count, "/receiver_times/travel_time"
         )
@@ -281,7 +287,8 @@ class EikonalResults:
 
         if self.receiver_count == 0:
             return np.empty((self.source_count, 0), dtype=int)
-        data = self._read_group("receiver_times")["status"]
+        with h5py.File(self.hdf5_file) as h5:
+            data = h5["receiver_times/status"][:]
         return self._source_major(data, self.receiver_count, "/receiver_times/status")
 
     @cached_property
@@ -290,7 +297,8 @@ class EikonalResults:
 
         if self.receiver_count == 0:
             return np.empty((self.source_count, 0), dtype=bool)
-        data = self._read_group("receiver_times")["ambiguous"]
+        with h5py.File(self.hdf5_file) as h5:
+            data = h5["receiver_times/ambiguous"][:]
         return self._source_major(
             data, self.receiver_count, "/receiver_times/ambiguous"
         ).astype(bool)
@@ -376,7 +384,19 @@ class EikonalResults:
     ) -> np.ndarray:
         """Return receiver first arrivals for one source."""
 
-        return self.receiver_times[self.source_index(source)].copy()
+        row = self.source_index(source)
+        if self.receiver_count == 0:
+            return np.empty(0)
+        with h5py.File(self.hdf5_file) as h5:
+            times = h5["receiver_times/travel_time"]
+            if times.shape == (self.source_count, self.receiver_count):
+                return times[row, :]
+            return times[:, row]
+
+    @property
+    def inversion(self) -> Dict[str, Any]:
+        """Weighted loss, active counts and gradient in packed native control order."""
+        return self._read_group("inversion")
 
     def characteristic(self, characteristic_id: int) -> EikonalCharacteristic:
         """Return one one-based characteristic and its contiguous points."""
@@ -492,8 +512,15 @@ class EikonalResults:
             )
             if _scalar(metadata, "workflow") != "eikonal":
                 raise ValueError("Eikonal HDF5 workflow must be 'eikonal'")
-            if _scalar(metadata, "physics") != "acoustic":
-                raise ValueError("Eikonal HDF5 physics must be 'acoustic'")
+            physics = _scalar(metadata, "physics")
+            if physics == "elastic":
+                if "mode" not in metadata or _scalar(metadata, "mode") not in (
+                    "P",
+                    "S",
+                ):
+                    raise ValueError("Expected elastic mode P or S")
+            elif physics != "acoustic" or "mode" in metadata:
+                raise ValueError("Invalid Eikonal physics")
             dimension = int(_scalar(metadata, "dimension"))
             if dimension not in {2, 3}:
                 raise ValueError("Eikonal HDF5 dimension must be 2 or 3")

@@ -444,3 +444,304 @@ def test_float32_grid_in_kilometres_preserves_spacing():
     x[500] += 0.001
     with pytest.raises(ValueError, match="uniform"):
         fs.CartesianGrid(x=x, z=[0.5, 1.0], units="km")
+
+
+@pytest.mark.parametrize("pair", ["PP", "PS", "SP", "SS"])
+def test_modal_images(simulation, pair):
+    simulation.physics = "elastic"
+    product = f"mode:{pair.lower()}:energy:complement"
+    job = migration(
+        template(simulation, False),
+        images={"first": pair, "duplicate": product},
+        shifts=im.HalfShifts(x=[-12.5, 0, 12.5] * fs.ureg.m),
+        angles=np.array([-30, 0, 30]) * fs.ureg.degree,
+        angle_reduction="mean",
+    )
+    config = job.native_job.to_fs()["Imaging"]
+    assert config["field_retention"] == "none"
+    assert config["extended_image"]["linear_half_steps"] == [-0.5, 0, 0, 0, 0.5, 0]
+    assert config["extended_image"]["angles_deg"] == [-30, 0, 30]
+    assert config["extended_image"]["angle_reduction"] == "mean"
+    assert [i["IC"] for i in config["images"]] == [
+        f"mode:{pair.lower()}:energy:complement"
+    ]
+    assert im.ImageSpec(pair.lower()).condition == product
+    assert im.ImageSpec.from_value({"IC": pair}).to_fs("label") == {
+        "name": "label",
+        "IC": product,
+    }
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "mode:ps",
+        "mode:tt:energy:complement",
+        "mode:ps:energy:unknown",
+        "mode:pp:unknown:complement",
+    ],
+)
+def test_invalid_mode_condition(condition):
+    with pytest.raises(ValueError):
+        im.ImageSpec(condition)
+
+
+def test_modal_rejections(simulation):
+    with pytest.raises(ValueError, match="Potentials"):
+        im.ImageSpec("mode:ss:potential:complement")
+    with pytest.raises(ValueError, match="stress"):
+        im.ImageSpec("mode:sp:stress:complement")
+    with pytest.raises(ValueError):
+        migration(template(simulation, False), images={"pp": "PP"})
+    simulation.physics = "coupled"
+    with pytest.raises(ValueError):
+        migration(template(simulation, True), images={"ps": "PS"})
+    with pytest.raises(ValueError, match="positive real"):
+        migration(
+            fs.FrequencyDomainJob("template", simulation, [4 - 0.1j]),
+            images={"ps": "PS"},
+            shifts=im.HalfShifts(x=[0]),
+        )
+    with pytest.raises(ValueError, match="distinct angles"):
+        migration(
+            template(simulation, False),
+            images={"ps": "PS"},
+            shifts=im.HalfShifts(x=[0, 25]),
+            angles=[30, 30],
+        )
+
+
+def test_converted_angle_coordinates(simulation, tmp_path, monkeypatch):
+    simulation.physics = "elastic"
+    job = migration(
+        template(simulation, False),
+        images={"PS": "PS"},
+        shifts=im.HalfShifts(x=[-25, 0, 25]),
+        angles=[-30, 0, 30],
+    )
+    path = tmp_path / "angles.h5"
+    with h5py.File(path, "w") as h:
+        h["extended/definition"] = json.dumps(
+            {
+                **json.loads(definition(job)),
+                "angles_deg": [-30, 0, 30],
+                "angle_reduction": "sum",
+            }
+        )
+        h["extended/values"] = np.ones((3, 6))
+        h["extended/layout"] = [3, 2, 1, 3, -1, 0, 0, 0, 1, 0, 1, 1, 1]
+        h["extended/half_times"] = [0.0]
+        h["extended/frequency"] = [5.0]
+        h["extended/laplace"] = [0.0]
+        h["extended/weights"] = [1.0]
+        h["angle/degrees"] = [-30, 0, 30]
+        h["angle/reduction"] = np.bytes_("sum")
+        h["angle/values"] = np.ones((3, 6))
+        h["angle/fold"] = np.ones((3, 6), dtype=int)
+        h["angle/mode_speeds"] = np.tile([3000.0, 1500.0], (6, 1))
+        h["extended/modal_gauge"] = 1.0e-10
+        h["angle/fold"][0, 0] = 0
+        h["angle/values"][0, 0] = np.nan
+    item = SimpleNamespace(role="image", path=path, bytes=path.stat().st_size)
+    monkeypatch.setattr(
+        kernels,
+        "load_operation_result",
+        lambda *args: SimpleNamespace(successful=True, artifacts=[item]),
+    )
+    job.images._job = job
+    result = job.images.angles("PS")
+    assert result.PS.dims == ("angle", "z", "x")
+    assert np.isnan(result.horizontal_slowness[0, 0, 0])
+    np.testing.assert_allclose(
+        result.horizontal_slowness[:, 1, 1], [-1 / 6000, 0, 1 / 6000]
+    )
+    np.testing.assert_allclose(
+        result.reflected_angle[:, 1, 1], [-14.47751219, 0, 14.47751219]
+    )
+    with pytest.raises(ValueError, match="native angle"):
+        im.angle_gather(job.images.open().PS, axis="x", angles=[0])
+    with h5py.File(path, "r+") as h:
+        h["angle/fold"][0, 0] = 1
+    with pytest.raises(ValueError, match="support"):
+        job.images.angles()
+
+
+@pytest.mark.parametrize("pair", ["PP", "PS", "SP", "SS"])
+@pytest.mark.parametrize(
+    "label,native",
+    [
+        ("energy", "energy"),
+        ("velocity", "dot"),
+        ("kinetic", "velocity"),
+        ("strain_energy", "strain_energy"),
+    ],
+)
+def test_named_elastic_metrics(pair, label, native):
+    wire = f"mode:{pair.lower()}:{native}:complement"
+    assert im.ImageSpec(f"{label}:{pair}").condition == wire
+    assert im.ImageSpec(wire).condition == wire
+
+
+@pytest.mark.parametrize("order", [3, 7])
+def test_elastic_radau_products(simulation, order):
+    simulation.physics = "elastic"
+    forward = fs.TransientJob(
+        "template",
+        simulation,
+        time=fs.TimeIntegration(
+            0.0, 0.04, dt=0.004, f_max=20.0, scheme="radau", order=order
+        ),
+        source=fs.TimeFunction.ricker(10.0, delay=0.2),
+    )
+    images = {
+        "shear": "velocity:SS",
+        "converted": "energy:PS",
+        "alias": "velocity:SS",
+        "scalar": ("fwi:elastic", "vs"),
+    }
+    shifts = im.HalfShifts(x=[0] * fs.ureg.m)
+    job = migration(forward, images=images, shifts=shifts)
+    opts = job.native_job.simulation_overrides["Solver"]["transient_rtm"]
+    assert opts["condition"] == "energy:elastic"
+    assert [q["IC"] for q in opts["images"]] == [
+        "fwi:elastic",
+        "mode:ps:energy:complement",
+        "mode:ss:dot:complement",
+    ]
+    assert opts["images"][0]["property"] == "vs"
+    with pytest.raises(ValueError, match="zero space"):
+        migration(
+            forward, images=images, shifts=im.HalfShifts(x=[-25, 0, 25] * fs.ureg.m)
+        )
+    with pytest.raises(ValueError, match="complementary"):
+        migration(forward, images={"s": "mode:ss:energy:solenoidal"}, shifts=shifts)
+
+
+@pytest.mark.parametrize("pair", ["PP", "PS", "SP", "SS"])
+@pytest.mark.parametrize("prop", ["vp", "vs"])
+def test_waveform_split_metric(pair, prop):
+    spec = im.ImageSpec.from_value(("fwi:" + pair, prop))
+    assert spec.condition == f"mode:{pair.lower()}:fwi_{prop}:complement"
+    assert spec.property is None
+    with pytest.raises(ValueError):
+        im.ImageSpec.from_value(("fwi:" + pair, "rho"))
+    with pytest.raises(ValueError):
+        im.ImageSpec.from_value(spec.condition.replace("complement", "solenoidal"))
+
+
+def test_elastic_image_gradient_layout(simulation, monkeypatch, tmp_path):
+    simulation.physics = "elastic"
+    f = fs.TransientJob(
+        "template",
+        simulation,
+        time=fs.TimeIntegration(
+            0.0, 0.04, dt=0.004, f_max=20.0, scheme="radau", order=7
+        ),
+        source=fs.TimeFunction.ricker(10.0, delay=0.2),
+    )
+    options = dict(
+        observed="obs.h5",
+        images={"v": "velocity:SS", "total": "energy:elastic", "alias": "velocity:SS"},
+        shifts=im.HalfShifts(x=[0] * fs.ureg.m),
+    )
+    w = xr.DataArray(
+        np.arange(6).reshape(2, 3),
+        dims=("z", "x"),
+        coords={"x": ("x", [0.0, 25.0, 50.0], {"units": "m"})},
+    )
+    job = migration(f, image_weights=w.T, **options)
+    opts = job.native_job.simulation_overrides["Solver"]["transient_rtm"]
+    assert opts["image_weights"] == list(range(6))
+    for weights in (
+        w.values.T,
+        -w,
+        w * 0,
+        w.isel(x=slice(None, None, -1)),
+        w.where(w > 0),
+    ):
+        with pytest.raises(ValueError):
+            migration(f, image_weights=weights, **options)
+    for wrong in (
+        {"observed": None},
+        {"images": {"v": ("fwi:PS", "vp")}},
+        {"midpoints": {"x": 0.0}},
+    ):
+        with pytest.raises(ValueError):
+            migration(f, image_weights=w, **(options | wrong))
+    path = tmp_path / "image.h5"
+    raw = np.arange(24.0).reshape(2, 6, 2)
+    with h5py.File(path, "w") as h:
+        h["extended/definition"] = json.dumps(
+            {**json.loads(definition(job)), "images": opts["images"]}
+        )
+        h["extended/values"] = np.ones((2, 6))
+        h["extended/layout"] = kernels.image_layout(
+            job.coords, opts["extended_image"], 2
+        )[0]
+        h["extended/half_times"] = [0.0]
+        h["extended/log_gradient"] = raw
+        h["extended/image_weights"] = w.values.ravel()
+        h["extended/objective"] = [4.0, 8.0]
+
+    def load(root, name):
+        return SimpleNamespace(
+            successful=True,
+            artifacts=[
+                SimpleNamespace(role="image", path=path, bytes=path.stat().st_size)
+            ],
+        )
+
+    monkeypatch.setattr(kernels, "load_operation_result", load)
+    ds = kernels.open_image(job, None, gradients=True)
+    assert ds.gradient.dims == ("image", "property", "z", "x")
+    np.testing.assert_array_equal(ds.objective, [8.0, 4.0, 8.0])
+    np.testing.assert_array_equal(
+        ds.gradient.sel(image="alias", property="vs"), raw[1, :, 1].reshape(2, 3)
+    )
+    with h5py.File(path, "r+") as h:
+        h["extended/image_weights"][1] = 9
+    with pytest.raises(ValueError, match="weights"):
+        kernels.open_image(job, None, gradients=True)
+
+
+def test_volume_mode_request(simulation):
+    simulation.dimension = 3
+    simulation.physics = "elastic"
+    grid = fs.CartesianGrid(
+        x=np.arange(3) * fs.ureg.m,
+        y=np.arange(4) * fs.ureg.m,
+        z=np.arange(2) * fs.ureg.m,
+    )
+    shifts = im.HalfShifts(y=[0] * fs.ureg.m)
+    forward = fs.TransientJob(
+        "template",
+        simulation,
+        time=fs.TimeIntegration(
+            0.0, 0.04, dt=0.004, f_max=20.0, scheme="radau", order=7
+        ),
+        source=fs.TimeFunction.ricker(10.0, delay=0.2),
+    )
+    weights = xr.DataArray(np.arange(24).reshape(2, 4, 3), dims=("z", "y", "x"))
+    options = dict(
+        grid=grid,
+        shifts=shifts,
+        observed="observations.h5",
+        images={"p": "energy:PS", "s": "velocity:SS"},
+    )
+    job = im.ExtendedImageJob.from_forward(
+        forward, image_weights=weights.transpose("x", "z", "y"), **options
+    )
+    opts = job.native_job.simulation_overrides["Solver"]["transient_rtm"]
+    assert opts["image_weights"] == list(range(24))
+    assert opts["extended_image"]["half_steps"] == [0, 0, 0]
+    for w in (weights.values[0], weights.values.T):
+        with pytest.raises(ValueError):
+            im.ExtendedImageJob.from_forward(forward, image_weights=w, **options)
+
+    options["images"] = {"ss": ("fwi:SS", "vs")}
+    im.ExtendedImageJob.from_forward(forward, **options)
+    frequency = template(simulation, False)
+    im.ExtendedImageJob.from_forward(frequency, **options)
+    options["images"] = {"s": "mode:ss:energy:solenoidal"}
+    with pytest.raises(ValueError, match="complementary"):
+        im.ExtendedImageJob.from_forward(frequency, **options)

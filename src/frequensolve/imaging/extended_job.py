@@ -74,18 +74,24 @@ def _condition(
     if spec.sources is not None:
         raise ValueError("Extended images require all sources")
     ic = spec.condition.lower()
+    if ic.startswith("mode:") and _ELASTIC in allowed and spec.property is None:
+        return ic
     if ic in allowed and spec.property is None:
         return ic
     if ic.startswith("fwi:"):
+        prop = (spec.property or "").lower()
         if transient:
-            raise ValueError("Extended FWI imaging requires a FrequencyDomainJob")
+            if _ELASTIC in allowed and ic == "fwi:elastic" and prop in {"vp", "vs"}:
+                return (ic, prop)
+            raise ValueError(
+                "Extended FWI imaging requires a FrequencyDomainJob except for zero-shift elastic Radau vp/vs"
+            )
         medium = ic.removeprefix("fwi:")
         if medium not in _FWI_PROPERTIES or (
             medium != physics and physics != "coupled"
         ):
             raise ValueError(f"Use fwi:{physics} for a {physics} simulation")
         props = _FWI_PROPERTIES[medium]
-        prop = (spec.property or "").lower()
         if prop not in props:
             raise ValueError(
                 f"Specify ({spec.condition!r}, property) with a property in {sorted(props)}"
@@ -116,6 +122,7 @@ def _selection(
     midpoints: Mapping[str, Any],
     shifts: HalfShifts,
     dt: float | None,
+    linear: bool = False,
 ) -> dict:
     """Validate the request before launching a propagation."""
     if set(midpoints) - set(axes) or set(shifts.dims) - {*axes, "time"}:
@@ -178,7 +185,7 @@ def _selection(
             if dt is not None:
                 for t in v.values:
                     _index(2 * t, dt, "2*time", temporal=True)
-        else:
+        elif not linear:
             step = _step(_numbers(axes[d], "m"), str(d))
             for h in v.values:
                 _index(h, step, str(d))
@@ -231,7 +238,9 @@ def _frequency_migration(
     kernels: dict[str, Condition] = {}
     for c in ordered_products(conditions):
         if isinstance(c, str):
-            kernels[c.split(":")[-1]] = "pressure" if c == _PRESSURE else c
+            kernels[
+                c.replace(":", "_") if c.startswith("mode:") else c.split(":")[-1]
+            ] = ("pressure" if c == _PRESSURE else c)
         else:
             ic, prop = c
             medium = ic.removeprefix("fwi:")
@@ -260,6 +269,46 @@ def _frequency_migration(
 
         align_packed_survey(job, data._source.job, sim)
     return job
+
+
+def _elastic_time_products(
+    native: TransientJob, products: dict[str, Condition]
+) -> None:
+    """Bind the native columns in the same deterministic order as the result reader."""
+    if _DISPLACEMENT in products.values():
+        raise ValueError("Request displacement separately from elastic correlations")
+    opts = native.simulation_overrides["Solver"]["transient_rtm"]
+    spec = opts["extended_image"]
+    if spec.get("half_steps") != [0] * len(opts["grid"]["n"]) or spec["half_times"] != [
+        0.0
+    ]:
+        raise ValueError(
+            "Transient elastic correlations require zero space and time shifts"
+        )
+    opts["condition"] = _ELASTIC
+    opts["images"] = []
+    for n, c in enumerate(ordered_products(products)):
+        if (
+            isinstance(c, str)
+            and c.startswith("mode:")
+            and not c.endswith(
+                (
+                    ":energy:complement",
+                    ":dot:complement",
+                    ":fwi_vp:complement",
+                    ":fwi_vs:complement",
+                    ":velocity:complement",
+                    ":strain_energy:complement",
+                )
+            )
+        ):
+            raise ValueError(
+                "Choose energy, velocity, kinetic, strain_energy or waveform sensitivities with complementary P/S separation"
+            )
+        entry = {"name": f"ic{n}", "IC": c if isinstance(c, str) else c[0]}
+        if not isinstance(c, str):
+            entry["property"] = c[1]
+        opts["images"].append(entry)
 
 
 def _transient_migration(
@@ -331,6 +380,49 @@ class _Images:
     _site: Any = field(default=None, repr=False)
     _dataset: xr.Dataset | None = field(default=None, repr=False)
 
+    def angles(self, product: str | None = None) -> xr.Dataset:
+        """Read native signed angles and live fold.
+
+        Pass a modal product name to also attach horizontal slowness in s/m
+        and the reflected angle in degrees. Each varies with midpoint speed.
+        These coordinates assume a locally horizontal reflector.
+        """
+        if self._job is None:
+            raise RuntimeError("Run the extended image job before opening its angles")
+        ds = open_image(self._job, self._site, angles=True)
+        if product is None:
+            return ds
+        if (
+            product not in ds.data_vars
+            or ds[product].attrs.get("coordinate") != "incident"
+        ):
+            raise ValueError(
+                "Choose a named mode product for physical angle coordinates"
+            )
+        meta = ds[product].attrs
+        speed = ds["v" + meta["incident"].lower()]
+        other = ds["v" + meta["receiver"].lower()]
+        live = ds[product + "_fold"] > 0
+        p = (np.sin(np.deg2rad(ds.angle)) / speed.where(speed > 0)).where(live)
+        reflected = np.rad2deg(np.arcsin((p * other).where(abs(p * other) < 1)))
+        p.attrs = {"units": "s/m"}
+        reflected.attrs = {"units": "degree"}
+        return ds[[product, product + "_fold"]].assign_coords(
+            horizontal_slowness=p, reflected_angle=reflected
+        )
+
+    def gradients(self) -> xr.Dataset:
+        """Open the objective and sampled log-speed gradients for each requested image.
+
+        The gradient pairs with fractional speed changes by a grid sum.
+        Use the full physical domain as the sampling grid and restrict the
+        objective with image_weights. Propagation sensitivities extend outside
+        the weighted image window.
+        """
+        if self._job is None:
+            raise RuntimeError("Run the extended image job before opening gradients")
+        return open_image(self._job, self._site, gradients=True)
+
     def open(self) -> xr.Dataset:
         """Open the most recent successful stack as an xarray Dataset."""
         if self._job is None:
@@ -380,32 +472,53 @@ class ExtendedImageJob:
         grid: CartesianGrid,
         shifts: HalfShifts,
         images: Mapping[str, Condition | ImageSpec] | None = None,
+        angles: Any = None,
+        angle_reduction: str = "sum",
         midpoints: Mapping[str, Any] | None = None,
         observed: Any = None,
         backpropagate: str | None = None,
         simulation: Any = None,
         weights: Any = None,
+        image_weights: Any = None,
         imaging_stride: int = 1,
     ) -> ExtendedImageJob:
         """Use a modeling job as a propagation template.
 
         With no observations backpropagate the synthetic traces. Otherwise
-        the default is modeled minus observed. Select ``backpropagate="data"``
+        the default is residual migration. Select ``backpropagate="data"``
         to migrate the observations directly. Use metre coordinates or attach
         length units to a CartesianGrid. Optional real weights apply once per frequency.
 
         Args:
             forward: FrequencyDomainJob or fixed-step TransientJob template.
-                Transient jobs use one CPU rank and the forward time integrator.
+                Transient jobs use one MPI rank and the forward time integrator.
                 Transient migration uses the global step with pressure receivers
                 in fluids or a directed displacement channel in a pure elastic
                 centered or Radau run. Adaptive stepping and remeshing are unsupported.
             name: Distinct migration job name.
             grid: Reusable CartesianGrid of image samples.
             shifts: Requested HalfShifts, including cuts or selected tuples.
+            angles: Signed incident angles in degrees or an angular quantity for
+                a locally flat reflector. Use horizontal offsets at zero time.
+                Converted modes use the local migration velocities. Read
+                job.images.angles() after the run. Requires one rank per frequency.
+            angle_reduction: Sum or live-fold mean ("sum" or "mean").
             images: Output names mapped to imaging conditions. The default is
                 pressure correlation, elastic energy for an elastic frequency
-                template or displacement correlation for a coupled or explicit elastic transient.
+                template or displacement correlation for a coupled or elastic transient.
+                Use "energy:PP", "velocity:PS", "kinetic:SP" or "strain_energy:SS"
+                with any incident and reciprocal P or S pair for experimental 2D or 3D
+                migration on a host with one rank per positive real frequency.
+                At zero shift these metrics, full velocity, full elastic energy
+                and elastic Vp/Vs sensitivities also support 2D or 3D elastic Radau-3
+                and Radau-7 on one MPI rank with directed velocity receivers.
+                In 3D S contains both transverse polarizations. GPU runs
+                accelerate the spatial projection with host stage control.
+                Use a complete isotropic solid rectangle for the transient
+                spatial projection. The native solver stores the full history.
+                Use ``("fwi:PS", "vs")`` for a complementary contribution to
+                the waveform sensitivity. The four modes sum to the full
+                sampled kernel. This split is independent of image_weights.
                 Frequency jobs also accept (IC, property) pairs, for example
                 ``("fwi:acoustic", "vp")``, ``("fwi:elastic", "vs")`` or
                 ``("fwi:coupled", "rho")``. On coupled models the
@@ -425,6 +538,13 @@ class ExtendedImageJob:
                 correlate every Nth endpoint. N must divide the step count.
                 Twice each half-time must align with that interval. Resolve
                 the signal bandwidth when choosing N. No filter is applied.
+            image_weights: Optional nonnegative dimensionless weights on the
+                full grid in (z, x) or (z, y, x) order, or a labelled DataArray. Request
+                derivatives of 0.5 * sum(image_weights * image**2) for each
+                signed energy or velocity correlation. Requires a 2D or 3D elastic
+                Radau template, fixed observations and zero shifts. Access
+                the log-speed derivatives through ``job.images.gradients()``.
+                Subtract a scaled derivative for steepest descent.
             weights: One real weight per frequency. Labelled arrays match by
                 frequency and damping. Bare vectors follow template order. Defaults
                 to a sum. Use 1/N per frequency for the ordinary Cartesian mean.
@@ -463,12 +583,18 @@ class ExtendedImageJob:
                 )
             default = _DISPLACEMENT if physics in {"elastic", "coupled"} else _PRESSURE
             allowed = {default}
+            if (
+                physics == "elastic"
+                and sim.dimension in (2, 3)
+                and forward.resolved_time.method_name in {"radau3", "radau7"}
+            ):
+                allowed.update({_ELASTIC, "velocity"})
         else:
             default = _ELASTIC if physics == "elastic" else _PRESSURE
             allowed = {
                 "acoustic": {_PRESSURE, _ACOUSTIC},
-                "elastic": {_ELASTIC},
-                "coupled": {_PRESSURE, _ACOUSTIC, _ELASTIC},
+                "elastic": {_ELASTIC, "velocity"},
+                "coupled": {_PRESSURE, _ACOUSTIC, _ELASTIC, "velocity"},
             }[physics]
         requested = {"image": default} if images is None else dict(images)
         reserved = {*axes, "cip", "offset", *("offset_" + d for d in shifts.dims)}
@@ -480,6 +606,83 @@ class ExtendedImageJob:
             k: _condition(value, allowed, physics, transient)
             for k, value in requested.items()
         }
+        if image_weights is not None:
+            if (
+                not transient
+                or physics != "elastic"
+                or observed is None
+                or midpoints
+                or any(
+                    not isinstance(c, str)
+                    or not (
+                        c in {_ELASTIC, "velocity"}
+                        or c.endswith((":energy:complement", ":dot:complement"))
+                    )
+                    for c in products.values()
+                )
+            ):
+                raise ValueError(
+                    "Image gradients require full-grid elastic Radau energy or velocity images with observations"
+                )
+            if isinstance(image_weights, xr.DataArray):
+                image_weights = image_weights.transpose(*reversed(axes))
+                for d, a in axes.items():
+                    if d in image_weights.coords and not np.array_equal(
+                        _numbers(image_weights.coords[d], "m"), _numbers(a, "m")
+                    ):
+                        raise ValueError(f"Image weight coordinates differ on {d}")
+            image_weights = _numbers(image_weights, "")
+            if (
+                image_weights.shape != tuple(len(axes[d]) for d in reversed(axes))
+                or image_weights.min() < 0
+                or image_weights.max() <= 0
+            ):
+                raise ValueError(
+                    "Expected nonnegative (z, x) or (z, y, x) image weights with positive support"
+                )
+        angle_options = {}
+        if angles is None:
+            if angle_reduction != "sum":
+                raise ValueError("angle_reduction requires angles")
+        else:
+            if (
+                transient
+                or sim.dimension != 2
+                or set(shifts.dims) != {"x"}
+                or "z" in (midpoints or {})
+            ):
+                raise ValueError(
+                    "Use 2D harmonic horizontal offsets and full depth profiles for angles"
+                )
+            degrees = _numbers(angles, "degree")
+            if (
+                degrees.ndim != 1
+                or degrees.size == 0
+                or not np.isfinite(degrees).all()
+                or np.any(abs(degrees) >= 90)
+                or np.unique(degrees).size != degrees.size
+                or shifts.coords["x"].size < 2
+            ):
+                raise ValueError(
+                    "Use distinct angles inside (-90, 90) and two or more offsets"
+                )
+            if angle_reduction not in ("sum", "mean"):
+                raise ValueError("Choose sum or mean for angle_reduction")
+            if any(
+                not isinstance(c, str)
+                or (not c.startswith("mode:") and c not in (_ELASTIC, "velocity"))
+                for c in products.values()
+            ):
+                raise ValueError(
+                    "Use elastic modes, full elastic energy or velocity for angle output"
+                )
+            if any(
+                k + "_fold" in products or k in {"angle", "vp", "vs"} for k in products
+            ):
+                raise ValueError("Use distinct angle, velocity and fold names")
+            angle_options = dict(
+                angles_deg=degrees.tolist(), angle_reduction=angle_reduction
+            )
         dt = forward.time.dt if isinstance(forward, TransientJob) else None
         if (
             isinstance(imaging_stride, bool)
@@ -502,7 +705,15 @@ class ExtendedImageJob:
                     "imaging_stride must divide the propagation step count"
                 )
         centers = _selection(
-            axes, midpoints or {}, shifts, None if dt is None else dt * stride
+            axes,
+            midpoints or {},
+            shifts,
+            None if dt is None else dt * stride,
+            linear=all(
+                isinstance(c, str)
+                and (c in (_ELASTIC, "velocity") or c.startswith("mode:"))
+                for c in products.values()
+            ),
         )
         if isinstance(forward, TransientJob):
             if len(_receiver_group_names(sim)) != 1:
@@ -522,6 +733,12 @@ class ExtendedImageJob:
                 plan(axes, centers, shifts, None),
                 warned,
             )
+            if any(c != default for c in products.values()):
+                _elastic_time_products(native, products)
+            if image_weights is not None:
+                native.simulation_overrides["Solver"]["transient_rtm"][
+                    "image_weights"
+                ] = image_weights.ravel().tolist()
             if stride > 1:
                 native.simulation_overrides["Solver"]["transient_rtm"][
                     "imaging_stride"
@@ -555,7 +772,7 @@ class ExtendedImageJob:
                 products,
                 observed,
                 backpropagate,
-                plan(axes, centers, shifts, weights),
+                {**plan(axes, centers, shifts, weights), **angle_options},
             )
         job = cls(
             native,

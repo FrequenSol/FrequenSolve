@@ -220,19 +220,6 @@ frequency/Laplace/time-moment requests. Output is published only after successfu
 conversion; existing files require ``overwrite=True``. These files are observed
 stores, not packed solver-output manifests for ``TraceDataset.open``.
 
-The maintained ``benchmarks.trace_conversion`` command measures conversion plus
-file synchronization and validates output samples. Run fixture preparation and
-measurement in separate processes to keep peak-RSS measurements meaningful:
-
-.. code-block:: bash
-
-   python -m benchmarks.trace_conversion --directory /tmp/trace-bench --mib 4096 --prepare
-   python -m benchmarks.trace_conversion --directory /tmp/trace-bench --mib 4096 --cache 32
-
-Use ``--kind segy`` or ``--kind time-first`` when preparing and measuring those
-formats, and ``--off-grid`` to measure arbitrary-frequency cache preparation.
-Reported throughput depends on storage and OS caching.
-
 Configure Sauce's observed input as ``{"_type": "SeismicStore", "file":
 "observed.h5"}``, together with the matching acquisition and appropriate
 ``source_basis``. No Zarr reader or conversion is introduced by this API.
@@ -539,6 +526,39 @@ through 2 under their target mesh options; omission means 0. Use ``upscale=0``
 for a native, low-cost mesh :term:`QC` view, and increase it when smoother field
 images are more important than smaller files. Grid targets do not accept
 ``upscale``.
+
+With a solver that supports ``target.mesh.high_order``, opt in to one VTU
+Lagrange cell per element or selected side with
+
+.. code-block:: python
+
+   fs.VtkOutput.domain(name="wave", fields=["pressure", "velocity"], high_order=True)
+   fs.VtkOutput.surface(name="skin", shell=True, fields=["pressure"], high_order=True)
+
+This option ignores visualization ``order`` and forces ``upscale=0`` for that
+request. Quads and hexes support different degrees per element and per axis.
+The writer rotates their local axes so ``HigherOrderDegrees`` lists the active
+degrees in ascending order. This prevents ParaView from confusing faces with
+swapped degrees such as 3 × 4 and 4 × 3. Physical coordinates, vector
+components and the optional ``Order`` property keep their original axes.
+
+Curves, triangles and tetrahedra use one degree. Wedges have a triangular
+degree and an independent axial degree. VTK reserves 21-node wedges for a
+special quadratic basis, so a (1, 1, 6) wedge is sampled as one (1, 1, 7)
+cell. Pyramid volumes, grids, property meshes and XDMF are unsupported.
+Older solvers may ignore this option.
+
+The writer samples physical fields at element-local nodes, preserving jumps
+across elements. ParaView interpolates the components as nodal data. It does
+not receive native H(curl) or H(div) coefficients. Curved geometry and
+derived fields can introduce interpolation error. The writer leaves hanging
+sides at their own sample positions, so curved nonconforming interfaces can
+show small gaps.
+
+In ParaView, **Nonlinear Subdivision Level** 1 uses all face nodes. Level 0
+uses only corners. Increase the level to smooth curved surfaces. If distinct
+degree pairs still have the same node count after sorting (for example,
+2 × 5 and 1 × 8), use level 1 to avoid distortion in ParaView 6.2.0.
 
 VTK/PyVista Helpers
 -------------------

@@ -3893,8 +3893,60 @@ class ControlGradientJob(_ImagingJobBase):
 # ---------------------------------------------------------------------------
 
 
+_ELASTIC_PAIRS = ("pp", "ps", "sp", "ss")
+# Keep the original negative density-weighted native "velocity" product
+# distinct from the unweighted dot product used by the velocity IC.
+_PAIR_METRICS = {
+    "energy": "energy",
+    "velocity": "dot",
+    "kinetic": "velocity",
+    "strain_energy": "strain_energy",
+}
+
+
+def _image_condition(condition: str) -> str:
+    """Use the same canonical name in ordinary jobs, packed jobs and cache keys."""
+    key = condition.lower()
+    if key in _ELASTIC_PAIRS:
+        return f"mode:{key}:energy:complement"
+    family, _, pair = key.partition(":")
+    if family in _PAIR_METRICS and pair in _ELASTIC_PAIRS:
+        return f"mode:{pair}:{_PAIR_METRICS[family]}:complement"
+    if not key.startswith("mode:"):
+        return condition
+    fields = key.split(":")
+    if len(fields) != 4 or fields[1] not in _ELASTIC_PAIRS:
+        raise ValueError("Expected mode:<pp|ps|sp|ss>:<metric>:<separation>")
+    _, pair, metric, separation = fields
+    if separation not in ("complement", "solenoidal"):
+        raise ValueError("Choose complement or solenoidal separation")
+    if metric in ("potential", "scalar"):
+        if (pair, separation) not in (("pp", "complement"), ("ss", "solenoidal")):
+            raise ValueError("Potentials require complementary PP or solenoidal SS")
+    elif metric == "stress":
+        if (pair, separation) != ("pp", "complement"):
+            raise ValueError("The native stress scalar requires complementary PP")
+    elif metric in {"fwi_vp", "fwi_vs"}:
+        if separation != "complement":
+            raise ValueError(
+                "Waveform sensitivities require complementary P/S separation"
+            )
+    elif metric not in _PAIR_METRICS.values():
+        raise ValueError("Unknown elastic mode metric")
+    return key
+
+
 class ImageSpec:
     """A Cartesian imaging condition with optional source, property and tap selection.
+
+    Use "energy:PP", "energy:PS", "energy:SP" or "energy:SS", incident mode first.
+    "velocity:PS" selects the particle velocity dot product. The signed
+    "kinetic:PS" and "strain_energy:PS" terms sum to "energy:PS".
+    S includes SV in 2D and both shear polarizations in 3D.
+    The complementary split uses the native remainder after P recovery.
+    Use isotropic solids. Harmonic jobs need positive real
+    frequencies and one host rank per frequency. ExtendedImageJob also
+    supports zero-shift pairs on a 2D or 3D elastic Radau template on one MPI rank.
 
     Pass the solver's per-image ``extension`` mapping for a ``half_lag`` or
     ``half_offset`` gather. Tap order, units and weights are preserved.
@@ -3910,7 +3962,14 @@ class ImageSpec:
         *,
         extension: Optional[Mapping[str, Any]] = None,
     ) -> None:
-        self.condition = str(condition).strip()
+        name = str(condition).strip()
+        family, _, pair = name.lower().partition(":")
+        if family == "fwi" and pair in _ELASTIC_PAIRS:
+            prop = str(property).strip().lower()
+            if prop not in {"vp", "vs"}:
+                raise ValueError("Use ('fwi:PP', 'vp') or 'vs' with PP, PS, SP or SS")
+            name, property = f"mode:{pair}:fwi_{prop}:complement", None
+        self.condition = _image_condition(name)
         if not self.condition:
             raise ValueError("image condition must be non-empty")
         self.property = None if property is None else str(property).strip() or None
@@ -4106,6 +4165,31 @@ class ImageKernelJob(_ImagingJobBase):
         self.images: Dict[str, ImageSpec] = {
             str(key): ImageSpec.from_value(value) for key, value in dict(images).items()
         }
+        for spec in self.images.values():
+            if not spec.condition.lower().startswith("mode:"):
+                continue
+            if simulation.dimension == 3 and (
+                spec.condition.endswith(":solenoidal")
+                or spec.condition.split(":")[2] in {"stress", "potential", "scalar"}
+            ):
+                raise ValueError("Use complementary vector modes in 3D")
+            if (
+                simulation.dimension not in (2, 3)
+                or simulation.physics not in ("elastic", "coupled")
+                or grid.dims
+                != (["x", "y", "z"] if simulation.dimension == 3 else ["x", "z"])
+                or grid.system not in (None, "global")
+            ):
+                raise ValueError(
+                    "Elastic modes require Cartesian 2D or 3D elastic or coupled propagation"
+                )
+            if any(complex(f).imag or complex(f).real <= 0 for f in self.f_list):
+                raise ValueError("Elastic modes require positive real frequencies")
+            if spec.property or spec.extension or field_retention not in (None, "none"):
+                raise ValueError(
+                    "Use a mode product without a property or retained fields and ExtendedImageJob for offsets"
+                )
+            field_retention = "none"
         self.observed = _observed_groups(observed, simulation)
         self.misfit = misfit
         if wavelet is not None:

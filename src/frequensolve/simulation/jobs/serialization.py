@@ -217,6 +217,7 @@ class JobSerializationMixin:
             import frequensolve.simulation.jobs._patches  # noqa: F401
             import frequensolve.simulation.jobs.eikonal  # noqa: F401
             import frequensolve.simulation.jobs.forward  # noqa: F401
+            import frequensolve.simulation.jobs.rays  # noqa: F401
             import frequensolve.simulation.jobs.transient  # noqa: F401
 
         if class_name not in class_registry:
@@ -369,6 +370,7 @@ class JobSerializationMixin:
                 "Gravity",
                 "reference_model",
                 "_gravity_input",
+                "RayTracing",
                 "Time",
                 "Image",
                 "control_sensitivities",

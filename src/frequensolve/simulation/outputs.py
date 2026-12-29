@@ -845,7 +845,10 @@ class VtkOutput(UnitInputs, Output):
         format: Writer format, one of ``"vtu"``, ``"xdmf"``, ``"xmf"``, or
             ``"vtr"``.
         encoding: Optional writer encoding.
-        order: Optional output interpolation/order.
+        order: Linear (1) or quadratic (2) VTU cells. Use high_order=True for local mesh degrees.
+        high_order: Use one VTU Lagrange cell per mesh element or selected
+            side. Uses local solution mesh degrees and disables both the
+            visualization order override and upscaling. Fields are nodal samples.
         parts: Optional complex parts for field output.
         target: Output target: ``"volume"``, ``"surface"``, ``"grid"``, or a
             target mapping.
@@ -891,6 +894,7 @@ class VtkOutput(UnitInputs, Output):
     format: str = "vtu"
     encoding: Optional[str] = None
     order: Optional[int] = None
+    high_order: bool = False
     parts: Optional[List[str]] = None
     target: Optional[Union[str, Mapping[str, Any]]] = None
     grid_spec: Optional[Any] = None
@@ -944,6 +948,7 @@ class VtkOutput(UnitInputs, Output):
         writer: Optional[Mapping[str, Any]] = None,
         source: Optional[Mapping[str, Any]] = None,
         schedule: TimeOutput | None = None,
+        high_order: Optional[bool] = None,
         **kwargs,
     ):
         """Create a VTK/ParaView visualization output request.
@@ -987,7 +992,7 @@ class VtkOutput(UnitInputs, Output):
         if self.format == "xmf":
             self.format = "xdmf"
         self.encoding = str(encoding).lower() if encoding is not None else None
-        self.order = int(order) if order is not None else None
+        self.order = order
         self.parts = _normalize_parts(parts)
         self.target = self._normalize_target(target)
         self._target_mesh = {}
@@ -1011,6 +1016,20 @@ class VtkOutput(UnitInputs, Output):
         }
         if upscale is not None:
             self._set_target_upscale(upscale)
+        mesh = self.target.get("mesh") if isinstance(self.target, Mapping) else None
+        if mesh and "high_order" in mesh:
+            requested = mesh["high_order"]
+            if not isinstance(requested, bool):
+                raise ValueError("target.mesh.high_order must be a boolean")
+            if high_order is not None and high_order is not requested:
+                raise ValueError(
+                    "VtkOutput high_order conflicts with target.mesh.high_order"
+                )
+            high_order = requested
+        self.high_order = False if high_order is None else high_order
+        self._validate_high_order()
+        if self.order is not None:
+            self.order = int(self.order)
         _validate_vtk_stage(kwargs)
         self._init_extra(None, **kwargs)
 
@@ -1076,12 +1095,14 @@ class VtkOutput(UnitInputs, Output):
     def domain(
         cls,
         *,
+        high_order: bool = False,
         upscale: Optional[int] = None,
         **kwargs,
     ) -> "VtkOutput":
         """Create a visualization request for the full simulation domain.
 
         Args:
+            high_order: Write VTU Lagrange cells at local mesh degrees and disable upscaling.
             upscale: Optional target mesh upscaling from 0 through 2. Omission
                 uses the solver default of 0.
             **kwargs: Arguments forwarded to ``VtkOutput``.
@@ -1090,10 +1111,7 @@ class VtkOutput(UnitInputs, Output):
             Output request targeting the full 2D or 3D simulation domain.
         """
 
-        output = cls(target="volume", **kwargs)
-        if upscale is not None:
-            output._target_mesh["upscale"] = _paraview_upscale(upscale)
-        return output
+        return cls(target="volume", high_order=high_order, upscale=upscale, **kwargs)
 
     @classmethod
     def volume(cls, **kwargs) -> "VtkOutput":
@@ -1114,6 +1132,7 @@ class VtkOutput(UnitInputs, Output):
             ]
         ] = None,
         *,
+        high_order: bool = False,
         upscale: Optional[int] = None,
         boundaries: Optional[Union[str, Iterable[str]]] = None,
         shell: bool = False,
@@ -1125,6 +1144,7 @@ class VtkOutput(UnitInputs, Output):
 
         Args:
             surfaces: Optional model surface names, indices, or selections to output.
+            high_order: Write VTU Lagrange cells at local mesh degrees and disable upscaling.
             upscale: Optional target mesh upscaling from 0 through 2. Omission
                 uses the solver default of 0.
             boundaries: Optional mesh boundary labels to output.
@@ -1137,8 +1157,10 @@ class VtkOutput(UnitInputs, Output):
             Output request targeting selected surfaces.
         """
 
-        output = cls(
+        return cls(
             target="surface",
+            high_order=high_order,
+            upscale=upscale,
             surfaces=surfaces,
             boundaries=boundaries,
             shell=shell,
@@ -1146,9 +1168,6 @@ class VtkOutput(UnitInputs, Output):
             planes=planes,
             **kwargs,
         )
-        if upscale is not None:
-            output._target_mesh["upscale"] = _paraview_upscale(upscale)
-        return output
 
     @classmethod
     def grid(cls, grid: Any, **kwargs) -> "VtkOutput":
@@ -1180,6 +1199,7 @@ class VtkOutput(UnitInputs, Output):
             ValueError: If grid-target output is missing a grid.
         """
 
+        self._validate_high_order()
         if self._inferred_target() == "grid" and self.format != "vtr":
             raise ValueError("ParaView grid targets require format='vtr'")
         if self._inferred_target() == "property_mesh":
@@ -1223,7 +1243,7 @@ class VtkOutput(UnitInputs, Output):
         if self.source is not None:
             payload["source"] = copy.deepcopy(self.source)
 
-        if self.order is not None:
+        if self.order is not None and not self.high_order:
             payload["order"] = self.order
 
         if self.coordinates is not None:
@@ -1231,6 +1251,12 @@ class VtkOutput(UnitInputs, Output):
 
         target_payload = self._target_payload(ctx)
         if target_payload is not None:
+            if self.high_order:
+                mesh = target_payload.get("mesh") or {}
+                mesh.pop("order", None)
+                target_payload["mesh"] = {**mesh, "high_order": True, "upscale": 0}
+            elif target_payload.get("mesh"):
+                target_payload["mesh"].pop("high_order", None)
             payload["target"] = target_payload
 
         if self.items is not None:
@@ -1344,6 +1370,31 @@ class VtkOutput(UnitInputs, Output):
             mesh_payload["upscale"] = _paraview_upscale(mesh_payload["upscale"])
         payload["mesh"] = mesh_payload
         return payload
+
+    def _validate_high_order(self) -> None:
+        if not isinstance(self.high_order, bool):
+            raise ValueError("VtkOutput high_order must be a boolean")
+        if self.high_order and (
+            self.format != "vtu" or self._inferred_target() not in {"volume", "surface"}
+        ):
+            raise ValueError("high_order requires a VTU volume or surface target")
+        if (
+            self.high_order
+            or self.format != "vtu"
+            or self._inferred_target() not in {"volume", "surface"}
+        ):
+            return
+        target = self.target if isinstance(self.target, Mapping) else {}
+        mesh = target.get("mesh", {})
+        for order in (self.order, mesh.get("order")):
+            if order is not None and (
+                isinstance(order, bool)
+                or not isinstance(order, (int, np.integer))
+                or order not in (1, 2)
+            ):
+                raise ValueError(
+                    "VTU order must be 1 or 2. Use high_order=True for local mesh degrees."
+                )
 
     def _set_target_upscale(self, upscale: int) -> None:
         value = _paraview_upscale(upscale)

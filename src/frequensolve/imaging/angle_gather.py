@@ -310,6 +310,10 @@ def _transform(
     include_fold: bool,
     dual: xr.DataArray | None,
 ) -> xr.DataArray:
+    if image.attrs.get("incident") != image.attrs.get("receiver"):
+        raise ValueError(
+            "Converted waves require native angle stacking with job.images.angles()"
+        )
     if reduction not in ("sum", "mean"):
         raise ValueError("Choose reduction='sum' or 'mean'")
     if axis not in ("x", "time"):

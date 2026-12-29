@@ -2314,11 +2314,6 @@ optimizer iterations and atomically replaces its JSON file after every record.
 ``callback`` receives an :class:`~frequensolve.imaging.FWIIteration` after
 every accepted iteration.
 
-The repository benchmark ``benchmarks/imaging/fwi_1d_profile.py`` is a
-complete example: a layered sediment column with a low-velocity notch, a
-smooth start, Huber misfit with an offset taper, Tikhonov regularization, L-BFGS
-with a step cap and a diagonal preconditioner over two frequency bands.
-
 Activating blocks by hand
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 

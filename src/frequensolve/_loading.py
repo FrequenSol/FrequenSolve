@@ -15,7 +15,7 @@ def load(source: Any, *, kind: Optional[str] = None, **kwargs) -> Any:
             object, trace file, or object accepted by an explicit loader.
         kind: Optional loader hint. Supported values are ``"job"``,
             ``"project"``, ``"simulation"``, ``"survey"``, ``"traces"``,
-            and ``"eikonal"``.
+            ``"arrivals"`` and ``"eikonal"``.
         **kwargs: Extra keyword arguments forwarded to the selected loader.
 
     Returns:
@@ -32,8 +32,9 @@ def load(source: Any, *, kind: Optional[str] = None, **kwargs) -> Any:
         return BaseJob.load(source, **kwargs)
 
     path = Path(source).expanduser().resolve()
-    if _is_eikonal_result_path(path):
-        return _load_with_kind(path, "eikonal", **kwargs)
+    traveltime_kind = _traveltime_result_kind(path)
+    if traveltime_kind:
+        return _load_with_kind(path, traveltime_kind, **kwargs)
     if _is_trace_store_path(path):
         return _load_with_kind(path, "traces", **kwargs)
 
@@ -71,6 +72,7 @@ def _normalize_kind(kind: Optional[str]) -> Optional[str]:
         "trace": "traces",
         "traces": "traces",
         "trace_dataset": "traces",
+        "arrivals": "arrivals",
         "eikonal": "eikonal",
         "eikonal_results": "eikonal",
         "first_arrival": "eikonal",
@@ -100,13 +102,30 @@ def _load_with_kind(source: Any, kind: str, **kwargs) -> Any:
         from frequensolve.seismic import TraceDataset
 
         return TraceDataset.open(source, **kwargs)
+    if kind == "arrivals":
+        from frequensolve.seismic.arrivals import RayArrivals
+
+        path = Path(source)
+        if path.is_dir():
+            path = path / "manifest.json"
+        if path.suffix.lower() == ".json":
+            manifest = _read_json(path)
+            if manifest.get("schema") not in (
+                "fs-arrivals-1",
+                "fs-arrivals-2",
+                "fs-arrivals-3",
+                "fs-arrivals-4",
+            ):
+                raise ValueError("Expected a targeted arrivals manifest")
+            path = path.parent / Path(manifest["hdf5"]["relative_path"]).name
+        return RayArrivals.read(path, **kwargs)
     if kind == "eikonal":
         from frequensolve.seismic import EikonalResults
 
         return EikonalResults.open(source, **kwargs)
     raise ValueError(
         "kind must be one of 'job', 'project', 'simulation', 'survey', "
-        "'traces', or 'eikonal'"
+        "'traces', 'arrivals', or 'eikonal'"
     )
 
 
@@ -142,16 +161,23 @@ def _is_trace_store_path(path: Path) -> bool:
         return False
 
 
-def _is_eikonal_result_path(path: Path) -> bool:
+def _traveltime_result_kind(path: Path) -> Optional[str]:
+    kinds = {
+        "fs-arrivals-1": "arrivals",
+        "fs-arrivals-2": "arrivals",
+        "fs-arrivals-3": "arrivals",
+        "fs-arrivals-4": "arrivals",
+        "fs-eikonal-output-1": "eikonal",
+    }
     candidate = path / "manifest.json" if path.is_dir() else path
     if candidate.is_file() and candidate.suffix.lower() == ".json":
         try:
             payload = _read_json(candidate)
         except ValueError:
-            return False
-        return payload.get("schema") == "fs-eikonal-output-1"
+            return None
+        return kinds.get(payload.get("schema"))
     if not path.is_file() or path.suffix.lower() not in {".h5", ".hdf5", ".hdf"}:
-        return False
+        return None
     try:
         import h5py
 
@@ -164,9 +190,9 @@ def _is_eikonal_result_path(path: Path) -> bool:
             value = value.decode("utf-8")
         if hasattr(value, "item"):
             value = value.item()
-        return value == "fs-eikonal-output-1"
+        return kinds.get(value)
     except (OSError, KeyError, TypeError, ValueError):
-        return False
+        return None
 
 
 def _read_json(path: Path) -> dict[str, Any]:

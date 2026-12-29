@@ -2501,6 +2501,59 @@ def test_vtk_output_keeps_an_empty_property_list():
     assert VtkOutput.from_fs(bare.to_fs()).to_fs()["properties"] == []
 
 
+@pytest.mark.parametrize("helper", [VtkOutput.domain, VtkOutput.surface])
+def test_vtk_high_order_uses_element_degrees_without_upscaling(helper):
+    output = helper(fields=["pressure"], high_order=True, order=1, upscale=2)
+    payload = output.to_fs()
+    mesh = payload["target"]["mesh"]
+    assert mesh["high_order"] is True
+    assert mesh["upscale"] == 0
+    assert "order" not in mesh and "order" not in payload
+    assert "high_order" not in payload
+    restored = VtkOutput.from_fs(payload)
+    assert restored.high_order
+    assert restored.to_fs() == payload
+    output.high_order = False
+    assert output.to_fs()["target"]["mesh"]["upscale"] == 2
+
+
+@pytest.mark.parametrize("order", [0, 3, 4, True, 1.5])
+def test_vtk_rejects_unavailable_descriptors(order):
+    with pytest.raises(ValueError, match="high_order=True"):
+        VtkOutput.domain(order=order)
+    with pytest.raises(ValueError, match="high_order=True"):
+        VtkOutput(target={"kind": "surface", "mesh": {"order": order}})
+    output = VtkOutput.domain()
+    output.order = order
+    with pytest.raises(ValueError, match="high_order=True"):
+        output.to_fs()
+
+
+def test_vtk_high_order_mapping_and_validation():
+    mesh = {"high_order": True, "order": 2, "upscale": 1, "domain": 3}
+    target = {"kind": "volume", "mesh": mesh}
+    output = VtkOutput(target=target)
+    assert output.to_fs()["target"]["mesh"] == {
+        "high_order": True,
+        "upscale": 0,
+        "domain": 3,
+    }
+    assert mesh["upscale"] == 1
+    with pytest.raises(ValueError, match="conflicts"):
+        VtkOutput(target=target, high_order=False)
+    for invalid in ("false", 1, []):
+        with pytest.raises(ValueError, match="boolean"):
+            VtkOutput(high_order=invalid)
+        with pytest.raises(ValueError, match="boolean"):
+            VtkOutput(target={"kind": "volume", "mesh": {"high_order": invalid}})
+    with pytest.raises(ValueError, match="high_order requires"):
+        VtkOutput.domain(high_order=True, format="xdmf")
+    with pytest.raises(ValueError, match="high_order requires"):
+        VtkOutput.grid({"axes": []}, high_order=True)
+    with pytest.raises(ValueError, match="high_order requires"):
+        VtkOutput.property_mesh("material", high_order=True)
+
+
 def test_paraview_upscale_is_only_available_on_volume_and_surface_meshes():
     volume = VtkOutput.domain(fields=["pressure"])
     surface = VtkOutput.surface(fields=["pressure"])

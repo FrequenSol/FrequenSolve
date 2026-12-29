@@ -164,7 +164,7 @@ class OperationJob(BaseJob):
                 "not_run": int(task_status == "not_run"),
             },
             "outputs": {
-                self.workflow: [
+                getattr(self, "product_key", self.workflow): [
                     {
                         "path": str(self.result_manifest_file),
                         "exists": self.result_manifest_file.is_file(),

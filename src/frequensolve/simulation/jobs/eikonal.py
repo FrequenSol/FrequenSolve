@@ -1,4 +1,4 @@
-"""Frequency-independent acoustic Eikonal first-arrival jobs.
+"""Frequency-independent isotropic Eikonal first-arrival jobs.
 
 Sauce exposes the workflow as ``workflow: "eikonal"`` with an
 ``fs-eikonal-1`` configuration and an authoritative
@@ -10,15 +10,29 @@ products use one rank. The workflow is frequency-independent.
 from __future__ import annotations
 
 import copy
+import hashlib
 import math
+import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, Mapping, Optional, Tuple, Union
 
 import numpy as np
 
-from frequensolve.geometry.frame import coordinate_value_to_fs
 from frequensolve.seismic.eikonal import EikonalResults
-from frequensolve.simulation.jobs._operation import OperationJob
+from frequensolve.simulation.jobs._traveltime import (
+    TraveltimeJob,
+    _choice,
+    _integer,
+    _mapping,
+    _named_points,
+    _output_path,
+    _point_coordinates,
+    _positive,
+    _required,
+    _string_list,
+    _unknown,
+    _with_units_tagged,
+)
 from frequensolve.simulation.jobs.base import BaseJob
 from frequensolve.simulation.outputs import JobOutputs
 from frequensolve.simulation.simulation import BaseSimulation
@@ -26,11 +40,9 @@ from frequensolve.units import (
     UnitInputs,
     _as_unit_defaults,
     _is_unitless,
-    default_units,
 )
 from frequensolve.util.class_registry import register_class
 from frequensolve.util.mixins import ExportContext
-from frequensolve.util.physics import canonical_dimension
 
 __all__ = [
     "EikonalConfig",
@@ -38,129 +50,6 @@ __all__ = [
     "EikonalReceivers",
     "EikonalSources",
 ]
-
-
-def _mapping(value: Any, name: str) -> Dict[str, Any]:
-    if not isinstance(value, Mapping):
-        raise TypeError(f"{name} must be a mapping")
-    return copy.deepcopy(dict(value))
-
-
-def _unknown(data: Mapping[str, Any], allowed: Iterable[str], name: str) -> None:
-    fields = sorted(set(data) - set(allowed))
-    if fields:
-        raise ValueError(f"Unknown {name} field(s): {', '.join(fields)}")
-
-
-def _required(data: Mapping[str, Any], fields: Iterable[str], name: str) -> None:
-    missing = [field for field in fields if field not in data]
-    if missing:
-        raise ValueError(f"{name} requires: {', '.join(missing)}")
-
-
-def _choice(value: Any, choices: Iterable[str], name: str) -> str:
-    result = str(value)
-    allowed = tuple(choices)
-    if result not in allowed:
-        raise ValueError(f"{name} must be one of {', '.join(allowed)}")
-    return result
-
-
-def _integer(value: Any, name: str, *, minimum: int, maximum: int = 2**31 - 1) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise ValueError(f"{name} must be an integer >= {minimum}")
-    if value > maximum:
-        raise ValueError(f"{name} must be at most {maximum}")
-    return int(value)
-
-
-def _positive(value: Any, name: str, *, allow_units: bool = False) -> None:
-    if allow_units and isinstance(value, Mapping):
-        item = _mapping(value, name)
-        _unknown(item, {"value", "units"}, name)
-        _required(item, {"value", "units"}, name)
-        if not isinstance(item["units"], str) or not item["units"]:
-            raise ValueError(f"{name}.units must be a non-empty string")
-        value = item["value"]
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be finite and positive")
-    try:
-        scalar = float(value)
-    except (OverflowError, TypeError, ValueError):
-        scalar = math.nan
-    if not math.isfinite(scalar) or scalar <= 0.0:
-        raise ValueError(f"{name} must be finite and positive")
-
-
-def _output_path(value: Any, name: str) -> str:
-    if not isinstance(value, (str, Path)):
-        raise ValueError(f"{name} must be a non-empty relative path")
-    path = Path(value)
-    if not str(value) or path.is_absolute() or ".." in path.parts:
-        raise ValueError(f"{name} must be a non-empty relative path")
-    return path.as_posix()
-
-
-def _string_list(value: Any, name: str) -> list[str]:
-    if not isinstance(value, list) or not value:
-        raise ValueError(f"{name} must be a non-empty list")
-    result = [str(item) for item in value]
-    if any(not item for item in result) or len(set(result)) != len(result):
-        raise ValueError(f"{name} values must be non-empty and unique")
-    return result
-
-
-def _point_coordinates(value: Any, name: str, dimension: Optional[int] = None) -> Any:
-    """Normalize a finite physical-coordinate vector for an explicit point."""
-
-    payload = coordinate_value_to_fs(value)
-    raw = payload.get("value") if isinstance(payload, Mapping) else payload
-    array = np.asarray(raw)
-    if (
-        array.ndim != 1
-        or array.dtype.kind not in {"i", "u", "f"}
-        or array.size not in {2, 3}
-        or not np.all(np.isfinite(array))
-    ):
-        raise ValueError(f"{name} must contain two or three finite numeric coordinates")
-    if dimension is not None and array.size != dimension:
-        raise ValueError(
-            f"{name} must have {dimension} coordinates for this simulation"
-        )
-    return payload
-
-
-def _with_units_tagged(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Give bare explicit points the default length and a bare tolerance seconds."""
-
-    for section in ("sources", "receivers"):
-        for point in payload[section].get("points", []):
-            coordinates = point["coordinates"]
-            if not isinstance(coordinates, Mapping):
-                coordinates = {"value": coordinates}
-            if not coordinates.get("units"):
-                coordinates = {**coordinates, "units": default_units("length")}
-            point["coordinates"] = coordinates
-    tolerance = payload.get("solver", {}).get("abs_tolerance")
-    if tolerance is not None and not isinstance(tolerance, Mapping):
-        payload["solver"]["abs_tolerance"] = {"value": tolerance, "units": "s"}
-    return payload
-
-
-def _named_points(points: Any, name: str) -> None:
-    if not isinstance(points, list) or not points:
-        raise ValueError(f"{name} must be a non-empty list")
-    names = []
-    for index, point in enumerate(points):
-        item = _mapping(point, f"{name}[{index}]")
-        _unknown(item, {"name", "coordinates"}, f"{name}[{index}]")
-        _required(item, {"name", "coordinates"}, f"{name}[{index}]")
-        _point_coordinates(item["coordinates"], f"{name}[{index}].coordinates")
-        if not isinstance(item["name"], str) or not item["name"].strip():
-            raise ValueError(f"{name}[{index}].name must be a non-empty string")
-        names.append(item["name"])
-    if any(not item for item in names) or len(set(names)) != len(names):
-        raise ValueError(f"{name} names must be non-empty and unique")
 
 
 class EikonalSources:
@@ -262,13 +151,15 @@ class EikonalConfig(UnitInputs):
         products: Optional[Mapping[str, Any]] = None,
         output: Optional[Mapping[str, Any]] = None,
         mesh: Optional[Mapping[str, Any]] = None,
+        inversion: Optional[Mapping[str, Any]] = None,
+        mode: Optional[str] = None,
     ):
-        """Author an Eikonal solve.
+        """Author an acoustic solve or select elastic mode P or S.
 
         ``mesh`` optionally tightens the frequency-independent sizing Sauce
         applies before the solve: ``aspect_limit`` (largest ratio of an
         element's axis lengths, default 2) and ``speed_variation`` (largest
-        relative P-speed spread vmax/vmin - 1 inside one element, default 0.1).
+        relative speed spread vmax/vmin - 1 inside one element, default 0.1).
         """
         product_data = {
             "field": True,
@@ -280,7 +171,8 @@ class EikonalConfig(UnitInputs):
             product_data.setdefault("max_characteristic_points", 1000000)
         payload: Dict[str, Any] = {
             "schema": self.schema,
-            "physics": "acoustic",
+            "physics": "acoustic" if mode is None else "elastic",
+            **({"mode": mode} if mode is not None else {}),
             "sources": _mapping(
                 sources if sources is not None else EikonalSources.acquisition(),
                 "sources",
@@ -298,6 +190,8 @@ class EikonalConfig(UnitInputs):
                 **_mapping(output or {}, "output"),
             },
         }
+        if inversion is not None:
+            payload["inversion"] = _mapping(inversion, "inversion")
         if mesh is not None:
             payload["mesh"] = _mapping(mesh, "mesh")
         self._validate(payload)
@@ -340,6 +234,7 @@ class EikonalConfig(UnitInputs):
                 "products",
                 "output",
                 "mesh",
+                "inversion",
             }:
                 raise ValueError(f"Unknown Eikonal section: {name}")
             payload[name] = _mapping(value, name)
@@ -356,15 +251,43 @@ class EikonalConfig(UnitInputs):
             "products",
             "output",
         }
-        _unknown(payload, top | {"mesh"}, "Eikonal")
+        _unknown(payload, top | {"mesh", "inversion", "mode"}, "Eikonal")
         _required(payload, top, "Eikonal")
         if payload["schema"] != cls.schema:
             raise ValueError(f"Eikonal.schema must be {cls.schema!r}")
-        if payload["physics"] != "acoustic":
-            raise ValueError("fs-eikonal-1 supports acoustic physics only")
+        if payload["physics"] == "elastic":
+            if payload.get("mode") not in ("P", "S"):
+                raise ValueError("Expected elastic mode P or S")
+            if "inversion" in payload:
+                raise ValueError("Elastic Eikonal gradients are unavailable")
+        elif payload["physics"] != "acoustic" or "mode" in payload:
+            raise ValueError("Expected acoustic physics or an elastic mode")
         cls._validate_sources(_mapping(payload["sources"], "sources"))
         receivers = _mapping(payload["receivers"], "receivers")
         cls._validate_receivers(receivers)
+        if "inversion" in payload:
+            inv = _mapping(payload["inversion"], "inversion")
+            keys = {"observed_s", "weight_per_s2"}
+            _unknown(inv, keys | {"freeze_ties"}, "inversion")
+            _required(inv, keys, "inversion")
+            if not receivers["enabled"] or not isinstance(
+                inv.get("freeze_ties", False), bool
+            ):
+                raise ValueError(
+                    "Pick gradients require receivers and a boolean tie policy"
+                )
+            times = np.asarray(inv["observed_s"], float)
+            weight = np.asarray(inv["weight_per_s2"], float)
+            if (
+                times.ndim != 1
+                or weight.shape != times.shape
+                or not np.isfinite(times).all()
+                or not np.isfinite(weight).all()
+                or not np.any(weight > 0)
+                or np.any(weight < 0)
+                or np.any(times[weight > 0] < 0)
+            ):
+                raise ValueError("Invalid flat source-major pick and weight arrays")
         cls._validate_solver(_mapping(payload["solver"], "solver"))
         cls._validate_products(
             _mapping(payload["products"], "products"),
@@ -376,7 +299,18 @@ class EikonalConfig(UnitInputs):
 
     @staticmethod
     def _validate_mesh(data: Mapping[str, Any]) -> None:
-        _unknown(data, {"aspect_limit", "speed_variation"}, "mesh")
+        _unknown(data, {"aspect_limit", "speed_variation", "capture", "replay"}, "mesh")
+        if not isinstance(data.get("capture", False), bool):
+            raise ValueError("mesh.capture must be boolean")
+        if "replay" in data:
+            ref = _mapping(data["replay"], "mesh.replay")
+            if (
+                data.get("capture")
+                or set(ref) != {"file", "sha256"}
+                or not Path(ref["file"]).is_absolute()
+                or not re.fullmatch("sha256:[0-9a-f]{64}", ref["sha256"])
+            ):
+                raise ValueError("Invalid Eikonal mesh replay")
         if "aspect_limit" in data:
             _positive(data["aspect_limit"], "mesh.aspect_limit")
             if float(data["aspect_limit"]) < 1:
@@ -471,6 +405,7 @@ class EikonalConfig(UnitInputs):
     @staticmethod
     def _validate_products(data: Mapping[str, Any], *, receivers_enabled: bool) -> None:
         allowed = {
+            "allow_partial_paths",
             "field",
             "characteristics",
             "max_points_per_characteristic",
@@ -481,6 +416,8 @@ class EikonalConfig(UnitInputs):
         for field in ("field", "characteristics"):
             if not isinstance(data[field], bool):
                 raise ValueError(f"products.{field} must be boolean")
+        if not isinstance(data.get("allow_partial_paths", False), bool):
+            raise ValueError("allow_partial_paths must be boolean")
         if not receivers_enabled and (not data["field"] or data["characteristics"]):
             raise ValueError(
                 "disabled receivers require field=True and characteristics=False"
@@ -511,19 +448,26 @@ class EikonalConfig(UnitInputs):
 
 
 @register_class
-class EikonalJob(OperationJob):
-    """Single-task isotropic acoustic first-arrival workflow."""
+class EikonalJob(TraveltimeJob):
+    """Single-task isotropic first-arrival workflow."""
 
-    supports_trace_packing = False
-    frequency_independent = True
+    product_key = "eikonal"
 
     @property
     def max_ranks_per_task(self) -> Optional[int]:
         """Use domain decomposition only for receiver-only products."""
         payload = self.eikonal.to_fs()
         products = payload["products"]
-        if payload["receivers"]["enabled"] and not (
-            products["field"] or products["characteristics"]
+        if payload["physics"] == "elastic":
+            return 1
+        if payload.get("mesh", {}).get("capture") or "replay" in payload.get(
+            "mesh", {}
+        ):
+            return 1
+        if (
+            "inversion" not in payload
+            and payload["receivers"]["enabled"]
+            and not (products["field"] or products["characteristics"])
         ):
             return None
         return 1
@@ -536,16 +480,21 @@ class EikonalJob(OperationJob):
         *,
         sources: Optional[Mapping[str, Any]] = None,
         receivers: Optional[Mapping[str, Any]] = None,
+        mode: Optional[str] = None,
         **config_sections: Mapping[str, Any],
     ):
         if config is not None and (
-            sources is not None or receivers is not None or config_sections
+            sources is not None
+            or receivers is not None
+            or mode is not None
+            or config_sections
         ):
             raise ValueError("Pass either config or section arguments, not both")
         if config is None:
             config = EikonalConfig(
                 sources=sources,
                 receivers=receivers,
+                mode=mode,
                 **config_sections,
             )
         elif isinstance(config, Mapping):
@@ -556,50 +505,8 @@ class EikonalJob(OperationJob):
         self.eikonal = config
         self._validate_simulation_support()
 
-    def _validate_simulation_support(self) -> None:
-        physics = str(getattr(self.effective_simulation, "physics", "")).lower()
-        if physics != "acoustic":
-            raise ValueError("fs-eikonal-1 supports acoustic simulations only")
-        dimension = canonical_dimension(
-            getattr(self.effective_simulation, "dimension", 0)
-        )
-        if dimension not in {2, 3}:
-            raise ValueError("Eikonal supports only full-dimensional 2D and 3D")
-        config = self.eikonal.to_fs()
-        self._validate_acquisition_selectors(config)
-        for section in ("sources", "receivers"):
-            for index, point in enumerate(config[section].get("points", [])):
-                _point_coordinates(
-                    point["coordinates"],
-                    f"{section}.points[{index}].coordinates",
-                    int(dimension),
-                )
-        if bool(getattr(self.effective_simulation, "axisymmetric", False)):
-            raise ValueError("Eikonal does not support axisymmetric simulations")
-
-    def _validate_acquisition_selectors(self, config: Mapping[str, Any]) -> None:
-        """Check selector names when a local acquisition catalog is available."""
-
-        acquisition = getattr(self.effective_simulation, "acquisition", None)
-        if acquisition is None:
-            return
-        sources = config["sources"]
-        if sources["kind"] == "acquisition" and "names" in sources:
-            known = set(acquisition.source_point_names())
-            if known:
-                missing = sorted(set(sources["names"]) - known)
-                if missing:
-                    raise ValueError(
-                        f"Unknown Eikonal acquisition source names: {missing}"
-                    )
-        receivers = config["receivers"]
-        if receivers.get("kind") == "acquisition":
-            known = {group.name for group in acquisition.receiver_groups}
-            missing = sorted(set(receivers["groups"]) - known)
-            if missing:
-                raise ValueError(
-                    f"Unknown Eikonal acquisition receiver groups: {missing}"
-                )
+    def _traveltime_payload(self):
+        return self.eikonal.to_fs()
 
     def validate_outputs(self) -> None:
         """Validate the Eikonal contract instead of frequency outputs."""
@@ -687,11 +594,41 @@ class EikonalJob(OperationJob):
 
         return self.results.plot(**kwargs)
 
+    @property
+    def captured_mesh(self) -> Path:
+        """The adapted discretization retained by mesh.capture."""
+        return self._result_path / "eikonal_mesh.h5"
+
+    def _product_files(self):
+        paths = super()._product_files()
+        if self.eikonal.to_fs().get("mesh", {}).get("capture"):
+            return (*paths, self.captured_mesh)
+        return paths
+
+    def replay_mesh(self):
+        """Pin subsequent calls to this capture by path, digest and native GMP checks."""
+        if not self.eikonal.to_fs().get("mesh", {}).get("capture"):
+            raise ValueError("Enable mesh.capture for the baseline job")
+        digest = hashlib.sha256()
+        with self.captured_mesh.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        return {
+            "replay": {
+                "file": str(self.captured_mesh.resolve()),
+                "sha256": "sha256:" + digest.hexdigest(),
+            }
+        }
+
     def results_exist(self) -> bool:
         """Return whether a complete, readable Eikonal product exists."""
 
         if (
-            not self.eikonal_manifest_file.is_file()
+            (
+                self.eikonal.to_fs().get("mesh", {}).get("capture")
+                and not self.captured_mesh.is_file()
+            )
+            or not self.eikonal_manifest_file.is_file()
             or not self.eikonal_hdf5_file.is_file()
         ):
             return False
@@ -699,17 +636,8 @@ class EikonalJob(OperationJob):
             results = self.results
             return (
                 results.status == "complete"
+                and results.mode == self.eikonal.to_fs().get("mode")
                 and results.hdf5_file == self.eikonal_hdf5_file.resolve()
             )
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             return False
-
-    def _remove_result_products(self) -> bool:
-        removed = False
-        for path in (self.eikonal_manifest_file, self.eikonal_hdf5_file):
-            try:
-                path.unlink()
-                removed = True
-            except FileNotFoundError:
-                pass
-        return removed
