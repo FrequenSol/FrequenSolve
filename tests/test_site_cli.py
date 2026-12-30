@@ -453,9 +453,14 @@ username = "researcher"
     )
 
     assert result.exit_code == 0, result.output
-    assert "first.example.edu" in result.output
-    assert "second.example.edu" in result.output
-    assert len(calls) == 2
+    assert sorted(result.output.splitlines()) == [
+        "Closed SSH connection to first.example.edu.",
+        "Closed SSH connection to second.example.edu.",
+    ]
+    assert sorted(command[-2:] for command, _ in calls) == [
+        ["exit", "researcher@first.example.edu"],
+        ["exit", "researcher@second.example.edu"],
+    ]
     assert all(not path.exists() for path in paths)
 
 
