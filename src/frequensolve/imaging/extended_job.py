@@ -264,6 +264,7 @@ def _frequency_migration(
         extended_image=spec,
         backpropagate=mode,
     )
+    job._incident_load = template._point_source_spec()
     if observed is not None and data._source.kind == "job":
         from ._survey_alignment import align_packed_survey
 
@@ -723,7 +724,7 @@ class ExtendedImageJob:
                     "Transient migration requires a fixed dt and no frequency weights"
                 )
             warned: set[str] = set()
-            native: TransientJob | ImageKernelJob = _transient_migration(
+            transient_job = _transient_migration(
                 name,
                 sim,
                 forward,
@@ -733,8 +734,9 @@ class ExtendedImageJob:
                 plan(axes, centers, shifts, None),
                 warned,
             )
+            native: TransientJob | ImageKernelJob = transient_job
             if any(c != default for c in products.values()):
-                _elastic_time_products(native, products)
+                _elastic_time_products(transient_job, products)
             if image_weights is not None:
                 native.simulation_overrides["Solver"]["transient_rtm"][
                     "image_weights"

@@ -126,17 +126,24 @@ class _SpectralForwardJob(BaseJob):
             }
         )
 
+    def _point_source_spec(self) -> Optional[dict[str, Any]]:
+        """Return the incident load shared by a forward solve and its migration."""
+        if not self._automatic_point_sources():
+            return None
+        return {
+            "type": "gaussian",
+            "amplitude_ratio": float(self.gaussian_amplitude_ratio),
+        }
+
     def to_fs(
         self, ctx: Optional[ExportContext] = None, *, project_relative: bool = False
     ) -> dict:
         """Apply the same spatial load policy to both kinds of frequency sweep."""
 
         payload = super().to_fs(ctx, project_relative=project_relative)
-        if self._automatic_point_sources():
-            payload["point_source"] = {
-                "type": "gaussian",
-                "amplitude_ratio": float(self.gaussian_amplitude_ratio),
-            }
+        support = self._point_source_spec()
+        if support is not None:
+            payload["point_source"] = support
         return payload
 
     @staticmethod
@@ -492,7 +499,7 @@ class FrequencyDomainJob(_SpectralForwardJob):
         """Use identical acquisition, solver settings, and frequency samples."""
         if self.reference_model is None:
             raise ValueError("No fixed reference model")
-        sim = copy.deepcopy(self.simulation)
+        sim = cast("SeismicSimulation", copy.deepcopy(self.simulation))
         sim.name = f"{sim.name}__{self.name}__reference"
         sim._file = sim._save_path()
         sim.model = copy.deepcopy(self.reference_model)

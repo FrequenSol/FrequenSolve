@@ -182,6 +182,28 @@ def test_regional_template_rejected_before_migration(simulation):
         migration(forward)
 
 
+@pytest.mark.parametrize("source", ["auto", "dirac"])
+def test_migration_reuses_incident_load(simulation, source):
+    forward = fs.FrequencyDomainJob(
+        "template",
+        simulation,
+        [5.0],
+        point_source=source,
+        gaussian_amplitude_ratio=0.98,
+    )
+    native = migration(forward).native_job
+    payload = native.to_fs()
+    assert payload.get("point_source") == forward.to_fs().get("point_source")
+    restored = type(native).from_fs(payload)
+    assert restored.to_fs().get("point_source") == payload.get("point_source")
+    if source == "auto":
+        assert payload["point_source"] == {"type": "gaussian", "amplitude_ratio": 0.98}
+        changed = dict(payload, point_source={"type": "dirac"})
+        assert native._fingerprint_job_payload(
+            payload
+        ) != native._fingerprint_job_payload(changed)
+
+
 def test_native_weights_follow_physical_labels(simulation):
     f = fs.FrequencyDomainJob("template", simulation, [4.0, 6.0])
     weights = xr.DataArray(

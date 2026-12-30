@@ -187,8 +187,12 @@ def open_image(
                 "Committed extended image has different coordinates, contributions or receiver forcing"
             )
         if "linear_half_steps" in spec or "extended/linear_half_steps" in h:
-            if "extended/linear_half_steps" not in h or not np.array_equal(
-                h["extended/linear_half_steps"][()], spec.get("linear_half_steps")
+            if (
+                "linear_half_steps" not in spec
+                or "extended/linear_half_steps" not in h
+                or not np.array_equal(
+                    h["extended/linear_half_steps"][()], spec["linear_half_steps"]
+                )
             ):
                 raise ValueError(
                     "Committed extended image has different interpolation steps"
@@ -221,7 +225,7 @@ def open_image(
                 raise ValueError(
                     "Committed extended image has different frequencies or weights"
                 )
-        projection = {}
+        projection: dict[str, Any] = {}
         if (
             transient
             and "images" in native.simulation_overrides["Solver"]["transient_rtm"]
@@ -260,9 +264,11 @@ def open_image(
                 request["image_weights"],
             )
         if angles:
-            if transient or "angles_deg" not in native.extra.get("extended_image", {}):
+            if isinstance(native, TransientJob) or "angles_deg" not in native.extra.get(
+                "extended_image", {}
+            ):
                 raise ValueError("Request angles when building the extended image job")
-            result = _read_angles(
+            angles_result = _read_angles(
                 h,
                 definition,
                 native.extra["extended_image"],
@@ -272,8 +278,8 @@ def open_image(
                 coords,
                 shape,
             )
-            result.attrs.update(projection)
-            return result
+            angles_result.attrs.update(projection)
+            return angles_result
         # Columns are product-major, then spatial row, then time. Restore the authored order.
         arrays = values[()].reshape(len(products), sum(counts), -1).transpose(0, 2, 1)
     if shifts._paired:
@@ -320,7 +326,15 @@ def open_image(
     )
 
 
-def _read_gradients(h, conditions, products, spatial, coords, shape, weights):
+def _read_gradients(
+    h: Any,
+    conditions: Any,
+    products: Any,
+    spatial: Any,
+    coords: Any,
+    shape: Any,
+    weights: Any,
+) -> xr.Dataset:
     group = h["extended"]
     if not {"objective", "log_gradient", "image_weights"}.issubset(group):
         raise ValueError("Missing elastic image gradients in the committed result")
@@ -358,7 +372,16 @@ def _read_gradients(h, conditions, products, spatial, coords, shape, weights):
     )
 
 
-def _read_angles(h, definition, spec, products, conditions, spatial, coords, shape):
+def _read_angles(
+    h: Any,
+    definition: Any,
+    spec: Any,
+    products: Any,
+    conditions: Any,
+    spatial: Any,
+    coords: Any,
+    shape: Any,
+) -> xr.Dataset:
     """Read packed native gathers without loading the extended image volume."""
     degrees = np.asarray(spec["angles_deg"])
     reduction = spec["angle_reduction"]
@@ -386,7 +409,7 @@ def _read_angles(h, definition, spec, products, conditions, spatial, coords, sha
     axes = {d: coords[d] for d in spatial}
     axes["angle"] = ("angle", degrees, {"units": "degree"})
     dims = ("angle", *spatial)
-    data = {}
+    data: dict[str, Any] = {}
     if any(c.startswith("mode:") for c in products):
         if "angle/mode_speeds" not in h:
             raise ValueError("Missing midpoint P/S velocity map")

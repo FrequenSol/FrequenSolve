@@ -9,9 +9,16 @@ import pytest
 
 import frequensolve as fs
 from frequensolve import imaging as im
+from tests.native_solver_fixture import native_candidate_solver
 from tests.test_imaging_integration import _executable
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(600)]
+
+
+@pytest.fixture(autouse=True)
+def _identified_solver():
+    with native_candidate_solver(_executable()):
+        yield
 
 
 def zoep(

@@ -175,7 +175,8 @@ def _traveltime_result_kind(path: Path) -> Optional[str]:
             payload = _read_json(candidate)
         except ValueError:
             return None
-        return kinds.get(payload.get("schema"))
+        schema = payload.get("schema")
+        return kinds.get(schema) if isinstance(schema, str) else None
     if not path.is_file() or path.suffix.lower() not in {".h5", ".hdf5", ".hdf"}:
         return None
     try:
