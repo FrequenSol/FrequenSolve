@@ -116,6 +116,15 @@ def test_initial_mesh_controls_are_sauce_owned(tmp_path):
     assert set(_gravity.inputs(job)[1]) == {"stations"}
 
 
+def test_depth_profile_uses_the_native_mesh_extent_in_metres(tmp_path):
+    sim = mixed(tmp_path)
+    profile = im.DepthProfile("density", "rock", datum="global", count=3)
+    bound = im.ControlSpace(density=profile).bind(sim)
+    np.testing.assert_allclose(
+        bound.block("density").control.coordinates, [0.0, 50.0, 100.0]
+    )
+
+
 def test_vtu_and_tag_binding(tmp_path):
     pv = pytest.importorskip("pyvista")
     sim = mixed(tmp_path)

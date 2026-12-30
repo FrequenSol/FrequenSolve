@@ -103,11 +103,12 @@ def guided_picks(
         )
         level = np.maximum(noise * min_snr, peak * fraction)
         over = gate & (amplitude >= level[:, None])
-        hits = np.lib.stride_tricks.sliding_window_view(over, consecutive, axis=1).all(
-            axis=-1
-        )
+        windows = np.lib.stride_tricks.sliding_window_view(over, consecutive, axis=1)
+        hits = np.all(windows, axis=-1)
         first = hits.argmax(axis=1)
-        live = hits.any(axis=1) & (peak > 0) & (snr[index] >= min_snr) & (first > left)
+        live = (
+            np.any(hits, axis=1) & (peak > 0) & (snr[index] >= min_snr) & (first > left)
+        )
         rows = np.flatnonzero(live)
         j = first[live]
         lo = amplitude[rows, j - 1]

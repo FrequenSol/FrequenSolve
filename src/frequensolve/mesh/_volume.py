@@ -25,9 +25,7 @@ def read_volume(source: Any) -> Any:
     import pyvista as pv
 
     if source.suffix.lower() == ".msh":
-        import meshio  # type: ignore[import-untyped]
-
-        return pv.from_meshio(meshio.read(source))
+        return pv.read_meshio(source)
     return pv.read(source)
 
 
