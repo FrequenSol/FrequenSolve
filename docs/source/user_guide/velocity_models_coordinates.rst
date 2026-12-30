@@ -397,7 +397,7 @@ sources appear once as ``sources[*].coordinates`` with their range:
    Bare numbers are read in the simulation's units.defaults, else the project's Project(units={...}), else SI (built-in).
    Project(missing_units="assume") accepts the built-in units.
 
-Before FrequenSolve 0.9.2 bare numbers meant km, km/s, s/km, g/cm^3 and GPa.
+Before FrequenSolve 0.10.0 bare numbers meant km, km/s, s/km, g/cm^3 and GPa.
 Material values written that way are implausible in SI (wave speeds below
 20 m/s, slownesses above 0.05 s/m, densities below 25 kg/m^3, moduli below
 1 kPa), and the table then names the older units and the project setting
@@ -405,7 +405,7 @@ that declares them:
 
 .. code-block:: text
 
-   These values look like km, km/s, g/cm^3, the units bare numbers had before FrequenSolve 0.9.2. If they are, declare them: fs.Project(..., units={'length': 'km', 'velocity': 'km/s', 'density': 'g/cm^3'}).
+   These values look like km, km/s, g/cm^3, the units bare numbers had before FrequenSolve 0.10.0. If they are, declare them: fs.Project(..., units={'length': 'km', 'velocity': 'km/s', 'density': 'g/cm^3'}).
 
 The project's ``missing_units`` setting decides what happens next:
 

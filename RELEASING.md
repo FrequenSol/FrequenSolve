@@ -3,10 +3,25 @@
 FrequenSolve releases use the standard PyPA build tools and trusted
 publishing through GitHub Actions.
 
+## Solver pairing for 0.10.0
+
+Publish the final Sauce `v0.10.0` release first. For the SDK candidate,
+select `version=0.10.0`, `solver_release=v0.10.0` and the exact SDK commit
+with passing Required CI. Use `validation_profile=solver-backed` to exercise
+the pair and support strict runtime checks.
+
+The `release_targets` map in
+[`solver_compatibility.json`](src/frequensolve/solver_compatibility.json)
+records intended pairings by final SDK version. Candidate creation checks
+the explicit solver input against the target commit's map. Versions without
+an entry keep the explicit selection. Source checkouts remain unpinned.
+Only the package build records the released solver commit and validation
+result from sealed evidence.
+
 ## Prerequisites
 
 - A `v`-prefixed PEP 440 version tag for the release. Release candidate tags
-  look like `v0.7.1rc1`; final release tags look like `v0.7.1`.
+  look like `v0.10.0rc1`; final release tags look like `v0.10.0`.
 - FrequenSolve intentionally does not use a checked-in `VERSION` file.
   Versioneer reads the package version from the exact Git tag being built, with
   the leading `v` removed by `tag_prefix = "v"` in `pyproject.toml`.
@@ -87,8 +102,8 @@ local equivalents.
 
 Use the release workflows for the normal maintainer flow:
 
-- Run `Create Release Candidate` with a final base version such as `0.7.1` and
-  the final `solver_release` tag selected for that package line, such as `v0.7.0`.
+- Run `Create Release Candidate` with a final base version such as `0.10.0` and
+  the final `solver_release` tag selected for that package line, such as `v0.10.0`.
   Choose
   one explicit validation profile:
 
@@ -106,19 +121,19 @@ Use the release workflows for the normal maintainer flow:
     `frequensolve-test-evidence.tar.gz` archive.
 
   After the selected profile passes, the workflow creates the next tag in the
-  release line, such as `v0.7.1rc1`, and publishes a GitHub prerelease. That
+  release line, such as `v0.10.0rc1`, and publishes a GitHub prerelease. That
   workflow explicitly dispatches `Publish Package`, which builds the package,
-  attaches the distributions, and publishes `0.7.1rc1` to TestPyPI.
+  attaches the distributions, and publishes `0.10.0rc1` to TestPyPI.
 - Run `Create Release` with an approved release candidate tag such as
-  `v0.7.1rc1` and the explicitly selected `solver_release=v0.7.0`. The workflow
+  `v0.10.0rc1` and the explicitly selected `solver_release=v0.10.0`. The workflow
   rejects a candidate whose sealed solver pin differs from that choice before
   creating a final tag. Create a new candidate when its solver pin is stale.
   It derives the validation profile from the sealed evidence, revalidates
   exact-SHA CI and the profile-specific asset set, creates
-  `v0.7.1` on the same commit, and carries that asset set unchanged into the
+  `v0.10.0` on the same commit, and carries that asset set unchanged into the
   final GitHub Release. The workflow explicitly dispatches `Publish Package`,
   which validates the evidence again, rebuilds from the final tag, attaches
-  the distributions to the GitHub Release, and publishes `0.7.1` to PyPI.
+  the distributions to the GitHub Release, and publishes `0.10.0` to PyPI.
 
 Release creation treats the profile-specific assets as one sealed set. A retry
 may replace the complete set while the GitHub Release is still a draft. A
@@ -143,9 +158,9 @@ Retry a release-candidate publish:
 ```bash
 gh workflow run release.yml \
   --repo FrequenSol/FrequenSolve \
-  --ref v0.7.1rc1 \
-  -f release_tag=v0.7.1rc1 \
-  -f solver_release=v0.7.0
+  --ref v0.10.0rc1 \
+  -f release_tag=v0.10.0rc1 \
+  -f solver_release=v0.10.0
 ```
 
 Retry a final release publish:
@@ -153,9 +168,9 @@ Retry a final release publish:
 ```bash
 gh workflow run release.yml \
   --repo FrequenSol/FrequenSolve \
-  --ref v0.7.1 \
-  -f release_tag=v0.7.1 \
-  -f solver_release=v0.7.0
+  --ref v0.10.0 \
+  -f release_tag=v0.10.0 \
+  -f solver_release=v0.10.0
 ```
 
 `Publish Package` is dispatch-only, so a release event cannot omit the explicit
@@ -208,7 +223,7 @@ package and use PyPI as the secondary index for dependencies:
 python -m pip install \
   --index-url https://test.pypi.org/simple/ \
   --extra-index-url https://pypi.org/simple/ \
-  frequensolve==0.2.0rc1
+  frequensolve==0.10.0rc1
 ```
 
 You can also put the same index configuration in a temporary requirements file:
@@ -217,7 +232,7 @@ You can also put the same index configuration in a temporary requirements file:
 --index-url https://test.pypi.org/simple/
 --extra-index-url https://pypi.org/simple/
 
-frequensolve==0.2.0rc1
+frequensolve==0.10.0rc1
 ```
 
 Then install it with:

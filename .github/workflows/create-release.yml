@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_candidate_tag:
-        description: Release candidate tag to promote, such as v0.2.0rc1
+        description: Release candidate tag to promote, such as v0.10.0rc1
         required: true
         type: string
       solver_release:

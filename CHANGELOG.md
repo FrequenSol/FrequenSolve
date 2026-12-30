@@ -3,7 +3,31 @@
 Notable changes to FrequenSolve should be documented here when a release is
 prepared.
 
-## 0.9.2 (unreleased)
+## 0.10.0 (unreleased)
+
+This SDK release targets Sauce `v0.10.0`. When migrating a project, check
+the units of bare numbers, the source strength and the integration rule.
+
+- **Plain 2D sources.** The default out-of-plane length is now **1 m** for
+  all point loads. The line density is the total strength divided by
+  `line_length`. For the same total strength, forces and moments previously
+  spread over 1 km now give 1,000 times the line density. Set
+  `project.new_simulation(..., dimension=2, line_length=1 * u.km)` to retain
+  that scaling. Acoustic volume injections and pressure monopoles already
+  used 1 m. `AirgunSignature.acquisition` supplies the total volume rate.
+  The setting applies only to plain 2D simulations.
+- **Source representation.** Use `"force"` for a vector force. The spelling
+  `"vector"` remains an alias. New Cartesian seismic forward jobs use
+  compact Gaussian loads for eligible point sources in frequency sweeps
+  and standard `TimeDomainJob` reconstruction. Widths adapt at each solve
+  frequency. Explicit supports keep their dimensions. For a singular load,
+  pass `point_source="dirac"`. Saved sweeps without a point-source policy
+  retain their original singular loads.
+- **Meshed materials.** Frequency-domain seismic solves with Gauss
+  quadrature and automatic or CPU assembly now split integration at material
+  cell boundaries, including meshed extensions. For the previous rule use
+  `fs.Discretization(material_quadrature="wavefield")`. The default FWI
+  sensitivity rule follows the chosen assembly rule.
 
 - **Reusable model presets.** Start with folded layers, Marmousi or PREM
   through `fs.presets.models`. Use `fs.presets.properties` to work with
@@ -226,20 +250,6 @@ prepared.
   `NativeRegularization(fractional_scales=...)` and `ReceiverBlockDiagonal`
   `scales` are likewise in the block's units: a kg/m^3 density block needs
   `{"rho": 2000.0}`, a bare-authored one (written in g/cm^3) `{"rho": 2.0}`.
-- Plain 2D simulations have one out-of-plane line length L for every source
-  kind: `project.new_simulation(..., dimension=2, line_length=100 * u.m)`,
-  default 1 km. A 2D point source of strength A loads the line density A/L,
-  so a 2D trace is the 3D response to a line of length L. 2.5D, axisymmetric
-  and 3D simulations reject `line_length`. Before, acoustic `volume_injection`
-  and `pressure_monopole` (acoustic `scalar`) sources used a fixed 1 m and
-  forces and moments 1 km; with the default L those acoustic 2D traces are now
-  1000 times smaller, while force and moment traces are unchanged.
-  `line_length=1 * u.m` reproduces the former acoustic traces (and makes force
-  and moment traces 1000 times larger). `AirgunSignature.acquisition`
-  now emits the total volume rate; a plain 2D simulation spreads it over its
-  `line_length`. Requires a solver with
-  the matching change; older solvers ignore `line_length` and keep the former
-  per-kind thicknesses.
 - Wavefield reconstruction inversion runs through the ordinary imaging
   workflows: `problem.wri(penalty=1, scale=None, curvature=None,
   formulation="centered", data_scale="auto")` returns an
@@ -261,10 +271,9 @@ prepared.
   are rejected before any job runs.
 - `FWIOperatorJob` (and with it every `ImagingProblem` gradient, JVP, VJP and
   normal action) requests `sensitivity_quadrature="wavefield"` by default, so
-  `J.H` is the exact transpose of `J` for every control basis. Under `"auto"`
-  the solver also keeps native quadrature for every `fwi_operator` action;
-  unweighted nodal tensor sampling is for RTM images, or explicit
-  `"tensor_points"`.
+  `J.H` and `J` use the same integration points, including any material
+  intersections. The same holds for `"auto"` on FWI operators.
+  RTM images can also use nodal tensor sampling.
 - `diff_gathers(..., stack="vertical")` labels the shared receiver axis once
   under the bottom panel and the time axis on every panel, and defaults to a
   (10, 9) figure, so each panel is as wide as side by side. `plot_gather` and
@@ -342,7 +351,7 @@ prepared.
   declares its units needs no `"assume"` and still hears about a dimension
   it left out. Material values that are implausible in SI (wave speeds
   below 20 m/s, densities below 25 kg/m^3 and the like) make the table name
-  the km, km/s, g/cm^3 units bare numbers had before 0.9.2 and the
+  the km, km/s, g/cm^3 units bare numbers had before 0.10.0 and the
   `Project(units=...)` that declares them. `Project(missing_units=...)` picks
   what happens: `"warn"` (default) issues a `MissingUnitsWarning` with the
   table, `"error"` raises `MissingUnitsError` before anything is saved, and

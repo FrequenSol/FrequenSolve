@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from collections.abc import Sequence
@@ -29,6 +30,25 @@ def validate_release_candidate_tag(tag: str) -> list[str]:
     if RC_TAG_RE.fullmatch(tag):
         return []
     return ["release candidate tag must be canonical ASCII vX.Y.ZrcN with N >= 1"]
+
+
+def check_solver_pair(version: str, solver_release: str, manifest: object) -> None:
+    """Check the explicit candidate inputs against the target tree's release plan."""
+    errors = validate_final_version(version)
+    if errors:
+        raise ValueError(errors[0])
+    if not FINAL_TAG_RE.fullmatch(solver_release):
+        raise ValueError("Solver release must be a final canonical vX.Y.Z tag")
+    if not isinstance(manifest, dict):
+        raise ValueError("Solver compatibility metadata must be an object")
+    targets = manifest.get("release_targets", {})
+    if not isinstance(targets, dict):
+        raise ValueError("release_targets must map SDK versions to Solver tags")
+    if version in targets and targets[version] != solver_release:
+        raise ValueError(
+            f"FrequenSolve {version} targets Solver {targets[version]}, "
+            f"got {solver_release}"
+        )
 
 
 def next_release_candidate_tag(version: str, existing_tags: Sequence[str]) -> str:
@@ -95,6 +115,13 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    pair = subparsers.add_parser(
+        "check-pair",
+        help="Check the candidate against solver_compatibility.json on stdin.",
+    )
+    pair.add_argument("--version", required=True)
+    pair.add_argument("--solver-release", required=True)
+
     next_rc = subparsers.add_parser(
         "next-rc", help="Print the next release candidate tag for a final version."
     )
@@ -136,6 +163,9 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
+        if args.command == "check-pair":
+            check_solver_pair(args.version, args.solver_release, json.load(sys.stdin))
+            return 0
         if args.command == "next-rc":
             print(next_release_candidate_tag(args.version, args.existing_tag))
             return 0

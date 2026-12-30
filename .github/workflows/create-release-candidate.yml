@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Final package version to create a release candidate for, such as 0.2.0
+        description: Final package version to create a release candidate for, such as 0.10.0
         required: true
         type: string
       target_ref:
@@ -21,7 +21,7 @@ on:
           - standard
           - solver-backed
       solver_release:
-        description: Required immutable Sauce release for this package, such as v0.7.0
+        description: Required immutable Sauce release for this package, such as v0.10.0
         required: true
         type: string
       notes:
@@ -72,6 +72,7 @@ jobs:
         id: prepare
         env:
           TARGET_REF: ${{ inputs.target_ref }}
+          PACKAGE_VERSION: ${{ inputs.version }}
           FS_SOLVER_RELEASE: ${{ inputs.solver_release }}
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
         run: |
@@ -85,6 +86,10 @@ jobs:
 
           git show "$target_sha:.github/workflows/release.yml" | ruby scripts/check_publisher_inputs.rb
 
+          git show "$target_sha:src/frequensolve/solver_compatibility.json" |
+            python scripts/plan_release_tags.py check-pair \
+              --version "$PACKAGE_VERSION" --solver-release "$FS_SOLVER_RELEASE"
+
           ci_evidence="$(
             python scripts/verify_ci_evidence.py \
               --repository "$GITHUB_REPOSITORY" \
@@ -93,10 +98,6 @@ jobs:
           ci_run_id="$(jq -r '.runId' <<<"$ci_evidence")"
           ci_run_url="$(jq -r '.runUrl' <<<"$ci_evidence")"
 
-          if [[ ! "$FS_SOLVER_RELEASE" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "Solver release must be a final canonical vX.Y.Z tag." >&2
-            exit 1
-          fi
           solver_release="$(
             gh api "repos/FrequenSol/Sauce/releases/tags/${FS_SOLVER_RELEASE}"
           )"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,28 @@ def load_planner():
     assert spec.loader is not None
     spec.loader.exec_module(module)
     return module
+
+
+def test_release_plan_checks_explicit_pair_without_pinning_source_builds():
+    planner = load_planner()
+    path = SCRIPT_PATH.parents[1] / "src/frequensolve/solver_compatibility.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    assert manifest["preferred_solver"] is None
+    assert manifest["validation"] is None
+    planner.check_solver_pair("0.10.0", "v0.10.0", manifest)
+    with pytest.raises(ValueError, match=r"targets Solver v0\.10\.0"):
+        planner.check_solver_pair("0.10.0", "v0.9.1", manifest)
+
+
+def test_unplanned_versions_still_accept_an_explicit_final_solver():
+    planner = load_planner()
+    planner.check_solver_pair("0.7.1", "v0.7.0", {})
+    with pytest.raises(ValueError, match="canonical vX.Y.Z"):
+        planner.check_solver_pair("0.7.1", "v0.7.0-rc.1", {})
+    with pytest.raises(ValueError, match="canonical ASCII X.Y.Z"):
+        planner.check_solver_pair("0.7.1rc1", "v0.7.0", {})
+    with pytest.raises(ValueError, match="release_targets"):
+        planner.check_solver_pair("0.7.1", "v0.7.0", {"release_targets": []})
 
 
 def test_next_release_candidate_starts_at_one_for_final_version() -> None:

@@ -317,7 +317,10 @@ def test_values_written_in_older_units_are_named_in_the_warning(monkeypatch, tmp
         "velocity": "km/s",
         "density": "g/cm^3",
     }
-    with pytest.warns(MissingUnitsWarning, match="look like km, km/s, g/cm\\^3"):
+    with pytest.warns(
+        MissingUnitsWarning,
+        match=r"look like km, km/s, g/cm\^3, the units bare numbers had before FrequenSolve 0\.10\.0",
+    ):
         _submit(monkeypatch, job)
 
 

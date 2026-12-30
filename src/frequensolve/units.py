@@ -1269,7 +1269,7 @@ class UnitReport:
     def likely_units(self) -> Dict[str, str]:
         """Return the older units the undeclared inputs look written in.
 
-        Before FrequenSolve 0.9.2 bare numbers meant km, km/s, s/km, g/cm^3
+        Before FrequenSolve 0.10.0 bare numbers meant km, km/s, s/km, g/cm^3
         and GPa (:data:`LEGACY_DEFAULT_UNITS`). Read in SI instead, material
         properties written that way give wave speeds below 20 m/s,
         slownesses above 0.05 s/m, densities below 25 kg/m^3 and moduli
@@ -1337,7 +1337,7 @@ class UnitReport:
             declared = ", ".join(f"{key!r}: {units!r}" for key, units in likely.items())
             lines.append(
                 f"These values look like {names}, the units bare numbers had "
-                "before FrequenSolve 0.9.2. If they are, declare them: "
+                "before FrequenSolve 0.10.0. If they are, declare them: "
                 f"fs.Project(..., units={{{declared}}})."
             )
         lines.append(
