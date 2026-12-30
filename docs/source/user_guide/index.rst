@@ -31,6 +31,7 @@ unfamiliar, check the :doc:`../glossary`.
    gravity
    transient
    reservoir
+   ensemble_assimilation
    boreholes
 
 .. toctree::
