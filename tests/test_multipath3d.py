@@ -1,8 +1,6 @@
 """3D angular charts, sheet topology, physical endpoints and result contracts."""
 
 import json
-import os
-from pathlib import Path
 
 import h5py
 import numpy as np
@@ -10,6 +8,7 @@ import pytest
 
 import frequensolve as fs
 from frequensolve.simulation.jobs import BaseJob
+from tests.fixtures.arrivals.survey import solver_path
 
 
 @pytest.mark.parametrize(
@@ -64,11 +63,11 @@ def test_chart_job(tmp_path):
 
 
 @pytest.fixture
-def native(monkeypatch):
-    exe = os.environ.get("FS_SAUCE_EXECUTABLE")
-    if not exe or not (Path(exe).parent / "fs3d").is_file():
-        pytest.skip("Set FS_SAUCE_EXECUTABLE with a sibling fs3d")
-    return Path(exe).parent
+def native():
+    exe = solver_path(3)
+    if exe is None:
+        pytest.skip("Provide a local 3D solver")
+    return exe.parent
 
 
 @pytest.mark.integration

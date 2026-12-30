@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from typing import Any, Literal
 
 import numpy as np
 import xarray as xr
@@ -13,21 +14,21 @@ from frequensolve.seismic.arrivals import ArrivalTable
 __all__ = ["TubeWell"]
 
 
-def _vector(value, name):
+def _vector(value: Any, name: str) -> np.ndarray:
     array = np.array(value, dtype=float, ndmin=1, copy=True)
     if array.ndim != 1 or array.size == 0 or not np.isfinite(array).all():
         raise ValueError(f"Expected finite {name} vector")
     return array
 
 
-def _property(value, size, name):
+def _property(value: Any, size: int, name: str) -> np.ndarray:
     array = np.broadcast_to(np.asarray(value, dtype=float), (size,)).copy()
     if not np.isfinite(array).all() or (array <= 0).any():
         raise ValueError(f"Expected positive finite {name} per interval")
     return array
 
 
-def _termination(value, impedance):
+def _termination(value: Any, impedance: Any) -> float:
     if isinstance(value, str):
         loads = {"matched": 0.0, "hard": 1.0, "pressure_release": -1.0}
         if value in loads:
@@ -43,7 +44,7 @@ def _termination(value, impedance):
     )
 
 
-def _budget(limit, *dims):
+def _budget(limit: int, *dims: int) -> None:
     if not isinstance(limit, int) or limit < 1 or math.prod(dims) > limit:
         raise ValueError("Tube prediction exceeds max_values, split shots or stations")
 
@@ -60,16 +61,16 @@ class TubeWell:
 
     def __init__(
         self,
-        nodes_m,
+        nodes_m: Any,
         *,
-        speed_m_s,
-        density_kg_m3,
-        radius_m,
-        names=None,
-        coordinates_m=None,
-        top="matched",
-        bottom="matched",
-    ):
+        speed_m_s: Any,
+        density_kg_m3: Any,
+        radius_m: Any,
+        names: Any = None,
+        coordinates_m: Any = None,
+        top: Any = "matched",
+        bottom: Any = "matched",
+    ) -> None:
         self.md_m = _vector(nodes_m, "measured depth")
         n = len(self.md_m) - 1
         if n < 1 or (np.diff(self.md_m) <= 0).any():
@@ -119,8 +120,14 @@ class TubeWell:
 
     @classmethod
     def compliant(
-        cls, nodes_m, *, fluid_bulk_pa, wall_compliance_pa_inv, density_kg_m3, **kwargs
-    ):
+        cls,
+        nodes_m: Any,
+        *,
+        fluid_bulk_pa: Any,
+        wall_compliance_pa_inv: Any,
+        density_kg_m3: Any,
+        **kwargs: Any,
+    ) -> TubeWell:
         """Compute low-frequency tube speed. Use 1/shear_modulus for an open elastic well."""
         n = len(_vector(nodes_m, "measured depth")) - 1
         bulk = _property(fluid_bulk_pa, n, "fluid bulk modulus")
@@ -131,7 +138,7 @@ class TubeWell:
         speed = 1 / np.sqrt(density * (1 / bulk + compliance))
         return cls(nodes_m, speed_m_s=speed, density_kg_m3=density, **kwargs)
 
-    def _check(self, md):
+    def _check(self, md: Any) -> np.ndarray:
         md = np.asarray(md, float)
         if (
             not np.isfinite(md).all()
@@ -141,14 +148,14 @@ class TubeWell:
             raise ValueError("Station outside measured well")
         return md
 
-    def _time(self, md):
+    def _time(self, md: Any) -> np.ndarray:
         return np.interp(self._check(md), self.md_m, self._clock)
 
-    def traveltime(self, start_m, end_m):
+    def traveltime(self, start_m: Any, end_m: Any) -> np.ndarray:
         """One-way time in seconds, using NumPy broadcasting."""
         return np.abs(self._time(end_m) - self._time(start_m))
 
-    def position(self, md_m):
+    def position(self, md_m: Any) -> np.ndarray:
         """Interpolate Cartesian station locations on the supplied trajectory."""
         if self.coordinates_m is None:
             raise ValueError("No trajectory supplied")
@@ -157,10 +164,10 @@ class TubeWell:
             [np.interp(md, self.md_m, x) for x in self.coordinates_m.T], axis=-1
         )
 
-    def _transmission(self, a, b, *, receiver=False):
+    def _transmission(self, a: Any, b: Any, *, receiver: bool = False) -> np.ndarray:
         # Include the pressure-continuous far side at an interior receiver
         # exactly on a jump. Exclude the reflector itself for incident legs.
-        def index(x, side):
+        def index(x: Any, side: Literal["left", "right"]) -> np.ndarray:
             return np.searchsorted(self.md_m[1:-1], x, side=side)
 
         down = (
@@ -175,12 +182,12 @@ class TubeWell:
 
     def predict(
         self,
-        source_m,
-        receivers_m,
+        source_m: Any,
+        receivers_m: Any,
         *,
         echoes: Mapping[str, tuple[str, ...]] | None = None,
-        max_values=10_000_000,
-    ):
+        max_values: int = 10_000_000,
+    ) -> xr.Dataset:
         """Direct and explicitly ordered reflected paths from one or more tube sources.
 
         Results use dimensions shot, phase and receiver. The pressure factor is
@@ -190,7 +197,7 @@ class TubeWell:
         """
         sources = self._check(_vector(source_m, "source"))
         stations = self._check(_vector(receivers_m, "receiver"))
-        paths = {"direct": ()}
+        paths: dict[str, tuple[int, ...]] = {"direct": ()}
         if echoes is not None:
             for name, events in echoes.items():
                 if (
@@ -223,10 +230,10 @@ class TubeWell:
         start = self._time(source)
         for k, chain in enumerate(paths.values()):
             a, ta = source, start
-            elapsed = 0.0
-            factor = 1.0
-            incoming = 0
-            valid = True
+            elapsed = np.zeros_like(source)
+            factor = np.ones_like(source)
+            incoming = np.zeros_like(source)
+            valid = np.ones_like(source, dtype=bool)
             for slot, node in enumerate(chain):
                 b = self.md_m[node]
                 sign = np.sign(b - a)
@@ -279,8 +286,13 @@ class TubeWell:
         return table
 
     def generate(
-        self, body: ArrivalTable, depths_m, receivers_m, *, max_values=10_000_000
-    ):
+        self,
+        body: ArrivalTable,
+        depths_m: Any,
+        receivers_m: Any,
+        *,
+        max_values: int = 10_000_000,
+    ) -> xr.Dataset:
         """Convert each incident ray or Eikonal time at a well node to two outgoing branches.
 
         Body receiver order must match the intersection depths. If a trajectory

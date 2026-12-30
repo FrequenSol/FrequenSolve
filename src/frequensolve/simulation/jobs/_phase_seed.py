@@ -1,9 +1,15 @@
 """Batched planar multiple shooting for optional acoustic target initialization."""
 
+from __future__ import annotations
+
+from typing import Any
+
 import numpy as np
 
 
-def planar_seeds(phase, sources, receivers, anchors_m, normals):
+def planar_seeds(
+    phase: Any, sources: Any, receivers: Any, anchors_m: Any, normals: Any
+) -> np.ndarray:
     """Match tangential slowness between independently parameterized straight legs.
 
     Eliminate the leg launch and duration using each pair of junctions.
@@ -67,7 +73,9 @@ def planar_seeds(phase, sources, receivers, anchors_m, normals):
     return result.reshape(len(s), len(r), dim + 1)
 
 
-def _match(legs, change, speed, n, reflect, out):
+def _match(
+    legs: Any, change: Any, speed: Any, n: np.ndarray, reflect: np.ndarray, out: Any
+) -> None:
     """Damped Newton solve on planar junctions, using the exact leg Hessian."""
     size = change.shape[-1]
     flat = change.reshape(-1, size)

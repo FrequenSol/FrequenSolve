@@ -9,6 +9,7 @@ import xarray as xr
 
 import frequensolve as fs
 from frequensolve.simulation.jobs import BaseJob
+from tests.fixtures.arrivals.survey import solver_path
 
 
 def well(**kwargs):
@@ -188,13 +189,13 @@ def test_prescribed_job_roundtrip(tmp_path):
 def test_ordered_phases_and_dipping_reflector(tmp_path):
     binary = os.environ.get("FS_SAUCE_EXECUTABLE")
     if not binary:
-        pytest.skip("Provide FS_SAUCE_EXECUTABLE and adjacent 3D solver")
+        pytest.skip("Provide FS_SAUCE_EXECUTABLE")
     from tests.fixtures.arrivals.phases import phase_survey, verify_paths
 
     solver = Path(binary).resolve().parent
     phase_survey(tmp_path, solver, 2)
     verify_paths(tmp_path, solver, 2)
-    if (solver / "fs3d").is_file():
+    if solver_path(3, solver) is not None:
         phase_survey(tmp_path, solver, 2, dim=3)
 
 

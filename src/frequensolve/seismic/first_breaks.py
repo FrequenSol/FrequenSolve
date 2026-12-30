@@ -1,6 +1,9 @@
 """First-break QC and frozen objective windows for unencoded physical data."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -23,23 +26,23 @@ class PickQC:
     uncertainty_s: np.ndarray
 
     @property
-    def valid(self):
+    def valid(self) -> np.ndarray:
         return np.isfinite(self.observed_s)
 
 
 def guided_picks(
-    traces,
-    clock_s,
+    traces: Any,
+    clock_s: Any,
     prediction: ArrivalTable,
     *,
-    trigger_delay_s=0.0,
-    before_s=0.02,
-    after_s=0.06,
-    fraction=0.15,
-    min_snr=5.0,
-    consecutive=3,
-    block_size=512,
-):
+    trigger_delay_s: float = 0.0,
+    before_s: float = 0.02,
+    after_s: float = 0.06,
+    fraction: float = 0.15,
+    min_snr: float = 5.0,
+    consecutive: int = 3,
+    block_size: int = 512,
+) -> PickQC:
     """First sustained absolute-amplitude crossing, with a robust pre-gate noise floor.
 
     Supply (source, receiver, time) in catalog order after geometry alignment.
@@ -122,7 +125,14 @@ def guided_picks(
     )
 
 
-def receiver_windows(times_s, *, before_s, after_s, taper_s=0.0, delay_s=0.0):
+def receiver_windows(
+    times_s: Any,
+    *,
+    before_s: float,
+    after_s: float,
+    taper_s: float = 0.0,
+    delay_s: float = 0.0,
+) -> list[dict[str, Any]]:
     """Make one TransientJob window for a complete global receiver axis."""
     times = np.asarray(times_s, float)
     if (
@@ -146,7 +156,7 @@ def receiver_windows(times_s, *, before_s, after_s, taper_s=0.0, delay_s=0.0):
     ]
 
 
-def tapered_gate(clock_s, window):
+def tapered_gate(clock_s: Any, window: Any) -> np.ndarray:
     """Cosine shoulders on the same shot-specific bounds, for trace QC."""
     clock = np.asarray(clock_s, float)
     start = np.asarray(window["start"], float)[..., None]
@@ -160,14 +170,14 @@ def tapered_gate(clock_s, window):
 def export_windows(
     prediction: ArrivalTable,
     acquisition: ArrivalTable,
-    path,
+    path: Any,
     *,
-    before_s,
-    after_s,
-    taper_s=0.0,
-    delay_s=0.0,
-    coefficients=(0, 0, 0, 0, 1),
-):
+    before_s: float,
+    after_s: float,
+    taper_s: float = 0.0,
+    delay_s: float = 0.0,
+    coefficients: Any = (0, 0, 0, 0, 1),
+) -> Any:
     """Check physical ordering against the complete unencoded acquisition.
 
     The spectral polynomial is two-sided. It is distinct from a transient gate.

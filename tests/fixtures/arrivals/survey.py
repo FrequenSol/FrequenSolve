@@ -1,3 +1,4 @@
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -77,13 +78,29 @@ def survey(path, *, dim=2, vp=2000.0, depth=620.0, acquisition=None, frequency=1
     return sim
 
 
+def solver_path(dim: int, solver_dir: Path | None = None) -> Path | None:
+    """Accept separate 2D/3D build directories or a paired installation."""
+    base = os.environ.get("FS_SAUCE_EXECUTABLE")
+    configured = os.environ.get("FS_SAUCE_EXECUTABLE_3D") if dim == 3 else base
+    if configured:
+        candidate = Path(configured)
+    elif solver_dir is not None or base:
+        folder = Path(solver_dir) if solver_dir is not None else Path(base).parent
+        candidate = folder / f"fs{dim}d"
+    else:
+        return None
+    return candidate.absolute() if candidate.is_file() else None
+
+
 def run(job, solver_dir, threads):
     """Use a single local process, with logs and temporary files inside the test directory."""
     job.save()
     root = Path(job.job_file).parent
     tmp = root / "tmp"
     tmp.mkdir(exist_ok=True)
-    solver = Path(solver_dir).resolve() / f"fs{job.simulation.dimension}d"
+    solver = solver_path(job.simulation.dimension, solver_dir)
+    if solver is None:
+        raise FileNotFoundError(f"Missing local {job.simulation.dimension}D solver")
     args = [str(solver), "-nthreads", str(threads), "-j", str(job.job_file)]
     paths = [
         "--result-dir",

@@ -505,7 +505,7 @@ class EikonalJob(TraveltimeJob):
         self.eikonal = config
         self._validate_simulation_support()
 
-    def _traveltime_payload(self):
+    def _traveltime_payload(self) -> dict[str, Any]:
         return self.eikonal.to_fs()
 
     def validate_outputs(self) -> None:
@@ -599,13 +599,13 @@ class EikonalJob(TraveltimeJob):
         """The adapted discretization retained by mesh.capture."""
         return self._result_path / "eikonal_mesh.h5"
 
-    def _product_files(self):
+    def _product_files(self) -> tuple[Any, ...]:
         paths = super()._product_files()
         if self.eikonal.to_fs().get("mesh", {}).get("capture"):
             return (*paths, self.captured_mesh)
         return paths
 
-    def replay_mesh(self):
+    def replay_mesh(self) -> dict[str, Any]:
         """Pin subsequent calls to this capture by path, digest and native GMP checks."""
         if not self.eikonal.to_fs().get("mesh", {}).get("capture"):
             raise ValueError("Enable mesh.capture for the baseline job")

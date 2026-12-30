@@ -202,7 +202,7 @@ class TraveltimeJob(OperationJob):
                     f"Unknown {self.product_key.title()} acquisition receiver groups: {missing}"
                 )
 
-    def _product_files(self):
+    def _product_files(self) -> tuple[Any, ...]:
         return (self.result_manifest_file, self.result_hdf5_file)
 
     def _remove_result_products(self) -> bool:

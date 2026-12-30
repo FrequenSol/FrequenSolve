@@ -1,13 +1,12 @@
 """Elastic kinematics through SDK round trips and the real CPU driver."""
 
 import json
-import os
-from pathlib import Path
 
 import pytest
 
 import frequensolve as fs
 from frequensolve.simulation.jobs import BaseJob
+from tests.fixtures.arrivals.survey import solver_path
 
 
 def test_modal_contract(tmp_path):
@@ -59,12 +58,12 @@ def test_modal_contract(tmp_path):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("dim", [2, 3])
-def test_elastic_cpu(tmp_path, monkeypatch, dim):
-    exe = os.environ.get("FS_SAUCE_EXECUTABLE")
-    if not exe or not (Path(exe).parent / f"fs{dim}d").is_file():
-        pytest.skip("Set FS_SAUCE_EXECUTABLE to a native build")
+def test_elastic_cpu(tmp_path, dim):
+    exe = solver_path(dim)
+    if exe is None:
+        pytest.skip(f"Provide a local {dim}D solver")
     from tests.fixtures.arrivals.elastic_checks import verify, verify_fluid
 
-    verify(tmp_path, Path(exe).parent, 3, dim)
+    verify(tmp_path, exe.parent, 3, dim)
     if dim == 2:
-        verify_fluid(tmp_path, Path(exe).parent, 3)
+        verify_fluid(tmp_path, exe.parent, 3)

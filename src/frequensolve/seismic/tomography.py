@@ -1,11 +1,17 @@
 """Weighted first-arrival objectives and bounded profile inversion."""
 
+from __future__ import annotations
+
+from typing import Any
+
 import numpy as np
 
 __all__ = ["pick_objective", "invert_profile"]
 
 
-def pick_objective(observed_s, sigma_s, *, mask=None, freeze_ties=False):
+def pick_objective(
+    observed_s: Any, sigma_s: Any, *, mask: Any = None, freeze_ties: bool = False
+) -> dict[str, Any]:
     """Build a source-major Eikonal inversion section. True mask entries are live."""
     times = np.asarray(observed_s, float)
     if times.ndim != 2:
@@ -28,7 +34,14 @@ def pick_objective(observed_s, sigma_s, *, mask=None, freeze_ties=False):
     }
 
 
-def invert_profile(evaluate, initial, *, bounds, smoothness=0.0, max_iterations=20):
+def invert_profile(
+    evaluate: Any,
+    initial: Any,
+    *,
+    bounds: Any,
+    smoothness: float = 0.0,
+    max_iterations: int = 20,
+) -> Any:
     """Minimize a native pick loss with a squared second-difference penalty.
 
     evaluate receives a 1D packed vector and returns EikonalResults.inversion.
@@ -47,7 +60,7 @@ def invert_profile(evaluate, initial, *, bounds, smoothness=0.0, max_iterations=
     ):
         raise ValueError("Invalid profile inversion settings")
 
-    def objective(x):
+    def objective(x: np.ndarray) -> tuple[float, np.ndarray]:
         output = evaluate(x)
         if not np.allclose(output["controls"], x, rtol=1.0e-10, atol=1.0e-12):
             raise ValueError("Model controls do not match the solver order or scaling")

@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from dataclasses import field as dataclass_field
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import h5py
 import numpy as np
@@ -35,7 +36,7 @@ __all__ = [
 ]
 
 
-def _label(value):
+def _label(value: Any) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", value):
         raise ValueError("Use a 1–64 character phase or interface identifier")
     return value
@@ -58,8 +59,8 @@ class RayInterface:
     bounds_m: tuple | None = None
     outgoing: str | None = None
 
-    def _event(self, action, rules):
-        obj = {
+    def _event(self, action: str, rules: Any) -> dict[str, Any]:
+        obj: dict[str, Any] = {
             "name": _label(self.name),
             "action": action,
             "depth_m": float(self.depth_m),
@@ -119,18 +120,26 @@ class RayPhase:
     leg_speeds_m_s: tuple | None = None
     mode: str | None = None
 
-    def _append(self, action, interface, outgoing):
+    def _append(
+        self, action: str, interface: RayInterface, outgoing: str | None
+    ) -> RayPhase:
         if outgoing is not None:
             interface = replace(interface, outgoing=outgoing)
         return replace(self, events=(*self.events, (action, interface)))
 
-    def reflect(self, interface: RayInterface, *, outgoing: str | None = None):
+    def reflect(
+        self, interface: RayInterface, *, outgoing: str | None = None
+    ) -> RayPhase:
         return self._append("reflect", interface, outgoing)
 
-    def transmit(self, interface: RayInterface, *, outgoing: str | None = None):
+    def transmit(
+        self, interface: RayInterface, *, outgoing: str | None = None
+    ) -> RayPhase:
         return self._append("transmit", interface, outgoing)
 
-    def planar_seeds(self, sources, receivers, anchors_m, normals):
+    def planar_seeds(
+        self, sources: Any, receivers: Any, anchors_m: Any, normals: Any
+    ) -> np.ndarray:
         """Match multiple legs at dipping planes for a survey in SI units.
 
         Supply one anchor and normal per event and set leg_speeds_m_s. Output
@@ -141,7 +150,7 @@ class RayPhase:
 
         return planar_seeds(self, sources, receivers, anchors_m, normals)
 
-    def _encode(self, rules):
+    def _encode(self, rules: Any) -> dict[str, Any]:
         events = []
         previous = None
         if len(self.events) > 32:
@@ -205,7 +214,7 @@ class RayDiscovery:
     fold_levels: int = dataclass_field(default=0, kw_only=True)
     max_crossings: int = dataclass_field(default=1, kw_only=True)
 
-    def denser(self, *, max_fan_rays: int):
+    def denser(self, *, max_fan_rays: int) -> RayDiscovery:
         """Double the initial angular resolution and halve the gap for a new solve.
 
         Keep aperture, merge and retention controls fixed. The caller selects
@@ -224,7 +233,7 @@ class RayDiscovery:
             **extra,
         )
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _integer(self.section_axis, "section_axis", minimum=1, maximum=self._dimension)
         _integer(self.max_crossings, "max_crossings", minimum=1, maximum=16)
         _integer(self.fold_levels, "fold_levels", minimum=0, maximum=8)
@@ -281,7 +290,7 @@ class RayDiscovery3D(RayDiscovery):
     max_fan_rays: int = 4097
     max_gap_m: float = 80.0
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         super().__post_init__()
         _integer(self.launch_axis, "launch_axis", minimum=-3, maximum=3)
         if self.launch_axis == 0:
@@ -322,8 +331,8 @@ class RayTargets:
     def __init__(
         self,
         *,
-        receivers,
-        sources=None,
+        receivers: Any,
+        sources: Any = None,
         phases: tuple[RayPhase, ...] | list[RayPhase] | None = None,
         discovery: RayDiscovery | None = None,
         reflector_material: int | None = None,
@@ -331,12 +340,12 @@ class RayTargets:
         tolerance_m: float = 0.02,
         max_iterations: int = 12,
         max_time_s: float = 10.0,
-        seeds=None,
+        seeds: Any = None,
         step_variation: float = 0.05,
         regularity_scheduling: bool = False,
         max_pairs: int = 1_000_000,
         memory_bytes: int = 512 * 2**20,
-    ):
+    ) -> None:
         sources = {"kind": "acquisition"} if sources is None else copy.deepcopy(sources)
         receivers = copy.deepcopy(receivers)
         EikonalConfig._validate_sources(sources)
@@ -356,7 +365,7 @@ class RayTargets:
                 max_iterations, "max_iterations", minimum=1, maximum=64
             ),
         }
-        rules = {}
+        rules: dict[str, Any] = {}
         physics = "acoustic"
         if phases is not None:
             if reflector_material is not None or seed_depth_m is not None:
@@ -374,7 +383,7 @@ class RayTargets:
                 raise ValueError("Duplicate phase name")
         if (reflector_material is None) != (seed_depth_m is None):
             raise ValueError("Supply reflector_material and seed_depth_m together")
-        if reflector_material is not None:
+        if reflector_material is not None and seed_depth_m is not None:
             if not np.isfinite(seed_depth_m):
                 raise ValueError("Nonfinite image depth")
             launch.update(
@@ -479,7 +488,7 @@ class RayTargets:
             },
         }
 
-    def to_fs(self):
+    def to_fs(self) -> dict[str, Any]:
         return _with_units_tagged(copy.deepcopy(self._payload))
 
 
@@ -491,7 +500,7 @@ class RayJob(TraveltimeJob):
     config_key = "RayTracing"
     max_ranks_per_task = 1
 
-    def __init__(self, name, simulation, config: RayTargets):
+    def __init__(self, name: str, simulation: Any, config: RayTargets) -> None:
         super().__init__(name, simulation, "raytrace", [0.0], JobOutputs())
         if not isinstance(config, RayTargets):
             raise TypeError("Expected RayTargets")
@@ -510,13 +519,15 @@ class RayJob(TraveltimeJob):
                     raise ValueError("Patch and simulation dimensions disagree")
         self.validate_outputs()
 
-    def _traveltime_payload(self):
+    def _traveltime_payload(self) -> dict[str, Any]:
         return self.targets.to_fs()
 
-    def validate_outputs(self):
+    def validate_outputs(self) -> None:
         self._validate_simulation_support()
 
-    def to_fs(self, ctx=None, *, project_relative=False):
+    def to_fs(
+        self, ctx: Any = None, *, project_relative: bool = False
+    ) -> dict[str, Any]:
         self.validate_outputs()
         payload = super().to_fs(ctx, project_relative=project_relative)
         payload.pop("f_list", None)
@@ -525,7 +536,9 @@ class RayJob(TraveltimeJob):
         return payload
 
     @classmethod
-    def from_fs(cls, data, base_path=None, project_path=None):
+    def from_fs(
+        cls, data: Any, base_path: Any = None, project_path: Any = None
+    ) -> RayJob:
         simulation = BaseJob._load_simulation_for_job(
             data["simulation"],
             base_path=base_path,
@@ -584,20 +597,20 @@ class RayJob(TraveltimeJob):
         return self._result_path / self.targets._payload["output"]["directory"]
 
     @property
-    def result_hdf5_file(self):
+    def result_hdf5_file(self) -> Path:
         return self.output_directory / self.targets._payload["output"]["hdf5_file"]
 
     @property
-    def result_manifest_file(self):
+    def result_manifest_file(self) -> Path:
         return self.output_directory / "manifest.json"
 
     @property
-    def results(self):
+    def results(self) -> Any:
         from frequensolve.seismic.arrivals import RayArrivals
 
         return RayArrivals.read(self.result_hdf5_file)
 
-    def results_exist(self):
+    def results_exist(self) -> bool:
         try:
             manifest = json.loads(self.result_manifest_file.read_text())
             with h5py.File(self.result_hdf5_file) as h5:

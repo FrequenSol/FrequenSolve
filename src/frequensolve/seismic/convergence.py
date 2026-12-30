@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -39,7 +40,7 @@ class MultipathConvergence:
     drift: np.ndarray
 
     @property
-    def stable(self):
+    def stable(self) -> np.ndarray:
         return ~(
             self.empty
             | self.limited
@@ -50,10 +51,10 @@ class MultipathConvergence:
             | (self.lost > 0)
         )
 
-    def summary(self):
+    def summary(self) -> Any:
         """JSON-ready totals. Warning counts can overlap."""
 
-        def maximum(values):
+        def maximum(values: np.ndarray) -> float | None:
             return (
                 float(np.nanmax(np.abs(values)))
                 if np.any(np.isfinite(values))
@@ -83,7 +84,7 @@ class MultipathConvergence:
         )
 
 
-def _signature(paths):
+def _signature(paths: Any) -> tuple[Any, ...]:
     phase = paths.first
     return (
         paths.phase,
@@ -104,7 +105,7 @@ def _signature(paths):
     )
 
 
-def _validate(coarse, fine):
+def _validate(coarse: Any, fine: Any) -> None:
     if not isinstance(fine, MultipathArrivals) or _signature(coarse) != _signature(
         fine
     ):
@@ -128,18 +129,20 @@ def _validate(coarse, fine):
             raise ValueError(f"Incompatible discovery settings for {key}")
 
 
-def _distances(a, b, indices):
+def _distances(
+    a: Any, b: Any, indices: Any
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     # Limit work to the live rectangle of this block. Padded rows never enter an assignment.
-    def column(p, key, event=None):
+    def column(p: Any, key: Any, event: Any = None) -> np.ndarray:
         count = int(p.retained.ravel()[indices].max())
 
-        def read(r):
+        def read(r: Any) -> Any:
             data = getattr(r, key) if event is None else r.events[event].position
             return data.reshape((-1,) + data.shape[2:])[indices]
 
         return np.stack([read(r) for r in p.ranks[:count]], axis=1)
 
-    def separation(key, event=None):
+    def separation(key: Any, event: Any = None) -> np.ndarray:
         return np.linalg.norm(
             column(a, key, event)[:, :, None] - column(b, key, event)[:, None, :],
             axis=-1,
@@ -154,7 +157,9 @@ def _distances(a, b, indices):
     return delta, angle, offset
 
 
-def compare(coarse, fine, *, time_s, angle_deg, event_m):
+def compare(
+    coarse: Any, fine: Any, *, time_s: float, angle_deg: float, event_m: float
+) -> MultipathConvergence:
     """Minimize mismatch at maximum cardinality within four times the error gates."""
     from scipy.optimize import linear_sum_assignment
 
@@ -181,7 +186,7 @@ def compare(coarse, fine, *, time_s, angle_deg, event_m):
         t, u, x = _distances(coarse, fine, idx)
         cost = np.maximum(np.maximum(abs(t) / time_s, u / angle_deg), x / event_m)
 
-        def traversal(arrivals, live):
+        def traversal(arrivals: Any, live: Any) -> np.ndarray:
             signs = np.sign(arrivals.branch[:live].reshape(live, -1)[:, idx].T)
             if arrivals.crossing is None:
                 return signs
@@ -209,7 +214,10 @@ def compare(coarse, fine, *, time_s, angle_deg, event_m):
         (abs(dt) > time_s) | (angle > angle_deg) | (offset > event_m), axis=0
     )
     return MultipathConvergence(
-        *(v.reshape((k,) + shape) for v in (rank, dt, angle, offset)),
+        fine_rank=rank.reshape((k,) + shape),
+        delta_s=dt.reshape((k,) + shape),
+        angle_deg=angle.reshape((k,) + shape),
+        event_m=offset.reshape((k,) + shape),
         gained=fine.retained - matched,
         lost=coarse.retained - matched,
         empty=(coarse.retained == 0) | (fine.retained == 0),

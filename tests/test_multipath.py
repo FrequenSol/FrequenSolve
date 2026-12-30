@@ -1,8 +1,6 @@
 """Bounded discovery, ranked product validation and native branch recovery."""
 
 import json
-import os
-from pathlib import Path
 
 import h5py
 import numpy as np
@@ -10,6 +8,7 @@ import pytest
 
 import frequensolve as fs
 from frequensolve.simulation.jobs import BaseJob
+from tests.fixtures.arrivals.survey import solver_path
 
 
 @pytest.mark.parametrize(
@@ -68,11 +67,11 @@ def test_discovery_job(tmp_path):
 
 
 @pytest.fixture
-def native(monkeypatch):
-    exe = os.environ.get("FS_SAUCE_EXECUTABLE")
-    if not exe or not Path(exe).is_file():
-        pytest.skip("Set FS_SAUCE_EXECUTABLE to a native build")
-    return Path(exe).parent
+def native():
+    exe = solver_path(2)
+    if exe is None:
+        pytest.skip("Provide a local 2D solver")
+    return exe.parent
 
 
 @pytest.mark.integration
@@ -273,7 +272,7 @@ def test_graded_guide(tmp_path, native, dim):
     """Compare five half periods on axis, including a non-axial 3D launch."""
     from tests.fixtures.arrivals.geology import guide, guide_policy
 
-    if not (native / f"fs{dim}d").is_file():
+    if solver_path(dim, native) is None:
         pytest.skip(f"Requires fs{dim}d")
     case = guide(dim)
     sim = case.earth(tmp_path)

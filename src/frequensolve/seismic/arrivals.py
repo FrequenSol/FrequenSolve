@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import IntEnum, IntFlag
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from frequensolve.simulation.jobs.rays import RayDiscovery
@@ -60,7 +60,7 @@ class ArrivalTable:
     seconds: np.ndarray
     status: np.ndarray
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         ns, nr = len(self.source_ids), len(self.point_ids)
         if (
             self.sources.ndim != 2
@@ -86,7 +86,7 @@ class ArrivalTable:
         object.__setattr__(self, "seconds", np.where(live, self.seconds, np.nan))
 
     @classmethod
-    def from_eikonal(cls, results):
+    def from_eikonal(cls, results: Any) -> ArrivalTable:
         s, r = results.sources, results.receivers
         return cls(
             s["id"],
@@ -98,10 +98,10 @@ class ArrivalTable:
             results.receiver_status,
         )
 
-    def align(self, other: ArrivalTable, *, atol_m=1.0e-5):
+    def align(self, other: ArrivalTable, *, atol_m: float = 1.0e-5) -> np.ndarray:
         """Return other times in this table's order, checking geometry and identities."""
 
-        def permutation(keys, targets):
+        def permutation(keys: Any, targets: Any) -> list[int]:
             lookup = {key: i for i, key in enumerate(keys)}
             try:
                 return [lookup[t] for t in targets]
@@ -118,7 +118,7 @@ class ArrivalTable:
             raise ValueError("Matching identities have different SI coordinates")
         return other.seconds[np.ix_(s, r)]
 
-    def shooting_seeds(self, neighbors: int = 10):
+    def shooting_seeds(self, neighbors: int = 10) -> np.ndarray:
         """Fit -dT/dsource on a local full-dimensional shot stencil for each receiver.
 
         Use automatic seeds for rank-deficient surface layouts or invalid stencils.
@@ -188,7 +188,7 @@ class RayArrivals(ArrivalTable):
     events: tuple[RayInteraction, ...] = ()
     mode: str | None = None
 
-    def launch_seeds(self, *, sources=None, receivers=None):
+    def launch_seeds(self, *, sources: Any = None, receivers: Any = None) -> np.ndarray:
         """Warm start this path, optionally at neighboring shots and stations.
 
         Return zeros for unresolved neighbors so the native solver can reseed.
@@ -200,7 +200,7 @@ class RayArrivals(ArrivalTable):
             return result
         from scipy.spatial import cKDTree
 
-        def nearest(original, requested):
+        def nearest(original: Any, requested: Any) -> np.ndarray:
             if requested is None:
                 return np.arange(len(original))
             points = np.asarray(requested, dtype=float)
@@ -219,7 +219,7 @@ class RayArrivals(ArrivalTable):
     @classmethod
     def read(
         cls, path: Path | str, shots: slice = slice(None), *, phase: str | None = None
-    ):
+    ) -> Any:
         """Return a v1 table, a v2–v4 name-to-table dictionary or one selected phase."""
         with h5py.File(path) as h:
             schema = h["schema"].asstr()[()]
@@ -250,7 +250,16 @@ class RayArrivals(ArrivalTable):
             }
 
     @classmethod
-    def _table(cls, h, shots, phase, index, count, rank=0, ranks=1):
+    def _table(
+        cls,
+        h: Any,
+        shots: Any,
+        phase: Any,
+        index: Any,
+        count: int,
+        rank: int = 0,
+        ranks: int = 1,
+    ) -> RayArrivals:
         s, r, a = h["sources"], h["receivers"], h["arrivals"]
         ns, nr = len(s["source_id"]), len(r["point_id"])
         offset = index * ns * nr
@@ -259,7 +268,7 @@ class RayArrivals(ArrivalTable):
             raise ValueError("Expected a nonempty contiguous shot block")
         dim = s["position"].shape[1]
 
-        def read(key, vector=False):
+        def read(key: Any, vector: Any = False) -> Any:
             suffix = (dim,) if vector else ()
             if a[key].shape != (count * ns * nr, *suffix):
                 raise ValueError(f"Bad target column {key}")
@@ -277,7 +286,7 @@ class RayArrivals(ArrivalTable):
                 raise ValueError("Invalid elastic launch mode")
         current = mode
         status = read("status")
-        events = []
+        events: list[RayInteraction] = []
         good = status == 0
         valid = (
             [s.value for s in TargetStatus if s != TargetStatus.NO_ARRIVAL]
@@ -292,7 +301,7 @@ class RayArrivals(ArrivalTable):
 
             block = slice((rank * ns + start) * nr, (rank * ns + stop) * nr)
 
-            def column(event, key, width):
+            def column(event: Any, key: Any, width: Any) -> np.ndarray:
                 dataset = event[key]
                 if dataset.shape != (ranks * ns * nr, width):
                     raise ValueError(f"Invalid interaction column {key}")
@@ -421,7 +430,14 @@ class MultipathArrivals:
     phase: str | None = None
     crossing: np.ndarray | None = None
 
-    def convergence(self, finer, *, time_s=0.0001, angle_deg=0.05, event_m=0.5):
+    def convergence(
+        self,
+        finer: Any,
+        *,
+        time_s: float = 0.0001,
+        angle_deg: float = 0.05,
+        event_m: float = 0.5,
+    ) -> Any:
         """Compare this phase with a denser search on the same physical model.
 
         Match launch, event positions, traversal sense, crossing order and time independent
@@ -432,11 +448,11 @@ class MultipathArrivals:
         return compare(self, finer, time_s=time_s, angle_deg=angle_deg, event_m=event_m)
 
     @property
-    def first(self):
+    def first(self) -> RayArrivals:
         """Earliest discovered arrival per pair. Missing times are NaN."""
         return self.ranks[0]
 
-    def branch_seconds(self, branch):
+    def branch_seconds(self, branch: Any) -> np.ndarray:
         """Earliest time of this angular branch in seconds, NaN where absent."""
         if not branch:
             raise ValueError("Branch zero is reserved")
@@ -446,7 +462,9 @@ class MultipathArrivals:
         return values
 
     @classmethod
-    def _read(cls, h, shots, phase, index, count):
+    def _read(
+        cls, h: Any, shots: Any, phase: Any, index: Any, count: int
+    ) -> MultipathArrivals:
         ns, nr = len(h["sources/source_id"]), len(h["receivers/point_id"])
         d = h["discovery"]
         n = int(d["max_arrivals"][()])
@@ -475,7 +493,7 @@ class MultipathArrivals:
         if step != 1 or stop <= start:
             raise ValueError("Expected a nonempty contiguous shot block")
 
-        def block(data, width, rank=0, total=1):
+        def block(data: Any, width: Any, rank: int = 0, total: Any = 1) -> np.ndarray:
             if (
                 data.shape != (count * total * ns * width,)
                 or data.dtype.kind not in "iu"
@@ -547,7 +565,7 @@ class MultipathArrivals:
             ):
                 raise ValueError("Invalid crossing order")
         info["crossing"] = crossing
-        tables = []
+        tables: list[RayArrivals] = []
         for r in range(n):
             item = RayArrivals._table(h, shots, phase, index * n + r, count * n, r, n)
             live = item.status == 0
@@ -576,11 +594,13 @@ class Illumination:
     outside: int
 
     @property
-    def sectors(self):
+    def sectors(self) -> np.ndarray:
         return np.count_nonzero(self.azimuth_fold, axis=-1)
 
 
-def illumination(rays: RayArrivals, edges, *, stations=None, sectors=6):
+def illumination(
+    rays: RayArrivals, edges: Any, *, stations: Any = None, sectors: int = 6
+) -> Illumination:
     """Count one point per converged pair. Grid dimensions are x then optional y.
 
     Bins include the final upper edge. Azimuth is modulo 180 degrees from +x.
@@ -610,7 +630,7 @@ def illumination(rays: RayArrivals, edges, *, stations=None, sectors=6):
     length = np.linalg.norm(offset, axis=1)
     fold = np.histogramdd(xyz, bins=edges)[0].astype(np.int64)
 
-    def mean(v):
+    def mean(v: Any) -> np.ndarray:
         total = np.histogramdd(xyz, bins=edges, weights=v)[0]
         return np.divide(total, fold, out=np.full_like(total, np.nan), where=fold > 0)
 
