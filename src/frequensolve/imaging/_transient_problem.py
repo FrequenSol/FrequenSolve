@@ -63,12 +63,12 @@ from frequensolve.imaging.misfit import Loss, Misfit, Normalization
 from frequensolve.imaging.problem import (
     _FRS_AUTHORED_KINDS,
     ImagingProblem,
+    _control_file,
     _ControlFieldView,
     _project_path,
     _resolve_path,
     _Shared,
     _smoothing_identity,
-    _control_file,
     _vector_from_file,
 )
 from frequensolve.imaging.time_window import passband_hz

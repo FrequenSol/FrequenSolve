@@ -195,8 +195,8 @@ def test_mixed_native_fields_and_density_gradient(tmp_path):
 )
 def test_mixed_reservoir_elements(kind, tmp_path):
     pv = pytest.importorskip("pyvista")
-    from frequensolve.simulation.reservoir import _fluid_density
     from frequensolve.mesh._volume import stage_volume
+    from frequensolve.simulation.reservoir import _fluid_density
     from frequensolve.util.mixins import ExportContext
 
     section = kind in ("triangle", "quad")
