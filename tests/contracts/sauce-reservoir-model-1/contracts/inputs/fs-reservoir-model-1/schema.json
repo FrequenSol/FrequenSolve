@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://frequensolve.local/contracts/inputs/fs-reservoir-model-1/schema.json",
   "title": "FS Reservoir Model v1",
-  "description": "Isothermal compositional reservoir model for the native 2D high-order HDG executor: fluid components and equation of state, water, rock and relative permeability laws, geology, root mesh, wells, injection schedule, initial state, and numerical controls.",
+  "description": "Isothermal compositional reservoir model for the adaptive high-order HDG reservoir: fluid components and equation of state, water, rock and relative permeability laws, geology, root mesh, wells, injection schedule, initial state, and numerical controls.",
   "x-fs-contract": "fs-reservoir-model-1",
   "x-fs-visibility": "public",
   "x-fs-status": "initial",
@@ -39,7 +39,16 @@
     "gravity": {
       "$ref": "#/$defs/positiveQuantity",
       "default": 9.81,
-      "description": "Gravitational acceleration acting in -z; default unit m/s^2."
+      "description": "Gravitational acceleration acting in -z (the last axis); default unit m/s^2."
+    },
+    "gravity_vector": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 3,
+      "items": {
+        "type": "number"
+      },
+      "description": "Gravitational acceleration vector [g_x, g_z] (2D) or [g_x, g_y, g_z] (3D) in m/s^2; replaces gravity and its -z direction."
     },
     "fluid": {
       "$ref": "#/$defs/fluid"
@@ -52,7 +61,7 @@
     },
     "Model": {
       "$ref": "../fs-material-model-1/schema.json",
-      "description": "Spatial geology as an fs-material-model-1 document with exactly one `reservoir:compositional` subdomain whose `kappa` property supplies absolute permeability (scalar, file-backed, or expression)."
+      "description": "Spatial geology as an fs-material-model-1 document with exactly one `reservoir:compositional` subdomain whose `kappa` property supplies absolute permeability. Optional `porosity` is the local dimensionless pore fraction at rock reference pressure."
     },
     "domain": {
       "$ref": "#/$defs/domain"
@@ -357,13 +366,24 @@
           "description": "Default unit Pa."
         },
         "reference_porosity": {
+          "description": "Uniform reference pore fraction used when the material subdomain omits the porosity property.",
           "type": "number",
           "exclusiveMinimum": 0,
           "exclusiveMaximum": 1
         },
         "compressibility": {
           "$ref": "#/$defs/nonnegativeQuantity",
-          "description": "Default unit 1/Pa; porosity = reference_porosity exp(compressibility (p - reference_pressure))."
+          "description": "Default unit 1/Pa. Multiply the local reference pore fraction by exp(compressibility (p - reference_pressure))."
+        },
+        "permeability_anisotropy": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 3,
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "description": "Multipliers of the material permeability along x, z (2D) or x, y, z (3D): a diagonal permeability tensor; default ones."
         }
       },
       "additionalProperties": false
@@ -452,6 +472,10 @@
           "$ref": "#/$defs/positiveQuantity",
           "description": "Horizontal extent x in [0, length]; default unit m."
         },
+        "width": {
+          "$ref": "#/$defs/positiveQuantity",
+          "description": "Horizontal extent y in [0, width] of a 3D domain; default unit m."
+        },
         "height": {
           "$ref": "#/$defs/positiveQuantity",
           "description": "Vertical extent z in [0, height], z upward; default unit m."
@@ -459,12 +483,12 @@
         "root_elements": {
           "type": "array",
           "minItems": 2,
-          "maxItems": 2,
+          "maxItems": 3,
           "items": {
             "type": "integer",
             "minimum": 1
           },
-          "description": "Uniform native root quadrilaterals in x and z."
+          "description": "Uniform root elements [nx, nz] (2D quadrilaterals) or [nx, ny, nz] (3D hexahedra)."
         },
         "degree": {
           "type": "integer",
@@ -741,7 +765,7 @@
             "interval": {
               "$ref": "#/$defs/positiveQuantity",
               "default": 1,
-              "description": "Whole-day VTU/checkpoint interval; default unit day."
+              "description": "Whole-day VTU output interval; default unit day."
             }
           },
           "additionalProperties": false
@@ -772,6 +796,24 @@
             }
           },
           "additionalProperties": false
+        },
+        "checkpoint": {
+          "type": "object",
+          "properties": {
+            "stride": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "description": "A positive stride writes a restart checkpoint every stride accepted steps and at the final step."
+            },
+            "at_control_changes": {
+              "type": "boolean",
+              "default": false,
+              "description": "Write a checkpoint at each well-control change and at the final step."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Restart checkpoint cadence, independent of the output interval."
         }
       },
       "additionalProperties": false

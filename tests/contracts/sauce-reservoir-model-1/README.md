@@ -1,6 +1,5 @@
-Reservoir model contract snapshot from Sauce trunk (base 67562214c plus the
-coordinated `fs-reservoir-model-1` and `reservoir:compositional` material changes,
-2026-10-21).
+The reservoir schema includes Sauce support for optional material porosity. The example and dependency
+snapshots are from the original October 2026 fixture.
 
 These files pin the public `fs-reservoir-model-1` schema and its showcase and
 minimal examples, together with the referenced `fs-material-model-1`,
