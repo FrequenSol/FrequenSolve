@@ -365,6 +365,7 @@ def test_joint_physics_and_gradient_assembly(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from frequensolve.imaging.controls import ControlVector
+    from tests.imaging_fakes import FakeImagingSite
 
     seismic = gravity(tmp_path, name="seismic")
     seismic.physics = "acoustic"
@@ -391,7 +392,9 @@ def test_joint_physics_and_gradient_assembly(tmp_path, monkeypatch):
         im.DepthProfile("conductivity", "rock", count=2),
     )
     observed = {"seismic": jobs["seismic"], "em": jobs["em"], "gravity": data()}
-    joint = im.ImagingProblem.from_forward(jobs, controls=space, observed=observed)
+    joint = im.ImagingProblem.from_forward(
+        jobs, controls=space, observed=observed, site=FakeImagingSite()
+    )
     view = im.Stage(frequencies={"seismic": [5], "em": [100]}, iterations=1).view(joint)
     assert tuple(view.datasets["seismic"].frequencies) == (5.0,)
     assert tuple(view.datasets["em"].frequencies) == (100.0,)
