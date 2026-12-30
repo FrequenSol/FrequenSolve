@@ -23,6 +23,7 @@ from frequensolve.seismic import (
 )
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
 from frequensolve.units import ureg
+from tests.native_solver_fixture import native_candidate_solver
 from tests.test_imaging_integration import _executable
 
 WIDTH = 2.0
@@ -47,7 +48,13 @@ HUBER_DELTA = 1.345
 OFFSET_TAPER = (0.1, 0.25)  # km, near-offset raised cosine
 TIKHONOV_ALPHA = 3.0e-2
 
-FAST_BANDS = [[2.0, 3.0], [3.0, 4.5]]
+BANDS = [[2.0, 3.0], [3.0, 4.5, 6.0]]
+
+
+@pytest.fixture(autouse=True)
+def _identified_solver():
+    with native_candidate_solver(_executable()):
+        yield
 
 
 def truth_profile(below: Any) -> Dict[str, np.ndarray]:
@@ -155,39 +162,57 @@ def _simulation(
     return simulation
 
 
-def _error_ratio(final: im.ControlVector, key: str) -> float:
-    """RMS error of the recovered profile versus the truth on the control nodes."""
+def _velocity_error_ratios(final: im.ControlVector) -> tuple[float, float]:
+    """Compare the update at the control nodes and all 301 model depths.
 
-    nodes = final.to_xarray(key, frozen=0.0)
-    below = np.asarray(nodes.coords[nodes.dims[0]], dtype=np.float64)
-    truth = truth_profile(below)[key]
-    initial = initial_profile(below)[key]
-    recovered = initial * np.exp(np.asarray(nodes.values, dtype=np.float64))
+    Sampling only 13 control nodes overweights the values assigned to layer
+    boundaries and misses the shape of the update between them.
+    """
+    nodes = final.to_xarray("vp", frozen=0.0)
+    depths = np.asarray(nodes.coords[nodes.dims[0]], dtype=float)
+    below = np.linspace(0.0, MODEL_DEPTH - WATER_DEPTH, PROFILE_SAMPLES)
+    np.testing.assert_allclose(depths[[0, -1]], below[[0, -1]], atol=1e-12)
 
-    def rms(values: np.ndarray) -> float:
-        return float(np.sqrt(np.mean(np.square(values))))
+    def ratio(z, update):
+        initial = initial_profile(z)["vp"]
+        truth = truth_profile(z)["vp"]
+        recovered = initial * np.exp(update)
+        return float(
+            np.linalg.norm(recovered - truth) / np.linalg.norm(initial - truth)
+        )
 
-    initial_error = rms(initial - truth)
-    final_error = rms(recovered - truth)
-    return final_error / initial_error
+    return ratio(depths, nodes.values), ratio(
+        below, np.interp(below, depths, nodes.values)
+    )
 
 
 @pytest.mark.integration
 @pytest.mark.timeout(1800)
-def test_two_stage_profile_recovery(tmp_path):
-    bands = FAST_BANDS
+def test_two_stage_profile_recovery(tmp_path, request):
+    bands = BANDS
     project_dir = tmp_path / "project"
     solver = _executable()
     frequencies = sorted({float(f) for band in bands for f in band})
     project = Project(
-        name="fwi_1d_profile", path=Path(project_dir), load_if_exists=False
+        name="fwi_1d_profile",
+        path=Path(project_dir),
+        load_if_exists=False,
+        units={"length": "km", "velocity": "km/s", "density": "g/cm^3"},
     )
     below = np.linspace(0.0, MODEL_DEPTH - WATER_DEPTH, PROFILE_SAMPLES)
-    truth = _simulation(project, "truth", truth_profile(below), frequencies)
-    initial = _simulation(project, "initial", initial_profile(below), frequencies)
+    # Invert only velocity. Give both solves the same known density so the
+    # frozen block cannot bias the recovered velocity through impedance.
+    start = initial_profile(below)
+    target = dict(start, vp=truth_profile(below)["vp"])
+    truth = _simulation(project, "truth", target, frequencies)
+    initial = _simulation(project, "initial", start, frequencies)
 
     site = LocalSite(solver=solver, n_workers=min(len(frequencies), 3))
-    observed_job = FrequencyDomainJob("observed", truth, frequencies)
+    request.addfinalizer(site.close)
+    # Match the singular load used by the frequency-domain FWI operator.
+    observed_job = FrequencyDomainJob(
+        "observed", truth, frequencies, point_source="dirac"
+    )
     outcome = site.run(observed_job, check=True)
     if not outcome.successful:
         raise RuntimeError("the observed-data forward job failed")
@@ -215,7 +240,10 @@ def test_two_stage_profile_recovery(tmp_path):
     report = problem.check(tolerance=1.0e-3, taylor=False)
     assert report["adjoint"]["passed"], report["adjoint"]
     assert report["normal"]["passed"], report["normal"]
-    stages = [im.Stage(frequencies=band, iterations=4, active=["vp"]) for band in bands]
+    stages = [
+        im.Stage(frequencies=bands[0], iterations=4, active=["vp"]),
+        im.Stage(frequencies=bands[1], iterations=8, active=["vp"]),
+    ]
     optimizer = im.LBFGS(memory=10, step_limit=0.05, max_line_search_trials=5)
     fwi = im.FWI(
         problem,
@@ -241,5 +269,9 @@ def test_two_stage_profile_recovery(tmp_path):
     final_band = problem.restrict(frequencies=result.stages[-1].frequencies)
     initial_loss = final_band.value(final_band.space.zeros())
     assert final_band.value(result.vector()) / initial_loss <= 0.25
-    assert _error_ratio(result.vector(), "vp") <= 0.85
-    assert _error_ratio(result.vector(), "rho") == pytest.approx(1.0)
+    nodal, profile = _velocity_error_ratios(result.vector())
+    assert nodal <= 0.85
+    assert profile <= 0.85
+    np.testing.assert_array_equal(
+        result.vector().to_xarray("rho", frozen=0.0).values, 0.0
+    )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from abc import abstractmethod
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
@@ -15,6 +16,24 @@ class OperationJob(BaseJob):
 
     frequency_independent = True
     supports_trace_packing = False
+
+    @property
+    @abstractmethod
+    def result_hdf5_file(self) -> Path:
+        """The primary numerical result of this operation."""
+
+    @property
+    @abstractmethod
+    def result_manifest_file(self) -> Path:
+        """Manifest committed when the operation completed."""
+
+    @abstractmethod
+    def results_exist(self) -> bool:
+        """Check whether the operation's result is readable."""
+
+    @abstractmethod
+    def _remove_result_products(self) -> bool:
+        """Clear any incomplete products before a new attempt."""
 
     def is_task_current(
         self,

@@ -6,6 +6,11 @@ the Sauce imaging contracts. Import it as ``from frequensolve import imaging
 as im``; every public name is also re-exported at the package root. The
 conceptual guide is :doc:`user_guide/imaging`.
 
+.. toctree::
+   :maxdepth: 1
+
+   material_fields
+
 Extended Imaging Functions
 --------------------------
 
@@ -165,3 +170,14 @@ Coarse and receiver-block preconditioners
 
 .. autoclass:: frequensolve.imaging.ReceiverBlockDiagonal
    :members:
+
+Time-lapse imaging and identifiability
+--------------------------------------
+
+.. automodule:: frequensolve.imaging.time_lapse
+   :members:
+   :noindex:
+
+.. automodule:: frequensolve.imaging.identifiability
+   :members:
+   :noindex:

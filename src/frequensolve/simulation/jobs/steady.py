@@ -7,7 +7,7 @@ import os
 import tempfile
 from numbers import Integral
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 import h5py
 import numpy as np
@@ -27,19 +27,19 @@ from . import _gravity
 from ._operation import OperationJob
 
 if TYPE_CHECKING:
-    from frequensolve.simulation.simulation import BaseSimulation
+    from frequensolve.simulation.simulation import BaseSimulation, SeismicSimulation
 
 
-def _digest(arrays):
+def _digest(arrays: Any) -> str:
     digest = hashlib.sha256()
     for name, value in sorted(arrays.items()):
         array = np.ascontiguousarray(value, dtype="<f8")
         digest.update(f"{name}:{array.shape}".encode())
-        digest.update(array)
+        digest.update(array.data)
     return digest.hexdigest()
 
 
-def _write_arrays(path, arrays, digest):
+def _write_arrays(path: Any, arrays: Any, digest: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_file():
         with h5py.File(path, "r") as h:
@@ -104,14 +104,16 @@ class SteadyJob(OperationJob):
         super().__init__(name, simulation, "gravity", [], JobOutputs())
         self.reference_model = reference_model
         self.baseline = baseline
-        self._objective = None
-        self._controls = None
+        self._objective: dict[str, Any] | None = None
+        self._controls: dict[str, Any] | None = None
 
-    def validate_outputs(self):
+    def validate_outputs(self) -> None:
         """Validate passive station sampling before staging."""
         _gravity.stations(self.effective_simulation)
 
-    def to_fs(self, ctx=None, *, project_relative=False):
+    def to_fs(
+        self, ctx: Any = None, *, project_relative: bool = False
+    ) -> dict[str, Any]:
         data = super().to_fs(ctx, project_relative=project_relative)
         cfg, arrays = _gravity.inputs(self, ctx)
         if self._controls is not None:
@@ -133,7 +135,9 @@ class SteadyJob(OperationJob):
         return data
 
     @classmethod
-    def from_fs(cls, data, base_path=None, project_path=None):
+    def from_fs(
+        cls, data: Any, base_path: Any = None, project_path: Any = None
+    ) -> SteadyJob:
         sim = cls._load_simulation_for_job(
             data["simulation"],
             base_path=base_path,
@@ -160,15 +164,15 @@ class SteadyJob(OperationJob):
         return job
 
     @property
-    def result_manifest_file(self):
+    def result_manifest_file(self) -> Path:
         return operation_result_path(self._result_path, self.workflow)
 
-    def _artifact(self, name):
+    def _artifact(self, name: str) -> Any:
         result = load_operation_result(self._result_path, self.workflow)
         return next(item.path for item in result.artifacts if item.id == name)
 
     @property
-    def result_hdf5_file(self):
+    def result_hdf5_file(self) -> Path:
         if self.result_manifest_file.is_file():
             result = load_operation_result(self._result_path, self.workflow)
             if result.successful:
@@ -180,7 +184,7 @@ class SteadyJob(OperationJob):
                         return artifact.path
         return self._result_path / "gravity" / "gravity.h5"
 
-    def results_exist(self):
+    def results_exist(self) -> bool:
         try:
             if (
                 not self.result_manifest_file.is_file()
@@ -192,15 +196,16 @@ class SteadyJob(OperationJob):
         except (OSError, ValueError, ArtifactContractError):
             return False
 
-    def _remove_result_products(self):
+    def _remove_result_products(self) -> bool:
         # Sauce commits a new generation only after a successful run.
         return False
 
     @property
     def results(self) -> xr.Dataset:
         """Station-indexed dataset in mGal and Eotvos along the supplied axes."""
-        with using_unit_defaults(self.simulation.unit_defaults()):
-            xyz, fields, labels, groups = _gravity.stations(self.effective_simulation)
+        sim = cast("SeismicSimulation", self.effective_simulation)
+        with using_unit_defaults(sim.unit_defaults()):
+            xyz, fields, labels, groups = _gravity.stations(sim)
         with h5py.File(self.result_hdf5_file, "r") as h:
             components = [_gravity.CHANNELS[int(i) - 1] for i in h["component_ids"][()]]
             if fields != components or not np.array_equal(h["stations"][()], xyz):
@@ -212,7 +217,7 @@ class SteadyJob(OperationJob):
             coords.update(
                 {k: ("station", x, {"units": "m"}) for k, x in zip("xyz", xyz.T)}
             )
-            dims = ("station",)
+            dims: tuple[str, ...] = ("station",)
             attrs = {}
             if "times" in h:
                 coords["time"] = ("time", h["times"][()], {"units": "day"})

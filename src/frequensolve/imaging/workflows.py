@@ -239,7 +239,7 @@ def _frequency_pairs(values: Sequence[Any]) -> List[List[float]]:
     return [[complex(v).real, complex(v).imag] for v in values]
 
 
-def _stage_frequency_json(stage):
+def _stage_frequency_json(stage: Any) -> str:
     values = stage.frequencies
     return json.dumps(
         {k: _frequency_pairs(v) for k, v in values.items()}
@@ -544,14 +544,14 @@ class Stage(UnitInputs):
 
             object.__setattr__(self, "band", passband_hz(self.band, "Stage band"))
         if self.datasets is not None:
-            names = (
+            survey_names = (
                 (self.datasets,)
                 if isinstance(self.datasets, str)
                 else tuple(self.datasets)
             )
-            if not names or len(set(names)) != len(names):
+            if not survey_names or len(set(survey_names)) != len(survey_names):
                 raise ValueError("datasets must name distinct surveys")
-            object.__setattr__(self, "datasets", names)
+            object.__setattr__(self, "datasets", survey_names)
         if isinstance(self.frequencies, Mapping):
             if self.band is not None or self.weights is not None:
                 raise ValueError("Use dataset misfits with named frequency selections")
@@ -578,10 +578,29 @@ class Stage(UnitInputs):
         object.__setattr__(self, "iterations", iterations)
         active = self.active
         if active is not None:
-            names = [active] if isinstance(active, str) else list(active)
+            from frequensolve.model.material_field import MaterialField
+
+            names: List[Any] = (
+                [active] if isinstance(active, (str, MaterialField)) else list(active)
+            )
             if not names:
                 raise ValueError("stage active must name at least one block")
-            object.__setattr__(self, "active", tuple(str(n) for n in names))
+            object.__setattr__(
+                self,
+                "_active_fields",
+                {
+                    i: n.identity
+                    for i, n in enumerate(names)
+                    if isinstance(n, MaterialField)
+                },
+            )
+            object.__setattr__(
+                self,
+                "active",
+                tuple(
+                    n.name if isinstance(n, MaterialField) else str(n) for n in names
+                ),
+            )
         if self.loss is not None and self.misfit is not None:
             raise ValueError("pass either loss or misfit to a Stage, not both")
         if self.loss is not None:
@@ -595,7 +614,7 @@ class Stage(UnitInputs):
         ):
             raise TypeError("stage optimizer must provide solve()")
         if self.weights is not None:
-            if not self.frequencies:
+            if isinstance(self.frequencies, Mapping) or not self.frequencies:
                 raise ValueError(
                     "stage weights are per frequency; a band stage has none"
                 )
@@ -824,6 +843,20 @@ class Stage(UnitInputs):
         (spec §4.1.1).
         """
 
+        active = self.active
+        if active and getattr(self, "_active_fields", {}):
+            ids = {
+                getattr(spec, "_field_id", None): key
+                for key, spec in problem.full_space.specs.items()
+            }
+            choices = list(active)
+            for i, fid in getattr(self, "_active_fields").items():
+                if fid not in ids:
+                    raise ValueError(
+                        f"Stage field {active[i]!r} is not bound to this problem"
+                    )
+                choices[i] = ids[fid]
+            active = tuple(choices)
         kwargs: Dict[str, Any] = {}
         if self.misfit is not None:
             kwargs["misfit"] = self.misfit
@@ -843,10 +876,12 @@ class Stage(UnitInputs):
             if not getattr(problem, "_accepts_stage_penalty", False):
                 raise ValueError(_PENALTY_ERROR)
             kwargs["penalty"] = self.penalty
-        if getattr(problem, "propagation_domain", None) == "joint":
+        from .joint import JointProblem
+
+        if isinstance(problem, JointProblem):
             return problem.restrict(
                 frequencies=self.frequencies,
-                active=self.active,
+                active=active,
                 datasets=self.datasets,
                 band=self.band,
                 **kwargs,
@@ -867,7 +902,7 @@ class Stage(UnitInputs):
             from ._transient_problem import TransientImagingProblem
 
             return cast(TransientImagingProblem, problem).restrict(
-                active=None if self.active is None else list(self.active),
+                active=None if active is None else list(active),
                 support="refresh",
                 band=self.band,
                 **kwargs,
@@ -877,16 +912,21 @@ class Stage(UnitInputs):
                 "Stage(band=...) is the time-trace passband of transient FWI; this "
                 "problem solves frequencies, so use Stage(frequencies=...)"
             )
+        if (
+            not self.frequencies
+            and getattr(problem, "propagation_domain", None) == "joint"
+        ):
+            return problem.restrict(active=active, support="refresh", **kwargs)
         if not self.frequencies:
             raise ValueError("a frequency-domain Stage requires frequencies=")
         return problem.restrict(
             frequencies=self.frequencies,
-            active=None if self.active is None else list(self.active),
+            active=None if active is None else list(active),
             support="refresh",
             **kwargs,
         )
 
-    def _frequency_values(self):
+    def _frequency_values(self) -> tuple[Any, ...]:
         if isinstance(self.frequencies, Mapping):
             return tuple(
                 dict.fromkeys(f for values in self.frequencies.values() for f in values)
@@ -2496,15 +2536,23 @@ class FWI:
             )
         if stage.controls is None:
             problem = previous
-        elif isinstance(previous, ImagingProblem):
-            previous._ensure_registry()
+        elif (
+            isinstance(previous, ImagingProblem)
+            or getattr(previous, "_binding", None) is not None
+        ):
+            if isinstance(previous, ImagingProblem):
+                previous._ensure_registry()
             entry = self._stage_inputs.get(str(index))
             if entry is not None:
                 previous.state = ControlState.load(
                     entry, previous.full_space.without_support()
                 )
             elif self.checkpoint_path is not None:
-                accepted = previous._require_state()
+                accepted = (
+                    previous._require_state()
+                    if isinstance(previous, ImagingProblem)
+                    else previous.state
+                )
                 digest = block_digest(accepted.values).rsplit(":", 1)[-1][:20]
                 path = (
                     self.checkpoint_path.parent
@@ -2513,14 +2561,24 @@ class FWI:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 accepted.save(path)
                 self._stage_inputs[str(index)] = str(path)
-            problem = previous.with_controls(
-                stage.controls,
-                mesh_averaging_wavelengths=stage.mesh_averaging_wavelengths,
-                transfer=resolve_transfer(
-                    stage.transfer, stage.mesh_transfer, stage.mesh_smoothing_length
-                ),
-                discovery_frequencies=stage.frequencies,
-            )
+            if isinstance(previous, ImagingProblem):
+                problem = previous.with_controls(
+                    stage.controls,
+                    mesh_averaging_wavelengths=stage.mesh_averaging_wavelengths,
+                    transfer=resolve_transfer(
+                        stage.transfer, stage.mesh_transfer, stage.mesh_smoothing_length
+                    ),
+                    discovery_frequencies=stage.frequencies,
+                )
+            else:
+                if (
+                    resolve_transfer(
+                        stage.transfer, stage.mesh_transfer, stage.mesh_smoothing_length
+                    ).method
+                    != "nodal"
+                ):
+                    raise ValueError("Use nodal transfer on a shared material basis")
+                problem = previous.with_controls(stage.controls)
         else:
             problem = previous.with_controls(stage.controls)
         self._problems[index] = problem
@@ -3316,11 +3374,35 @@ class FWI:
         return self._solve_stage(index, stage, start_iteration)
 
     def _match_stage_pml(
-        self, index: int, view: ImagingProblem, *, resuming: bool
+        self,
+        index: int,
+        view: ImagingProblem,
+        *,
+        resuming: bool,
+        survey: Optional[int] = None,
     ) -> ImagingProblem:
         """Pin the accepted stage-entry material across candidate evaluations."""
         from frequensolve.mesh._stage_snapshot import PatchStageSnapshot
 
+        from .joint import JointProblem
+
+        if isinstance(view, JointProblem):
+            result = copy.copy(view)
+            children = []
+            for i, (weight, child) in enumerate(view.terms):
+                # Snapshot the same accepted point used in the joint solve.
+                child.state = view._child_state(view.state, view._names[i], child)
+                children.append(
+                    (
+                        weight,
+                        self._match_stage_pml(
+                            index, child, resuming=resuming, survey=i
+                        ),
+                    )
+                )
+            result.terms = tuple(children)
+            return result
+        stage_key = str(index) if survey is None else f"{index}/{survey}"
         # Only frequency-domain tasks consume a frozen exterior PML snapshot.
         if getattr(view, "propagation_domain", "frequency") != "frequency":
             return view
@@ -3328,7 +3410,7 @@ class FWI:
             return view
         if view._pml_stage is not None:
             return view
-        record = self._pml_stages.get(str(index))
+        record = self._pml_stages.get(stage_key)
         if record is not None:
             manifest = Path(record["manifest"])
             snapshot = PatchStageSnapshot.read(manifest, identity=record["identity"])
@@ -3355,7 +3437,7 @@ class FWI:
         directory = view.workdir / "pml_stages" / label
         matched = view.freeze_pml(directory)
         assert matched._pml_stage is not None
-        self._pml_stages[str(index)] = matched._pml_stage.to_fs()
+        self._pml_stages[stage_key] = matched._pml_stage.to_fs()
         return matched
 
     def _solve_stage(

@@ -41,8 +41,11 @@ from frequensolve.imaging.extension import *  # noqa: F403
 from frequensolve.imaging.extension import __all__ as _extension_all
 from frequensolve.imaging.focusing import *  # noqa: F403
 from frequensolve.imaging.focusing import __all__ as _focusing_all
+from frequensolve.imaging.geology import CrossGradient as CrossGradient
+from frequensolve.imaging.geology import Match as Match
 from frequensolve.imaging.jobs import *  # noqa: F403
 from frequensolve.imaging.jobs import __all__ as _jobs_all
+from frequensolve.imaging.joint import JointProblem as JointProblem
 from frequensolve.imaging.misfit import *  # noqa: F403
 from frequensolve.imaging.misfit import __all__ as _misfit_all
 from frequensolve.imaging.operators import *  # noqa: F403
@@ -84,6 +87,9 @@ from frequensolve.imaging._transient_problem import (  # isort: skip
 __all__ = unique_exports(
     [
         "CIPSelection",
+        "JointProblem",
+        "Match",
+        "CrossGradient",
         "pick_cips",
         "PropertyMesh",
         "ReceiverBlocks",
@@ -162,3 +168,25 @@ __all__ += ["WeightedObjective"]
 from .wri import WRIBalance, WRILinearization, WRIProblem, WRIReport
 
 __all__ += ["WRIBalance", "WRILinearization", "WRIProblem", "WRIReport"]
+
+from .time_lapse import DoubleDifference, SurveyVintage
+
+__all__ += ["DoubleDifference", "SurveyVintage"]
+
+from .identifiability import (
+    CurvatureUpdate,
+    MultiparameterSketch,
+    TensorGridMetric,
+    adaptive_preconditioner,
+)
+
+__all__ += [
+    "CurvatureUpdate",
+    "MultiparameterSketch",
+    "TensorGridMetric",
+    "adaptive_preconditioner",
+]
+
+from .wave_mesh import WaveMeshBand, WaveMeshEvaluation
+
+__all__ += ["WaveMeshBand", "WaveMeshEvaluation"]

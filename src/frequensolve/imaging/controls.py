@@ -65,6 +65,7 @@ from frequensolve.imaging._artifacts import (
     unqualified_block_name,
 )
 from frequensolve.model.implicit_geometry import ImplicitSurfaceControl, RBFSurface
+from frequensolve.model.material_field import MaterialField
 from frequensolve.model.parameterization import (
     _TENSOR_BSPLINE_MAX_DEGREE,
     CONTROL_EXTRAPOLATIONS,
@@ -103,6 +104,7 @@ __all__ = [
     "GridParameters",
     "InterfaceParameters",
     "MeshParameters",
+    "ScalarParameter",
     "ReflectivityField",
     "ReflectivityParameters",
     "ResolvedBlock",
@@ -1220,7 +1222,7 @@ class _BindContext:
         raise KeyError(f"model has no surface {ref!r}")
 
     @property
-    def has_volume_mesh(self):
+    def has_volume_mesh(self) -> bool:
         return (
             not self.is_layered
             and getattr(self.simulation.mesh, "file", None) is not None
@@ -1239,13 +1241,38 @@ class _BindContext:
 
     # -- installation -------------------------------------------------------
 
+    def locate_field(
+        self, name: str, identity: str, subdomain: Optional[str]
+    ) -> Tuple[str, str, bool]:
+        matches = []
+        for layer in self.model.subdomains:
+            if subdomain and layer.name != subdomain:
+                continue
+            binding = getattr(layer.properties, "bindings", {}).get(name)
+            if binding and binding["id"] == identity:
+                matches.append((layer.name, binding["key"], binding["kind"] == "field"))
+        if not matches:
+            raise KeyError(
+                f"Material field {name!r} is not used in the selected simulation or subdomain"
+            )
+        if len(matches) > 1 or not matches[0][0]:
+            raise ValueError(f"Select one named subdomain for material field {name!r}")
+        return matches[0]
+
     def install_property(
-        self, subdomain: str, prop: str, block_id: str, control: Any, transform: str
+        self,
+        subdomain: str,
+        prop: str,
+        block_id: str,
+        control: Any,
+        transform: str,
+        *,
+        auxiliary: bool = False,
     ) -> Property:
         target = self.subdomain(subdomain)
-        key = canonical_property_name(prop)
-        collection = target.properties
-        if key not in collection:
+        collection = target.fields if auxiliary else target.properties
+        key = prop if auxiliary else canonical_property_name(prop)
+        if not auxiliary and key not in collection:
             collection = getattr(target, "fields", {})
             key = prop
         if key not in collection:
@@ -1264,14 +1291,15 @@ class _BindContext:
                 reference.units = existing.units
             existing = reference
         for other in self.model.subdomains:
-            for name, candidate in (
-                *other.properties.items(),
-                *getattr(other, "fields", {}).items(),
-            ):
-                if isinstance(candidate, ParameterizedProperty) and (
-                    candidate.id == block_id and (other is not target or name != key)
-                ):
-                    raise ValueError(f"block id {block_id!r} is already used")
+            for data in (other.properties, getattr(other, "fields", {})):
+                for name, candidate in data.items():
+                    if data is collection and key == name:
+                        continue
+                    if (
+                        isinstance(candidate, ParameterizedProperty)
+                        and candidate.id == block_id
+                    ):
+                        raise ValueError(f"block id {block_id!r} is already used")
         parameterized = ParameterizedProperty(
             copy.deepcopy(existing), id=block_id, control=control, transform=transform
         )
@@ -1893,7 +1921,9 @@ class DepthProfile(_BlockSpec):
         object.__setattr__(self, "extrapolate", _validate_extrapolate(self.extrapolate))
 
     @classmethod
-    def bspline(cls, prop: str, subdomain: str, *, degree: int = 3, **kwargs: Any):
+    def bspline(
+        cls, prop: str, subdomain: str, *, degree: int = 3, **kwargs: Any
+    ) -> DepthProfile:
         """Return a B-spline profile with open-uniform knots over the extent."""
 
         return cls(prop, subdomain, degree=degree, **kwargs)
@@ -2635,19 +2665,23 @@ class MeshParameters(_BlockSpec):
         id: Block id; defaults to the space key.
     """
 
-    prop: str
-    subdomain: str
+    prop: Any
+    subdomain: Optional[str] = None
     frequency: Any = None
     epw: Any = None
+    _field_id: Optional[str] = field(default=None, repr=False, kw_only=True)
     artifact: Optional[str] = None
     transform: str = "identity"
     limits: Any = None
     id: Optional[str] = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.prop, MaterialField):
+            object.__setattr__(self, "_field_id", self.prop.identity)
+            object.__setattr__(self, "prop", self.prop.name)
         object.__setattr__(self, "prop", str(self.prop).strip())
-        object.__setattr__(self, "subdomain", str(self.subdomain).strip())
-        if not self.prop or not self.subdomain:
+        object.__setattr__(self, "subdomain", str(self.subdomain or "").strip() or None)
+        if not self.prop or (not self.subdomain and self._field_id is None):
             raise ValueError("MeshParameters requires prop and subdomain")
         # Validate frequency and epw eagerly through the contract class.
         if self.frequency is not None or self.epw is not None:
@@ -2677,7 +2711,7 @@ class MeshParameters(_BlockSpec):
         if ctx is None:
             raise UnresolvedControlError("MeshParameters needs a simulation")
         block_id = self.block_id(key)
-        if ctx.simulation.physics == "gravity" and (
+        if getattr(ctx.simulation, "physics", None) == "gravity" and (
             self.frequency is not None or self.epw is not None
         ):
             raise ValueError(
@@ -2691,8 +2725,15 @@ class MeshParameters(_BlockSpec):
             raise ValueError("Wave mesh controls require frequency and epw")
         ctx.register_property_space(block_id, self.property_space(key))
         control = MeshControl(space=block_id)
+        if self._field_id is None:
+            assert self.subdomain is not None
+            subdomain, prop, auxiliary = self.subdomain, self.prop, False
+        else:
+            subdomain, prop, auxiliary = ctx.locate_field(
+                self.prop, self._field_id, self.subdomain
+            )
         existing = ctx.install_property(
-            self.subdomain, self.prop, block_id, control, self.transform
+            subdomain, prop, block_id, control, self.transform, auxiliary=auxiliary
         )
         lower, upper = (-math.inf, math.inf)
         if self.limits is not None:
@@ -2706,8 +2747,8 @@ class MeshParameters(_BlockSpec):
             lower, upper = _material_bounds(
                 ctx,
                 f"model.{block_id}",
-                self.subdomain,
-                self.prop,
+                subdomain,
+                prop,
                 existing,
                 self.transform,
                 self.limits,
@@ -2726,11 +2767,82 @@ class MeshParameters(_BlockSpec):
                 transform=self.transform,
                 lower=lower,
                 upper=upper,
-                prop=self.prop,
-                subdomain=self.subdomain,
-                value_units=_coefficient_units(
-                    ctx, self.prop, existing, self.transform
-                ),
+                prop=prop,
+                subdomain=subdomain,
+                value_units=_coefficient_units(ctx, prop, existing, self.transform),
+            )
+        ]
+
+
+@dataclass(frozen=True)
+class ScalarParameter(_BlockSpec):
+    """One scalar update to an independent, spatially constant material input."""
+
+    material: MaterialField = field(compare=False)
+    subdomain: Optional[str] = None
+    transform: str = "identity"
+    limits: Any = None
+    id: Optional[str] = None
+    _field_id: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.material, MaterialField):
+            raise TypeError("ScalarParameter requires a MaterialField")
+        object.__setattr__(self, "_field_id", self.material.identity)
+        object.__setattr__(self, "transform", _validate_transform(self.transform))
+        object.__setattr__(self, "limits", _validate_limits(self.limits))
+        if self.id is not None:
+            object.__setattr__(self, "id", _hdf5_safe_id(self.id, "block id"))
+
+    def default_key(self) -> str:
+        return self.id or self.material.name
+
+    def resolve(self, key: str, ctx: Optional[_BindContext]) -> List[ResolvedBlock]:
+        if ctx is None:
+            raise UnresolvedControlError("ScalarParameter needs a simulation")
+        block_id = self.block_id(key)
+        domain, prop, auxiliary = ctx.locate_field(
+            self.material.name, self._field_id, self.subdomain
+        )
+        # A held, degree-zero spline has one basis function identically one.
+        control = BSplineControl(
+            axis="z",
+            knots=[0.0, 1.0],
+            coefficients=[0.0],
+            degree=0,
+            units="m",
+            extrapolate="hold",
+        )
+        original = ctx.install_property(
+            domain, prop, block_id, control, self.transform, auxiliary=auxiliary
+        )
+        if _constant_value(original) is None:
+            raise ValueError(f"ScalarParameter {key!r} needs a constant reference")
+        lower, upper = _material_bounds(
+            ctx,
+            f"model.{block_id}",
+            domain,
+            prop,
+            original,
+            self.transform,
+            self.limits,
+            control,
+        )
+        return [
+            ResolvedBlock(
+                name=f"model.{block_id}",
+                key=key,
+                address=key,
+                size=1,
+                kind="scalar",
+                control=control,
+                transform=self.transform,
+                lower=lower,
+                upper=upper,
+                prop=prop,
+                subdomain=domain,
+                baseline=np.zeros(1),
+                value_units=_coefficient_units(ctx, prop, original, self.transform),
             )
         ]
 
@@ -3266,7 +3378,7 @@ BlockSpec = Union[
     SourceParameters,
     ReflectivityParameters,
 ]
-_MATERIAL_KINDS = {"profile", "grid", "mesh"}
+_MATERIAL_KINDS = {"profile", "grid", "mesh", "scalar"}
 
 
 # ---------------------------------------------------------------------------

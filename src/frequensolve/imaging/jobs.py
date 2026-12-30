@@ -702,7 +702,9 @@ def _kernel_window_fingerprint(
     return {"receiver_windows": inputs}
 
 
-def _check_material_controls(simulation, selected, *, all_materials=False):
+def _check_material_controls(
+    simulation: Any, selected: Any, *, all_materials: Any = False
+) -> None:
     """Validate active material bases for every domain before solver submission."""
     if os.environ.get("FS_INTERNAL_GRID_CONTROLS") == "1":
         return
@@ -780,6 +782,7 @@ class _ImagingJobBase(BaseJob):
 
     _EXTRA_FINGERPRINT_FIELDS: ClassVar[Tuple[str, ...]] = (
         "Imaging",
+        "point_source",
         "fwi_operator",
         "kernel_derivative",
     )
@@ -2982,7 +2985,7 @@ class FWIOperatorJob(_ImagingJobBase):
             )
         return inputs
 
-    def remote_input_files(self, remote_project):
+    def remote_input_files(self, remote_project: Any) -> Any:
         """Stage complete immutable patch bundles with their relative layout intact.
 
         Inputs the base staging already uploads (a control state outside the
@@ -4237,6 +4240,7 @@ class ImageKernelJob(_ImagingJobBase):
             _kernel_derivative(kernel_derivative, residuals=_KERNEL_RESIDUALS_IMAGE),
             lambda path: _input_path(path, simulation),
         )
+        self._incident_load: Optional[dict[str, Any]] = None
         self.extra = dict(extra)
         self._validate()
 
@@ -4482,6 +4486,8 @@ class ImageKernelJob(_ImagingJobBase):
             imaging["born_traces_only"] = self.born_traces_only
         imaging.update(copy.deepcopy(self.extra))
         payload["Imaging"] = imaging
+        if self._incident_load is not None:
+            payload["point_source"] = dict(self._incident_load)
         if self.kernel_derivative is not None:
             payload["kernel_derivative"] = _map_kernel_window(
                 self.kernel_derivative,
@@ -4575,6 +4581,13 @@ class ImageKernelJob(_ImagingJobBase):
             k_units=data.get("k_units"),
             **imaging,
         )
+        if "point_source" in data:
+            if job.workflow != "rtm" or "extended_image" not in job.extra:
+                raise ValueError("Imaging point_source requires extended RTM")
+            from frequensolve.simulation.jobs.forward import _SpectralForwardJob
+
+            _SpectralForwardJob._read_point_source(dict(data))
+            job._incident_load = dict(data["point_source"])
         cls._finish_load(job, data)
         return job
 
@@ -4678,9 +4691,11 @@ class SmoothJob(_ImagingJobBase):
             name or f"{source_job.name}_smooth",
             source_job.simulation,
             source_job.workflow,
-            []
-            if frequency_independent
-            else _normalized_frequencies(list(source_job.f_list)),
+            (
+                []
+                if frequency_independent
+                else _normalized_frequencies(list(source_job.f_list))
+            ),
             source_job.outputs,
             k_list=source_job.k_list,
             k_weights=source_job.k_weights,
@@ -5097,6 +5112,8 @@ class RegularizationJob(SmoothJob):
     """
 
     _frequency_independent_sources: ClassVar[bool] = True
+
+    _joint_materials: bool = False
 
     def __init__(
         self,

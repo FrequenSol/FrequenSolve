@@ -97,7 +97,13 @@ class UnitRegistryProxy:
 
     def _load(self) -> "pint.UnitRegistry":
         if self._registry is None:
-            self._registry = _load_pint().UnitRegistry()
+            pint = _load_pint()
+            # Quantities on the left must defer to symbolic field arithmetic.
+            for name in ("property.PropertyExpression", "material_field.MaterialField"):
+                pint.compat.upcast_type_map.setdefault(
+                    "frequensolve.model." + name, None
+                )
+            self._registry = pint.UnitRegistry()
             self._registry.define("Eotvos = 1e-9 / second ** 2 = Eötvös")
         return self._registry
 

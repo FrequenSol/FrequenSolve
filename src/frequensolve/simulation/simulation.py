@@ -299,6 +299,10 @@ class BaseSimulation(SimulationConfig):
                 from frequensolve.mesh._volume import read_volume, stage_volume
 
                 source = ctx.project_path / mesh["file"]
+                if self.model is None:
+                    raise ValueError(
+                        "A volume mesh requires a model with material subdomains"
+                    )
                 grid = read_volume(source)
                 domains = {s.mesh_block_id for s in self.model.subdomains}
                 filename, _ = stage_volume(

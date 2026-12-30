@@ -1,6 +1,9 @@
 """Import external volume files into GMP. Sauce constructs all mesh topology."""
 
+from __future__ import annotations
+
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -18,17 +21,26 @@ _LABELS = (
 )
 
 
-def read_volume(source):
+def read_volume(source: Any) -> Any:
     import pyvista as pv
 
     if source.suffix.lower() == ".msh":
-        import meshio
+        import meshio  # type: ignore[import-untyped]
 
         return pv.from_meshio(meshio.read(source))
     return pv.read(source)
 
 
-def stage_volume(grid, ctx, name, *, blocks=None, width=None, units="m", domains=None):
+def stage_volume(
+    grid: Any,
+    ctx: Any,
+    name: str,
+    *,
+    blocks: Any = None,
+    width: Any = None,
+    units: Any = "m",
+    domains: Any = None,
+) -> tuple[Any, ...]:
     """Translate connectivity and quadratic edge data, retaining one native root per cell."""
     from pyvista import CellType
 
@@ -51,7 +63,7 @@ def stage_volume(grid, ctx, name, *, blocks=None, width=None, units="m", domains
         or (tags != np.floor(tags)).any()
     ):
         raise ValueError("Expected one integer material block per cell")
-    sections = {}
+    sections: dict[str, list[tuple[int, np.ndarray]]] = {}
     curves = {}
     quadratic = {
         CellType.QUADRATIC_TETRA: 4,
@@ -131,7 +143,7 @@ def stage_volume(grid, ctx, name, *, blocks=None, width=None, units="m", domains
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w") as out:
 
-        def section(key, count, meta=""):
+        def section(key: Any, count: int, meta: Any = "") -> None:
             print(f"${key}\n@Count = {count}\n@TypePos = 1", file=out)
             if meta:
                 print(meta, file=out)
@@ -156,7 +168,7 @@ def stage_volume(grid, ctx, name, *, blocks=None, width=None, units="m", domains
     return str(path.relative_to(ctx.project_path)), used
 
 
-def material_bounds(sim, subdomain, units):
+def material_bounds(sim: Any, subdomain: str, units: Any) -> dict[str, Any]:
     """Infer profile extents from file coordinates only. Native mesh controls need no bounds."""
     source = Path(sim.project_path) / sim.mesh.file
     if source.suffix.lower() == ".gmp":

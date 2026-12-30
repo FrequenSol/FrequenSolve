@@ -20,15 +20,16 @@ from typing import TYPE_CHECKING, Any, Sequence
 import h5py
 import numpy as np
 
-from frequensolve.imaging._artifacts import ControlStateFile
 from frequensolve.model.property import rsf_binary_path
 from frequensolve.simulation._legacy_units import write_metadata
 from frequensolve.simulation.jobs.remote import _PROJECT_FILE_REFERENCE_KEYS
 from frequensolve.simulation.simulation import CustomJSONEncoder
 
 if TYPE_CHECKING:
+    from frequensolve.imaging._artifacts import ControlStateFile
     from frequensolve.mesh._stage_mesh import PatchStageMesh
     from frequensolve.mesh.patches import PreparedPatchSet
+    from frequensolve.simulation.jobs._patches import PatchPreparationJob
     from frequensolve.simulation.simulation import SeismicSimulation
 
 _SCHEMA = "fs-patch-stage-1"
@@ -195,7 +196,7 @@ class PatchStageSnapshot:
         directory: Path,
         simulation: SeismicSimulation,
         state: ControlStateFile | str | Path,
-        prepared: PreparedPatchSet | None,
+        prepared: PreparedPatchSet | PatchPreparationJob | None,
         *,
         name: str,
         frequencies: Sequence[complex] | np.ndarray,
@@ -212,6 +213,8 @@ class PatchStageSnapshot:
             raise ValueError(
                 "Patch stages require finite frequencies with positive real parts"
             )
+        from frequensolve.imaging._artifacts import ControlStateFile
+
         control_state = (
             deepcopy(state)
             if isinstance(state, ControlStateFile)
@@ -223,7 +226,30 @@ class PatchStageSnapshot:
                 f"Stage already published; reopen its verified manifest: {directory}"
             )
         directory.parent.mkdir(parents=True, exist_ok=True)
-        geometry = prepared.geometry if prepared is not None else None
+        from frequensolve.simulation.jobs._patches import PatchPreparationJob
+
+        # A parent-only stage has no cuts, selection or additional PML policy.
+        # Use its root inventory directly, without expanding every shot/receiver pair.
+        if prepared is None:
+            owner = None
+            geometry = None
+            acquisition: list[Any] = []
+            pml: dict[str, Any] = {}
+        elif isinstance(prepared, PatchPreparationJob):
+            owner = prepared
+            geometry = deepcopy(owner.geometry_report)
+            if geometry["patches"]:
+                raise ValueError(
+                    "Expected full-domain geometry without patch selections"
+                )
+            acquisition = []
+            pml = {}
+        else:
+            owner = prepared.jobs[-1]
+            geometry = prepared.geometry
+            acquisition = prepared.acquisition
+            pml = prepared.pml.to_fs()
+        original_geometry = deepcopy(geometry)
         basis: dict[str, str] = {}
         for patch in () if geometry is None else geometry["patches"]:
             for coverage in patch.get("material_coverage", ()):
@@ -248,15 +274,15 @@ class PatchStageSnapshot:
             )
             _write_json(root / "simulation.json", payload)
             write_metadata(root / "simulation.json")
-            if prepared is not None and geometry is not None:
-                parent = Path(prepared.jobs[-1]._result_path) / geometry["parent_file"]
+            if owner is not None and geometry is not None:
+                parent = Path(owner._result_path) / geometry["parent_file"]
                 before = _digest(parent)
                 shutil.copyfile(parent, root / "parent.gmp")
                 if _digest(root / "parent.gmp") != before or _digest(parent) != before:
                     raise ValueError("Prepared parent geometry changed while copying")
                 geometry["parent_file"] = "parent.gmp"
                 _write_json(root / "geometry.json", geometry)
-                _write_json(root / "acquisition.json", prepared.acquisition)
+                _write_json(root / "acquisition.json", acquisition)
             control_state.write(root / "control_state.h5")
             files = [
                 {
@@ -275,22 +301,19 @@ class PatchStageSnapshot:
                 "control_state": "control_state.h5",
                 "files": files,
             }
-            if prepared is not None and geometry is not None:
+            if owner is not None and geometry is not None:
                 descriptor.update(
                     parent_geometry=geometry["parent_fingerprint"],
                     parent_mesh="parent.gmp",
                     material_basis=basis,
-                    pml=prepared.pml.to_fs(),
+                    pml=pml,
                     geometry_identity=_digest(root / "geometry.json"),
                     acquisition_identity=_digest(root / "acquisition.json"),
                 )
             _write_json(root / "manifest.json", descriptor)
             identity = _digest(root / "manifest.json")
             cls.read(root / "manifest.json", identity=identity)
-            if (
-                prepared is not None
-                and prepared.jobs[-1].geometry_report != prepared.geometry
-            ):
+            if owner is not None and owner.geometry_report != original_geometry:
                 raise ValueError("Patch preparation changed while freezing the stage")
             # The complete nonempty directory appears at once; never replace an existing stage.
             root.rename(directory)
@@ -298,6 +321,8 @@ class PatchStageSnapshot:
 
     @classmethod
     def read(cls, manifest: str | Path, *, identity: str) -> PatchStageSnapshot:
+        from frequensolve.imaging._artifacts import ControlStateFile
+
         manifest_path = Path(manifest).resolve(strict=True)
         if (
             not re.fullmatch(r"sha256:[0-9a-f]{64}", identity)

@@ -1855,6 +1855,8 @@ class FakeImagingSite(BaseSite):
         the coefficients are written in (a bare reference's registered units).
         """
 
+        from itertools import chain
+
         from frequensolve.imaging.controls import _model_coefficient_factor
         from frequensolve.model.parameterization import ParameterizedProperty
         from frequensolve.units import simulation_unit_defaults
@@ -1863,7 +1865,9 @@ class FakeImagingSite(BaseSite):
         model = getattr(simulation, "model", None)
         defaults = simulation_unit_defaults(simulation)
         for subdomain in getattr(model, "subdomains", None) or []:
-            for name, prop in subdomain.properties.items():
+            for name, prop in chain(
+                subdomain.properties.items(), getattr(subdomain, "fields", {}).items()
+            ):
                 if isinstance(prop, ParameterizedProperty):
                     coefficients = prop.control.coefficients
                     factor = _model_coefficient_factor(

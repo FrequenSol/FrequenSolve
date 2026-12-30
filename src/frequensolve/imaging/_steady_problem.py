@@ -20,15 +20,15 @@ from frequensolve.units import (
 )
 
 from ._artifacts import (
-    ControlVectorFile,
     ControlRegistryManifest,
     ControlStateFile,
+    ControlVectorFile,
     unqualified_block_name,
 )
 from .controls import ControlVector
 from .jobs import _check_material_controls
 from .misfit import Misfit
-from .problem import ImagingProblem, _Shared, _control_file, _vector_from_file
+from .problem import ImagingProblem, _control_file, _Shared, _vector_from_file
 
 
 @dataclass
@@ -41,11 +41,13 @@ class StationLinearization:
     predicted: Any
 
     @property
-    def space(self):
+    def space(self) -> Any:
         return self.point.space
 
 
-def _observations(sim, data, misfit, uncertainty=None):
+def _observations(
+    sim: Any, data: Any, misfit: Any, uncertainty: Any = None
+) -> dict[str, Any]:
     xyz, fields, labels, groups = _gravity.stations(sim)
     norm = misfit.normalization
     if (
@@ -82,8 +84,8 @@ def _observations(sim, data, misfit, uncertainty=None):
         uncertainty = norm.value if norm.components is None else norm.components
     if isinstance(uncertainty, Mapping) and set(uncertainty) != set(labels):
         raise ValueError("Uncertainty must cover exactly the probe channels")
-    obs = []
-    errors = []
+    channels = []
+    uncertainties = []
     for label, field in zip(labels, fields):
         if label not in data or data[label].dims != ("station",):
             raise ValueError(f"Missing station values for {label}")
@@ -91,7 +93,9 @@ def _observations(sim, data, misfit, uncertainty=None):
         if values.attrs.get("field", field) != field:
             raise ValueError(f"Field mismatch for {label}")
         unit, si = ("mGal", "m/s**2") if len(field) == 2 else ("Eotvos", "1/s**2")
-        obs.append(Q_(values.values, values.attrs.get("units", unit)).to(si).magnitude)
+        channels.append(
+            Q_(values.values, values.attrs.get("units", unit)).to(si).magnitude
+        )
         scale = uncertainty[label] if isinstance(uncertainty, Mapping) else uncertainty
         if isinstance(scale, xr.DataArray):
             if scale.dims != ("station",) or not scale.get_index("station").equals(
@@ -101,9 +105,9 @@ def _observations(sim, data, misfit, uncertainty=None):
             scale = Q_(scale.values, scale.attrs.get("units", unit))
         if not is_quantity(scale):
             scale = Q_(scale, unit)
-        errors.append(np.broadcast_to(scale.to(si).magnitude, len(xyz)))
-    obs = np.column_stack(obs).ravel()
-    errors = np.column_stack(errors).ravel()
+        uncertainties.append(np.broadcast_to(scale.to(si).magnitude, len(xyz)))
+    obs = np.column_stack(channels).ravel()
+    errors = np.column_stack(uncertainties).ravel()
     if (
         not np.isfinite(obs).all()
         or not np.isfinite(errors).all()
@@ -120,18 +124,18 @@ class SteadyImagingProblem(ImagingProblem):
 
     def __init__(
         self,
-        forward,
+        forward: SteadyJob,
         *,
-        simulation=None,
-        controls,
-        observed,
-        misfit=None,
-        site=None,
-        workdir=None,
-        name="imaging",
-        submit_options=None,
-        cache_capacity=2,
-    ):
+        simulation: Any = None,
+        controls: Any,
+        observed: Any,
+        misfit: Any = None,
+        site: Any = None,
+        workdir: Any = None,
+        name: str = "imaging",
+        submit_options: Any = None,
+        cache_capacity: Any = 2,
+    ) -> None:
         if forward.baseline is not None:
             raise ValueError("Use static observations for a density inversion")
         self._shared = _Shared(
@@ -174,14 +178,14 @@ class SteadyImagingProblem(ImagingProblem):
                 "Stationary gravity requires density controls in the sampled layers"
             )
 
-    def observed_vector(self):
+    def observed_vector(self) -> Any:
         source = self.observed_data._source.job
         return source.results if isinstance(source, SteadyJob) else source
 
-    def _discover_registry(self):
+    def _discover_registry(self) -> None:
         self.linearize()
 
-    def _job(self, name, state, *, discover=False):
+    def _job(self, name: str, state: Any, *, discover: bool = False) -> SteadyJob:
         import hashlib
 
         job = SteadyJob(
@@ -201,12 +205,12 @@ class SteadyImagingProblem(ImagingProblem):
         job._controls = controls
         return job
 
-    def forward(self, v=None):
+    def forward(self, v: Any = None) -> Any:
         job = self._job("forward", self._state_at(v))
         self.backend.run(job)
         return job.results
 
-    def residual(self, v=None):
+    def residual(self, v: Any = None) -> Any:
         prediction = self.forward(v)
         with using_unit_defaults(self.simulation.unit_defaults()):
             data = _observations(
@@ -223,7 +227,7 @@ class SteadyImagingProblem(ImagingProblem):
             )
         return result
 
-    def identity(self):
+    def identity(self) -> dict[str, Any]:
         from frequensolve.simulation.jobs.steady import _digest
 
         with using_unit_defaults(self.simulation.unit_defaults()):
@@ -247,7 +251,25 @@ class SteadyImagingProblem(ImagingProblem):
             "active": self.space.blocks,
         }
 
-    def linearize(self, v=None, *, gradient=True):
+    def linearize(
+        self,
+        v: Any = None,
+        *,
+        gradient: bool = True,
+        receiver_diagonal: Any = None,
+        receiver_blocks: Any = None,
+        background: bool = False,
+        reference: Any = None,
+    ) -> Any:
+        if (
+            receiver_diagonal is not None
+            or receiver_blocks is not None
+            or background
+            or reference is not None
+        ):
+            raise ValueError(
+                "Wavefield and receiver preconditioner options require a wave survey"
+            )
         shared = self._shared
         state = self._linearization_point(v)
         discover = shared.baseline is None and shared.sauce_owned
@@ -271,12 +293,17 @@ class SteadyImagingProblem(ImagingProblem):
                     ControlRegistryManifest.load(job._artifact("control_registry")),
                 )
                 state = shared.authored
+                assert state is not None
             with h5py.File(job.result_hdf5_file, "r") as h:
                 value = float(h["history"][0, 0])
             artifact = ControlVectorFile.read(
                 job._artifact("control_gradient"), native=True
             )
             covector = _vector_from_file(artifact, self.space)._as_gradient()
+            if state is None:
+                raise RuntimeError(
+                    "Station discovery did not return a baseline control state"
+                )
             result = StationLinearization(
                 state, state.vector(self.space), value, covector, job, job.results
             )

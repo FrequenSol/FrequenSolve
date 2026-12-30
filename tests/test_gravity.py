@@ -283,6 +283,10 @@ def test_joint_stage_selection(tmp_path):
         controls=im.DepthProfile("density", "rock", count=3),
         observed={name: data() for name in surveys},
     )
+    assert isinstance(problem, im.JointProblem)
+    refined = problem.with_controls(im.DepthProfile("density", "rock", count=5))
+    assert refined.full_space.sizes == {"model.density": 5}
+    assert list(refined.datasets) == list(surveys)
     assert list(im.Stage(iterations=1, datasets=["north"]).view(problem).datasets) == [
         "north"
     ]
@@ -415,12 +419,23 @@ def test_joint_physics_and_gradient_assembly(tmp_path, monkeypatch):
                 job=None,
                 value=weight * vector.values @ vector.values / 2,
                 gradient=ControlVector(weight * vector.values, child.space),
+                space=child.space,
+                receiver_diagonal=ControlVector(
+                    np.full_like(vector.values, weight), child.space
+                ),
+                apply_normal_batch=lambda directions, cache: [
+                    ControlVector(weight * d.values, child.space) for d in directions
+                ],
             )
 
         monkeypatch.setattr(child, "linearize", quadratic)
     lin = view.linearize([1, 2, 3, 4])
     np.testing.assert_allclose(lin.gradient.values, [7, 14, 9, 12], rtol=1e-13)
     assert lin.value == pytest.approx((7 * 5 + 3 * 25) / 2)
+    np.testing.assert_allclose(lin.receiver_diagonal.values, [7, 7, 3, 3], rtol=1e-13)
+    np.testing.assert_allclose(
+        lin.apply_normal(lin.point).values, lin.gradient.values, rtol=1e-13
+    )
 
 
 def electrical(tmp_path, sigma, name):

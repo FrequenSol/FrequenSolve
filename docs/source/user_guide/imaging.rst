@@ -4806,3 +4806,177 @@ be finite and nonnegative, with at least one positive weight. Restrict each
 component's misfit before composing it. This interface currently supports
 first-order FWI; Jacobian and normal-operator workflows are unsupported. FWI
 applies native regularization once outside the weighted data-objective sum.
+
+Fixed-baseline time-lapse FWI
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For a matched baseline and monitor, use a shared data layout for the
+observed baseline, observed monitor and predicted baseline. Each
+``SurveyVintage`` holds a snapshot of a complex ``DataVector``, a stable
+acquisition identifier and physical units. Check source signatures,
+coordinates, encoding, component orientation, calibration, complex
+convention and row order before assigning the same identifier. A matching
+array shape alone cannot establish that two surveys are comparable.
+
+Use a fixed source and receiver array, unweighted waveform L2 and
+``sensitivity_quadrature="wavefield"`` on the ``ImagingProblem``. With
+DPG, ``gram_derivative="total"`` includes the derivative of the Gram
+matrix in supported actions. The defaults for existing problems remain
+``"auto"`` and ``"frozen"`` respectively. These settings are part of the
+problem identity and persist on restricted views.
+
+.. code-block:: python
+
+   problem = im.ImagingProblem(
+       simulation, controls=controls, site=site,
+       observed=im.ObservedData(None, frequencies=frequencies),
+       misfit=im.Misfit.l2(), sensitivity_quadrature="wavefield",
+       gram_derivative="total",
+   )
+   initial = problem.linearize(gradient=False)
+   key = im.SurveyVintage.inline_acquisition_id(simulation)
+   reference = im.SurveyVintage(initial.simulated(), key, "Pa")
+   # baseline and monitor are independently validated SurveyVintage objects.
+   objective = im.DoubleDifference(baseline, monitor, reference, weights=weights)
+   step = problem.linearize(trial, gradient=False)
+   value, covector = objective.value_and_gradient(step)
+
+The residual is the predicted change minus the observed change. A scalar
+or one nonnegative multiplier per complex row weights the residual before
+squaring. For independent errors use inverse standard deviations of the
+**difference**. A zero multiplier excludes a row. The modeled-data adjoint
+applies the transpose to the twice-weighted residual. Regularization on
+the model change belongs in the outer optimizer. Use
+``objective.effective_target()`` for the equivalent absolute target with
+the same weighting.
+
+For multiple acquisitions, call ``native_survey`` on each double difference.
+Use a fresh trace store per acquisition. Define the property expressions in
+each simulation using the same ``MaterialField`` objects wherever a physical
+unknown is shared. The joint problem selects the fields used by each survey
+and accumulates their derivatives on the shared control space.
+
+.. code-block:: python
+
+   wave = wave_difference.native_survey(
+       wave_sim, site=site, store=run_dir / "wave.h5"
+   )
+   em = em_difference.native_survey(
+       em_sim, site=site, store=run_dir / "electric.h5"
+   )
+   # Each control below is a mesh specification from a MaterialField.
+   controls = im.ControlSpace(shared_control, wave_only_control)
+   joint = (wave + em_weight * em).with_controls(controls)
+   point = joint.linearize()
+   products = point.apply_normal_batch(directions, cache=False)
+
+Here ``em_weight`` scales the EM objective and its derivatives. It enters the
+loss once. The row weights on a double difference enter before squaring.
+Use bounded batches of directions and disable caching for probes that will
+only be evaluated once. A direction supported only on the wave-specific
+control skips the EM normal solve.
+
+Keep the predicted baseline fixed throughout an inversion. A changed
+acquisition requires registration or another forward operator. External
+geometry stores need explicit content validation. A joint likelihood across
+several differences that share a noisy baseline also needs a covariance
+model for that shared error.
+
+Comparing parameter sensitivity
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use a frozen data normal in a consistent physical scaling. For example, if
+the operator acts on two real, equally sized log-property blocks with the
+same active nodes, compare their response to shared spatial probes::
+
+   sketch = im.MultiparameterSketch(
+       normal, ["log_vp", "log_rho"], probes=4, batch_size=2, seed=42
+   )
+   print(sketch.correlations, sketch.independent_energy)
+   preconditioner = sketch.inverse(1.0, mode="coupled")
+
+Supply an orthonormal basis to select specific spatial scales. A smooth
+basis can come from TensorGridMetric.smooth_basis on a tensor grid.
+The projection measures the selected directions only. A low same-mode
+correlation can coexist with ambiguity across shifted spatial modes.
+The inverse uses a low-rank approximation and the supplied positive
+damping. Include a prior explicitly when interpreting curvature as
+posterior precision. The memory limit on the sketch excludes the native
+solver and external linear algebra workspaces.
+
+Common wave meshes
+------------------
+
+Adaptive mesh changes between nearby material states can dominate a small
+waveform difference. Freeze the native full-domain hierarchy at each physical
+frequency for a stage of the inversion. Capture on a representative model
+that demands adequate resolution across the expected trial range.
+
+.. code-block:: python
+
+   from frequensolve import imaging as im
+
+   band = im.WaveMeshBand.capture(problem, directory, reference=reference)
+   baseline = band.linearize(zero, gradient=False).simulated()
+   lin = band.linearize(trial, gradient=True)
+   change = lin.simulated() - baseline
+   products = lin.apply_normal_batch(directions)
+   reopened = im.WaveMeshBand.open(problem, directory, identity=band.identity)
+
+Use a fresh directory and keep the returned digest in an independent
+checkpoint. Replay verifies the inputs, native mesh artifacts, survey and
+frequency order. It supports real grid and profile material controls.
+The views share the parent's site and backend. Keep that site open.
+The implementation submits individual frequency jobs sequentially to
+bound concurrency. Each can still use the site's distributed solver.
+
+A linearization retains its objective when you subtract traces in Python.
+For a matched pair of :class:`~frequensolve.imaging.SurveyVintage` objects,
+recompute the predicted baseline and bind a fresh native target before
+taking gradients.
+
+.. code-block:: python
+
+   fitted, reference = band.double_difference(
+       baseline_survey, monitor_survey, baseline_controls=zero,
+       store=directory / "effective.h5", weights=inverse_noise,
+   )
+   lin = fitted.linearize(trial, gradient=True)
+   change = lin.simulated() - reference.predicted_baseline.data
+   products = lin.apply_normal_batch(directions)
+
+Pass a new store path accessible to the site. Start with wavefield
+sensitivity quadrature and the total Gram derivative. Use a single dense
+receiver group with matching Fourier/Laplace pairs and the same inline
+acquisition for both surveys. The residual multipliers replace the previous
+weights and must be identical across frequencies in each block. Zero-weight
+rows are redacted from the target. The trace conversion checks rounding
+against the measured change separately for each pair. The new views use
+separate objective cache keys. The band digest
+identifies the capture only, so preserve the data inputs separately and
+rebind the target after reopening the capture.
+
+For continuation, supply observed samples at each complex frequency,
+including the negative imaginary shift in Hz. Obtain these from the
+original time traces or a forward calculation at the requested shift.
+Relabeling an undamped spectrum would change the objective. For a band
+containing the three pairs below, select independent views as follows.
+
+.. code-block:: python
+
+   stages = im.Stage.frequency_laplace_bands([{
+       "name": "window", "frequencies_hz": [10., 15.],
+       "laplace_damping_hz": [0.5, 0., 0.], "frequency_counts": [1, 1, 2],
+   }], iterations=[2, 2, 4])
+   views = [fitted.restrict(s.frequencies) for s in stages]
+
+Selection requires exact frequency pairs. Optional ``weights`` replace the
+per-frequency objective multipliers on a view, scaling its value, gradient
+and normal together. They leave the physical modeled traces unchanged.
+Use separate matched bands when trace noise scales differ between windows.
+Transfer only accepted controls across windows and recompute the loss,
+gradient and curvature for each new objective.
+
+Apply model regularization once outside the frequency sum. Use a new
+stage when acquisition, control support or resolution requirements change.
+Replay checks consistency. Check discretization error separately.

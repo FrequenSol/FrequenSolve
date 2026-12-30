@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import h5py
 import numpy as np
 
 
-def _index(handle):
+def _index(handle: Any) -> dict[Any, Any]:
     index = handle["trace_index"]
     keys = dict(
         zip(
@@ -32,13 +33,13 @@ def _index(handle):
     return entries
 
 
-def _combine(target, background, sign):
+def _combine(target: Any, background: Any, sign: float) -> Any:
     # Trace values are already in physical units. The solver scales on the
     # two meshes may differ, so never subtract internal wavefield coefficients.
-    def survey(h):
+    def survey(h: Any) -> Any:
         table = {}
 
-        def record(name, obj):
+        def record(name: str, obj: Any) -> None:
             if isinstance(obj, h5py.Dataset):
                 table[name] = obj[()]
 
@@ -74,7 +75,7 @@ def _combine(target, background, sign):
             x[i] = np.asarray(x[i], float) + sign * np.asarray(y[i], float)
 
 
-def combine_traces(primary, background, root, *, sign):
+def combine_traces(primary: Any, background: Any, root: Any, *, sign: float) -> Path:
     """Combine immutable packed products, retaining the indexing of the first."""
     root = Path(root)
     identity = hashlib.sha256(str(sign).encode())
@@ -100,7 +101,7 @@ def combine_traces(primary, background, root, *, sign):
     return dest
 
 
-def difference_path(job, project_path=None):
+def difference_path(job: Any, project_path: Any = None) -> Path:
     from frequensolve.seismic.traces import TraceDataset
 
     from .artifacts import TraceManifest
@@ -114,7 +115,7 @@ def difference_path(job, project_path=None):
     )
 
 
-def shifted_observations(job, observed, misfit):
+def shifted_observations(job: Any, observed: Any, misfit: Any) -> tuple[Any, ...]:
     """F(m)-F(ref)-d has the same residual and derivative as F(m)-(d+F(ref))."""
     from frequensolve.imaging.data import ObservedData
     from frequensolve.seismic.traces import TraceDataset

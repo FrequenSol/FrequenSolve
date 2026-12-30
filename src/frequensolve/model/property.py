@@ -647,6 +647,23 @@ class PropertyExpression:
         """Create an expression from an already-normalized expression node."""
 
         self.node = copy.deepcopy(dict(node))
+        self._inputs: Dict[str, Any] = {}
+
+    def _compose(
+        self, node: Dict[str, Any], *others: "PropertyExpression"
+    ) -> "PropertyExpression":
+        result = PropertyExpression(node)
+        for child in (self, *others):
+            for name, field in child._inputs.items():
+                if (
+                    name in result._inputs
+                    and result._inputs[name].identity != field.identity
+                ):
+                    raise ValueError(
+                        f"Distinct material inputs named {name!r} in one expression"
+                    )
+                result._inputs[name] = field
+        return result
 
     @classmethod
     def ref(cls, name: str) -> "PropertyExpression":
@@ -937,7 +954,7 @@ class PropertyExpression:
         return self._rbinary("or", other)
 
     def __invert__(self) -> "PropertyExpression":
-        return PropertyExpression({"op": "not", "arg": self.to_fs()})
+        return self._compose({"op": "not", "arg": self.node})
 
     def __bool__(self) -> bool:
         raise TypeError(
@@ -946,7 +963,7 @@ class PropertyExpression:
         )
 
     def __neg__(self) -> "PropertyExpression":
-        return PropertyExpression({"op": "neg", "arg": self.to_fs()})
+        return self._compose({"op": "neg", "arg": self.node})
 
     def magnitude(self, units: Any) -> "PropertyExpression":
         """Convert a quantity expression to a scalar magnitude.
@@ -958,10 +975,10 @@ class PropertyExpression:
             A new expression node representing the magnitude conversion.
         """
 
-        return PropertyExpression(
+        return self._compose(
             {
                 "op": "magnitude",
-                "arg": self.to_fs(),
+                "arg": self.node,
                 "units": unit_expression(units),
             }
         )
@@ -976,10 +993,10 @@ class PropertyExpression:
             A new expression node representing the unit conversion.
         """
 
-        return PropertyExpression(
+        return self._compose(
             {
                 "op": "convert",
-                "arg": self.to_fs(),
+                "arg": self.node,
                 "units": unit_expression(units),
             }
         )
@@ -988,20 +1005,11 @@ class PropertyExpression:
         return f"PropertyExpression({self.node!r})"
 
     def _binary(self, op: str, other: Any) -> "PropertyExpression":
-        return PropertyExpression(
-            {
-                "op": op,
-                "args": [self.to_fs(), PropertyExpression.from_value(other).to_fs()],
-            }
-        )
+        rhs = PropertyExpression.from_value(other)
+        return self._compose({"op": op, "args": [self.node, rhs.node]}, rhs)
 
     def _rbinary(self, op: str, other: Any) -> "PropertyExpression":
-        return PropertyExpression(
-            {
-                "op": op,
-                "args": [PropertyExpression.from_value(other).to_fs(), self.to_fs()],
-            }
-        )
+        return PropertyExpression.from_value(other)._binary(op, self)
 
 
 def _expression_operand(value: Any) -> Any:
@@ -1546,7 +1554,7 @@ def remap(
             "op": "clamp",
             "args": [expression.to_fs(), clamp_lower, clamp_upper],
         }
-        return PropertyExpression(
+        return value_expr._compose(
             {
                 "op": "case",
                 "branches": [
@@ -1566,7 +1574,7 @@ def remap(
         if lower_mag <= upper_mag
         else (to_upper_node, to_lower_node)
     )
-    return PropertyExpression(
+    return value_expr._compose(
         {
             "op": "clamp",
             "args": [expression.to_fs(), clamp_lower, clamp_upper],

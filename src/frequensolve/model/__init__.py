@@ -14,6 +14,7 @@ from frequensolve.model.implicit_geometry import *  # noqa: F403
 from frequensolve.model.implicit_geometry import __all__ as _implicit_geometry_all
 from frequensolve.model.layered import *  # noqa: F403
 from frequensolve.model.layered import __all__ as _layered_all
+from frequensolve.model.material_field import MaterialField as MaterialField
 from frequensolve.model.model import *  # noqa: F403
 from frequensolve.model.model import __all__ as _model_all
 from frequensolve.model.parameterization import *  # noqa: F403
@@ -34,6 +35,7 @@ __all__ = unique_exports(
     _attenuation_all,
     _blend_all,
     (
+        "MaterialField",
         "ModelBuilder",
         "Region",
         "EarthModel",

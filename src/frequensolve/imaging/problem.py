@@ -66,11 +66,14 @@ from typing import (
     Sequence,
     Tuple,
     Union,
+    cast,
+    overload,
 )
 
 import numpy as np
 
 if TYPE_CHECKING:
+    from frequensolve.simulation.jobs.base import BaseJob
     from frequensolve.imaging._native_regularization import BoundNativeRegularization
     from frequensolve.imaging._patch_problem import _PatchRuntime
     from frequensolve.mesh.patches import PatchSet, PreparedPatchSet
@@ -134,6 +137,7 @@ from frequensolve.imaging.jobs import (
     _kernel_derivative,
     _kernel_window_fingerprint,
 )
+from frequensolve.imaging.joint import Composable, ImagingSurvey, JointProblem
 from frequensolve.imaging.misfit import Loss, Misfit
 from frequensolve.imaging.operators import Jacobian, Normal, adjoint_test_tolerance
 from frequensolve.imaging.transfer import Transfer, resolve_transfer
@@ -482,6 +486,8 @@ class _Shared:
         submit_options: Optional[Mapping[str, Any]],
         cache_capacity: int,
         outputs: Any = None,
+        sensitivity_quadrature: Optional[str] = None,
+        gram_derivative: Optional[str] = None,
         kernel_derivative: Optional[Mapping[str, Any]] = None,
         parent: Optional["_Shared"] = None,
         working_name: Optional[str] = None,
@@ -498,6 +504,8 @@ class _Shared:
         # new control layout against it.
         self.source_simulation = simulation
         self.reference_traces = getattr(parent, "reference_traces", None)
+        self.forward: Any = None
+        self.survey_inputs: dict[str, Any] = {}
         self.joint_survey = getattr(parent, "joint_survey", False)
         # Jobs persist their simulation under ``<project>/simulations/<name>``;
         # work on a renamed copy so the authored simulation file stays untouched.
@@ -538,6 +546,14 @@ class _Shared:
         self.outputs = (
             outputs if outputs is not None else getattr(parent, "outputs", None)
         )
+        if sensitivity_quadrature not in (None, "auto", "wavefield"):
+            raise ValueError("sensitivity_quadrature must be 'auto' or 'wavefield'")
+        self.sensitivity_quadrature = (
+            "wavefield" if sensitivity_quadrature == "wavefield" else None
+        )
+        if gram_derivative not in (None, "frozen", "total"):
+            raise ValueError("gram_derivative must be 'frozen' or 'total'")
+        self.gram_derivative = gram_derivative
         self.kernel_derivative = _kernel_derivative(
             kernel_derivative, residuals=("derivative", "window")
         )
@@ -572,6 +588,7 @@ class _Shared:
         )
         self.workdir.mkdir(parents=True, exist_ok=True)
         self._site = site
+        self.wave_mesh: Any = None
         self._backend: Optional[Backend] = None
         self.submit_options: Dict[str, Any] = dict(submit_options or {})
         # Problems derived with ``with_controls`` share one backend (job name
@@ -703,6 +720,10 @@ class _Shared:
                 "min_support": self.min_support,
                 "smoothing": _smoothing_identity(self.smoothing, self.simulation),
             }
+            if self.sensitivity_quadrature is not None:
+                self._identity["sensitivity_quadrature"] = self.sensitivity_quadrature
+            if self.gram_derivative is not None:
+                self._identity["gram_derivative"] = self.gram_derivative
         return self._identity
 
     def pin_reference(
@@ -862,7 +883,7 @@ class _Shared:
 # ---------------------------------------------------------------------------
 
 
-class ImagingProblem:
+class ImagingProblem(Composable):
     """Declare an imaging inverse problem once and derive everything from it.
 
     Args:
@@ -873,7 +894,8 @@ class ImagingProblem:
         simulation: Simulation whose model and acquisition define the control
             registry.  It is deep-copied; the caller's object is untouched.
         controls: :class:`~frequensolve.imaging.controls.ControlSpace` or a
-            single block.
+            single block. Omit to declare a survey and bind shared controls
+            on a weighted sum using ``with_controls``.
         observed: :class:`~frequensolve.imaging.data.ObservedData` or any
             source it accepts (forward job, path stem, mapping, dataset).
         misfit: :class:`~frequensolve.imaging.misfit.Misfit`; defaults to
@@ -892,6 +914,11 @@ class ImagingProblem:
             threshold (Sauce default ``1e-2``).
         submit_options: Site submission options pinned for every job.
         cache_capacity: Number of linearizations kept alive.
+        sensitivity_quadrature: Use "wavefield" for discrete coefficient
+            covectors on tensor controls. The default "auto" permits nodal
+            sensitivity samples for imaging.
+        gram_derivative: Use "total" to differentiate the DPG Gram matrix.
+            The default keeps it frozen.
         kernel_derivative: Optional spectral-data objective, using ``residual="derivative"``
             with ``order=0..4``, or ``residual="window"`` with polynomial coefficients
             in physical seconds. Applies to all waveform terms and all derivative
@@ -907,6 +934,12 @@ class ImagingProblem:
     """
 
     def __new__(cls, *args: Any, **kwargs: Any) -> "ImagingProblem":
+        if (
+            cls is ImagingProblem
+            and "controls" not in kwargs
+            and (args or "simulation" in kwargs)
+        ):
+            return cast(Any, ImagingSurvey(*args, **kwargs))
         if cls is ImagingProblem and _is_time_domain_request(kwargs):
             from frequensolve.imaging._transient_problem import (
                 TransientImagingProblem,
@@ -915,10 +948,22 @@ class ImagingProblem:
             return super().__new__(TransientImagingProblem)
         return super().__new__(cls)
 
+    @overload
+    @classmethod
+    def from_forward(
+        cls, forward: Mapping[str, BaseJob], *, simulation: Any = None, **options: Any
+    ) -> JointProblem: ...
+
+    @overload
+    @classmethod
+    def from_forward(
+        cls, forward: BaseJob, *, simulation: Any = None, **options: Any
+    ) -> ImagingProblem: ...
+
     @classmethod
     def from_forward(
         cls, forward: Any, *, simulation: Any = None, **options: Any
-    ) -> "ImagingProblem":
+    ) -> ImagingProblem | JointProblem:
         """Define an inverse problem with the propagation settings of a forward job.
 
         A :class:`~frequensolve.SteadyJob` fits stationary observations using
@@ -937,9 +982,9 @@ class ImagingProblem:
         from frequensolve.simulation.jobs.transient import TransientJob
 
         if isinstance(forward, Mapping):
-            from ._joint_problem import JointImagingProblem
+            from ._survey_bindings import bind_surveys
 
-            return JointImagingProblem(forward, simulation=simulation, **options)
+            return bind_surveys(forward, simulation=simulation, **options)
         if isinstance(forward, SteadyJob):
             from ._steady_problem import SteadyImagingProblem
 
@@ -979,7 +1024,7 @@ class ImagingProblem:
         self,
         simulation: Any,
         *,
-        controls: Any,
+        controls: Any = None,
         observed: Any,
         misfit: Optional[Misfit] = None,
         frequencies: Optional[Iterable[Any]] = None,
@@ -991,6 +1036,8 @@ class ImagingProblem:
         submit_options: Optional[Mapping[str, Any]] = None,
         cache_capacity: int = 2,
         outputs: Any = None,
+        sensitivity_quadrature: Optional[str] = None,
+        gram_derivative: Optional[str] = None,
         kernel_derivative: Optional[Mapping[str, Any]] = None,
         patches: Any = None,
     ) -> None:
@@ -1015,6 +1062,8 @@ class ImagingProblem:
             submit_options=submit_options,
             cache_capacity=cache_capacity,
             outputs=outputs,
+            sensitivity_quadrature=sensitivity_quadrature,
+            gram_derivative=gram_derivative,
             kernel_derivative=kernel_derivative,
         )
         self._init_view()
@@ -1158,6 +1207,16 @@ class ImagingProblem:
         )
 
     @property
+    def sensitivity_quadrature(self) -> str:
+        """Material pullback integration policy shared by all restricted views."""
+        return self._shared.sensitivity_quadrature or "auto"
+
+    @property
+    def gram_derivative(self) -> str:
+        """DPG Gram derivative policy shared by all restricted views."""
+        return self._wave_sensitivity() or "frozen"
+
+    @property
     def kernel_derivative(self) -> Optional[Dict[str, Any]]:
         """Return the spectral-data selection, copied to keep cache identity stable."""
 
@@ -1196,6 +1255,11 @@ class ImagingProblem:
             **(
                 {"pml_stage": self._pml_stage.identity}
                 if self._pml_stage is not None
+                else {}
+            ),
+            **(
+                {"wave_mesh": self._shared.wave_mesh.identity}
+                if self._shared.wave_mesh
                 else {}
             ),
             **({"patches": self.patches.to_dict()} if self.patches is not None else {}),
@@ -1372,6 +1436,8 @@ class ImagingProblem:
         view._shared = self._shared
         from frequensolve.mesh.patches import PatchSet
 
+        if self._shared.wave_mesh and patches is not _UNSET and patches is not None:
+            raise ValueError("Cannot attach root patches to a full-domain wave mesh")
         view._patches = self.patches if patches is _UNSET else patches
         if view._patches is not None and not isinstance(view._patches, PatchSet):
             raise TypeError("patches must be a PatchSet")
@@ -1488,6 +1554,8 @@ class ImagingProblem:
         from frequensolve.mesh._stage_snapshot import PatchStageSnapshot
         from frequensolve.simulation.simulation import BaseSimulation
 
+        if self._shared.wave_mesh is not None:
+            raise ValueError("A replayed wave mesh already fixes its PML stage")
         if self.patches is not None:
             raise ValueError(
                 "Patch imaging freezes its exterior during patch preparation"
@@ -1610,54 +1678,24 @@ class ImagingProblem:
             KeyError: A mapping names a block key this problem does not have.
             ValueError: The layouts cannot be transferred.
         """
-
         policy = resolve_transfer(transfer, mesh_transfer, mesh_smoothing_length)
+        if self._shared.wave_mesh:
+            raise ValueError(
+                "Rebind controls on the parent and capture a new wave mesh"
+            )
         mesh_transfer = policy.method
         mesh_smoothing_length = policy.smoothing_length_m(self.simulation)
         shared = self._shared
         self._ensure_registry()
         old_full = shared.space
         explicit_keys = set(controls) if isinstance(controls, Mapping) else None
-        if isinstance(controls, Mapping) and not isinstance(controls, ControlSpace):
-            unknown = [key for key in controls if key not in old_full.keys]
-            if unknown:
-                raise KeyError(
-                    f"with_controls names unknown block keys {unknown}; the "
-                    f"problem has {list(old_full.keys)}"
-                )
-            specs = old_full.specs
-            space = ControlSpace(
-                **{key: controls.get(key, spec) for key, spec in specs.items()}
-            )
-        elif isinstance(controls, ControlSpace):
-            space = controls
-        else:
-            space = ControlSpace(controls)
-        if getattr(self, "propagation_domain", None) in ("steady", "joint"):
+        space = _control_layout(controls, old_full)
+        if getattr(self, "propagation_domain", None) == "steady":
             if mesh_transfer != "nodal" or mesh_smoothing_length:
                 raise ValueError("Use nodal transfer on a shared material basis")
-            layout = fingerprint(
-                specs={key: repr(spec) for key, spec in space.specs.items()}
+            return _rebind_surveys(
+                shared, space, self._require_state() if state is None else state
             )
-            problem = ImagingProblem.from_forward(
-                shared.forward,
-                controls=space,
-                name=f"{shared.name}__{layout.split(':')[-1][:10]}",
-                site=shared._site,
-                workdir=shared.workdir,
-                submit_options=shared.submit_options,
-                cache_capacity=shared.cache.capacity,
-                **shared.survey_inputs,
-            )
-            if state is None:
-                state = self._require_state()
-            if state.space.without_support().equivalent(
-                problem.full_space.without_support()
-            ):
-                problem.state = state
-            else:
-                problem.state = _transfer_state(state, old_full, problem._shared)
-            return problem
         transferred_mesh = None
         mesh_keys = {
             key
@@ -1712,6 +1750,8 @@ class ImagingProblem:
             min_support=shared.min_support,
             submit_options=shared.submit_options,
             cache_capacity=shared.cache.capacity,
+            sensitivity_quadrature=shared.sensitivity_quadrature,
+            gram_derivative=shared.gram_derivative,
             kernel_derivative=shared.kernel_derivative,
             parent=shared,
             working_name=f"{source.name}__{shared.name}__{layout.split(':')[-1][:10]}",
@@ -1840,6 +1880,8 @@ class ImagingProblem:
         terms can bias relative survey sensitivities on coarse meshes.
         """
         shared = self._shared
+        if shared.gram_derivative is not None:
+            return "total" if shared.gram_derivative == "total" else None
         if not shared.joint_survey and shared.reference_traces is None:
             return None
         sim = shared.simulation
@@ -1849,6 +1891,7 @@ class ImagingProblem:
             or _imported_method(sim) not in {"", "dpg"}
             or self.kernel_derivative is not None
             or self.misfit.explicit_terms is not None
+            or self.misfit.comparison is None
             or self.misfit.comparison.kind != "waveform"
             or self._reflectivity() is not None
             or any(
@@ -1893,13 +1936,14 @@ class ImagingProblem:
             covector="gradient.h5" if gradient else None,
             objective="report.json",
             control_state=control_state,
-            pml_stage=self._pml_stage,
+            **self._stage_inputs(),
             state_output="baseline.h5" if discover or wants_scaling else None,
             manifest="registry.json" if discover or not gradient else None,
             min_support=self.min_support,
             misfit=self._misfit_payload,
             reflectivity=self._reflectivity(),
             receiver_diagonal=receiver_diagonal,
+            sensitivity_quadrature=self._shared.sensitivity_quadrature,
             gram_derivative=(
                 self._wave_sensitivity() if receiver_diagonal is None else None
             ),
@@ -1978,6 +2022,13 @@ class ImagingProblem:
         payload = getattr(self._shared.space, "reflectivity_payload", None)
         return None if payload is None else payload()
 
+    def _stage_inputs(self) -> dict[str, Any]:
+        """Use the verified mesh and its own PML stage together when replaying."""
+        mesh = self._shared.wave_mesh
+        if mesh is not None:
+            return mesh.inputs()
+        return {"pml_stage": self._pml_stage}
+
     def _operator_job(
         self,
         space: ControlSpace,
@@ -2000,8 +2051,9 @@ class ImagingProblem:
             misfit=self._misfit_payload,
             reflectivity=self._reflectivity(),
             source_controls=self._source_controls(space),
+            sensitivity_quadrature=self._shared.sensitivity_quadrature,
             kernel_derivative=self.kernel_derivative,
-            pml_stage=self._pml_stage,
+            **self._stage_inputs(),
             **kwargs,
         )
 
@@ -2038,7 +2090,12 @@ class ImagingProblem:
         """Author ``state``'s coefficients in the working simulation when inline."""
 
         shared = self._shared
-        if self._pml_stage is not None or state is None or not self._inline_authoring():
+        if (
+            self._pml_stage is not None
+            or shared.wave_mesh is not None
+            or state is None
+            or not self._inline_authoring()
+        ):
             return
         digest = _digest(state.values)
         if shared.installed == digest:
@@ -2072,6 +2129,10 @@ class ImagingProblem:
             candidate = self._require_state() if state is None else state
             return stage, self._complete_state_file(candidate).write(stage / "state.h5")
         baseline = self._shared.baseline
+        if self._shared.wave_mesh:
+            if state is None or baseline is None:
+                raise ValueError("Mesh replay requires a complete registered state")
+            return stage, self._complete_state_file(state).write(stage / "state.h5")
         if (
             state is None
             or self._is_authored(state)
@@ -2582,16 +2643,15 @@ class ImagingProblem:
         values = DataVector(self.data_space.pack(result.traces()), self.data_space)
         return self._subtract_reference(values)
 
-    def _subtract_reference(self, values):
+    def _subtract_reference(self, values: DataVector) -> DataVector:
         reference = self._shared.reference_traces
         if reference is None:
             return values
         from frequensolve.seismic.traces import TraceDataset
 
         with TraceDataset.from_manifest(reference) as background:
-            return values - DataVector(
-                self.data_space.pack(background), self.data_space
-            )
+            packed = self.data_space.pack(background)
+        return values - DataVector(packed, self.data_space)
 
     def observed_vector(self) -> DataVector:
         """Return the observed data as a :class:`DataVector`.
@@ -3155,6 +3215,47 @@ class ImagingProblem:
 _FIXED_LAYOUT_KINDS = {"interface", "source", "reflectivity", "mesh", "registry"}
 
 
+def _control_layout(controls: Any, old_full: ControlSpace) -> ControlSpace:
+    """Apply partial replacements with the same block rules for one or many surveys."""
+    if isinstance(controls, Mapping) and not isinstance(controls, ControlSpace):
+        unknown = [key for key in controls if key not in old_full.keys]
+        if unknown:
+            raise KeyError(
+                f"with_controls names unknown block keys {unknown}; the "
+                f"problem has {list(old_full.keys)}"
+            )
+        specs = old_full.specs
+        space = ControlSpace(
+            **{key: controls.get(key, spec) for key, spec in specs.items()}
+        )
+    elif isinstance(controls, ControlSpace):
+        space = controls
+    else:
+        space = ControlSpace(controls)
+    return space
+
+
+def _rebind_surveys(shared: _Shared, space: ControlSpace, state: ControlState) -> Any:
+    """Transfer accepted controls once in the common physical basis."""
+    layout = fingerprint(specs={key: repr(spec) for key, spec in space.specs.items()})
+    problem = ImagingProblem.from_forward(
+        shared.forward,
+        controls=space,
+        name=f"{shared.name}__{layout.split(':')[-1][:10]}",
+        site=shared._site,
+        workdir=shared.workdir,
+        submit_options=shared.submit_options,
+        cache_capacity=shared.cache.capacity,
+        **shared.survey_inputs,
+    )
+    target = getattr(problem, "_binding", None) or problem._shared
+    if state.space.without_support().equivalent(problem.full_space.without_support()):
+        problem.state = state
+    else:
+        problem.state = _transfer_state(state, shared.space, target)
+    return problem
+
+
 def _transfer_state(
     state: ControlState,
     old: ControlSpace,
@@ -3248,24 +3349,17 @@ def _install_material(simulation: Any, block_id: str, values: np.ndarray) -> Non
     from frequensolve.model.parameterization import ParameterizedProperty
 
     for subdomain in simulation.model.subdomains:
-        for name, prop in (
-            *subdomain.properties.items(),
-            *getattr(subdomain, "fields", {}).items(),
-        ):
-            if isinstance(prop, ParameterizedProperty) and prop.id == block_id:
-                factor = _model_coefficient_factor(
-                    name,
-                    prop.reference,
-                    prop.transform,
-                    simulation_unit_defaults(simulation),
-                )
-                collection = (
-                    subdomain.properties
-                    if subdomain.properties.get(name) is prop
-                    else subdomain.fields
-                )
-                collection[name] = prop.with_coefficients(values * factor)
-                return
+        for collection in (subdomain.properties, getattr(subdomain, "fields", {})):
+            for name, prop in collection.items():
+                if isinstance(prop, ParameterizedProperty) and prop.id == block_id:
+                    factor = _model_coefficient_factor(
+                        name,
+                        prop.reference,
+                        prop.transform,
+                        simulation_unit_defaults(simulation),
+                    )
+                    collection[name] = prop.with_coefficients(values * factor)
+                    return
     raise KeyError(f"no parameterized property carries block id {block_id!r}")
 
 

@@ -17,6 +17,7 @@ from frequensolve.model.implicit_geometry import (
     implicit_surface_from_fs,
     split_surface_payloads,
 )
+from frequensolve.model.material_field import MaterialField, MaterialProperties
 from frequensolve.model.parameterization import MeshPropertySpace
 from frequensolve.model.property import (
     Property,
@@ -98,7 +99,7 @@ class ModelSubdomain(UnitInputs, ExtraFieldsMixin):
     mesh_block_id: int = -1
     name: Optional[str] = None
     physics: Optional[str] = None
-    properties: PropertyMap = field(default_factory=PropertyMap)
+    properties: MaterialProperties = field(init=False)
     fields: PropertyMap = field(default_factory=PropertyMap)
     extra: Dict[str, Any] = field(default_factory=dict)
 
@@ -143,12 +144,6 @@ class ModelSubdomain(UnitInputs, ExtraFieldsMixin):
             if raw is not None:
                 self._stiffness_rank = np.ndim(getattr(raw, "magnitude", raw))
             properties = material_properties(physics, properties, orientation)
-        self.properties = PropertyMap(
-            properties or {},
-            grid=grid,
-            units=units,
-            system=system,
-        )
         extra = copy.deepcopy(dict(extra or {}))
         serialized_fields = extra.pop("fields", None)
         if fields is not None and serialized_fields is not None:
@@ -159,13 +154,25 @@ class ModelSubdomain(UnitInputs, ExtraFieldsMixin):
             system=system,
             canonicalize_keys=False,
         )
+        self.properties = MaterialProperties(
+            properties,
+            self.fields,
+            extra.pop("material_fields", kwargs.pop("material_fields", {})),
+            grid=grid,
+            units=units,
+            system=system,
+        )
         if "frame" in extra:
             raise TypeError(
                 "ModelSubdomain frame is no longer supported; material coordinates are physical"
             )
         self._init_extra(extra, **kwargs)
 
-    def set_property(self, key: str, value: Union[float, xr.DataArray]) -> None:
+    def material_field(self, name: str) -> MaterialField:
+        """Retrieve a material input for reuse in expressions or inversion controls."""
+        return self.properties.material_field(name)
+
+    def set_property(self, key: str, value: Any) -> None:
         """Set or replace a material property.
 
         Args:
@@ -257,6 +264,9 @@ class ModelSubdomain(UnitInputs, ExtraFieldsMixin):
 
         ctx = ctx or ExportContext()
 
+        if isinstance(self.properties, MaterialProperties):
+            self.properties.validate_bindings(self.name or str(self.mesh_block_id))
+
         def property_file(key: str, prop: Property) -> Path:
             if ctx.path is None:
                 raise RuntimeError("Property file export requires an output path")
@@ -298,6 +308,8 @@ class ModelSubdomain(UnitInputs, ExtraFieldsMixin):
             pack_stiffness(
                 payload["properties"], self._stiffness_rank, self.physics or ""
             )
+        if isinstance(self.properties, MaterialProperties) and self.properties.bindings:
+            payload["material_fields"] = copy.deepcopy(self.properties.bindings)
         return merge_extra(payload, self.extra, "Subdomain")
 
     @classmethod

@@ -1017,6 +1017,8 @@ class VtkOutput(UnitInputs, Output):
         if upscale is not None:
             self._set_target_upscale(upscale)
         mesh = self.target.get("mesh") if isinstance(self.target, Mapping) else None
+        if mesh is not None and not isinstance(mesh, Mapping):
+            raise ValueError("target.mesh must be a mapping")
         if mesh and "high_order" in mesh:
             requested = mesh["high_order"]
             if not isinstance(requested, bool):
@@ -1385,7 +1387,7 @@ class VtkOutput(UnitInputs, Output):
         ):
             return
         target = self.target if isinstance(self.target, Mapping) else {}
-        mesh = target.get("mesh", {})
+        mesh = target.get("mesh") or {}
         for order in (self.order, mesh.get("order")):
             if order is not None and (
                 isinstance(order, bool)

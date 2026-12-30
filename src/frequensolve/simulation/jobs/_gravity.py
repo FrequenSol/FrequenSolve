@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from typing import Any
 
 import numpy as np
 import xarray as xr
@@ -12,11 +13,10 @@ from frequensolve.seismic.receivers import PointProbe
 from frequensolve.simulation.physics import GravityComponents
 from frequensolve.units import Q_, default_units
 
-
 CHANNELS = GravityComponents.allowed_components()
 
 
-def stations(sim):
+def stations(sim: Any) -> tuple[Any, ...]:
     """Preserve group order and physical axes. Stations may be exterior."""
     points, groups = [], []
     fields = labels = None
@@ -56,7 +56,7 @@ def stations(sim):
                     "Use direct Cartesian gravity components without trace settings"
                 )
         requested = GravityComponents.check_components(
-            [c.field for c in probe.components]
+            [str(c.field) for c in probe.components]
         )
         names = [c.name for c in probe.components]
         if len(set(requested)) != len(requested) or set(names) & {
@@ -101,7 +101,7 @@ def stations(sim):
     return np.concatenate(points), fields, labels, groups
 
 
-def material_dependencies(layer, roots):
+def material_dependencies(layer: Any, roots: Any) -> set[str]:
     """Collect properties and auxiliary fields by following expression operands."""
     pending = list(roots)
     seen = set()
@@ -117,12 +117,12 @@ def material_dependencies(layer, roots):
     return seen
 
 
-def _density_sources(layer):
+def _density_sources(layer: Any) -> Any:
     for name in material_dependencies(layer, ["rho"]):
         yield layer.properties.get(name, layer.fields.get(name))
 
 
-def _epochs(model):
+def _epochs(model: Any) -> Any:
     times = None
     for layer in model.subdomains:
         for prop in _density_sources(layer):
@@ -148,14 +148,14 @@ def _epochs(model):
     return times
 
 
-def _snapshot(layer, t):
+def _snapshot(layer: Any, t: Any) -> Any:
     if t is None:
         return layer
-    frozen = copy.copy(layer)
+    frozen = copy.deepcopy(layer)
     for field in ("properties", "fields"):
         src = getattr(layer, field)
         # PropertyMap owns its backing dictionary. Never mutate the authored series.
-        target = type(src)(dict(src))
+        target = getattr(frozen, field)
         for name in material_dependencies(layer, ["rho"]):
             if name in src:
                 p = src[name]
@@ -164,11 +164,10 @@ def _snapshot(layer, t):
                     target[name] = Property(
                         a.isel(time=t, drop=True), units=p.units, system=p.system
                     )
-        setattr(frozen, field, target)
     return frozen
 
 
-def inputs(job, ctx=None):
+def inputs(job: Any, ctx: Any = None) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     """Stage observations and epoch models. Sauce owns the volume mesh and field evaluation."""
     sim = job.effective_simulation
     xyz, fields, _, _ = stations(sim)
