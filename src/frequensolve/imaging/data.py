@@ -787,6 +787,12 @@ class ObservedData:
         return "frequency"
 
     @property
+    def forward_job(self) -> Any:
+        """The frequency-domain forward job that produced the data, if known."""
+
+        return self._source.job if self._source.kind == "job" else None
+
+    @property
     def transient_job(self) -> Any:
         """Return the observed :class:`~frequensolve.TransientJob`, if any."""
 

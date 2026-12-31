@@ -608,6 +608,8 @@ class Backend:
         self._recorders: Dict[int, List[BaseJob]] = {}
         # Every job of this backend shares one notebook progress display.
         self.progress = ProgressGroup(f"FrequenSolve runs: {self.prefix}")
+        # Point-load policy given to every imaging job without its own.
+        self.incident_load: Optional[Mapping[str, Any]] = None
         # ``job -> ((name, authored inputs), ...)``: inputs a job was built
         # from without keeping them (a problem's control space), reported
         # with the job's own when the site checks its units at submission.
@@ -778,8 +780,13 @@ class Backend:
         return handle
 
     def _attach_unit_sources(self, job: BaseJob) -> None:
-        """Record the authored inputs behind ``job`` for its unit check."""
+        """Bind the problem's point loads and record the inputs behind ``job``."""
 
+        if (
+            self.incident_load is not None
+            and getattr(job, "_incident_load", self) is None
+        ):
+            job.__dict__["_incident_load"] = dict(self.incident_load)
         if self.unit_sources is None or "_unit_sources" in vars(job):
             return
         sources = tuple(self.unit_sources(job))

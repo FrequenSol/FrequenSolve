@@ -1542,3 +1542,65 @@ def test_imaging_jobs_follow_the_project_missing_units_policy(tmp_path, fake, po
                 problem.linearize()
         else:
             problem.linearize()
+
+
+GAUSSIAN = {"type": "gaussian", "amplitude_ratio": 0.98}
+
+
+@pytest.mark.parametrize(
+    ("observed", "choice", "expected"),
+    [
+        ("auto", None, GAUSSIAN),
+        ("dirac", None, None),
+        ("auto", "dirac", None),
+        ("dirac", "auto", {**GAUSSIAN, "amplitude_ratio": 0.99}),
+        (None, None, {**GAUSSIAN, "amplitude_ratio": 0.99}),
+        (None, "dirac", None),
+    ],
+)
+def test_imaging_follows_observed_point_loads(
+    tmp_path, fake, observed, choice, expected
+):
+    from frequensolve.simulation.jobs.base import BaseJob
+    from frequensolve.simulation.jobs.forward import FrequencyDomainJob
+
+    options = {}
+    if observed is not None:
+        recorded = layered_simulation(tmp_path / "recorded")
+        options["observed"] = FrequencyDomainJob(
+            "recorded",
+            recorded,
+            FREQUENCIES,
+            point_source=observed,
+            gaussian_amplitude_ratio=0.98,
+        )
+    _, problem = _problem(tmp_path, fake, point_source=choice, **options)
+    problem.gradient()
+    derived = problem.with_controls(_space())
+    assert derived._shared.incident_load == expected
+    assert fake.jobs
+    for job in fake.jobs:
+        payload = job.to_fs()
+        assert payload.get("point_source") == expected
+        assert BaseJob.load(job.save()).to_fs().get("point_source") == expected
+
+
+def test_imaging_template_sets_point_loads(tmp_path, fake):
+    from frequensolve.simulation.jobs.forward import FrequencyDomainJob
+
+    sim = layered_simulation(tmp_path / "project")
+    options = dict(
+        controls=_space(), observed={"surface": tmp_path / "observed.h5"}, site=fake
+    )
+    for source, expected in (("dirac", None), ("auto", GAUSSIAN)):
+        template = FrequencyDomainJob(
+            "template",
+            sim,
+            FREQUENCIES,
+            point_source=source,
+            gaussian_amplitude_ratio=0.98,
+        )
+        problem = ImagingProblem.from_forward(template, name=source, **options)
+        assert problem._shared.incident_load == expected
+    with pytest.raises(ValueError, match="point_source"):
+        ImagingProblem(sim, frequencies=FREQUENCIES, point_source="gaussian", **options)

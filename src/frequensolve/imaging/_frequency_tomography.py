@@ -160,9 +160,16 @@ class FrequencyMigration:
             x.observed is None for x in base.observed_groups
         ):
             raise ValueError("Use fixed data without spectral derivatives")
+        load = base._shared.incident_load
         # This template supplies the grid layout only. The paired solver jobs
         # below carry the full complex frequencies and compensated source loads.
-        self.template = FrequencyDomainJob("image_template", sim, f.real.tolist())
+        self.template = FrequencyDomainJob(
+            "image_template",
+            sim,
+            f.real.tolist(),
+            point_source="dirac" if load is None else "auto",
+            gaussian_amplitude_ratio=(load or {}).get("amplitude_ratio", 0.99),
+        )
         self.base = base
 
     def configure(self, migration: ExtendedImageJob) -> dict[str, Any]:
@@ -351,7 +358,7 @@ class FrequencyMigration:
                     spec["background"] = source.background_file(
                         1 if source.n_tasks == 1 else None
                     )
-            return ControlGradientJob(
+            job = ControlGradientJob(
                 base.backend.job_name("image_pair"),
                 sim,
                 self.f.tolist(),
@@ -365,6 +372,8 @@ class FrequencyMigration:
                 sensitivity_quadrature="wavefield",
                 gram_derivative="total",
             )
+            job._incident_load = self.template._point_source_spec()
+            return job
 
         source = None if options["action"] == "adjoint" else make_job()
         result = FrequencyEvaluation(source)

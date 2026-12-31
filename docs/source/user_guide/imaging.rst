@@ -674,12 +674,12 @@ groups to files; frequencies are inferred when the source declares them.
 Receiver-group names must match the simulation's acquisition, because the
 misfit pairs observed and simulated groups by name.
 
-For a synthetic derivative check or an exact source recovery test, set
-``point_source="dirac"`` on the ``FrequencyDomainJob`` that generates the
-observations. This matches the point loads used by the imaging operator.
-Ordinary Cartesian forward jobs use automatic Gaussian widths for eligible
-point sources. The two representations can produce different amplitudes even
-with identical model parameters.
+An imaging problem uses the point loads of the forward job that produced its
+observations, including automatic Gaussian widths. Other observed data use
+the forward default. Pass ``point_source="dirac"`` to ``ImagingProblem`` for
+singular loads. A Gaussian width follows the reference model at the source, so
+model updates do not change it. Source position, mechanism and strength
+derivatives treat a Gaussian source as a point at its center.
 
 .. code-block:: python
 

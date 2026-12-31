@@ -457,6 +457,7 @@ def test_frequency_pairs_use_global_metres_and_compact_loads(tmp_path):
         patches=None,
         kernel_derivative=None,
         observed_vector=lambda: NS(values=data.ravel()),
+        _shared=NS(incident_load=None),
     )
     mig = FrequencyMigration(base, [1 + 2j, 0.5], None)
     grid = fs.CartesianGrid(x=np.arange(4) * 25 * u.m, z=np.arange(4) * 25 * u.m)

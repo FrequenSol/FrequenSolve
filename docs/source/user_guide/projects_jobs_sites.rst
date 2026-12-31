@@ -299,7 +299,8 @@ Use ``point_source="dirac"`` to keep singular loads. Jobs saved without a
 point-source policy retain that behavior. A zero-frequency task with no
 positive mesh frequency also keeps the original load. Frequency derivatives,
 including Hermite reconstruction and high-frequency taper, as well as
-imaging, axisymmetric and 2.5D jobs keep their existing source handling.
+axisymmetric and 2.5D jobs keep their existing source handling. Imaging
+problems follow the forward job that produced their observations.
 
 The default ``gaussian_amplitude_ratio=0.99`` sets the nominal transfer of an
 unbounded Gaussian at the shortest wavelength. Values closer to one give
