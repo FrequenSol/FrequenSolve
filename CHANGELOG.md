@@ -241,6 +241,8 @@ the units of bare numbers, the source strength and the integration rule.
   angles and attenuation frequencies. Bare numbers in an angular coordinate
   system are written with one unit per axis. Older solvers get the same values
   as bare numbers in the units they read.
+  Saving an unchanged project, simulation or job after a run keeps the form
+  the run wrote, so its results stay current.
 - **Explicit regularization weights on finely-authored blocks change
   meaning.** The solver now keeps material control vectors in the units their
   property is authored in, not always in its registered km/s, g/cm^3 or GPa.

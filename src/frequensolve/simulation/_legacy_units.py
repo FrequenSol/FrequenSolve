@@ -88,18 +88,31 @@ def metadata_path(simulation_file: Path) -> Path:
 
 
 def write_metadata(simulation_file: Path) -> None:
-    """Record the bare-number convention a simulation file was saved with."""
+    """Record the units convention and quantity form a simulation file was saved with."""
 
+    from frequensolve.units import tagged_quantities_enabled
     from frequensolve.util.atomic import atomic_write_json
 
     path = metadata_path(simulation_file)
     payload = {"units_convention": UNITS_CONVENTION}
+    if tagged_quantities_enabled():
+        payload["tagged_quantities"] = True
     try:
         if json.loads(path.read_text()) == payload:
             return
     except (OSError, ValueError):
         pass
     atomic_write_json(path, payload, indent=2)
+
+
+def saved_with_tagged_quantities(simulation_file: Path) -> bool:
+    """Return whether a simulation was last saved with ``{value, units}`` entries."""
+
+    try:
+        metadata = json.loads(metadata_path(simulation_file).read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(metadata, dict) and metadata.get("tagged_quantities") is True
 
 
 def is_legacy_simulation_file(simulation_file: Path) -> bool:

@@ -459,3 +459,49 @@ def test_saved_tagged_output_request_matches_the_live_request(tmp_path):
         assert job.effective_output_request_fingerprint() == digest
     assert payloads[True]["Time"]["end"] == {"value": 0.4, "units": "s"}
     assert payloads[False]["Time"]["end"] == 0.4
+
+
+def test_plain_saves_keep_the_form_a_run_wrote(tmp_path):
+    project = fs.Project(name="p", path=tmp_path)
+    sim = project.new_simulation(name="sim", physics="acoustic", dimension=2)
+    sim.mesh.set_adapt(elems_per_wave=2.0, f_adapt=10.0)
+    job = fs.FrequencyDomainJob("fd", sim, [4.0, 6.0])
+    job.save()
+    assert json.loads(job.job_file.read_text())["f_list"] == [4.0, 6.0]
+
+    with writing_tagged_quantities(True):
+        job.save()
+    files = [job.job_file, sim._file]
+    ran = [path.read_bytes() for path in files]
+    assert json.loads(ran[0])["f_list"]["units"] == "Hz"
+
+    reopened = fs.Project.load(tmp_path / "p.json")
+    for save in (job.save, sim.save, project.save, reopened.save):
+        save()
+        assert [path.read_bytes() for path in files] == ran
+
+    # Submitting to a solver that reads bare numbers still switches the form.
+    with writing_tagged_quantities(False):
+        job.save()
+    assert json.loads(job.job_file.read_text())["f_list"] == [4.0, 6.0]
+    job.save()
+    assert json.loads(job.job_file.read_text())["f_list"] == [4.0, 6.0]
+
+
+def test_saving_a_job_leaves_other_simulations_in_their_form(tmp_path):
+    project = fs.Project(name="p", path=tmp_path)
+    jobs = []
+    for name in ("ran", "new"):
+        sim = project.new_simulation(name=name, physics="acoustic", dimension=2)
+        sim.mesh.set_adapt(elems_per_wave=2.0, f_adapt=10.0)
+        jobs.append(fs.FrequencyDomainJob(f"fd_{name}", sim, [4.0]))
+    ran, new = jobs
+    with writing_tagged_quantities(True):
+        ran.save()
+    before = ran.simulation._file.read_bytes()
+
+    new.save()
+    assert ran.simulation._file.read_bytes() == before
+    with writing_tagged_quantities(False):
+        new.save()
+    assert ran.simulation._file.read_bytes() == before

@@ -28,6 +28,7 @@ from frequensolve.units import (
     MissingUnits,
     UnitConfig,
     UnitDefaults,
+    _each_in_saved_form,
     default_units_mapping,
     missing_units_policy,
 )
@@ -361,12 +362,14 @@ class Project:
 
         The default ``<name>.json`` is written, or rewritten so it lists every
         attached simulation. A project saved under another file name is left as
-        it is, so submitting never adds a second project file.
+        it is, so submitting never adds a second project file. The job's form
+        of contract-unit values must not reach simulations other jobs ran.
         """
 
         default = self._project_local_path(f"{self.name}.json")
         if default.exists() or not any(self.path.glob("*.json")):
-            self.save()
+            with _each_in_saved_form():
+                self.save()
 
     def as_json(self, **kwargs) -> str:
         """Return the project payload as formatted JSON.

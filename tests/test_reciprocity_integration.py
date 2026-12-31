@@ -23,6 +23,7 @@ from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.seismic.wavelet import RickerWavelet
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
 from frequensolve.units import ureg as u
+from tests.test_imaging_reflectivity_integration import FIXTURE_UNITS
 
 pytestmark = pytest.mark.integration
 
@@ -40,6 +41,7 @@ def test_pressure_hydrophone_reciprocity(tmp_path, lower_density, method):
 
     project = Project(name="reciprocity", path=tmp_path / "project")
     sim = project.new_simulation(name="acoustic", physics="acoustic", dimension=2)
+    sim.units.defaults.update(FIXTURE_UNITS)
     model = LayeredModel(dimension=2, x_limits=[0.0, 1.0])
     model.add_surface(name="top", depth=0.0)
     model.add_layer(name="upper", properties={"vp": 1.5, "rho": 1.0})
