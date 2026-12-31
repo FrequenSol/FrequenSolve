@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import importlib
 import threading
-from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from frequensolve._exports import unique_exports
 from frequensolve._version import get_versions
+
+if TYPE_CHECKING:
+    from frequensolve import presets as presets
 
 _PUBLIC_MODULE_ORDER = (
     "_loading",
@@ -72,18 +74,21 @@ def _load_public_api() -> None:
     with _PUBLIC_API_LOCK:
         if _PUBLIC_API_LOADED:
             return
-        modules: dict[str, ModuleType] = {}
+        exports = {}
         for module_name in _PUBLIC_MODULE_ORDER:
             module = importlib.import_module(f"frequensolve.{module_name}")
-            modules[module_name] = module
-            for export_name in module.__all__:
+            exports[module_name] = (
+                module._root_exports if module_name == "geometry" else module.__all__
+            )
+            for export_name in exports[module_name]:
                 globals()[export_name] = getattr(module, export_name)
 
         __all__ = [
             "__version__",
             "physics",
+            "presets",
             *unique_exports(
-                *(modules[name].__all__ for name in _PUBLIC_EXPORT_ORDER),
+                *(exports[name] for name in _PUBLIC_EXPORT_ORDER),
                 _COLORMAP_EXPORTS,
             ),
         ]
@@ -91,8 +96,8 @@ def _load_public_api() -> None:
 
 
 def __getattr__(name: str) -> Any:
-    if name == "physics":
-        return importlib.import_module("frequensolve.physics")
+    if name in ("physics", "presets"):
+        return importlib.import_module(f"frequensolve.{name}")
     if name in _COLORMAP_EXPORTS:
         try:
             colormaps = importlib.import_module("frequensolve.util.colormaps")

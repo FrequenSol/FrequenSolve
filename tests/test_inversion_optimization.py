@@ -1713,3 +1713,34 @@ def test_proximal_unlimited_iterations_reaches_sparse_solution():
     assert result.success
     assert result.iterations > 10
     np.testing.assert_allclose(result.model, _soft_threshold(target, 0.25), atol=1e-6)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1.0e9])
+def test_rms_step_limited_line_search_is_objective_scale_invariant(scale):
+    """A large objective shrinks the RMS step cap but not the accepted step."""
+
+    from frequensolve.imaging.workflows import rms_step_limit
+
+    def limit(_model, direction):
+        return rms_step_limit(direction, [slice(0, 10)], 0.05)
+
+    result = minimize_lbfgs(
+        lambda x: 0.5 * scale * float(x @ x),
+        lambda x: scale * x,
+        np.ones(10),
+        options=LBFGSOptions(max_iterations=3),
+        step_limit=limit,
+    )
+    newton = minimize_inexact_newton(
+        lambda x: 0.5 * scale * float(x @ x),
+        lambda x: scale * x,
+        lambda _x, v: scale * v,
+        np.ones(10),
+        options=InexactNewtonOptions(max_iterations=3),
+        step_limit=limit,
+    )
+
+    for outcome in (result, newton):
+        assert outcome.iterations == 3
+        # Each step moves every entry by the 0.05 RMS cap, whatever the scale.
+        np.testing.assert_allclose(outcome.x, np.full(10, 0.85), rtol=1e-12)

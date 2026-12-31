@@ -545,10 +545,11 @@ def _build_job(
     if mesh_config.pop("type") != "HexMeshGenerator":
         raise CoreInputError("unsupported_draft")
     adapt = mesh_config.pop("adapt")
-    source_grading = mesh_config.pop("source_grading")
+    source_grading = mesh_config.pop("source_grading", None)
     simulation += model.hex_mesh_generator(**mesh_config)
     simulation.mesh.set_adapt(**adapt)
-    simulation.mesh.set_source_grading(**source_grading)
+    if source_grading is not None:
+        simulation.mesh.set_source_grading(**source_grading)
 
     for boundary in setup["boundary_conditions"]:
         simulation += BoundaryCondition(**boundary)
@@ -557,7 +558,7 @@ def _build_job(
     acquisition = Acquisition()
     acquisition.add_sources(**acquisition_config["source"])
     receiver_config = acquisition_config["receiver_group"]
-    receiver = ReceiverNode(name=receiver_config["device_name"])
+    receiver = ReceiverNode(name=receiver_config.get("device_name"))
     receiver.add_component(**receiver_config["component"])
     line = receiver_config["coordinate_line"]
     if line["axis"] != "x":
@@ -579,8 +580,10 @@ def _build_job(
     )
     simulation += acquisition
 
-    simulation += Discretization(**setup["discretization"])
-    simulation += SolverConfig(**setup["solver"])
+    if setup.get("discretization"):
+        simulation += Discretization(**setup["discretization"])
+    if setup.get("solver"):
+        simulation += SolverConfig(**setup["solver"])
 
     job_config = dict(setup["job"])
     if job_config.pop("type") != "FrequencyDomainJob":

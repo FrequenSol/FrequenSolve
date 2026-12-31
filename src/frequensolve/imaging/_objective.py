@@ -292,6 +292,11 @@ class _ObjectiveSpace(DataSpace):
     _dense: Set[str]
     _keys: List[Dict[str, np.ndarray]]
 
+    def _active_row_counts(self, group: str) -> Optional[Sequence[int]]:
+        if group in self._dense:
+            return None
+        return [len(keys[group]) for keys in self._keys]
+
     def term_layout(
         self, group: str, *, frequency: Optional[Any] = None, id: Optional[str] = None
     ) -> TermLayout:
@@ -313,6 +318,8 @@ class _ObjectiveSpace(DataSpace):
         )
 
     def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
         if not isinstance(other, DataSpace):
             return NotImplemented
         if not super().__eq__(other):

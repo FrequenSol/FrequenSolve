@@ -105,7 +105,9 @@ def test_planar_plot_sampling_preserves_bilinear_quads(adapted_artifact):
 
 
 @pytest.mark.parametrize("distributed", [False, True])
-def test_vector_mesh_checks_basis_identity(adapted_artifact, tmp_path, distributed):
+def test_vector_mesh_checks_basis_identity(
+    adapted_artifact, tmp_path, distributed, monkeypatch
+):
     pytest.importorskip("pyvista")
     from tests.imaging_fakes import layered_simulation
 
@@ -138,6 +140,17 @@ def test_vector_mesh_checks_basis_identity(adapted_artifact, tmp_path, distribut
         }
     )
     vector = space.with_manifest(manifest).ones()
+    from frequensolve.imaging import statistics
+
+    monkeypatch.setattr(
+        statistics, "mesh_descriptor", lambda *_: {"path": path, "material": 2}
+    )
+    keep = np.arange(7) % 2 == 0
+    active = vector.space.with_support({"vp": keep})
+    np.testing.assert_allclose(active.mesh_nodes("vp"), adapted_artifact[1][keep])
+    np.testing.assert_allclose(
+        active.mesh_nodes("vp", units="km"), adapted_artifact[1][keep] / 1000
+    )
     np.testing.assert_allclose(vector.to_mesh(geometry, "vp")["vp"], 1)
     state = im.ControlState(vector.space, np.ones(7))
     state_file = state.to_file()

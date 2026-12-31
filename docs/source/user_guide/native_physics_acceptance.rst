@@ -32,7 +32,7 @@ Selecting an optional site or file format adds that feature's own extras.
      - Authoring/contract coverage only here; selected SDK-to-native acceptance remains #80.
    * - ``elastic``
      - 2, 2.5, 3
-     - This 2D case uses vertical vector forces and vertical velocity receivers. Registry additionally declares stress, strain and pressure.
+     - This 2D case uses vertical point forces and vertical velocity receivers. Registry additionally declares stress, strain and pressure.
      - Native 2D init/task/pack and reciprocity case below. Other dimensions/fields remain #80; 3D breadth is #79.
    * - ``elastic_axisym``
      - 2

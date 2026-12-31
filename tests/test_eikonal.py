@@ -203,6 +203,25 @@ def test_eikonal_job_serializes_current_sauce_contract_and_roundtrips(tmp_path):
     assert not job.validate().errors
 
 
+def test_eikonal_mesh_sizing_round_trips_and_is_validated(tmp_path):
+    _, sim, _ = _eikonal_job(tmp_path)
+    job = EikonalJob("sized", sim, mesh={"aspect_limit": 4, "speed_variation": 0.05})
+    payload = job.eikonal.to_fs()
+    assert payload["mesh"] == {"aspect_limit": 4, "speed_variation": 0.05}
+    assert EikonalConfig.from_fs(payload).to_fs() == payload
+    assert "mesh" not in EikonalConfig().to_fs()
+    assert job.eikonal.with_updates(mesh={"aspect_limit": 2}).to_fs()["mesh"] == {
+        "aspect_limit": 2
+    }
+    for bad, match in [
+        ({"aspect_limit": 0.5}, "at least 1"),
+        ({"speed_variation": 0}, "speed_variation"),
+        ({"hmax": 1}, "hmax"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            EikonalConfig(mesh=bad)
+
+
 def test_eikonal_config_validates_contract_combinations(tmp_path):
     config = EikonalConfig(
         sources=EikonalSources.explicit([{"name": "source", "coordinates": [0.0, 0.0]}])
@@ -218,6 +237,35 @@ def test_eikonal_config_validates_contract_combinations(tmp_path):
     sim.physics = "elastic"
     with pytest.raises(ValueError, match="acoustic"):
         EikonalJob("bad", sim)
+
+    _, sim, _ = _eikonal_job(tmp_path)
+    job = EikonalJob(
+        "receiver_batch",
+        sim,
+        receivers=EikonalReceivers.acquisition(["surface"]),
+        solver={"batch_size": 64, "source_order": "input"},
+        products={"field": False, "characteristics": False},
+    )
+    assert job.max_ranks_per_task is None
+    assert job.eikonal.to_fs()["solver"]["batch_size"] == 64
+    assert job.eikonal.to_fs()["solver"]["source_order"] == "input"
+    job.eikonal = job.eikonal.with_updates(
+        products={"field": True, "characteristics": False}
+    )
+    assert job.max_ranks_per_task == 1
+    for size in (0, 65, True, 2.5):
+        with pytest.raises(ValueError, match="batch_size"):
+            EikonalConfig(solver={"batch_size": size})
+    with pytest.raises(ValueError, match="source_order"):
+        EikonalConfig(solver={"source_order": "reverse"})
+    for field in ("rel_tolerance", "tie_tolerance"):
+        with pytest.raises(ValueError, match=field):
+            EikonalConfig(solver={field: {"value": 1e-4, "units": "s"}})
+        with pytest.raises(ValueError, match=field):
+            EikonalConfig(solver={field: 10**1000})
+    for field in ("max_waves", "max_updates"):
+        with pytest.raises(ValueError, match=field):
+            EikonalConfig(solver={field: 2**31})
 
 
 def test_eikonal_results_read_fields_receiver_times_and_characteristics(tmp_path):

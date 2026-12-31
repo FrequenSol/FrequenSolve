@@ -322,13 +322,13 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "solve_on_values",
+        "solver_values",
         "precision_values",
         "defaults",
         "additional_fields_status"
       ],
       "properties": {
-        "solve_on_values": {
+        "solver_values": {
           "$ref": "#/$defs/nonEmptyStringArray"
         },
         "precision_values": {
@@ -338,17 +338,24 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "solve_on",
+            "solver",
             "max_iter",
             "tolerance",
             "precision"
           ],
           "properties": {
-            "solve_on": {
+            "solver": {
               "$ref": "#/$defs/nonEmptyString"
             },
+            "mode": {
+              "const": "fast",
+              "default": "fast"
+            },
             "max_iter": {
-              "type": "integer",
+              "type": [
+                "integer",
+                "null"
+              ],
               "minimum": 1
             },
             "tolerance": {
@@ -364,6 +371,9 @@
           }
         },
         "tolerance_guidance": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "solver_guidance": {
           "$ref": "#/$defs/nonEmptyString"
         },
         "additional_fields_status": {
@@ -913,8 +923,6 @@
             "mesh",
             "boundary_conditions",
             "acquisition",
-            "discretization",
-            "solver",
             "job"
           ],
           "properties": {
@@ -922,9 +930,7 @@
               "type": "object",
               "additionalProperties": false,
               "required": [
-                "name",
-                "pretty_name",
-                "load_if_exists"
+                "name"
               ],
               "properties": {
                 "name": {
@@ -1052,8 +1058,7 @@
               "required": [
                 "type",
                 "n",
-                "adapt",
-                "source_grading"
+                "adapt"
               ],
               "properties": {
                 "type": {
@@ -1071,10 +1076,7 @@
                   "type": "object",
                   "additionalProperties": false,
                   "required": [
-                    "elems_per_wave",
-                    "order",
-                    "f_low",
-                    "f_high"
+                    "elems_per_wave"
                   ],
                   "properties": {
                     "elems_per_wave": {
@@ -1100,7 +1102,6 @@
                   "additionalProperties": false,
                   "required": [
                     "d1",
-                    "d0",
                     "factor"
                   ],
                   "properties": {
@@ -1201,7 +1202,6 @@
                   "additionalProperties": false,
                   "required": [
                     "name",
-                    "device_name",
                     "component",
                     "coordinate_line"
                   ],
@@ -1285,16 +1285,10 @@
             "solver": {
               "type": "object",
               "additionalProperties": false,
-              "required": [
-                "tolerance",
-                "grids"
-              ],
               "properties": {
-                "solve_on": {
-                  "enum": [
-                    "final",
-                    "all"
-                  ]
+                "solver": {
+                  "type": "string",
+                  "pattern": "^(auto|mumps|pcg|gmres|gmres\\([1-9][0-9]*\\)|shifted_laplace|mr)$"
                 },
                 "max_iter": {
                   "type": "integer",
@@ -1354,10 +1348,7 @@
                         "type": "object",
                         "additionalProperties": false,
                         "required": [
-                          "name",
-                          "fields",
-                          "properties",
-                          "upscale"
+                          "fields"
                         ],
                         "properties": {
                           "name": {

@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import io
 import json
 import logging
 import os
@@ -40,6 +41,7 @@ from frequensolve.orchestrator.utils.pool import PoolStatus
 from frequensolve.orchestrator.utils.progress import status_table_html, wait_all
 from frequensolve.project.project import Project
 from frequensolve.simulation.jobs import EikonalJob, FrequencyDomainJob
+from frequensolve.simulation.outputs import VtkOutput
 
 pytestmark = [pytest.mark.unit, pytest.mark.hpc_hermetic]
 
@@ -478,7 +480,8 @@ def test_run_handle_wait_prints_status_output_by_default(capsys):
     run.wait(timeout=1.0, poll_interval=0.0)
 
     captured = capsys.readouterr()
-    assert "\033[38;5;244mDummyBaseSite: \033[38;5;40mcompleted\033[0m" in captured.out
+    assert "DummyBaseSite: completed" in captured.out
+    assert "\033[" not in captured.out
 
 
 def test_skipped_run_handle_prints_status_by_default(capsys):
@@ -487,10 +490,43 @@ def test_skipped_run_handle_prints_status_by_default(capsys):
     RunHandle.skipped(site, DummyJob())
 
     captured = capsys.readouterr()
-    assert (
-        "\033[38;5;244mDummyBaseSite: \033[38;5;244mskipped\033[0m - Run is current"
-        in captured.out
+    assert "DummyBaseSite: skipped - Run is current" in captured.out
+    assert "\033[" not in captured.out
+
+
+class _TerminalStdout(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def test_status_is_coloured_only_on_a_terminal(monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    terminal = _TerminalStdout()
+    monkeypatch.setattr(sys, "stdout", terminal)
+
+    RunHandle.skipped(DummyBaseSite(verbose=False), DummyJob())
+
+    assert terminal.getvalue() == (
+        "\033[38;5;244mDummyBaseSite: \033[38;5;244mskipped\033[0m - Run is current\n"
     )
+
+
+def test_status_is_plain_in_notebooks_and_with_no_color(monkeypatch):
+    import frequensolve.orchestrator.sites.base as base
+
+    terminal = _TerminalStdout()
+    monkeypatch.setattr(sys, "stdout", terminal)
+    monkeypatch.setattr(base, "_check_if_notebook", lambda: True)
+    # A notebook shows a skipped run in the run table at wait(), not at submit.
+    RunHandle.skipped(DummyBaseSite(verbose=False), DummyJob())
+    assert terminal.getvalue() == ""
+    skipped = JobStatus(state="skipped", return_code=0, message="Run is current")
+    DummyBaseSite(verbose=False)._emit_status(skipped)
+    monkeypatch.setattr(base, "_check_if_notebook", lambda: False)
+    monkeypatch.setenv("NO_COLOR", "1")
+    RunHandle.skipped(DummyBaseSite(verbose=False), DummyJob())
+
+    assert terminal.getvalue() == "DummyBaseSite: skipped - Run is current\n" * 2
 
 
 def test_run_handle_cancel_delegates_to_site():
@@ -1227,7 +1263,8 @@ def test_adaptive_slurm_mpi_health_failure_is_typed_and_stops_before_sizing(
         cores_per_node=8,
         memory_per_node=1024,
     )
-    site = DummySlurmSite("project/run", config=config)
+    # No solver installation exists on this host to select a runtime from.
+    site = DummySlurmSite("project/run", config=config, solver_runtime=False)
     output = tmp_path / "logs"
     script = site._sweep_SLURM_script(
         n_tasks=1,
@@ -1269,6 +1306,7 @@ def test_adaptive_slurm_mpi_health_failure_is_typed_and_stops_before_sizing(
 
 _SWEEP_SOLVER = """\
 #!{python}
+import hashlib
 import json
 import os
 import sys
@@ -1290,6 +1328,34 @@ elif "--pack" in args:
     step, run_dir = "pack", run_root / "operations" / "pack"
 else:
     step, run_dir = "init", run_root / "operations" / "init"
+if "--sizing" in args and job.get("count"):
+    Path(args[args.index("--sizing") + 1]).write_text(
+        json.dumps({{"task": [{{"memory": "1 GB"}}] * job["count"]}})
+    )
+if step == "task" and os.environ["FAKE_FAIL_STEP"] not in ("task", "missing"):
+    run_dir.mkdir(parents=True, exist_ok=True)
+    failed = os.environ["FAKE_FAIL_STEP"] == "numerical"
+    digest = hashlib.sha256(Path(args[args.index("--job") + 1]).read_bytes()).hexdigest()
+    if os.environ["FAKE_FAIL_STEP"] == "stale":
+        digest = "0" * 64
+    artifact = run_root.parent / ("image-" + run_dir.name)
+    if os.environ["FAKE_FAIL_STEP"] == "escaped":
+        source = run_root.parent.parent / "external"
+        source.write_bytes(b"data")
+        artifact.symlink_to(source)
+    else:
+        artifact.write_bytes(b"" if os.environ["FAKE_FAIL_STEP"] == "empty" else b"data")
+    artifacts = [{{"role": "image", "retention": "durable", "path": artifact.name,
+                  "bytes": 5 if os.environ["FAKE_FAIL_STEP"] == "truncated" else artifact.stat().st_size}}]
+    (run_dir / "result.json").write_text(json.dumps({{
+        "schema": "fs-task-result-2",
+        "partition": {{"task": int(args[args.index("--task") + 1]), "task_count": job.get("count", 1)}},
+        "artifacts": [] if os.environ["FAKE_FAIL_STEP"] == "uncatalogued" else artifacts,
+        "fingerprints": {{"job": "sha256:" + digest, "compatibility": "sha256:" + "2"*64}},
+        "status": {{"state": "failed" if failed else "success", "code": 2 if failed else 0}},
+        "solver": {{"convergence": {{"converged": not failed, "failure_count": int(failed),
+                                   "status": "failed" if failed else "converged"}}}},
+    }}))
 if step != os.environ["FAKE_FAIL_STEP"]:
     sys.exit(0)
 run_dir.mkdir(parents=True, exist_ok=True)
@@ -1313,10 +1379,7 @@ def _fake_slurm_allocation(monkeypatch, tmp_path, ranks):
     monkeypatch.delenv("SLURM_JOB_CPUS_PER_NODE", raising=False)
 
 
-def _run_adaptive_sweep(
-    monkeypatch, tmp_path, *, fail_step, postprocess_job, n_tasks=1, sizing_json=None
-):
-    monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
+def _prepare_adaptive_sweep(monkeypatch, tmp_path, fail_step):
     _fake_slurm_allocation(monkeypatch, tmp_path, 1)
     solver = tmp_path / "fake-solver"
     solver.write_text(_SWEEP_SOLVER.format(python=sys.executable), encoding="utf-8")
@@ -1336,6 +1399,175 @@ def _run_adaptive_sweep(
     monkeypatch.setenv("FAKE_SOLVER", str(solver))
     monkeypatch.setenv("FAKE_FAIL_STEP", fail_step)
     monkeypatch.setenv("FAKE_REASON", "observed data missing")
+    return solver, launcher, job_file
+
+
+@pytest.mark.parametrize(
+    "imaging,pack,fail_step,exit_code,final_steps",
+    [
+        (True, True, "", 0, ["--smooth", "--pack"]),
+        (True, False, "", 0, ["--smooth"]),
+        (True, True, "task", 1, []),
+        (True, True, "numerical", 1, []),
+        (True, True, "missing", 1, []),
+        (True, True, "stale", 1, []),
+        (True, True, "truncated", 1, []),
+        (True, True, "empty", 1, []),
+        (True, True, "escaped", 1, []),
+        (True, True, "uncatalogued", 1, []),
+        (True, True, "pack", 1, ["--smooth", "--pack"]),
+        (True, True, "smooth", 1, ["--smooth"]),
+        (False, True, "", 0, ["--pack"]),
+        (False, True, "task", 0, ["--pack"]),
+    ],
+)
+def test_render_allocation_postprocessing(
+    monkeypatch, tmp_path, imaging, pack, fail_step, exit_code, final_steps
+):
+    from frequensolve.adaptive import AdaptivePool, render_allocation
+
+    solver, launcher, job_file = _prepare_adaptive_sweep(
+        monkeypatch, tmp_path, fail_step
+    )
+    if imaging:
+        job_file.write_text(
+            json.dumps(
+                {
+                    **json.loads(job_file.read_text()),
+                    "_type": "ImageKernelJob",
+                    "Imaging": {},
+                }
+            )
+        )
+    output = tmp_path / "logs"
+    script = render_allocation(
+        pool=AdaptivePool(1, 1, 1, 2048, 60, "cpu-single"),
+        job_file=str(job_file),
+        run_path=str(tmp_path),
+        output=str(output),
+        executable=str(solver),
+        mpi=str(launcher),
+        mpi_args=[],
+        task_count=1,
+        imaging=imaging,
+        pack=pack,
+    )
+    completed = subprocess.run(
+        ["bash"], input=script, cwd=tmp_path, capture_output=True, text=True, timeout=60
+    )
+    assert completed.returncode == exit_code, completed.stderr
+    launches = [
+        json.loads(line)
+        for line in (tmp_path / "launches.jsonl").read_text().splitlines()
+    ]
+    expected = ["--init-no-size", "--task", *final_steps]
+    for step, args in zip(expected, launches, strict=True):
+        assert step in args
+    status = json.loads((output / "scheduler_status.json").read_text())
+    assert status["state"] == ("failed" if fail_step else "complete")
+
+
+@pytest.mark.parametrize(
+    "restored",
+    ["ok", "wrong_partition", "missing_image", "unconverged", "incompatible"],
+)
+def test_partial_imaging_retry_checks_preserved_task(monkeypatch, tmp_path, restored):
+    from frequensolve.adaptive import AdaptivePool, render_allocation
+
+    solver, launcher, job_file = _prepare_adaptive_sweep(monkeypatch, tmp_path, "")
+    job_file.write_text(
+        json.dumps(
+            {
+                **json.loads(job_file.read_text()),
+                "count": 2,
+                "preserve_task_outputs": True,
+                "_type": "ImageKernelJob",
+                "Imaging": {},
+            }
+        )
+    )
+    root = tmp_path / "results"
+    folder = root / "_fs_run/tasks/task_000001"
+    folder.mkdir(parents=True)
+    if restored != "missing_image":
+        (root / "restored").write_bytes(b"data")
+    (folder / "result.json").write_text(
+        json.dumps(
+            {
+                "schema": "fs-task-result-2",
+                "partition": {
+                    "task": 2 if restored == "wrong_partition" else 1,
+                    "task_count": 2,
+                },
+                "fingerprints": {
+                    "job": "sha256:" + "1" * 64,
+                    "compatibility": "sha256:"
+                    + ("3" if restored == "incompatible" else "2") * 64,
+                },
+                "status": {"state": "success", "code": 0},
+                "solver": {
+                    "convergence": {
+                        "converged": True,
+                        "status": "converged",
+                        "failure_count": int(restored == "unconverged"),
+                    }
+                },
+                "artifacts": [
+                    {
+                        "role": "image",
+                        "retention": "durable",
+                        "path": "restored",
+                        "bytes": 4,
+                    }
+                ],
+            }
+        )
+    )
+    script = render_allocation(
+        pool=AdaptivePool(1, 1, 1, 2048, 60, "cpu-single"),
+        job_file=str(job_file),
+        run_path=str(tmp_path),
+        output=str(tmp_path / "logs"),
+        executable=str(solver),
+        mpi=str(launcher),
+        mpi_args=[],
+        task_count=2,
+        task_indices=[2],
+        imaging=True,
+        pack=True,
+        fresh=False,
+    )
+    result = subprocess.run(
+        ["bash"], input=script, cwd=tmp_path, capture_output=True, text=True, timeout=60
+    )
+    launches = [
+        json.loads(line)
+        for line in (tmp_path / "launches.jsonl").read_text().splitlines()
+    ]
+    if restored == "ok":
+        assert result.returncode == 0, result.stderr
+        assert len(launches) == 4
+        assert launches[1][launches[1].index("--task") + 1] == "2"
+        assert "--fresh" not in launches[1]
+        assert "--smooth" in launches[2] and "--fresh" in launches[2]
+        assert "--pack" in launches[3]
+    elif restored == "incompatible":
+        assert result.returncode != 0
+        assert len(launches) == 2
+        assert "incompatible task inputs" in result.stdout + result.stderr
+    else:
+        assert result.returncode != 0
+        assert len(launches) == 1
+        assert "Restored task 1" in result.stdout + result.stderr
+
+
+def _run_adaptive_sweep(
+    monkeypatch, tmp_path, *, fail_step, postprocess_job, n_tasks=1, sizing_json=None
+):
+    monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
+    solver, launcher, job_file = _prepare_adaptive_sweep(
+        monkeypatch, tmp_path, fail_step
+    )
     config = SlurmSiteConfig(
         hostname="login.example.edu",
         queue="debug",
@@ -1346,8 +1578,8 @@ def _run_adaptive_sweep(
         cores_per_node=2,
         memory_per_node=1024,
     )
-    site = DummySlurmSite("project/run", config=config)
-    site._executable = str(solver)
+    # The fake solver is the installation: it ships no runtime script.
+    site = DummySlurmSite("project/run", config=config, solver=str(solver))
     scheduler_path = (
         Path(hpc.__file__).parent / "templates" / "sweep" / "adaptive_scheduler.py"
     )
@@ -1793,7 +2025,7 @@ def test_slurm_wait_all_polls_batch_runs_with_combined_status(
     assert "Dummy freq_b [102]: complete" in captured.out
 
 
-def test_wait_all_status_html_uses_count_columns():
+def test_wait_all_status_html_keeps_all_task_counts():
     site = DummyBaseSite()
     job = DummyJob()
     job.name = "freq_a"
@@ -1816,21 +2048,10 @@ def test_wait_all_status_html_uses_count_columns():
 
     assert "background:#ffffff" in panel
     assert "Progress" not in panel
-    for heading in (
-        "Site",
-        "Job",
-        "Job ID",
-        "State",
-        "Succeeded",
-        "Failed",
-        "Running",
-        "Pending",
-        "Total",
-    ):
-        assert heading in panel
-    for value in ("2", "1", "3", "4", "10"):
-        assert f">{value}</td>" in panel
-    assert "border-left:1px solid #d0d7de" in panel
+    assert "Job ID" in panel
+    assert "Succeeded 2/10" in panel
+    assert "Failed 1" in panel and "Running 3" in panel and "Pending 4" in panel
+    assert "flex-wrap:wrap" in panel
     assert "background:#052e16" not in panel
 
 
@@ -2109,8 +2330,7 @@ def test_slurm_batch_poll_includes_already_current_tasks(monkeypatch):
         "submitted_total": 71,
         "includes_current_tasks": True,
     }
-    assert ">20</td>" in panel
-    assert ">90</td>" in panel
+    assert "Succeeded 20/90" in panel
 
 
 def test_slurm_batch_poll_ignores_scheduler_status_while_pending(monkeypatch):
@@ -2362,7 +2582,8 @@ def test_eikonal_batch_caps_initialization_and_task_launches(monkeypatch, tmp_pa
     launcher.chmod(0o755)
     monkeypatch.setenv("LAUNCH_LOG", str(calls))
     monkeypatch.setenv("SLURM_JOB_ID", "123")
-    site = DummySlurmSite("project/run", solver_policy="off")
+    # No solver installation exists on this host to select a runtime from.
+    site = DummySlurmSite("project/run", solver_policy="off", solver_runtime=False)
     site.config.mpi_wrapper = str(launcher)
     site.config.launcher_args = ("--fake-launch",)
     monkeypatch.setattr(site, "_sync_project", lambda project: None)
@@ -2443,6 +2664,236 @@ def test_selected_dispatcher_exports_its_installation_after_modules(monkeypatch)
     assert lines.index(export) > lines.index("module load old/solver")
 
 
+def _runtime_site(monkeypatch, tmp_path, script=None, *, executable=True, **kwargs):
+    """Return a site whose solver installation optionally ships runtime/env.sh."""
+
+    monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
+    monkeypatch.setattr(hpc, "_SOLVER_RUNTIME_RETRY_SECONDS", 0)
+    install = tmp_path / "install"
+    install.mkdir()
+    if executable:
+        solver = install / "FS_seismic"
+        solver.write_text("#!/bin/sh\n")
+        solver.chmod(0o755)
+    if script is not None:
+        (install / "runtime").mkdir()
+        (install / "runtime" / "env.sh").write_text(script)
+    return DummySlurmSite(
+        "project/run",
+        solver=str(install / "FS_seismic"),
+        modules=["intel/25.1", "impi/21.15"],
+        environment={"SITE_VALUE": "site"},
+        **kwargs,
+    )
+
+
+def _run_runtime_setup(lines, tmp_path, *, chained=False):
+    """Run setup lines as a ``set -euo pipefail`` job or a login ``&&`` chain."""
+
+    modules_log = tmp_path / "modules.log"
+    report = (
+        'printf "%s|%s|%s|%s\\n" "${RUNTIME_MARK:-}" "${I_MPI_ROOT:-}" '
+        '"${KMP_BLOCKTIME:-}" "${SITE_VALUE:-}"'
+    )
+    nounset = '( : "$FS_NEVER_SET" ) 2>/dev/null && echo nounset=off || echo nounset=on'
+    stub = f'module() {{ printf "%s\\n" "$*" >> {modules_log}; }}'
+    if chained:
+        script = "\n".join([stub, " && ".join([*lines, report])])
+    else:
+        script = "\n".join(["set -euo pipefail", stub, *lines, report, nounset])
+    completed = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=False
+    )
+    loaded = modules_log.read_text().splitlines() if modules_log.exists() else []
+    return completed, loaded
+
+
+def test_solver_runtime_script_replaces_the_module_runtime(monkeypatch, tmp_path):
+    site = _runtime_site(
+        monkeypatch,
+        tmp_path,
+        # Toolchain scripts read unset variables (Lmod does too).
+        script='export RUNTIME_MARK="gnu${FS_RUNTIME_UNSET_PROBE}"\n',
+        solver_runtime=True,
+    )
+    lines = site._runtime_setup_lines({"KMP_BLOCKTIME": "0"}, {"I_MPI_ROOT": "/impi"})
+
+    completed, loaded = _run_runtime_setup(lines, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    # The partition and site environments still apply; the module runtime does not.
+    assert completed.stdout.splitlines() == ["gnu||0|site", "nounset=on"]
+    assert loaded == []
+    assert "FrequenSolve solver runtime:" in completed.stderr
+
+
+def test_installations_without_a_runtime_script_load_the_modules(monkeypatch, tmp_path):
+    site = _runtime_site(monkeypatch, tmp_path, solver_runtime=True)
+    lines = site._runtime_setup_lines({"KMP_BLOCKTIME": "0"}, {"I_MPI_ROOT": "/impi"})
+
+    completed, loaded = _run_runtime_setup(lines, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.splitlines() == ["|/impi|0|site", "nounset=on"]
+    assert loaded == ["load intel/25.1", "load impi/21.15", "list"]
+
+
+@pytest.mark.parametrize("chained", [False, True])
+def test_a_failing_runtime_script_stops_jobs_and_probes(monkeypatch, tmp_path, chained):
+    site = _runtime_site(
+        monkeypatch,
+        tmp_path,
+        script='echo "icpx not found" >&2\nreturn 1\n',
+        solver_runtime=True,
+    )
+
+    completed, loaded = _run_runtime_setup(
+        site._runtime_setup_lines(), tmp_path, chained=chained
+    )
+
+    assert completed.returncode != 0
+    assert completed.stdout == ""
+    assert "icpx not found" in completed.stderr
+    assert loaded == []
+
+
+@pytest.mark.parametrize("chained", [False, True])
+def test_an_unreadable_runtime_script_fails_instead_of_loading_modules(
+    monkeypatch, tmp_path, chained
+):
+    site = _runtime_site(
+        monkeypatch, tmp_path, script="export RUNTIME_MARK=gnu\n", solver_runtime=True
+    )
+    script = tmp_path / "install" / "runtime" / "env.sh"
+    script.chmod(0)
+    if os.access(script, os.R_OK):
+        pytest.skip("file permissions do not restrict this user")
+
+    completed, loaded = _run_runtime_setup(
+        site._runtime_setup_lines(), tmp_path, chained=chained
+    )
+
+    assert completed.returncode != 0
+    assert completed.stdout == ""
+    assert "cannot read the solver runtime" in completed.stderr
+    assert loaded == []
+
+
+@pytest.mark.parametrize("chained", [False, True])
+def test_an_unreachable_installation_fails_instead_of_loading_modules(
+    monkeypatch, tmp_path, chained
+):
+    # A file system that has dropped off the node hides the executable and the
+    # runtime script alike.
+    site = _runtime_site(monkeypatch, tmp_path, executable=False, solver_runtime=True)
+
+    completed, loaded = _run_runtime_setup(
+        site._runtime_setup_lines(), tmp_path, chained=chained
+    )
+
+    assert completed.returncode != 0
+    assert completed.stdout == ""
+    assert "cannot reach the solver" in completed.stderr
+    assert loaded == []
+
+
+def test_a_runtime_script_that_returns_during_the_wait_is_used(monkeypatch, tmp_path):
+    site = _runtime_site(
+        monkeypatch, tmp_path, script="export RUNTIME_MARK=gnu\n", solver_runtime=True
+    )
+    script = tmp_path / "install" / "runtime" / "env.sh"
+    script.chmod(0)
+    if os.access(script, os.R_OK):
+        pytest.skip("file permissions do not restrict this user")
+    lines = site._runtime_setup_lines()
+    # The first wait restores the file system.
+    restore = f"sleep() {{ chmod 644 {script}; }}"
+
+    completed, loaded = _run_runtime_setup([restore, *lines], tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.splitlines()[0].startswith("gnu|")
+    assert loaded == []
+
+
+def test_explicit_modules_ignore_a_runtime_script_by_default(monkeypatch, tmp_path):
+    site = _runtime_site(monkeypatch, tmp_path, script="export RUNTIME_MARK=gnu\n")
+
+    assert site.solver_runtime is False
+    completed, loaded = _run_runtime_setup(
+        site._runtime_setup_lines(None, {"I_MPI_ROOT": "/impi"}), tmp_path
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.splitlines()[0] == "|/impi|20ms|site"
+    assert loaded == ["load intel/25.1", "load impi/21.15", "list"]
+
+
+@pytest.mark.parametrize(
+    "partition, solver_runtime, override, expected",
+    [
+        ("pvc", True, None, "0"),
+        ("pvc", False, None, "0"),
+        ("pvc", True, "1", "1"),
+        ("spr", True, None, None),
+    ],
+)
+def test_stampede3_mpi_pipeline_in_job_environments(
+    monkeypatch, partition, solver_runtime, override, expected
+):
+    from frequensolve.orchestrator.sites.hpc.curvature import SlurmCurvatureRunner
+
+    monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
+    monkeypatch.setattr(DummySlurmSite, "config_cls", Stampede3Config)
+    name = "I_MPI_OFFLOAD_PIPELINE"
+    site = DummySlurmSite(
+        config=Stampede3Config(partition),
+        default_queue=partition,
+        solver_runtime=solver_runtime,
+        environment={} if override is None else {name: override},
+    )
+    sweep = site._sweep_SLURM_script(
+        n_tasks=1, n_nodes=2, stdout="/scratch/user/logs", duration="00:10:00"
+    )
+    _, session = site.session(nodes=2, ranks_per_node=8, duration="00:10:00")._plan()
+    curvature = SlurmCurvatureRunner(site)._script(
+        Path("/scratch/user/request"),
+        ranks=16,
+        threads=12,
+        queue=partition,
+        name="test",
+        launch_log="launch.log",
+        n_nodes=2,
+        ranks_per_node=8,
+        cpus_per_task=None,
+        duration="00:10:00",
+        account=None,
+        notify_on=None,
+        notify_email=None,
+    )
+    for setup in (sweep.splitlines(), session.runtime_setup, curvature.splitlines()):
+        exports = [line for line in setup if line.startswith(f"export {name}=")]
+        assert exports == ([] if expected is None else [f"export {name}={expected}"])
+
+
+def test_stampede3_pvc_mpi_runtime_belongs_to_the_preset_modules(monkeypatch):
+    monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
+    monkeypatch.setattr(DummySlurmSite, "config_cls", Stampede3Config)
+    site = DummySlurmSite(config=Stampede3Config("pvc"), default_queue="pvc")
+
+    script = site._sweep_SLURM_script(
+        n_tasks=1, n_nodes=1, stdout="/scratch/user/logs", duration="00:10:00"
+    )
+    runtime = next(line for line in script.splitlines() if "runtime/env.sh" in line)
+
+    # The Intel MPI runtime override is part of the module fallback only.
+    assert "export I_MPI_ROOT=" in runtime
+    assert "export I_MPI_OFFLOAD=1" in runtime
+    assert not any(
+        line.startswith("export I_MPI_ROOT=") for line in script.splitlines()
+    )
+
+
 def test_dispatcher_backend_override_remains_explicit(monkeypatch):
     monkeypatch.setattr(hpc, "SSHClientClass", DummySSHClientClass)
     site = DummySlurmSite(
@@ -2484,6 +2935,21 @@ def test_launch_scripts_survive_interleaved_submissions(monkeypatch, tmp_path):
         "second",
         "first",
     ]
+
+
+@pytest.mark.parametrize("suffix", [".pvd", ".pvtu", ".vtp", ".vtu"])
+def test_fetch_visualization_index(tmp_path, suffix):
+    simulation = Project(name="indexed", path=tmp_path).new_simulation(
+        name="simulation", physics="acoustic", dimension=2
+    )
+    job = FrequencyDomainJob("forward", simulation, [4.0])
+    if suffix in (".pvd", ".pvtu"):
+        job += VtkOutput.domain(name="snapshot", fields=["pressure"])
+    site = object.__new__(SlurmSite)
+    calls = []
+    site.fetch_vtk = calls.append
+    site.fetch_output_files(job, suffix=suffix)
+    assert calls == [job]
 
 
 def test_fetch_traces_requests_native_packed_products(monkeypatch, tmp_path):

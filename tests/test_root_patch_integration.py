@@ -45,9 +45,19 @@ def _solver(dimension):
 
 
 def _parent(
-    tmp_path, dimension, physics, *, curved=False, root_columns=4, mesh_space=None
+    tmp_path,
+    dimension,
+    physics,
+    *,
+    curved=False,
+    root_columns=4,
+    mesh_space=None,
+    project=None,
 ):
-    project = Project(name="patches", path=tmp_path / "project", load_if_exists=False)
+    if project is None:
+        project = Project(
+            name="patches", path=tmp_path / "project", load_if_exists=False
+        )
     simulation = project.new_simulation(
         name="parent", dimension=dimension, physics=physics
     )

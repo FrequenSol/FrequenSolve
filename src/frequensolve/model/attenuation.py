@@ -11,6 +11,7 @@ from typing import Any, Dict, Literal, Mapping, Optional, Union, cast
 import numpy as np
 
 from frequensolve.units import (
+    contract_quantity,
     is_quantity,
     quantity_to_fs,
     unit_expression,
@@ -25,9 +26,16 @@ __all__ = ["AttenuationConfig", "AttenuationModel"]
 
 
 _SUPPORTED_MODELS = frozenset({"kjartansson", "gsls", "none"})
-_REFERENCE_FREQUENCY_KEYS = ("reference_frequency", "f0", "f_ref")
-_GSLS_KEYS = ("mechanisms", "frequency_min", "frequency_max", "fit_tolerance")
+_REFERENCE_FREQUENCY_KEYS = ("f_ref", "reference_frequency", "f0")
+_GSLS_FIELDS = {
+    "mechanisms": "mechanisms",
+    "frequency_min": "f_min",
+    "frequency_max": "f_max",
+    "fit_tolerance": "fit_tolerance",
+}
 _GSLS_MAX_MECHANISMS = 16
+# Sauce's reference frequency for every attenuation law when none is given.
+_DEFAULT_REFERENCE_HZ = 10.0
 
 
 @dataclass(init=False)
@@ -37,41 +45,42 @@ class AttenuationConfig(ExtraFieldsMixin):
     Args:
         model: Attenuation model name. Names are case-insensitive. Supported
             values are ``"kjartansson"`` (the solver default, frequency-domain
-            constant-Q), ``"gsls"`` (transient generalized standard linear
-            solid relaxation, ``TransientJob`` only) and ``"none"``.
-        reference_frequency: Positive scalar reference frequency at which the
+            constant-Q), ``"gsls"`` (generalized standard linear solid relaxation
+            for transient jobs and anisotropic acoustic forward jobs) and ``"none"``.
+        f_ref: Positive scalar reference frequency at which the
             real-valued material parameters (phase velocities) are defined.
             Bare values are interpreted as hertz. Pint quantities and
             ``{"value": ..., "units": ...}`` mappings must have
-            frequency-compatible units. When omitted, the solver default is
-            10 Hz for ``"kjartansson"`` and the geometric band centre
-            ``sqrt(frequency_min * frequency_max)`` for ``"gsls"``.
+            frequency-compatible units. When omitted, the solver uses 10 Hz
+            for every model, so a ``"gsls"`` band must then contain 10 Hz.
         mechanisms: GSLS only. Number of relaxation mechanisms, an integer in
             ``1..16``. When omitted, the solver default (3) is used.
-        frequency_min: GSLS only, required. Lower edge of the physical fitting
-            band, accepted in the same forms as ``reference_frequency``.
-        frequency_max: GSLS only, required. Upper edge of the physical fitting
-            band; must exceed ``frequency_min``.
+        f_min: GSLS only, required. Lower edge of the physical fitting
+            band, accepted in the same forms as ``f_ref``. The
+            band must contain the reference frequency (10 Hz when omitted).
+        f_max: GSLS only, required. Upper edge of the physical fitting
+            band. Must exceed ``f_min``.
         fit_tolerance: GSLS only. Bound on the sampled relative inverse-Q
             fitting error, in ``(0, 1)``. When omitted, the solver default
             (0.15) is used.
-        f0: Alias for ``reference_frequency``.
-        f_ref: Alias for ``reference_frequency``.
+        reference_frequency: Compatibility alias for ``f_ref``.
+        frequency_min: Compatibility alias for ``f_min``.
+        frequency_max: Compatibility alias for ``f_max``.
+        f0: Compatibility alias for ``f_ref``.
         extra: Additional solver fields preserved on round trip.
         **kwargs: Additional solver fields preserved on round trip.
 
     Raises:
         ValueError: If a supplied field is out of range, or, for ``"gsls"``,
-            if the band is inverted or the reference frequency lies outside
-            it. A missing GSLS band is reported by :meth:`from_fs`,
+            if the band is inverted or the reference frequency (10 Hz when
+            omitted) lies outside it. A missing GSLS band is reported by :meth:`from_fs`,
             :meth:`to_fs` and :meth:`validate` rather than the constructor so
             that a model can select ``"gsls"`` before its band is attached.
         TypeError: If a supplied field has the wrong type.
 
     Notes:
-        ``reference_frequency``, ``f0``, and ``f_ref`` are mutually exclusive.
-        FrequenSolve accepts every solver alias but always exports the canonical
-        ``reference_frequency`` key.
+        Specify each frequency only once. The solver keys remain
+        ``reference_frequency``, ``frequency_min`` and ``frequency_max``.
 
         GSLS band and fit fields are exported only when ``model == "gsls"``;
         they are never written for ``"kjartansson"`` or ``"none"``. For
@@ -86,79 +95,74 @@ class AttenuationConfig(ExtraFieldsMixin):
     """
 
     model: AttenuationModel = "kjartansson"
-    reference_frequency: Optional[Any] = None
+    f_ref: Optional[Any] = None
     mechanisms: Optional[int] = None
-    frequency_min: Optional[Any] = None
-    frequency_max: Optional[Any] = None
+    f_min: Optional[Any] = None
+    f_max: Optional[Any] = None
     fit_tolerance: Optional[float] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
         self,
         model: str = "kjartansson",
-        reference_frequency: Optional[Any] = None,
+        f_ref: Optional[Any] = None,
         *,
         mechanisms: Optional[int] = None,
+        f_min: Optional[Any] = None,
+        f_max: Optional[Any] = None,
+        fit_tolerance: Optional[float] = None,
+        reference_frequency: Optional[Any] = None,
         frequency_min: Optional[Any] = None,
         frequency_max: Optional[Any] = None,
-        fit_tolerance: Optional[float] = None,
         f0: Optional[Any] = None,
-        f_ref: Optional[Any] = None,
         extra: Optional[Mapping[str, Any]] = None,
         **kwargs: Any,
     ) -> None:
-        provided = [
-            ("reference_frequency", reference_frequency),
-            ("f0", f0),
-            ("f_ref", f_ref),
-        ]
-        provided = [(name, value) for name, value in provided if value is not None]
-        if len(provided) > 1:
-            names = ", ".join(name for name, _ in provided)
-            raise ValueError(
-                "Specify only one of reference_frequency, f0, or f_ref; "
-                f"received {names}"
-            )
-
         self.model = _normalize_model(model)
-        self.reference_frequency = (
-            _normalize_reference_frequency(provided[0][1]) if provided else None
+        reference = _one_frequency(
+            f_ref=f_ref, reference_frequency=reference_frequency, f0=f0
+        )
+        self.f_ref = (
+            _normalize_reference_frequency(reference, "f_ref")
+            if reference is not None
+            else None
         )
         self._init_extra(extra, **kwargs)
 
         typed = {
             "mechanisms": mechanisms,
-            "frequency_min": frequency_min,
-            "frequency_max": frequency_max,
+            "f_min": _one_frequency(f_min=f_min, frequency_min=frequency_min),
+            "f_max": _one_frequency(f_max=f_max, frequency_max=frequency_max),
             "fit_tolerance": fit_tolerance,
         }
         if self.model == "gsls":
-            for key in _GSLS_KEYS:
+            for key in (*_GSLS_FIELDS, "f_min", "f_max"):
                 if key not in self.extra:
                     continue
+                attr = _GSLS_FIELDS.get(key, key)
                 value = self.extra.pop(key)
-                if typed[key] is not None:
+                if typed[attr] is not None:
                     raise ValueError(
-                        f"attenuation {key} was given both as a typed field "
-                        "and in extra"
+                        f"Specify only one value for attenuation {attr}. "
+                        "The field appears in both inputs"
                     )
                 if value is None:
-                    raise TypeError(f"attenuation {key} must not be null")
-                typed[key] = value
+                    raise TypeError(f"attenuation {attr} must not be null")
+                typed[attr] = value
 
         self.mechanisms = (
             _normalize_mechanisms(typed["mechanisms"])
             if typed["mechanisms"] is not None
             else None
         )
-        self.frequency_min = (
-            _normalize_reference_frequency(typed["frequency_min"], "frequency_min")
-            if typed["frequency_min"] is not None
+        self.f_min = (
+            _normalize_reference_frequency(typed["f_min"], "f_min")
+            if typed["f_min"] is not None
             else None
         )
-        self.frequency_max = (
-            _normalize_reference_frequency(typed["frequency_max"], "frequency_max")
-            if typed["frequency_max"] is not None
+        self.f_max = (
+            _normalize_reference_frequency(typed["f_max"], "f_max")
+            if typed["f_max"] is not None
             else None
         )
         self.fit_tolerance = (
@@ -168,6 +172,35 @@ class AttenuationConfig(ExtraFieldsMixin):
         )
         if self.model == "gsls":
             self._check_gsls(require_band=False)
+
+    @property
+    def reference_frequency(self) -> Optional[Any]:
+        """Compatibility alias for ``f_ref``."""
+        return self.f_ref
+
+    @reference_frequency.setter
+    def reference_frequency(self, value: Optional[Any]) -> None:
+        self.f_ref = value
+
+    f0 = reference_frequency
+
+    @property
+    def frequency_min(self) -> Optional[Any]:
+        """Compatibility alias for ``f_min``."""
+        return self.f_min
+
+    @frequency_min.setter
+    def frequency_min(self, value: Optional[Any]) -> None:
+        self.f_min = value
+
+    @property
+    def frequency_max(self) -> Optional[Any]:
+        """Compatibility alias for ``f_max``."""
+        return self.f_max
+
+    @frequency_max.setter
+    def frequency_max(self, value: Optional[Any]) -> None:
+        self.f_max = value
 
     def validate(self) -> None:
         """Validate the configuration as the solver will read it.
@@ -180,8 +213,13 @@ class AttenuationConfig(ExtraFieldsMixin):
         """
 
         model = _normalize_model(self.model)
-        if self.reference_frequency is not None:
-            _normalize_reference_frequency(self.reference_frequency)
+        reserved = self.extra.keys() & {*_REFERENCE_FREQUENCY_KEYS, "f_min", "f_max"}
+        if reserved:
+            raise ValueError(
+                f"Set attenuation {', '.join(sorted(reserved))} directly instead of in extra"
+            )
+        if self.f_ref is not None:
+            _normalize_reference_frequency(self.f_ref, "f_ref")
         if model != "gsls":
             return
         if self.mechanisms is not None:
@@ -191,32 +229,35 @@ class AttenuationConfig(ExtraFieldsMixin):
         self._check_gsls(require_band=True)
 
     def _check_gsls(self, *, require_band: bool) -> None:
-        missing = [
-            name
-            for name in ("frequency_min", "frequency_max")
-            if getattr(self, name) is None
-        ]
+        missing = [name for name in ("f_min", "f_max") if getattr(self, name) is None]
         if missing:
             if require_band:
                 raise ValueError(
-                    "gsls attenuation requires frequency_min and frequency_max "
-                    "in Hz; missing " + ", ".join(missing)
+                    "gsls attenuation requires f_min and f_max "
+                    "in Hz, missing " + ", ".join(missing)
                 )
             return
-        low = _frequency_hz(self.frequency_min, "frequency_min")
-        high = _frequency_hz(self.frequency_max, "frequency_max")
+        low = _frequency_hz(self.f_min, "f_min")
+        high = _frequency_hz(self.f_max, "f_max")
         if not low < high:
             raise ValueError(
-                "gsls attenuation requires frequency_min < frequency_max; "
+                "gsls attenuation requires f_min < f_max, "
                 f"received {low:g} Hz and {high:g} Hz"
             )
-        if self.reference_frequency is not None:
-            reference = _frequency_hz(self.reference_frequency)
-            if not low <= reference <= high:
+        if self.f_ref is None:
+            if not low <= _DEFAULT_REFERENCE_HZ <= high:
                 raise ValueError(
-                    "gsls attenuation reference_frequency must lie in the band "
-                    f"[{low:g}, {high:g}] Hz; received {reference:g} Hz"
+                    "gsls attenuation f_ref defaults to "
+                    f"{_DEFAULT_REFERENCE_HZ:g} Hz, outside the band "
+                    f"[{low:g}, {high:g}] Hz. Set f_ref within it"
                 )
+            return
+        reference = _frequency_hz(self.f_ref, "f_ref")
+        if not low <= reference <= high:
+            raise ValueError(
+                "gsls attenuation f_ref must lie in the band "
+                f"[{low:g}, {high:g}] Hz, received {reference:g} Hz"
+            )
 
     @classmethod
     def from_fs(cls, data: Mapping[str, Any]) -> "AttenuationConfig":
@@ -229,7 +270,7 @@ class AttenuationConfig(ExtraFieldsMixin):
             Normalized attenuation configuration.
 
         Raises:
-            ValueError: If multiple reference-frequency aliases are present, or
+            ValueError: If multiple aliases for a frequency are present, or
                 a ``"gsls"`` payload is incomplete or inconsistent.
         """
         payload = copy.deepcopy(dict(data))
@@ -237,8 +278,8 @@ class AttenuationConfig(ExtraFieldsMixin):
         if len(reference_keys) > 1:
             names = ", ".join(reference_keys)
             raise ValueError(
-                "Attenuation accepts only one of reference_frequency, f0, or "
-                f"f_ref; received {names}"
+                "Attenuation accepts only one of f_ref, reference_frequency, or "
+                f"f0. Received {names}"
             )
 
         model = payload.pop("model", "kjartansson")
@@ -247,7 +288,7 @@ class AttenuationConfig(ExtraFieldsMixin):
             raise TypeError("attenuation reference_frequency must be a positive scalar")
         config = cls(
             model=model,
-            reference_frequency=reference_frequency,
+            f_ref=reference_frequency,
             extra=payload,
         )
         config.validate()
@@ -269,27 +310,16 @@ class AttenuationConfig(ExtraFieldsMixin):
         self.validate()
         model = _normalize_model(self.model)
         payload: Dict[str, Any] = {"model": model}
-        if self.reference_frequency is not None:
-            payload["reference_frequency"] = _frequency_to_fs(self.reference_frequency)
+        if self.f_ref is not None:
+            payload["reference_frequency"] = _frequency_to_fs(self.f_ref, "f_ref")
         if model == "gsls":
             if self.mechanisms is not None:
                 payload["mechanisms"] = _normalize_mechanisms(self.mechanisms)
-            payload["frequency_min"] = _frequency_to_fs(
-                self.frequency_min, "frequency_min"
-            )
-            payload["frequency_max"] = _frequency_to_fs(
-                self.frequency_max, "frequency_max"
-            )
+            payload["frequency_min"] = _frequency_to_fs(self.f_min, "f_min")
+            payload["frequency_max"] = _frequency_to_fs(self.f_max, "f_max")
             if self.fit_tolerance is not None:
                 payload["fit_tolerance"] = _normalize_fit_tolerance(self.fit_tolerance)
 
-        reserved_extra = set(self.extra).intersection(_REFERENCE_FREQUENCY_KEYS)
-        if reserved_extra:
-            names = ", ".join(sorted(reserved_extra))
-            raise ValueError(
-                "Attenuation reference-frequency aliases must use the typed "
-                f"fields, not extra: {names}"
-            )
         return merge_extra(payload, self.extra, "AttenuationConfig")
 
     def fs_extra(self) -> Dict[str, Any]:
@@ -307,16 +337,24 @@ class AttenuationConfig(ExtraFieldsMixin):
         payload = copy.deepcopy(dict(self.extra))
         if _normalize_model(self.model) != "gsls":
             return payload
-        for key in _GSLS_KEYS:
-            value = getattr(self, key)
+        for key, attr in _GSLS_FIELDS.items():
+            value = getattr(self, attr)
             if value is None:
                 continue
             payload[key] = (
-                _frequency_to_fs(value, key)
+                _frequency_to_fs(value, attr)
                 if key.startswith("frequency_")
                 else copy.deepcopy(value)
             )
         return payload
+
+
+def _one_frequency(**aliases: Any) -> Any:
+    """Return the one supplied spelling, allowing omitted values."""
+    supplied = [name for name, value in aliases.items() if value is not None]
+    if len(supplied) > 1:
+        raise ValueError(f"Specify only one of {', '.join(supplied)}")
+    return aliases[supplied[0]] if supplied else None
 
 
 def _normalize_model(model: Any) -> AttenuationModel:
@@ -374,11 +412,13 @@ def _normalize_reference_frequency(
 
 def _frequency_to_fs(value: Any, name: str = "reference_frequency") -> Any:
     normalized = _normalize_reference_frequency(value, name)
-    return (
-        quantity_to_fs(normalized)
-        if is_quantity(normalized)
-        else copy.deepcopy(normalized)
-    )
+    # Frequency is fixed at Hz, which Sauce reads bare numbers in; solvers
+    # that read contract-unit quantities get it tagged.
+    if is_quantity(normalized):
+        return quantity_to_fs(normalized)
+    if normalized is None or isinstance(normalized, Mapping):
+        return copy.deepcopy(normalized)
+    return contract_quantity(normalized, "Hz")
 
 
 def _frequency_hz(value: Any, name: str = "reference_frequency") -> float:

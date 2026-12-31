@@ -30,7 +30,7 @@ import frequensolve as fs
 
 project = fs.Project(
     name={project["name"]!r},
-    pretty_name={project["pretty_name"]!r},
+    pretty_name={project.get("pretty_name")!r},
     path=Path.cwd() / {project["name"]!r},
     load_if_exists=False,
 )
@@ -56,16 +56,17 @@ model = fs.LayeredModel(
 
 simulation += model.hex_mesh_generator(n={mesh["n"]!r})
 simulation.mesh.set_adapt(**{mesh["adapt"]!r})
-simulation.mesh.set_source_grading(**{mesh["source_grading"]!r})
-
 """
+    if "source_grading" in mesh:
+        source += f'simulation.mesh.set_source_grading(**{mesh["source_grading"]!r})\n'
+    source += "\n"
     for boundary in boundaries:
         source += f"simulation += fs.BoundaryCondition(**{boundary!r})\n"
 
     source += f"""
 acquisition = fs.Acquisition()
 acquisition.add_sources(**{acquisition["source"]!r})
-receiver = fs.ReceiverNode(name={receiver["device_name"]!r})
+receiver = fs.ReceiverNode(name={receiver.get("device_name")!r})
 receiver.add_component(**{receiver["component"]!r})
 receiver_coordinates = [
     [x, {line["fixed"]["z"]!r}]
@@ -78,10 +79,10 @@ acquisition.add_receiver_group(
 )
 simulation += acquisition
 
-simulation += fs.Discretization(**{setup["discretization"]!r})
-simulation += fs.SolverConfig(**{setup["solver"]!r})
-
-vtk_output = fs.VtkOutput.domain(**{vtk!r})
+"""
+    if setup.get("solver"):
+        source += f'simulation += fs.SolverConfig(**{setup["solver"]!r})\n\n'
+    source += f"""vtk_output = fs.VtkOutput.domain(**{vtk!r})
 job = fs.FrequencyDomainJob(
     name={job["name"]!r},
     simulation=simulation,

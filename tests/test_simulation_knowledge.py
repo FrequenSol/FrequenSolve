@@ -43,10 +43,11 @@ def _build_starter_job(scenario: fs.StarterScenario, project_path):
     mesh_config = dict(setup["mesh"])
     assert mesh_config.pop("type") == "HexMeshGenerator"
     adapt = mesh_config.pop("adapt")
-    source_grading = mesh_config.pop("source_grading")
+    source_grading = mesh_config.pop("source_grading", None)
     simulation += model.hex_mesh_generator(**mesh_config)
     simulation.mesh.set_adapt(**adapt)
-    simulation.mesh.set_source_grading(**source_grading)
+    if source_grading is not None:
+        simulation.mesh.set_source_grading(**source_grading)
 
     for boundary in setup["boundary_conditions"]:
         simulation += fs.BoundaryCondition(**boundary)
@@ -55,7 +56,7 @@ def _build_starter_job(scenario: fs.StarterScenario, project_path):
     acquisition = fs.Acquisition()
     acquisition.add_sources(**acquisition_config["source"])
     receiver_config = acquisition_config["receiver_group"]
-    receiver = fs.ReceiverNode(name=receiver_config["device_name"])
+    receiver = fs.ReceiverNode(name=receiver_config.get("device_name"))
     receiver.add_component(**receiver_config["component"])
     line = receiver_config["coordinate_line"]
     assert line["axis"] == "x"
@@ -70,8 +71,10 @@ def _build_starter_job(scenario: fs.StarterScenario, project_path):
     )
     simulation += acquisition
 
-    simulation += fs.Discretization(**setup["discretization"])
-    simulation += fs.SolverConfig(**setup["solver"])
+    if setup.get("discretization"):
+        simulation += fs.Discretization(**setup["discretization"])
+    if setup.get("solver"):
+        simulation += fs.SolverConfig(**setup["solver"])
 
     job_config = dict(setup["job"])
     assert job_config.pop("type") == "FrequencyDomainJob"
@@ -256,12 +259,22 @@ def test_authoring_rules_match_public_boundaries_and_numerics():
         )
         assert boundary.has_condition(condition)
 
-    pml = fs.BoundaryCondition(conditions="pml", boundaries="x_min").to_fs()
-    assert pml["pml_wavelengths"] == boundary_rules.pml.pml_wavelengths
-    assert pml["pml_exponent"] == boundary_rules.pml.pml_exponent
-    assert pml["pml_reflectivity"] == boundary_rules.pml.pml_reflectivity
-    free = fs.BoundaryCondition(conditions="free", boundaries="z_min").to_fs()
-    assert not set(pml).intersection(free) - {"conditions", "boundaries"}
+    # A plain PML leaves its defaults to the solver; the catalog documents the
+    # SDK's view of them, and overrides serialize only on absorbing boundaries.
+    plain = fs.BoundaryCondition(conditions="pml", boundaries="x_min")
+    assert "pml_advanced" not in plain.to_fs()
+    assert plain.pml_wavelengths == boundary_rules.pml.pml_wavelengths
+    assert plain.pml_exponent == boundary_rules.pml.pml_exponent
+    assert plain.pml_reflectivity == boundary_rules.pml.pml_reflectivity
+    override = {"wavelengths": 0.75}
+    pml = fs.BoundaryCondition(
+        conditions="pml", boundaries="x_min", pml_advanced=override
+    ).to_fs()
+    assert pml["pml_advanced"] == override
+    free = fs.BoundaryCondition(
+        conditions="free", boundaries="z_min", pml_advanced=override
+    ).to_fs()
+    assert set(free) == {"conditions", "boundaries"}
     with pytest.raises(ValueError, match="requires `conditions`"):
         fs.BoundaryCondition(boundaries="x_min")
 
@@ -273,14 +286,17 @@ def test_authoring_rules_match_public_boundaries_and_numerics():
 
     solver_rules = catalog.lookup_authoring_rule("solver")
     assert isinstance(solver_rules, fs.SolverAuthoringRules)
+    assert fs.SolverConfig().mode == solver_rules.default_mode == "fast"
     assert fs.SolverConfig().to_fs() == {
-        "solve_on": solver_rules.default_solve_on,
-        "max_iter": solver_rules.default_max_iter,
+        "mode": solver_rules.default_mode,
         "precision": solver_rules.default_precision,
     }
+    assert fs.SolverConfig().solver == solver_rules.default_solver == "auto"
+    assert fs.SolverConfig().max_iter is solver_rules.default_max_iter is None
     assert fs.SolverConfig().tolerance is solver_rules.default_tolerance is None
-    for solve_on in solver_rules.solve_on_values:
-        assert fs.SolverConfig(solve_on=solve_on).to_fs()["solve_on"] == solve_on
+    for selector in solver_rules.solver_values:
+        payload = fs.SolverConfig(solver=selector).to_fs()
+        assert payload.get("solver", "auto") == selector
     for precision in solver_rules.precision_values:
         assert fs.SolverConfig(precision=precision).to_fs()["precision"] == precision
 
@@ -577,6 +593,24 @@ def test_vetted_example_sources_and_tests_exist():
             "default solver settings are invalid",
         ),
         (
+            lambda payload: payload["authoring_rules"]["solver"]["defaults"].update(
+                {"mode": "robust"}
+            ),
+            "default solver settings are invalid",
+        ),
+        (
+            lambda payload: payload["authoring_rules"]["solver"]["defaults"].update(
+                {"max_iter": 300}
+            ),
+            "default solver settings are invalid",
+        ),
+        (
+            lambda payload: payload["authoring_rules"]["solver"][
+                "solver_values"
+            ].append("fgmres"),
+            "solver selector values are invalid",
+        ),
+        (
             lambda payload: payload["physics"][0].update(
                 {"required_properties": ["vp"]}
             ),
@@ -720,10 +754,60 @@ def test_starter_constructor_mappings_reject_undeclared_fields(mapping_path):
         fs.SimulationKnowledgeCatalog.from_mapping(payload)
 
 
+@pytest.mark.parametrize(
+    "bounds",
+    [{}, {"f_low": 5.0}, {"f_high": 30.0}, {"f_low": 5.0, "f_high": 30.0}],
+)
+def test_starter_adaptation_bounds_are_independently_optional(bounds, tmp_path):
+    payload = _resource_payload(fs.CATALOG_RESOURCE)
+    adapt = payload["starter_scenarios"][0]["setup"]["mesh"]["adapt"]
+    adapt.update(bounds)
+
+    jsonschema.validate(payload, _resource_payload(fs.CATALOG_SCHEMA_RESOURCE))
+    catalog = fs.SimulationKnowledgeCatalog.from_mapping(payload)
+    scenario = catalog.get_starter_scenario()
+    assert scenario.setup["mesh"]["adapt"] == adapt
+    _, job = _build_starter_job(scenario, tmp_path / "mesh-bounds")
+    assert fs.validate_job(job).ok
+
+
+def test_starter_uses_sdk_defaults_for_omitted_options(tmp_path, monkeypatch):
+    from frequensolve.mcp_server.rendering import render_starter_python_source
+
+    payload = _resource_payload(fs.CATALOG_RESOURCE)
+    setup = payload["starter_scenarios"][0]["setup"]
+    for key in ("solver", "discretization"):
+        del setup[key]
+    for key in ("pretty_name", "load_if_exists"):
+        del setup["project"][key]
+    del setup["mesh"]["source_grading"]
+    del setup["mesh"]["adapt"]["order"]
+    del setup["acquisition"]["receiver_group"]["device_name"]
+    setup["job"]["outputs"]["vtk"] = [{"fields": ["pressure"]}]
+
+    jsonschema.validate(payload, _resource_payload(fs.CATALOG_SCHEMA_RESOURCE))
+    scenario = fs.SimulationKnowledgeCatalog.from_mapping(
+        payload
+    ).get_starter_scenario()
+    _, job = _build_starter_job(scenario, tmp_path / "minimal")
+    assert fs.validate_job(job).ok
+    assert job.simulation.solver.to_fs() == fs.SolverConfig().to_fs()
+
+    monkeypatch.chdir(tmp_path)
+    source = render_starter_python_source(setup)
+    assert "set_source_grading" not in source
+    assert "SolverConfig" not in source
+    assert "Discretization" not in source
+    namespace = {}
+    exec(source, namespace)
+    assert fs.validate_job(namespace["job"]).ok
+
+
 def test_starter_constructor_mappings_keep_named_optional_fields(tmp_path):
     schema = _resource_payload(fs.CATALOG_SCHEMA_RESOURCE)
     payload = _resource_payload(fs.CATALOG_RESOURCE)
     setup = payload["starter_scenarios"][0]["setup"]
+    del setup["mesh"]["source_grading"]["d0"]
     setup["mesh"]["source_grading"]["power"] = 1.5
     setup["boundary_conditions"][1].update(
         {
@@ -735,7 +819,9 @@ def test_starter_constructor_mappings_keep_named_optional_fields(tmp_path):
     setup["acquisition"]["receiver_group"]["component"]["direction"] = [1.0, 0.0]
     setup["solver"].update(
         {
-            "solve_on": "final",
+            "solver": "gmres(10)",
+            "grids": 3,
+            "tolerance": 0.0001,
             "max_iter": 300,
             "precision": "single",
         }
@@ -784,6 +870,8 @@ def test_runtime_starter_rejects_nonpositive_or_nonfinite_frequencies(
         lambda setup: setup["model"]["layers"][0]["properties"].update({"Vp": "fast"}),
         lambda setup: setup["mesh"].update({"n": [8, 0]}),
         lambda setup: setup["mesh"]["adapt"].update({"order": 0}),
+        lambda setup: setup["mesh"]["adapt"].update({"f_low": -1.0}),
+        lambda setup: setup["mesh"]["adapt"].update({"f_high": -1.0}),
         lambda setup: setup["mesh"]["source_grading"].update({"d0": -0.1}),
         lambda setup: setup["boundary_conditions"][1].update({"pml_wavelengths": 0}),
         lambda setup: setup["acquisition"]["source"].update({"coords": [[0.5]]}),
@@ -791,7 +879,8 @@ def test_runtime_starter_rejects_nonpositive_or_nonfinite_frequencies(
             {"direction": [1.0]}
         ),
         lambda setup: setup["solver"].update({"tolerance": 0}),
-        lambda setup: setup["solver"].update({"solve_on": "sometimes"}),
+        lambda setup: setup["solver"].update({"solver": "fgmres"}),
+        lambda setup: setup["solver"].update({"solver": "gmres(0)"}),
         lambda setup: setup["job"]["outputs"]["vtk"][0].update({"upscale": 3}),
         lambda setup: setup["job"]["outputs"]["vtk"][0].update({"format": "unknown"}),
         lambda setup: setup["job"]["outputs"]["vtk"][0].update(
@@ -813,6 +902,7 @@ def test_starter_runtime_and_schema_reject_invalid_scalar_values(mutate):
 def test_known_small_acoustic_scenario_builds_valid_contracts(tmp_path):
     catalog = fs.load_simulation_knowledge()
     scenario = catalog.get_starter_scenario()
+    assert not {"f_low", "f_high"}.intersection(scenario.setup["mesh"]["adapt"])
     required_properties = set(
         catalog.lookup_physics(scenario.physics).required_properties
     )

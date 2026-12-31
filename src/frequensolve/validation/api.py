@@ -11,8 +11,9 @@ from typing import Any
 
 import numpy as np
 
+from frequensolve.geometry.frame import _frames_in_scope
 from frequensolve.simulation.outputs import JobOutputs
-from frequensolve.units import ureg
+from frequensolve.units import ureg, using_unit_defaults
 from frequensolve.util.physics import canonical_dimension
 
 from .geometry import _build_context, _ValidationContext
@@ -44,12 +45,13 @@ def validate_simulation(
     """
 
     report = ValidationReport.for_package_validators()
-    ctx = _build_context(
-        simulation,
-        report,
-        allow_unverified_remote_files=allow_unverified_remote_files,
-    )
-    _validate_simulation(ctx)
+    with using_unit_defaults(_unit_defaults(simulation)), _frames_in_scope(simulation):
+        ctx = _build_context(
+            simulation,
+            report,
+            allow_unverified_remote_files=allow_unverified_remote_files,
+        )
+        _validate_simulation(ctx)
     if raise_errors:
         report.raise_for_errors()
     return report
@@ -91,30 +93,53 @@ def validate_job(
             report.raise_for_errors()
         return report
 
-    ctx = _build_context(
-        simulation,
-        report,
-        allow_unverified_remote_files=allow_unverified_remote_files,
-    )
-    ctx.workflow = getattr(job, "workflow", None)
-    _validate_simulation(ctx)
-    _validate_job(job, ctx)
+    with using_unit_defaults(_unit_defaults(simulation)), _frames_in_scope(simulation):
+        ctx = _build_context(
+            simulation,
+            report,
+            allow_unverified_remote_files=allow_unverified_remote_files,
+        )
+        ctx.workflow = getattr(job, "workflow", None)
+        _validate_simulation(ctx)
+        _validate_job(job, ctx)
     if raise_errors:
         report.raise_for_errors()
     return report
 
 
+def _unit_defaults(simulation: Any) -> Any:
+    """Return the simulation's default units, or ``None`` to keep the active ones."""
+
+    defaults = getattr(simulation, "unit_defaults", None)
+    return defaults() if callable(defaults) else None
+
+
 def _validate_job(job: Any, ctx: _ValidationContext) -> None:
-    if getattr(job, "frequency_independent", False):
+    check_controls = getattr(job, "_check_inversion_controls", None)
+    if callable(check_controls):
+        try:
+            check_controls()
+        except ValueError as exc:
+            ctx.report.error("job.config.invalid", str(exc), path="controls")
+    independent = getattr(job, "frequency_independent", False)
+    model = getattr(ctx.simulation, "model", None)
+    sheet = (
+        getattr(model, "has_reduced_water", False) and ctx.simulation.physics != "em"
+    )
+    if independent or sheet:
         try:
             job.validate_outputs()
         except (TypeError, ValueError) as exc:
             ctx.report.error(
                 "job.config.invalid",
                 str(exc),
-                path=getattr(job, "config_key", "Eikonal"),
+                path=(
+                    "model.layers.ocean"
+                    if sheet
+                    else getattr(job, "config_key", "Eikonal")
+                ),
             )
-    else:
+    if not independent:
         _validate_frequencies(getattr(job, "f_list", None), ctx.report)
     _validate_half_dimension_wavenumbers(job, ctx)
     outputs = getattr(job, "outputs", None)

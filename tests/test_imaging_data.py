@@ -173,7 +173,9 @@ def test_time_domain_trace_store_supplies_observed_derivatives(tmp_path):
     group = ObservedGroup("surface", observed=time_store)
     assert group.time_moments and group.df is None
     assert "observed_derivatives" not in group.to_fs()
-    assert not ObservedGroup("surface", observed=time_store.file).time_moments
+    # A plain path to a trace store is referenced as the store itself.
+    assert ObservedGroup("surface", observed=time_store.file).observed == time_store
+    assert ObservedGroup("surface", observed=time_store.file).time_moments
     assert not ObservedGroup("surface", observed=TraceStoreRef(spectra)).time_moments
     assert not ObservedGroup("zero").time_moments
 
@@ -248,6 +250,33 @@ def test_observed_data_from_mapping_validates_simulation_coverage(tmp_path):
         ObservedData("root", derivatives={"df": {"surface": "df.h5"}}).resolve(
             simulation
         )
+
+
+def test_observed_data_references_converted_trace_store_paths(tmp_path, simulation):
+    from frequensolve.seismic.trace_conversion import convert_traces
+
+    store = convert_traces(
+        np.ones((2, 4)), tmp_path / "observed.h5", dt=0.1, component="p"
+    )
+    packed = tmp_path / "segment.h5"
+    with h5py.File(packed, "w") as h5:
+        h5["survey/schema_version"] = np.asarray([b"fs-traces-packed-1"])
+
+    mapped = ObservedData({"surface": store}, missing="zero").resolve(simulation)[0]
+    shared = ObservedData(str(store)).resolve(simulation)[0]
+
+    # Sauce reads a plain path as a packed trace root; a store needs its descriptor.
+    assert mapped.observed == TraceStoreRef(store, missing="zero")
+    assert mapped.to_fs()["observed"] == {
+        "_type": "HDF5TraceStore",
+        "file": str(store),
+        "missing": "zero",
+    }
+    assert shared.observed == TraceStoreRef(store)
+    assert ObservedData({"surface": packed}).resolve(simulation)[0].observed == packed
+    assert ObservedData(packed).resolve(simulation)[0].observed == packed
+    absent = tmp_path / "later.h5"
+    assert ObservedData({"surface": absent}).resolve(simulation)[0].observed == absent
 
 
 def test_observed_data_shared_store_and_rejects_unknown_forms(tmp_path, simulation):

@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Mapping
+from pathlib import Path
+from typing import Any, Mapping, NoReturn
 
 import numpy as np
 
 from frequensolve.model.property import Property
-from frequensolve.units import is_quantity, quantity_to_fs, unit_expression, ureg
-from frequensolve.util.mixins import merge_extra
+from frequensolve.units import (
+    _with_units,
+    is_quantity,
+    quantity_to_fs,
+    unit_expression,
+    ureg,
+)
+from frequensolve.util.mixins import ExportContext, merge_extra
 
 __all__ = ["BlendProperty"]
 
@@ -18,7 +25,10 @@ class BlendProperty(Property):
     """Two property providers separated by a Sauce implicit surface.
 
     Negative level-set values select ``inside``. ``width`` is the positive
-    transition length, in model units for a number or explicit Pint units.
+    transition length, a Pint length or a bare number in the simulation's
+    default length (written with its units).
+    An optional ``upper_surface`` identifies a radial graph bounding the
+    active material above. It supplies geometry for local property bounds.
     Both providers use the wrapper's property units. Geometry evaluation and
     its control derivatives are performed by Sauce; request VTK property
     output to plot the evaluated material.
@@ -32,8 +42,14 @@ class BlendProperty(Property):
         inside: Any,
         outside: Any,
         units: Any = None,
+        upper_surface: str | None = None,
         **extra: Any,
     ):
+        if upper_surface is not None:
+            if not isinstance(upper_surface, str) or not upper_surface.strip():
+                raise ValueError("blend upper_surface requires a surface name")
+            upper_surface = upper_surface.strip()
+        self.upper_surface = upper_surface
         self.surface = str(surface).strip()
         if not self.surface:
             raise ValueError("blend requires a non-empty surface name")
@@ -71,44 +87,48 @@ class BlendProperty(Property):
     def is_constant(self) -> bool:
         return False
 
-    def get(self, grid=None):
+    def get(self, grid: Any = None) -> NoReturn:
         raise ValueError(
             "BlendProperty needs Sauce geometry evaluation; use VTK property output"
         )
 
     def to_fs(
-        self, ctx=None, file=None, dataset=None, preserve_inline_coordinates=False
-    ):
+        self,
+        ctx: ExportContext | None = None,
+        file: str | Path | None = None,
+        dataset: str | None = None,
+        preserve_inline_coordinates: bool = False,
+    ) -> dict[str, Any]:
         providers = {}
         for name in ("inside", "outside"):
             # Each branch needs its own output location for gridded data.
             branch_file = None
             if file is not None:
-                from pathlib import Path
-
                 path = Path(file)
                 branch_file = path.with_name(f"{path.stem}_{name}{path.suffix}")
-            payload = getattr(self, name).to_fs(
+            endpoint = getattr(self, name).to_fs(
                 ctx=ctx,
                 file=branch_file,
                 dataset=f"{dataset}/{name}" if dataset else None,
                 preserve_inline_coordinates=preserve_inline_coordinates,
             )
-            payload.pop("units", None)
-            providers[name] = payload
-        payload = {
+            endpoint.pop("units", None)
+            providers[name] = endpoint
+        payload: dict[str, Any] = {
             "blend": {
                 "surface": self.surface,
-                "width": copy.deepcopy(self.width),
+                "width": _with_units(copy.deepcopy(self.width), "length"),
                 **providers,
             }
         }
+        if self.upper_surface is not None:
+            payload["blend"]["upper_surface"] = self.upper_surface
         if self.units is not None:
             payload["units"] = self.units
         return merge_extra(payload, self.extra, "BlendProperty")
 
     @classmethod
-    def from_fs(cls, data: Mapping[str, Any]):
+    def from_fs(cls, data: Mapping[str, Any]) -> BlendProperty:
         payload = dict(data)
         config = dict(payload.pop("blend"))
         return cls(**config, **payload)

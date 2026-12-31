@@ -23,18 +23,21 @@ import pytest
 from frequensolve.imaging import (
     ControlSpace,
     DepthProfile,
+    GridParameters,
     ImagingProblem,
+    MeshParameters,
     ObservedData,
     SourceParameters,
 )
 from frequensolve.imaging._artifacts import ControlStateFile, ControlVectorFile
-from frequensolve.imaging.extension import Extension, ExtensionVector, Lags
+from frequensolve.imaging.extension import Extension, ExtensionVector, HalfLags
 from frequensolve.mesh import BoundaryCondition
 from frequensolve.model.layered import LayeredModel
 from frequensolve.project import Project
 from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
 from frequensolve.units import ureg as u
+from tests.native_solver_fixture import native_candidate_solver
 
 pytestmark = pytest.mark.integration
 
@@ -60,6 +63,22 @@ def _executable() -> Path:
     )
 
 
+@pytest.fixture(autouse=True)
+def _identified_solver():
+    with native_candidate_solver(_executable()):
+        yield
+
+
+def _project(tmp_path: Path, name: str) -> Project:
+    """Use the fixture's km, km/s and g/cm³ values throughout the simulation."""
+    return Project(
+        name=name,
+        path=tmp_path / "project",
+        load_if_exists=False,
+        units={"length": "km", "velocity": "km/s", "density": "g/cm^3"},
+    )
+
+
 def _simulation(
     project: Project,
     name: str,
@@ -68,6 +87,7 @@ def _simulation(
     robust=False,
     source_kind="scalar",
     wave_tolerance: float = 1.0e-4,
+    schur_precision=None,
 ):
     simulation = project.new_simulation(name=name, physics="acoustic", dimension=2)
     if robust:
@@ -109,7 +129,10 @@ def _simulation(
     )
     simulation += acquisition
     simulation += Discretization()
-    simulation += SolverConfig(solve_on="final", max_iter=300, tolerance=wave_tolerance)
+    solver = SolverConfig(max_iter=300, tolerance=wave_tolerance)
+    if schur_precision is not None:
+        solver.extra["schur_precision"] = schur_precision
+    simulation += solver
     simulation.save()
     return simulation
 
@@ -118,7 +141,7 @@ def test_imaging_problem_linearizes_against_sauce(tmp_path):
     from frequensolve.orchestrator.sites.local import LocalSite
 
     site = LocalSite(solver=_executable(), n_workers=1)
-    project = Project(name="imaging", path=tmp_path / "project", load_if_exists=False)
+    project = _project(tmp_path, "imaging")
     truth = _simulation(project, "truth", TRUTH_VP)
     initial = _simulation(project, "initial", START_VP)
 
@@ -169,11 +192,58 @@ def test_imaging_problem_linearizes_against_sauce(tmp_path):
     assert np.isfinite(moved) and moved != lin.value
 
 
-def _multi_frequency_source_problem(tmp_path, source_kind, *, wave_tolerance=1.0e-4):
+def test_degree_one_grid_pullbacks_are_the_transpose_of_the_jvp(tmp_path, monkeypatch):
+    # Degree-one lattices finer than the wave mesh: the gradient and VJP must
+    # integrate on the JVP's quadrature (Sauce's nodal "auto" pullback misses
+    # the dot test by O(1) here). Exercise the internal basis in this test only.
+    monkeypatch.setenv("FS_INTERNAL_GRID_CONTROLS", "1")
+    _check_pullback(tmp_path, GridParameters("vp", "layer_2", spacing=0.1, degree=1))
+
+
+def test_mesh_pullbacks_are_the_transpose_of_the_jvp(tmp_path):
+    """Check the public mesh control with the same adjoint and gradient limits."""
+    _check_pullback(
+        tmp_path, MeshParameters("vp", "layer_2", frequency=FREQUENCY, epw=2.0)
+    )
+
+
+def _check_pullback(tmp_path, controls):
     from frequensolve.orchestrator.sites.local import LocalSite
 
-    site = LocalSite(solver=_executable(), n_workers=1, threads_per_worker=2)
-    project = Project(name="multi", path=tmp_path / "project", load_if_exists=False)
+    site = LocalSite(solver=_executable(), n_workers=1)
+    project = _project(tmp_path, "lattice")
+    truth = _simulation(project, "truth", TRUTH_VP)
+    initial = _simulation(project, "initial", START_VP)
+    observed_job = FrequencyDomainJob("observed", truth, [FREQUENCY])
+    site.run(observed_job, check=True)
+    problem = ImagingProblem(
+        initial,
+        controls=controls,
+        observed=ObservedData(observed_job),
+        site=site,
+        name="lattice",
+    )
+
+    lin = problem.linearize()
+    report = lin.jacobian.dot_test(seed=1)
+    assert report["passed"], report
+    assert report["relative_error"] < 1.0e-3
+    np.testing.assert_allclose(
+        lin.vjp(lin.objective_residual()).values,
+        lin.gradient.values,
+        rtol=0,
+        atol=2e-3 * np.abs(lin.gradient.values).max(),
+    )
+
+
+def _multi_frequency_source_problem(
+    tmp_path, source_kind, *, wave_tolerance=1.0e-4, schur_precision=None
+):
+    from frequensolve.orchestrator.sites.local import LocalSite
+
+    solver = _executable()
+    site = LocalSite(solver=solver, n_workers=1, threads_per_worker=2)
+    project = _project(tmp_path, "multi")
     truth = _simulation(
         project,
         "truth",
@@ -181,6 +251,7 @@ def _multi_frequency_source_problem(tmp_path, source_kind, *, wave_tolerance=1.0
         robust=True,
         source_kind=source_kind,
         wave_tolerance=wave_tolerance,
+        schur_precision=schur_precision,
     )
     initial = _simulation(
         project,
@@ -189,6 +260,7 @@ def _multi_frequency_source_problem(tmp_path, source_kind, *, wave_tolerance=1.0
         robust=True,
         source_kind=source_kind,
         wave_tolerance=wave_tolerance,
+        schur_precision=schur_precision,
     )
     frequencies = [FREQUENCY - 1.0, FREQUENCY]
 
@@ -211,8 +283,11 @@ def _multi_frequency_source_problem(tmp_path, source_kind, *, wave_tolerance=1.0
 def test_multi_frequency_operators_and_source_baseline_against_sauce(tmp_path):
     """One job per action over two frequencies; mechanisms start at Sauce's baseline."""
 
-    # Opposite-signed VP terms amplify wave-solve error in the frequency sum.
-    problem = _multi_frequency_source_problem(tmp_path, "scalar", wave_tolerance=2.0e-7)
+    # The two VP contractions nearly cancel. Condense in FP64 so rounding
+    # in the Schur complement does not dominate the adjoint comparison.
+    problem = _multi_frequency_source_problem(
+        tmp_path, "scalar", wave_tolerance=2.0e-7, schur_precision="fp64"
+    )
     frequencies = [FREQUENCY - 1.0, FREQUENCY]
     assert problem.space.blocks == ("model.vp", "source.1.mechanism")
 
@@ -297,7 +372,7 @@ def test_source_positions_are_metres_in_sauce_and_km_in_the_simulation(tmp_path)
     from frequensolve.orchestrator.sites.local import LocalSite
 
     site = LocalSite(solver=_executable(), n_workers=1)
-    project = Project(name="units", path=tmp_path / "project", load_if_exists=False)
+    project = _project(tmp_path, "units")
     truth = _simulation(project, "truth", TRUTH_VP)
     initial = _simulation(project, "initial", START_VP)
     observed_job = FrequencyDomainJob("observed", truth, [FREQUENCY])
@@ -360,7 +435,6 @@ def _extension_simulation(
     simulation = _simulation(project, name, vp_lower)
     simulation += Discretization(form_execution="compiled")
     simulation += SolverConfig(
-        solve_on="final",
         max_iter=600,
         tolerance=wave_tolerance,
         relaxed_assembly=False,
@@ -375,7 +449,7 @@ def test_extended_problem_solves_against_sauce(tmp_path):
     from frequensolve.orchestrator.sites.local import LocalSite
 
     site = LocalSite(solver=_executable(), n_workers=1, threads_per_worker=2)
-    project = Project(name="fwime", path=tmp_path / "project", load_if_exists=False)
+    project = _project(tmp_path, "fwime")
     truth = _extension_simulation(project, "truth", TRUTH_VP)
     initial = _extension_simulation(project, "initial", START_VP, wave_tolerance=1.0e-6)
 
@@ -392,14 +466,14 @@ def test_extended_problem_solves_against_sauce(tmp_path):
     )
     xp = problem.extend(
         Extension(
-            [Lags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
-            damping=0.1,
+            [HalfLags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
             lag_penalty=1.0,
             lag_scale=20 * u.ms,
             tolerance=1.0e-5,
-            max_iterations=200,
-            # The Schur correction nearly cancels the direct model action.
-            reduced_normal={"relative_tolerance": 1.0e-6},
+            # The Schur correction nearly cancels the direct model action; 1e-5
+            # keeps the action well inside the symmetry check below and above
+            # the single-precision floor of the response solve.
+            reduced_normal={"relative_tolerance": 1.0e-5},
         )
     )
     report = xp.capabilities()
@@ -442,8 +516,8 @@ def test_extended_problem_solves_against_sauce(tmp_path):
     # though LocalSite's default policy tolerates a small number of failures.
     unfinished = problem.extend(
         Extension(
-            [Lags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
-            damping=0.1,
+            [HalfLags("vp", count=5, origin=-20 * u.ms, spacing=10 * u.ms)],
+            damping=0.01,  # lambda (the former amplitude 0.1)
             lag_penalty=1.0,
             lag_scale=20 * u.ms,
             tolerance=1.0e-5,
@@ -464,7 +538,7 @@ def test_named_terms_and_normalized_residual_on_two_mpi_ranks(tmp_path):
     if shutil.which("mpirun") is None:
         pytest.skip("MPI launcher unavailable")
     site = LocalSite(solver=_executable(), n_workers=1)
-    project = Project(name="terms", path=tmp_path / "project", load_if_exists=False)
+    project = _project(tmp_path, "terms")
     truth = _simulation(project, "truth", TRUTH_VP)
     initial = _simulation(project, "initial", START_VP)
     observed = FrequencyDomainJob("observed", truth, [FREQUENCY])

@@ -458,9 +458,11 @@
         "mode": {
           "type": "string",
           "enum": [
-            "fast-3"
+            "fast",
+            "robust",
+            "memory"
           ],
-          "description": "Optional user-facing solver preset. Omit this field for expert defaults; fast-3 selects the current fast 3D preset with PCG coarse solve, preg = 5e-2, sparse RHS, fp16 patch storage, and log-growth multigrid cycle visits when Solver/cycle is unset. In builds with the GPU normal-system backend enabled, fast-3 also defaults unset Discretization/normal_backend to gpu for GPU back-substitution, unset relaxed_assembly to true, and unset herk_backend to gpu while leaving cholesky_backend on cpu. Set Solver/gpu_backend to none or cpu to suppress these fast-3 GPU defaults."
+          "description": "Optional solver preset. fast chooses fp16 patches wherever FP16 runs natively (GPU solves and native-FP16 builds), otherwise bf16 when native BF16 is enabled, and in 3D also low-precision coarse macros, PCG coarse solve and log-growth cycle visits. In 2D with MUMPS it keeps direct coarse solve and V cycles. robust defaults patches to fp32; memory defaults them to fp16 with its memory-oriented construction tolerances. Explicit solve_precision, operator_precision or patch_precision suppress preset patch precision. Communication remains native unless explicitly changed. Transient GPU patches use fp16 with automatic per-RHS scaling. Transient CPU half-precision patches use bf16. fast also enables unset Solver/relaxed_assembly and Metal assembly defaults when available; see the contract for precedence."
         },
         "grids": {
           "type": "integer",

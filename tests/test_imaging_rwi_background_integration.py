@@ -25,7 +25,7 @@ from frequensolve import imaging as im
 from frequensolve.orchestrator.sites.local import LocalSite
 from tests.test_imaging_elastic_rwi_integration import _case, _executable
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("rwi_enabled")]
 
 
 def _native_profile(jobs):
@@ -38,7 +38,7 @@ def _native_profile(jobs):
             solve_forward=0.0,
             solve_adjoint=0.0,
             operator_assemblies=0,
-            max_before_solve_bytes=0,
+            memory_bytes=0,
         )
     )
     builds = {}
@@ -53,9 +53,12 @@ def _native_profile(jobs):
                 "operator_assemblies", 0
             )
             memory = data.get("resources", {}).get("memory", {})
-            row["max_before_solve_bytes"] = max(
-                row["max_before_solve_bytes"],
-                memory.get("before_solve", {}).get("max_per_rank_bytes", 0),
+            row["memory_bytes"] = max(
+                row["memory_bytes"],
+                memory.get(
+                    "max_per_rank_bytes",
+                    memory.get("before_solve", {}).get("max_per_rank_bytes", 0),
+                ),
             )
             build = data.get("build", {})
             builds[build.get("build_id", "unknown")] = build
@@ -84,7 +87,7 @@ def _recover_background(root, anisotropy, extra=None):
         )
         active = ["vp"] + ([extra] if extra else [])
         rwi = problem.restrict(active=active).rwi(
-            reflectivity=f"refl.{inner}", damping=1e-8
+            reflectivity=f"refl.{inner}", damping=1e-8, relative_tolerance=1e-4
         )
         oracle = rwi.linearize()
         truth = oracle.state.vector(rwi.space)

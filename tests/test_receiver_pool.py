@@ -126,3 +126,34 @@ def test_nonphysical_coordinates_and_invalid_partitions_are_rejected():
         im.SpectralAttribute("phase_slope").linearize(
             np.ones((2, 2)), np.ones((2, 2)), groups=[0, np.nan]
         )
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_closed_radius_in_kilometres(dtype):
+    x = np.arange(11) * 100.0
+    array = im.SyntheticArray.uniform(radius=fs.Q_(100, "m"))
+    exact = array.bind(fs.Q_(x, "m"))
+    km = array.bind(fs.Q_((x / 1000).astype(dtype), "km"))
+    assert km.nnz == exact.nnz == 31
+    signal = x**2
+    np.testing.assert_array_equal(km.apply(signal), exact.apply(signal))
+    assert array.bind(fs.Q_([0, 100.01], "m")).nnz == 2
+    # Large origin must not widen a footprint by a whole channel.
+    assert array.bind(fs.Q_(1e7 + np.array([0, 1, 101.01]), "m")).nnz == 5
+
+
+@pytest.mark.parametrize("unit,spacing", [("m", 100.0), ("km", 0.1)])
+def test_labelled_receiver_lengths(unit, spacing):
+    import xarray as xr
+
+    coords = xr.DataArray(
+        np.arange(3) * spacing, dims="receiver", attrs={"units": unit}
+    )
+    jets = im.SpectralJetLinearization.__new__(im.SpectralJetLinearization)
+    jets.keys = [("p", 1, r, 1) for r in (1, 2, 3)]
+    jets.groups = np.zeros(3, int)
+    for radius in (110.0, fs.Q_(0.11, "km"), xr.DataArray(0.11, attrs={"units": "km"})):
+        pool = jets.receiver_pool(coords, radius)
+        np.testing.assert_allclose(pool.apply([1, 2, 9]), [1.5, 4.0, 5.5])
+        assert im.ReceiverPool.from_coordinates(coords, radius).nnz == 7
+    assert im.SyntheticArray.uniform(radius=fs.Q_(110, "m")).bind(coords).nnz == 7

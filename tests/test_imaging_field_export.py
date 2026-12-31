@@ -104,6 +104,16 @@ def test_cached_mapping_samples_density_locally_and_preserves_primal(
     primal = NativeControlField(lin, vector, input_role="primal").to_grid(grid, "vp")
     np.testing.assert_allclose(primal.values.ravel()[:3], [0.75, 1.125, 3.1875])
     assert dual.to_property(grid, "vp").data is not None
+    from frequensolve.imaging._field_export import StageFieldSource
+
+    stage = StageFieldSource(lin.problem, None)
+    np.testing.assert_allclose(stage(vector).to_grid(grid, "vp"), primal)
+    plt = pytest.importorskip("matplotlib.pyplot")
+    ax = dual.plot("vp", grid=grid)
+    assert ax.yaxis_inverted()
+    actual = ax.collections[0].get_array().filled(np.nan).reshape(result.shape)
+    np.testing.assert_allclose(actual, result)
+    plt.close(ax.figure)
 
 
 def test_mapping_launches_locally_once_never_through_remote_site(tmp_path, monkeypatch):

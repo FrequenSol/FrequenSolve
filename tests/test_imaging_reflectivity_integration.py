@@ -43,8 +43,9 @@ from frequensolve.model.layered import LayeredModel
 from frequensolve.project import Project
 from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
+from tests.native_solver_fixture import native_candidate_solver
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("rwi_enabled")]
 
 DEFAULT_EXECUTABLE = Path("/tmp/FS_stage-imaging-merge/agent/install/fs2d_s")
 FREQUENCY = 6.0
@@ -103,9 +104,8 @@ def _simulation(project: Project, name: str, vp_lower: float):
     # Sauce's joint reflectivity e2e fixture: first-order acoustic DPG with
     # compiled Forms, unrelaxed assembly and fp64 Schur complements so the
     # adjoint comparison is not limited by the local factors.
-    simulation += Discretization(method="DPG", form_execution="compiled")
+    simulation += Discretization(form_execution="compiled")
     simulation += SolverConfig(
-        solve_on="final",
         max_iter=600,
         tolerance=1.0e-4,
         relaxed_assembly=False,
@@ -184,12 +184,30 @@ def test_joint_reflectivity_linearizes_against_sauce(tmp_path, threads):
 
 
 @pytest.fixture(scope="module")
-def recovery_case(tmp_path_factory):
+def recovery_solver():
+    solver = _executable()
+    with native_candidate_solver(solver):
+        yield solver
+
+
+@pytest.fixture(scope="module")
+def recovery_case(tmp_path_factory, recovery_solver):
+    root = tmp_path_factory.mktemp("reflectivity_recovery")
+    yield from _recovery_case(root, recovery_solver, precision="single", tolerance=1e-4)
+
+
+@pytest.fixture(scope="module")
+def reference_recovery_case(tmp_path_factory, recovery_solver):
+    # Cache and implementation comparisons must resolve small gradient differences.
+    root = tmp_path_factory.mktemp("reflectivity_reference")
+    yield from _recovery_case(root, recovery_solver, precision="double", tolerance=1e-8)
+
+
+def _recovery_case(root, solver, *, precision, tolerance):
     """Independent nonlinear density truth with a fixed, correct velocity model."""
     from frequensolve.orchestrator.sites.local import LocalSite
 
-    root = tmp_path_factory.mktemp("reflectivity_recovery")
-    site = LocalSite(solver=_executable(), n_workers=1, threads_per_worker=4)
+    site = LocalSite(solver=solver, n_workers=1, threads_per_worker=4)
     project = Project(name="recovery", path=root / "project", load_if_exists=False)
     frequencies = [4.0, 6.0, 8.0]
     nodes = np.linspace(0.25, 0.6, VP_COUNT)
@@ -243,11 +261,11 @@ def recovery_case(tmp_path_factory):
             coords=[[x, 0.05] for x in np.linspace(0.1, 0.9, 17)],
         )
         sim += acquisition
-        sim += Discretization(method="DPG", form_execution="compiled")
+        sim += Discretization(form_execution="compiled")
         sim += SolverConfig(
-            solve_on="final",
             max_iter=600,
-            tolerance=1.0e-4,
+            precision=precision,
+            tolerance=tolerance,
             relaxed_assembly=False,
             schur_precision="fp64",
         )
@@ -282,8 +300,8 @@ def recovery_case(tmp_path_factory):
 
 
 @pytest.mark.timeout(1800)
-def test_native_restrictions_preserve_nonzero_reflectivity(recovery_case):
-    root, problem, expected = recovery_case
+def test_native_restrictions_preserve_nonzero_reflectivity(reference_recovery_case):
+    root, problem, expected = reference_recovery_case
     baseline = problem.state
     point = baseline.with_update(
         problem.space.pack(
@@ -410,7 +428,11 @@ def test_native_rwi_shared_fit_and_reduced_gradient(recovery_case):
         problem.full_space.restrict("refl").zeros()
     )
     rwi = problem.rwi(
-        execution="native", reflectivity=["refl.ip"], damping=1e-8, cache_mb=0
+        execution="native",
+        reflectivity=["refl.ip"],
+        damping=1e-8,
+        cache_mb=0,
+        relative_tolerance=1e-4,  # recovery accuracy, below the 1e-3 default
     )
     lin = rwi.linearize()
     assert all(r["converged"] for r in lin.reports)
@@ -456,8 +478,8 @@ def test_native_rwi_shared_fit_and_reduced_gradient(recovery_case):
 
 
 @pytest.mark.timeout(600)
-def test_native_rwi_batched_storage_and_nonstationarity(recovery_case):
-    _, problem, _ = recovery_case
+def test_native_rwi_batched_storage_and_nonstationarity(reference_recovery_case):
+    _, problem, _ = reference_recovery_case
     simulation = problem.simulation
     previous = simulation.acquisition.max_batch
     simulation.acquisition.max_batch = 1
@@ -497,26 +519,36 @@ def test_native_rwi_batched_storage_and_nonstationarity(recovery_case):
         )
         assert memory.reports[0]["cache_bytes"] > 0
         assert disk.reports[0]["cache_bytes"] == 0
-        with pytest.raises(RuntimeError, match="not stationary"):
+        # Sauce fails the native task ("did not reach stationarity").
+        with pytest.raises(RuntimeError, match="stationarity"):
             view.rwi(
+                execution="native", reflectivity=["refl.ip"], max_iterations=0
+            ).linearize(point)
+        with pytest.warns(RuntimeWarning, match="fixed-reflectivity gradient"):
+            lenient = view.rwi(
                 execution="native",
                 reflectivity=["refl.ip"],
                 max_iterations=0,
                 require_convergence=False,
             ).linearize(point)
+        assert lenient.reports[0]["gradient_kind"] == "fixed_reflectivity"
     finally:
         simulation.acquisition.max_batch = previous
         simulation.save()
 
 
 @pytest.mark.timeout(1800)
-def test_sdk_rwi_matches_native_shared_fit_and_reduced_normal(recovery_case):
-    root, problem, expected = recovery_case
+def test_sdk_rwi_matches_native_shared_fit_and_reduced_normal(reference_recovery_case):
+    root, problem, expected = reference_recovery_case
     view = problem.restrict(weights=[0.5, 1.0, 2.0])
-    portable = view.rwi(reflectivity=["refl.ip"], damping=1e-8)
+    # Recovery accuracy needs fits tighter than the 1e-3 default.
+    portable = view.rwi(reflectivity=["refl.ip"], damping=1e-8, relative_tolerance=1e-4)
     fit = portable.linearize()
     native = view.rwi(
-        reflectivity=["refl.ip"], damping=1e-8, execution="native"
+        reflectivity=["refl.ip"],
+        damping=1e-8,
+        execution="native",
+        relative_tolerance=1e-4,
     ).linearize()
     np.testing.assert_allclose(fit.state["refl.ip"], expected, rtol=0.1, atol=0.007)
     np.testing.assert_allclose(
@@ -532,9 +564,7 @@ def test_sdk_rwi_matches_native_shared_fit_and_reduced_normal(recovery_case):
     hp, hq = fit.apply_normal_batch([p, q])
     assert p.dot(hp) > 0
     np.testing.assert_allclose(p.dot(hq), q.dot(hp), rtol=2e-3, atol=1e-10)
-    # At step=.01 the objective difference is comparable to the error from
-    # production-tolerance wave solves (1e-4). Use two resolvable steps without
-    # tightening production solver tolerances or relaxing the derivative check.
+    # Check the reference gradient against centered objective differences at two scales.
     differences = []
     for step in (0.1, 0.05):
         fd = (

@@ -122,7 +122,7 @@ jobs:
               python scripts/extract_test_evidence_archive.py \
                 "$heavy_archive" \
                 .release-evidence/heavy
-              python scripts/validate_heavy_test_evidence.py \
+              python scripts/validate_heavy_test_evidence.py --installed-run --release-evidence "$evidence_file" \
                 .release-evidence/heavy/frequensolve-test-evidence.json \
                 --commit "$release_sha"
               solver_identity=.release-evidence/heavy/solver-identity.json

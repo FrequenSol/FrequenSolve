@@ -19,7 +19,7 @@ operator and workflow layers can read artifacts without building jobs.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import (
     Any,
@@ -36,6 +36,16 @@ from typing import (
 
 import h5py
 import numpy as np
+import xarray as xr
+
+from frequensolve.units import (
+    Q_,
+    UnitInputs,
+    contract_quantity,
+    contract_value,
+    default_units,
+    is_quantity,
+)
 
 __all__ = [
     "CONTROL_VECTOR_SCHEMA",
@@ -136,25 +146,37 @@ def _is_qualified(name: str) -> bool:
     return name.startswith(_QUALIFIED_PREFIXES)
 
 
-def _fractional_scales(value: Optional[Mapping[str, float]]) -> Dict[str, float]:
-    """Validate fixed positive native control scales and normalize block names."""
+def _fractional_scales(
+    value: Optional[Mapping[str, Any]], *, quantities: bool = False
+) -> Dict[str, Any]:
+    """Validate fixed positive native control scales and normalize block names.
+
+    With ``quantities`` a scale may be a Pint quantity (or a value/units
+    mapping, read as one), kept until it is converted into its block's units;
+    otherwise every scale is a number already in those units.
+    """
     if value is None:
         return {}
     if not isinstance(value, Mapping):
         raise TypeError(
             "fractional_scales must map material block names to reference scales"
         )
-    result = {}
+    result: Dict[str, Any] = {}
     for name, scale in value.items():
         name = unqualified_block_name(name)
         if name in result:
             raise ValueError(f"duplicate fractional scale for {name!r}")
-        if isinstance(scale, (bool, np.bool_)):
+        if quantities and isinstance(scale, Mapping) and "value" in scale:
+            units = scale.get("units")
+            scale = Q_(scale["value"], units) if units else scale["value"]
+        quantity = quantities and is_quantity(scale)
+        magnitude = scale.magnitude if quantity else scale
+        if isinstance(magnitude, (bool, np.bool_)) or np.ndim(magnitude) != 0:
             raise ValueError("fractional reference scales must be finite and positive")
-        scale = float(scale)
-        if not np.isfinite(scale) or scale <= 0:
+        number = float(magnitude)
+        if not np.isfinite(number) or number <= 0:
             raise ValueError("fractional reference scales must be finite and positive")
-        result[name] = scale
+        result[name] = Q_(number, scale.units) if quantity else number
     return result
 
 
@@ -1718,6 +1740,8 @@ class ExtensionSolveReport:
 
     The CG (``method == "cg"``) and robust IRLS (``method == "irls_gn_armijo"``)
     solvers write different diagnostic fields; absent fields are ``None``.
+    ``damping`` is ``lambda`` of the fit, ``(B^H W B + lambda I) x = B^H W d``
+    (the solver's ``damping_weight``; ``raw["damping"]`` is its square root).
     """
 
     baseline: str
@@ -1764,7 +1788,8 @@ class ExtensionSolveReport:
         return cls(
             baseline=str(data["baseline"]),
             fingerprint=str(data["fingerprint"]),
-            damping=float(data["damping"]),
+            # Sauce reports the amplitude; the SDK convention is lambda in B^H B + lambda I.
+            damping=float(data.get("damping_weight", float(data["damping"]) ** 2)),
             method=str(data.get("method", "cg")),
             iterations=int(data.get("iterations", 0)),
             converged=bool(data.get("converged", False)),
@@ -1811,6 +1836,15 @@ class ExtensionSolveReport:
 # ---------------------------------------------------------------------------
 
 
+def _channel_attr(value: Any, channel: int) -> Any:
+    """Decode just the selected entry of a scalar or per-channel attribute."""
+    if value is None:
+        return None
+    entries = np.asarray(value).reshape(-1)
+    index = 0 if entries.size == 1 else channel
+    return _decode(entries[index]) if index < entries.size else None
+
+
 def _task_channel_to_output(
     attrs: Mapping[str, Any], channel: int, values: np.ndarray
 ) -> Tuple[np.ndarray, bool]:
@@ -1826,20 +1860,43 @@ def _task_channel_to_output(
         storage = storage[0] if storage else None
     if storage != "solver":
         return values, False
-    roles = _decode_attr(
-        attrs.get("value_convention_roles", attrs.get("value_frame_roles"))
+    role = _channel_attr(
+        attrs.get("value_convention_roles", attrs.get("value_frame_roles")), channel
     )
-    if isinstance(roles, str):
-        roles = [roles]
-    scales = np.asarray(attrs.get("value_scale", []), dtype=np.float64).reshape(-1)
-    if not isinstance(roles, list) or channel >= len(roles) or scales.size == 0:
+    scale = _channel_attr(attrs.get("value_scale"), channel)
+    if scale is None:
         return values, False
-    scale = scales[channel] if scales.size > 1 else scales[0]
-    if roles[channel] == "dual":
+    if role == "dual":
         return values / scale, True
-    if roles[channel] == "primal":
+    if role == "primal":
         return values * scale, True
+    if role == "diagonal":
+        return values / (scale * scale), True
     return values, False
+
+
+_GATHER_TILE_BYTES = 8 * 1024**2
+
+
+def _gather_channel(data: h5py.Dataset, channel: int, width: int) -> np.ndarray:
+    """Read one channel from the tap-major native layout."""
+    rows, points = data.shape
+    chunks = data.chunks
+    # Native chunks span every tap and channel. HDF5 touches the whole chunk
+    # for a strided selection and pays a substantial element selection cost.
+    # Copy the requested rows while each contiguous point slab is in memory.
+    if width == 1 or chunks is None or chunks[0] != rows:
+        return data[channel::width, :]
+    chunk_bytes = rows * chunks[1] * data.dtype.itemsize
+    if chunk_bytes > _GATHER_TILE_BYTES:
+        return data[channel::width, :]
+    # Combine tiny chunks to limit the number of Python and HDF5 calls.
+    step = chunks[1] * max(1, min(_GATHER_TILE_BYTES, 1024**2) // chunk_bytes)
+    result = np.empty((rows // width, points), dtype=data.dtype)
+    for start in range(0, points, step):
+        columns = slice(start, start + step)
+        result[:, columns] = data[:, columns][channel::width]
+    return result
 
 
 @dataclass(kw_only=True)
@@ -1853,6 +1910,9 @@ class ImageSet:
         artifact_files: Optional explicit ``{None: aggregate, task: part}``
             file mapping resolved from the artifact catalog.
         frequencies: Optional per-part frequencies.
+        length_units: Optional units of the returned image coordinates.
+            Sauce writes image axes in metres; axes in other length units
+            are converted. ``None`` keeps the units written in the file.
     """
 
     path: Path
@@ -1860,6 +1920,7 @@ class ImageSet:
     shape: Tuple[int, ...] = ()
     artifact_files: Optional[Dict[Optional[int], Path]] = None
     frequencies: Optional[Tuple[Any, ...]] = None
+    length_units: Optional[Union[str, Mapping[str, str]]] = None
 
     def __post_init__(self) -> None:
         self.path = Path(self.path)
@@ -1914,19 +1975,35 @@ class ImageSet:
         )
 
     @property
-    def raw(self):
-        """Return the ``image/raw`` group as an ``xarray.Dataset``."""
+    def raw(self) -> xr.Dataset:
+        """Return raw scalars, or the gathers for an extension-only job."""
 
         return self.read_images("raw")
 
     @property
-    def smoothed(self):
+    def extended(self) -> xr.Dataset:
+        """Return per-image numerators with independent tap coordinates."""
+        return self.read_images("extended")
+
+    def gather(
+        self, name: str, *, part: Optional[int] = None, component: str = "numerator"
+    ) -> xr.DataArray:
+        """Read one gather with a trailing tap dimension in request order.
+
+        Select forward_illumination or adjoint_illumination to read the
+        corresponding diagonal channel.
+        """
+        images = self.read_images("extended", part=part, name=name, component=component)
+        return images[name]
+
+    @property
+    def smoothed(self) -> xr.Dataset:
         """Return the ``image/smoothed`` group as an ``xarray.Dataset``."""
 
         return self.read_images("smoothed")
 
     @property
-    def incremental(self):
+    def incremental(self) -> xr.Dataset:
         """Return the ``/incremental`` root group written by Born workflows."""
 
         return self.read_images("", root="/incremental")
@@ -1937,86 +2014,163 @@ class ImageSet:
         *,
         root: str = "/image",
         part: Optional[int] = None,
-    ):
-        """Read one HDF5 image group into an ``xarray.Dataset``.
+        name: Optional[str] = None,
+        component: str = "numerator",
+    ) -> xr.Dataset:
+        """Read a Cartesian group, optionally selecting one product and channel.
 
-        Args:
-            group: Group name below ``root`` (``"raw"``, ``"smoothed"``); an
-                empty string reads ``root`` itself.
-            root: HDF5 root group holding the image groups.
-            part: Optional per-task part instead of the aggregate file.
+        Raw reads prefer scalar products and fall back to gathers for an
+        extension-only job. Extended reads select only per-image gathers.
+        Each product in a multi-gather dataset has its own tap dimension.
         """
 
-        import xarray as xr
-
-        images = xr.Dataset()
         file = self.require_aggregate() if part is None else self.image_file(part)
         location = f"{root.rstrip('/')}/{group}" if group else root
+        images = xr.Dataset()
         with h5py.File(file, "r") as h5:
-            if (
-                part is not None
-                and group == "raw"
-                and root == "/image"
-                and location not in h5
-            ):
-                location = root
-            if location.strip("/") not in h5 and location not in h5:
+            if root == "/image" and group in ("raw", "extended") and location not in h5:
+                if part is not None:
+                    location = root
+                elif group == "raw" and "/image/extended" in h5:
+                    location = "/image/extended"
+            if location not in h5:
                 raise KeyError(f"{file} has no image group {location!r}")
             h5group = h5[location]
-            if "properties" in h5group:
+            if name is not None:
+                properties = [name]
+            elif "properties" in h5group:
                 properties = [str(_decode(p)) for p in h5group["properties"][()]]
             else:
                 properties = [
-                    name
-                    for name in h5group
-                    if isinstance(h5group[name], h5py.Dataset)
-                    and "n_grid" in h5group[name].attrs
+                    key
+                    for key in h5group
+                    if isinstance(h5group[key], h5py.Dataset)
+                    and "n_grid" in h5group[key].attrs
                 ]
+            if group in ("raw", "extended"):
+                gathers = [
+                    key for key in properties if "extension_kind" in h5group[key].attrs
+                ]
+                if group == "extended":
+                    properties = gathers
+                elif len(gathers) < len(properties):
+                    extended = set(gathers)
+                    properties = [key for key in properties if key not in extended]
+            if not properties and (name is not None or group == "extended"):
+                raise KeyError(f"No {group} image {name or ''} in {file}")
             for prop in properties:
-                h5data = h5group[prop]
-                attrs = h5data.attrs
-                x0 = np.asarray(attrs["x0"])[::-1]
-                x1 = np.asarray(attrs["x1"])[::-1]
-                n = np.asarray(attrs["n_grid"], dtype=int)[::-1]
-                dims = [str(_decode(dim)) for dim in attrs["dims"][::-1]]
-                axis_units = self._axis_units(attrs, dims)
-                coords = {
-                    dim: np.linspace(x0[i], x1[i], n[i]) for i, dim in enumerate(dims)
-                }
-                values = h5data[:]
-                channel = None
-                if values.size != int(np.prod(n)):
-                    raw_labels = np.asarray(attrs.get("component", [])).reshape(-1)
-                    labels = [str(_decode(label)) for label in raw_labels]
-                    if group == "raw" and "numerator" in labels:
-                        channel = labels.index("numerator")
-                        values = values.reshape(len(labels), -1)[channel]
-                    else:
-                        raise ValueError(f"{file}:{h5data.name} is not a scalar image")
-                output = False
-                if part is not None:
-                    values, output = _task_channel_to_output(
-                        attrs, 0 if channel is None else channel, values
-                    )
-                array = xr.DataArray(data=values.reshape(n), dims=dims, coords=coords)
-                for dim, units in zip(dims, axis_units):
-                    if units:
-                        array.coords[dim].attrs["units"] = units
-                units = _decode_attr(attrs.get("units"))
-                if channel is not None and isinstance(units, list):
-                    units = units[channel]
-                if units:
-                    array.attrs["units"] = units
-                for attr_name in ("coordinate_system", "value_scale", "value_storage"):
-                    value = _decode_attr(attrs.get(attr_name))
-                    if channel is not None and isinstance(value, list):
-                        value = value[channel]
-                    if value is not None:
-                        array.attrs[attr_name] = value
-                if output:
-                    array.attrs["value_storage"] = "output"
-                images[prop] = array
+                data = h5group[prop]
+                prefix = prop + "_" if len(properties) > 1 else ""
+                images[prop] = self._read_image(data, group, component, prefix)
         return images
+
+    def _read_image(
+        self, data: h5py.Dataset, group: str, component: str, prefix: str
+    ) -> xr.DataArray:
+        attrs = data.attrs
+        x0 = np.asarray(attrs["x0"])[::-1]
+        x1 = np.asarray(attrs["x1"])[::-1]
+        n = np.asarray(attrs["n_grid"], dtype=int)[::-1]
+        dims = [str(_decode(dim)) for dim in attrs["dims"][::-1]]
+        axis_units = self._axis_units(attrs, dims)
+        coords: Dict[str, Any] = {
+            dim: np.linspace(x0[i], x1[i], n[i]) for i, dim in enumerate(dims)
+        }
+        if self.length_units:
+            for i, dim in enumerate(dims):
+                target = (
+                    self.length_units.get(dim)
+                    if isinstance(self.length_units, Mapping)
+                    else self.length_units
+                )
+                if not target:
+                    continue
+                factor = _length_factor(axis_units[i], target)
+                if factor is not None:
+                    coords[dim] = coords[dim] * factor
+                    axis_units[i] = target
+        kind = _decode_attr(attrs.get("extension_kind"))
+        channel = 0
+        shape = tuple(int(k) for k in n)
+        if kind:
+            count = self._tap_coordinates(attrs, kind, prefix, coords)
+            labels = attrs["component"]
+            width, extra = divmod(len(labels), count)
+            if extra or not width or data.shape != (len(labels), int(np.prod(shape))):
+                raise ValueError(f"Invalid tap layout for {data.name}")
+            channels = [_decode(label).partition("[")[0] for label in labels[:width]]
+            if component not in channels:
+                raise KeyError(f"No {component} channel in {data.name}")
+            channel = channels.index(component)
+            values = _gather_channel(data, channel, width).T
+            dims.append(prefix + "tap")
+            shape = (*shape, count)
+        elif data.size == int(np.prod(shape)) and component == "numerator":
+            values = data[()]
+        else:
+            labels = _decode(attrs.get("component", np.array([])))
+            if (
+                group != "raw"
+                or component not in labels
+                or data.size != len(labels) * int(np.prod(shape))
+            ):
+                raise ValueError(f"{data.name} has no scalar {component} channel")
+            channel = labels.index(component)
+            if data.shape[0] == len(labels):
+                values = data[channel]
+            else:
+                values = data[()].reshape(len(labels), -1)[channel]
+        values, output = _task_channel_to_output(attrs, channel, values)
+        array = xr.DataArray(values.reshape(shape), dims=dims, coords=coords)
+        for dim, unit in zip(dims, axis_units):
+            if unit:
+                array.coords[dim].attrs["units"] = unit
+        for key in ("units", "coordinate_system", "value_scale", "value_storage"):
+            value = _channel_attr(attrs.get(key), channel)
+            if value is not None:
+                array.attrs[key] = value
+        if output:
+            array.attrs["value_storage"] = "output"
+        if kind:
+            array.attrs.update(extension_kind=kind, component=component)
+        return array
+
+    def _tap_coordinates(
+        self, attrs: Mapping[str, Any], kind: str, prefix: str, coords: Dict[str, Any]
+    ) -> int:
+        """Keep lag and offset samples paired, including repeated positions."""
+        tap = prefix + "tap"
+        if kind == "half_lag":
+            lags = np.asarray(attrs["half_lags_seconds"]).reshape(-1)
+            count = len(lags)
+            coords[prefix + "offset_time"] = (tap, lags, {"units": "s"})
+        elif kind == "half_offset":
+            axes = _decode(attrs["extension_dims"])
+            units = _decode(attrs["half_offset_units"])
+            offsets = np.asarray(attrs["half_offsets_physical"]).reshape(-1, len(axes))
+            count = len(offsets)
+            for dim, unit, col in zip(axes, units, offsets.T):
+                target = (
+                    self.length_units.get(dim)
+                    if isinstance(self.length_units, Mapping)
+                    else self.length_units
+                )
+                if target:
+                    factor = _length_factor(unit, target)
+                    if factor is not None:
+                        col = col * factor
+                        unit = target
+                coords[prefix + "offset_" + dim] = (tap, col, {"units": unit})
+        else:
+            raise ValueError(f"Unknown Cartesian image extension {kind!r}")
+        if not count:
+            raise ValueError("Empty Cartesian image extension")
+        if "weights" in attrs:
+            coords[prefix + "tap_weight"] = (
+                tap,
+                np.asarray(attrs["weights"]).reshape(-1),
+            )
+        return count
 
     @staticmethod
     def _axis_units(
@@ -2028,6 +2182,23 @@ class ImageSet:
         if isinstance(units, str):
             return [units] * len(dims)
         return list(units)[::-1]
+
+
+def _length_factor(units: Optional[str], target: str) -> Optional[float]:
+    """Return the factor converting lengths in ``units`` to ``target``.
+
+    ``None`` when ``units`` is unknown or not a length (the axis is left as
+    written, e.g. an angle or an offset index).
+    """
+
+    if not units:
+        return None
+    from frequensolve.units import ureg
+
+    try:
+        return float((1.0 * ureg(str(units))).to(str(target)).magnitude)
+    except Exception:
+        return None
 
 
 def _decode_attr(value: Any) -> Any:
@@ -2044,8 +2215,50 @@ def _decode_attr(value: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _authored_length(value: Any, name: str) -> Any:
+    """Validate an optional positive scalar length as authored.
+
+    Quantities and value/units mappings become Pint lengths; a bare number
+    stays a float, read in the default length when it is used.
+    """
+
+    if value is None:
+        return None
+    if isinstance(value, Mapping) and "value" in value:
+        if set(value) - {"value", "units"}:
+            raise ValueError(f"{name} requires a value/units mapping")
+        value = (
+            Q_(value["value"], value["units"]) if value.get("units") else value["value"]
+        )
+    quantity = is_quantity(value)
+    magnitude = value.magnitude if quantity else value
+    if isinstance(magnitude, (bool, np.bool_)) or np.ndim(magnitude) != 0:
+        raise ValueError(f"{name} must be finite and positive")
+    number = float(magnitude)
+    if not np.isfinite(number) or number <= 0.0:
+        raise ValueError(f"{name} must be finite and positive")
+    if not quantity:
+        return number
+    length = Q_(number, value.units)
+    try:
+        length.to("m")
+    except Exception as exc:
+        raise ValueError(f"{name} must be a length") from exc
+    return length
+
+
+def _length_in(value: Any, units: str) -> Optional[float]:
+    """Return an authored length in ``units``; bare ones use the default length."""
+
+    if value is None:
+        return None
+    if not is_quantity(value):
+        value = Q_(float(value), default_units("length"))
+    return float(value.to(units).magnitude)
+
+
 @dataclass(frozen=True)
-class SmoothingConfig:
+class SmoothingConfig(UnitInputs):
     """Representation-independent variational smoothing configuration.
 
     ``to_control_fs`` emits native control regularization settings. SmoothJob
@@ -2060,9 +2273,22 @@ class SmoothingConfig:
     velocity. Tikhonov/TV use ``alpha(x) = L(x)**(2*derivative_order)`` and TGV
     ``alpha1(x) = L(x)``, ``alpha2(x) = tgv_ratio*L(x)**2``. A
     ``reference_wavelength`` replaces ``L(x)`` by the uniform
-    ``lambda*reference_wavelength``. Values tuned against the former
-    ``lambda*v_min/(2*pi*f)`` length must be scaled by ``1/(2*pi)``.
+    ``lambda*reference_wavelength``; it is a length quantity, or a number in
+    the simulation's default length (``m`` unless ``Project(units=...)`` says
+    otherwise), read when a job is written. Explicit ``alpha``, ``alpha1`` and
+    ``alpha2`` are Sauce's regularization coefficients, passed through
+    unchanged: Sauce's control coordinates are in km, so the length-derived
+    weights above are ``km**(2*derivative_order)``, ``km`` and ``km**2``
+    (:meth:`resolved_alpha`, :meth:`resolved_tgv_weights`). Values tuned
+    against the former ``lambda*v_min/(2*pi*f)`` length must be scaled by
+    ``1/(2*pi)``.
+
+    A mapping given to :meth:`from_value` in Sauce's spelling (with
+    ``"type"``) is a solver payload: a bare ``reference_wavelength`` there is
+    in its contract unit, km.
     """
+
+    _unit_inputs = {"reference_wavelength": "length"}
 
     kind: str = "tikhonov"
     wavelength_fraction: float = 1.0
@@ -2070,7 +2296,7 @@ class SmoothingConfig:
     alpha1: Optional[float] = None
     alpha2: Optional[float] = None
     tgv_ratio: float = 1.0
-    reference_wavelength: Optional[float] = None
+    reference_wavelength: Any = None
     derivative_order: int = 1
     epsilon: float = 1.0e-3
     iterations: int = 5
@@ -2089,10 +2315,8 @@ class SmoothingConfig:
         alpha1 = None if self.alpha1 is None else float(self.alpha1)
         alpha2 = None if self.alpha2 is None else float(self.alpha2)
         tgv_ratio = float(self.tgv_ratio)
-        reference_wavelength = (
-            None
-            if self.reference_wavelength is None
-            else float(self.reference_wavelength)
+        reference_wavelength = _authored_length(
+            self.reference_wavelength, "smoothing reference wavelength"
         )
         epsilon = float(self.epsilon)
         derivative_order = int(self.derivative_order)
@@ -2119,12 +2343,6 @@ class SmoothingConfig:
             raise ValueError("TGV smoothing uses alpha1 and alpha2 rather than alpha")
         if kind != "tgv" and alpha1 is not None:
             raise ValueError("alpha1 and alpha2 are only valid for TGV smoothing")
-        if reference_wavelength is not None and (
-            not np.isfinite(reference_wavelength) or reference_wavelength <= 0.0
-        ):
-            raise ValueError(
-                "smoothing reference wavelength must be finite and positive"
-            )
         if not np.isfinite(epsilon) or epsilon <= 0.0:
             raise ValueError("smoothing epsilon must be finite and positive")
         if derivative_order not in {1, 2}:
@@ -2172,22 +2390,47 @@ class SmoothingConfig:
             return self.alpha1 is None
         return self.alpha is None
 
-    def reference_length(self) -> float:
-        """Return the uniform smoothing length ``lambda*reference_wavelength``.
+    def with_default_length(self, units: str) -> "SmoothingConfig":
+        """Return a copy whose bare ``reference_wavelength`` is in ``units``.
 
-        This is Sauce's ``L = lambda*v/f`` with the fixed wavelength ``v/f``
-        replaced by ``reference_wavelength`` (no ``2*pi``). Without a reference
-        wavelength the length is local, ``L(x) = lambda*v(x)/f``, and only Sauce
-        can evaluate it from the material model.
+        Binders pass the simulation's default length, so requests built
+        outside a job's serialization keep the authored meaning.
         """
 
-        if self.reference_wavelength is None:
+        if self.reference_wavelength is None or is_quantity(self.reference_wavelength):
+            return self
+        return replace(
+            self, reference_wavelength=Q_(float(self.reference_wavelength), units)
+        )
+
+    def reference_wavelength_km(self) -> Optional[float]:
+        """Return ``reference_wavelength`` in km, Sauce's contract unit.
+
+        A bare value is read in the default length in effect: the
+        simulation's while a job is written (``m`` unless
+        ``Project(units=...)`` says otherwise).
+        """
+
+        return _length_in(self.reference_wavelength, "km")
+
+    def reference_length(self) -> float:
+        """Return the uniform smoothing length ``lambda*reference_wavelength`` in km.
+
+        This is Sauce's ``L = lambda*v/f`` with the fixed wavelength ``v/f``
+        replaced by ``reference_wavelength`` (no ``2*pi``), in km like Sauce's
+        control coordinates (see :meth:`reference_wavelength_km`). Without a
+        reference wavelength the length is local, ``L(x) = lambda*v(x)/f``,
+        and only Sauce can evaluate it from the material model.
+        """
+
+        wavelength = self.reference_wavelength_km()
+        if wavelength is None:
             raise ValueError(
                 "a scalar smoothing length requires reference_wavelength; pass "
                 "lambda to Sauce, which sets L(x) = lambda*v(x)/f from the local "
                 "wavespeed of the material model"
             )
-        return self.wavelength_fraction * self.reference_wavelength
+        return self.wavelength_fraction * wavelength
 
     def resolved_alpha(self) -> float:
         """Return the scalar Tikhonov/TV coefficient Sauce would use.
@@ -2236,8 +2479,10 @@ class SmoothingConfig:
         _require_control_smoothing(self)
         payload = self._common_fs()
         payload["input_role"] = self.input_role
-        if self.reference_wavelength is not None:
-            payload["reference_wavelength"] = self.reference_wavelength
+        wavelength = self.reference_wavelength_km()
+        if wavelength is not None:
+            # Sauce reads a bare number in km (control_gradient_smoothing).
+            payload["reference_wavelength"] = contract_quantity(wavelength, "km")
         if self.normalize_amplitude is not None:
             payload["normalize_amplitude"] = self.normalize_amplitude
         return payload
@@ -2280,6 +2525,11 @@ class SmoothingConfig:
         if hasattr(value, "to_control_fs") and not isinstance(value, Mapping):
             value = value.to_control_fs()  # type: ignore[union-attr]
         payload = dict(value)
+        if "type" in payload and payload.get("reference_wavelength") is not None:
+            # A Sauce payload: its bare reference wavelength is in km.
+            payload["reference_wavelength"] = Q_(
+                float(contract_value(payload["reference_wavelength"], "km")), "km"
+            )
         if "type" in payload and "kind" not in payload:
             payload["kind"] = payload.pop("type")
         if "lambda" in payload and "wavelength_fraction" not in payload:
@@ -2329,8 +2579,6 @@ def validate_mesh_transfer(method: str, length: float) -> None:
     if method not in {"nodal", "l2"}:
         raise ValueError("mesh_transfer must be 'nodal' or 'l2'")
     if not np.isfinite(length) or length < 0:
-        raise ValueError(
-            "mesh_smoothing_length must be finite and nonnegative (meters)"
-        )
+        raise ValueError("mesh_smoothing_length must be finite and nonnegative")
     if method != "l2" and length != 0:
         raise ValueError("mesh_smoothing_length requires mesh_transfer='l2'")

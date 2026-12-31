@@ -6,12 +6,14 @@ and wavefield outputs are requested on jobs when needed.
 
 Related tutorials:
 
-- :download:`Traces <../../../tutorials/06_outputs/01_traces.ipynb>`
+- :download:`Traces <../../../tutorials/08_outputs/01_traces.ipynb>`
   for :term:`TraceDataset <trace dataset>` reads, :term:`HDF5`-backed data, and
   :term:`SEG-Y` export.
-- :download:`ParaView and VTK <../../../tutorials/06_outputs/02_paraview_vtk.ipynb>`
+- :download:`VTK outputs for ParaView <../../../tutorials/08_outputs/02_vtk_outputs.ipynb>`
   for :term:`VTK`/:term:`VTU` field, surface, plane, and :term:`PML` output controls.
-- :download:`Imaging <../../../tutorials/06_outputs/03_imaging.ipynb>`
+- :download:`Wave-mode decomposition <../../../tutorials/08_outputs/03_wave_mode_decomposition.ipynb>`
+  for P and S velocity outputs.
+- :download:`RTM and LSRTM <../../../tutorials/09_imaging/02_rtm_and_lsrtm.ipynb>`
   for :term:`RTM` and :term:`FWI`-gradient image requests.
 - :download:`Acoustic modeling output workflow <../../../tutorials/01_modeling_basics/01_acoustic.ipynb>`
   for the first end-to-end trace and ParaView output workflow.
@@ -57,12 +59,13 @@ extra is installed.
 Optional postprocessing wavelets are applied when :term:`time-domain` traces are reconstructed. For
 ``RickerWavelet``, the peak is placed at physical time zero while the generated
 signal still includes pre-zero-time samples. If ``center`` is not supplied,
-``RickerWavelet(f=...)`` uses one period of center padding,
-``1 / f``.
+``RickerWavelet(f=...)`` uses the quiet-onset center ``1.24 / f``, the same
+default delay as ``TimeFunction.ricker``, so its traces line up with transient
+runs.
 
 Trace values are the response to the source's physical strength, not to a unit
 source. When a source gives no amplitude, the solver assumes the default
-strength for its kind: 1e6 N for force (``vector``) sources and 1e9 N·m for
+strength for its kind: 1e6 N for ``force`` sources and 1e9 N·m for
 moment sources. Each returned ``DataArray`` records what it is relative
 to in its attributes:
 
@@ -73,7 +76,8 @@ to in its attributes:
 - ``source_strength_origin``: ``specified`` when the input fixed the strength,
   ``default`` when the default strength was assumed, and ``scaled_default``
   when a bare numeric ``amplitude`` multiplied that default.
-- ``source_kind``: the source kind, such as ``vector`` or ``monopole``.
+- ``source_kind``: the source kind, such as ``force`` or ``monopole``.
+  Older files may report ``vector`` for a force.
 - ``wavelet``, ``wavelet_f``, ``wavelet_scale``, ``wavelet_center`` and
   ``wavelet_units``: the wavelet applied, when there is one. Wavelets are
   dimensionless shapes (``wavelet_units == "1"``), so they do not change the
@@ -84,6 +88,17 @@ divide by ``source_strength``. Encoded sources superpose several physical
 sources, so they report ``source_encoding`` and only the properties their
 sources share. Outputs written before the solver recorded source strength have
 no ``source_strength`` attributes.
+
+Comparing time gathers
+~~~~~~~~~~~~~~~~~~~~~~
+
+Pass a dictionary of titles and gathers to ``plot_gather``. By default the
+panels appear side by side. Use ``ncols=1`` to stack them. Set ``A`` for a shared
+amplitude limit, or ``clip_percentile`` to scale each gather independently.
+
+.. code-block:: python
+
+   fig, axes = fs.plot_gather({"Vertical": vz, "Horizontal": vx}, A=limit, cmap="gray")
 
 Converting observed traces for Sauce
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -114,7 +129,10 @@ NumPy input defaults to ``(trace, time)``. Use ``dims=("source", "receiver",
 "time")`` for dense cubes, or include a ``component`` dimension. Xarray uses its
 named time/frequency axis and source, receiver, component, or trace dimensions;
 select ``variable="pressure"`` for a Dataset containing multiple variables.
-Time coordinates and ``dt``/``t0`` use seconds; frequency coordinates use Hz.
+Unlabeled time coordinates and numeric ``dt``/``t0`` use seconds. Unlabeled
+frequency and Laplace coordinates use Hz. Conversion honors compatible units
+on xarray coordinates, including ``attrs["units"] = "ms"`` for time or
+``"kHz"`` for frequency. Incompatible units raise an error.
 Frequency gathers may carry scalar or per-frequency ``laplace`` and
 ``time_power`` coordinates, and complex values or a ``complex=["real", "imag"]``
 axis. Time input must be real and uniformly sampled.
@@ -126,21 +144,63 @@ can supply one identifier per trace; the default is one source with sequential
 receivers. Component names come from a coordinate, ``long_name``, the DataArray
 name, or the explicit ``component`` argument. Use ``component_map={"p": 1,
 "vx": 2}`` to match the acquisition's component output numbers. Without a map,
-component numbers follow sorted unique names. IDs must match the separately
-configured Sauce acquisition geometry. The converter does not infer physical
+component numbers follow sorted unique names. When reading observations,
+a channel name that identifies exactly one output takes precedence over
+a conflicting component number. The reader warns on such a conflict.
+Legacy stores without names use the numbers. Source and receiver IDs
+must match the configured Sauce acquisition geometry. A zero in the
+optional ``survey/traces/active`` column marks a trace as missing. The
+reader applies the selected missing-trace policy and retains the original
+row numbers for all other traces. The converter does not infer physical
 units, coordinates, source encoding, or instrument response from sample values.
 
 SEG-Y reads fixed-length traces without assuming a regular inline/crossline
 geometry. By default it uses ``FieldRecord`` for source IDs and ``TraceNumber``
 for receiver IDs. ``segy_headers`` accepts alternate byte positions for
-``source_id``, ``receiver_id``, ``dt``, and ``t0``; interval and delay fields use
-microseconds and milliseconds, respectively. ``endian="little"`` supports
-little-endian files. Differing per-trace intervals or delays are rejected;
+``source_id``, ``receiver_id``, ``dt``, ``t0``, and ``time_scalar``; interval and
+delay fields use microseconds and milliseconds, respectively, and the delay is
+multiplied by the SEG-Y time scalar (bytes 215-216; negative divides) so
+sub-millisecond first-sample times survive. ``t0=`` (seconds or a Pint time)
+overrides the header delay. ``write_segy`` writes several shots, or a whole
+``TraceDataset`` group, to one file with ``FieldRecord`` = source id and
+``TraceNumber`` = receiver id, which this reader maps back. ``endian="little"`` supports
+little-endian files. Both writers use a signed 16-bit delay and a decimal
+time scalar. A 35 s delay, for example, is stored as 3500 with scalar 10.
+If exact encoding is impossible, the writer warns before rounding to whole
+milliseconds within range and raises ``ValueError`` outside that range.
+Differing per-trace intervals or delays are rejected;
 align those recordings explicitly before conversion. Coordinates and amplitudes
 are not rescaled. Verify that SEG-Y channel identifiers match the acquisition's
 receiver numbering, especially when channel numbers restart for each shot.
-``source_ids`` and ``receiver_ids`` can override SEG-Y header IDs with the
-matching solver identifiers without modifying the input file.
+
+If you have SPS geometry, pass the same survey used for the acquisition.
+Each SEG-Y field record and channel number together identify one source
+and receiver pair.
+
+.. code-block:: python
+
+   survey = fs.Survey.from_sps("line.s", "line.r", "line.x", units="m")
+   observed = fs.convert_traces(
+       "line.sgy", "observed.h5", survey=survey, component="p"
+   )
+
+The traces can be a subset or arrive in a different order. Trace IDs start
+at one in SEG-Y file order. Unmatched headers or duplicate keys in the
+survey raise an error. To select alternate field record and channel headers,
+use the ``source_id`` and ``receiver_id`` entries in ``segy_headers``, respectively.
+Without a survey, ``source_ids`` and ``receiver_ids`` can supply explicit IDs.
+
+To write a synthetic recording for the same spread, supply one row of real
+samples per survey relation, in relation order, with a uniform time axis.
+The writer takes the positions, field records and channel numbers from
+the survey.
+
+.. code-block:: python
+
+   recorded = fs.DataArray(
+       samples * fs.ureg.Pa, dims=("trace", "time"), coords={"time": t * fs.ureg.s}
+   )
+   fs.write_segy(recorded, "synthetic.sgy", survey=survey)
 
 Conversion streams bounded blocks with a 64 MiB working-buffer target
 (``batch_bytes``). NumPy files use contiguous block reads in their stored order;
@@ -159,19 +219,6 @@ matching Sauce's selected-frequency reads. It preserves the time samples for lat
 frequency/Laplace/time-moment requests. Output is published only after successful
 conversion; existing files require ``overwrite=True``. These files are observed
 stores, not packed solver-output manifests for ``TraceDataset.open``.
-
-The maintained ``benchmarks.trace_conversion`` command measures conversion plus
-file synchronization and validates output samples. Run fixture preparation and
-measurement in separate processes to keep peak-RSS measurements meaningful:
-
-.. code-block:: bash
-
-   python -m benchmarks.trace_conversion --directory /tmp/trace-bench --mib 4096 --prepare
-   python -m benchmarks.trace_conversion --directory /tmp/trace-bench --mib 4096 --cache 32
-
-Use ``--kind segy`` or ``--kind time-first`` when preparing and measuring those
-formats, and ``--off-grid`` to measure arbitrary-frequency cache preparation.
-Reported throughput depends on storage and OS caching.
 
 Configure Sauce's observed input as ``{"_type": "SeismicStore", "file":
 "observed.h5"}``, together with the matching acquisition and appropriate
@@ -193,7 +240,7 @@ real physical frequency along the fixed Laplace-damped contour.
        name="damped_derivatives",
        simulation=sim,
        f_min=0.0,
-       f_max=2.5 * f0,
+       f_max=3 * f0,
        T_max=1.0,
        damping_factor=10.0,
        phase_derivatives=3,
@@ -208,7 +255,7 @@ retaining the target time window:
        name="time_hermite",
        simulation=sim,
        f_min=1.0,
-       f_max=2.5 * f0,
+       f_max=3 * f0,
        T_max=1.0,
        reconstruction="hermite",
        sample_every=4,
@@ -259,6 +306,9 @@ aggressive experimental setting.
 damped Laplace-domain time series directly. ``traces.td(...)`` applies the
 matching amplitude compensation automatically when Laplace metadata are present;
 pass ``laplace_compensation="off"`` to inspect the uncompensated result.
+A damped sweep starts with the zero-frequency sample ``f = -i*sigma``, a
+regular solve that carries the mean of the damped trace; an undamped sweep
+starts at ``df``.
 
 Phase-derivative and Helmholtz wavefields
 -----------------------------------------
@@ -309,6 +359,13 @@ inverse transform. Raw derivatives alternate between anti-Hermitian and
 Hermitian symmetry; this phase factor restores Hermitian parity and yields the
 real time-moment representation. Frequency-domain reads remain raw and
 unchanged.
+
+A wavelet supplied to a trace reader multiplies the selected spectrum. For
+example, reading ``receivers_d4f`` with a wavelet applies the pulse to the
+fourth moment of the impulse response. To obtain the fourth moment of the
+**recorded trace**, include the pulse derivatives using the product rule.
+Tutorial 6.A1 shows how to combine the five groups with time-weighted copies
+of the pulse and check the result by direct multiplication in time.
 
 The ``p_velocity`` and ``s_velocity`` fields request the compressional and
 shear Helmholtz projections. Sauce enables decomposition automatically when either
@@ -371,7 +428,7 @@ under the solver's ``Outputs.ParaView`` contract.
            fs.VtkOutput.domain(
                name="pv",
                fields=["pressure"],
-               properties=["vp", "rho", "Subdomain"],
+               properties=["vp", "rho", "Domain", "Rank"],
                show_pml=True,
                upscale=1,
                order=2,
@@ -392,14 +449,76 @@ dimension-independent ``"volume"`` target internally:
        parts=["real", "imag", "abs"],
    )
 
-Configured requests are available as ``job.outputs.vtk`` and their resolved
-local paths as ``job.vtk_outputs``. Sites use the same vocabulary when results
-need to be transferred explicitly:
+Configured requests are available as ``job.outputs.vtk``. ``job.vtk_outputs``
+maps each request name to the folder it writes into. Requests share the default
+``ParaView`` folder unless they set ``path=``, and the solver names every file
+after its request: ``<name>_<index>.vtu`` (or ``.vtr``) for each frequency or
+snapshot, plus ``<name>.pvd`` listing the snapshots of a transient job.
+
+Use ``result.output_file(name)`` when one file should match. For example, to
+open a wavefield requested at a single frequency:
 
 .. code-block:: python
 
-   site.fetch_vtk(job)
-   job.vtk_outputs
+   run = site.submit(job)
+   result = run.wait()
+   path = result.output_file("pv")
+   mesh = fs.read_vtu(path)
+
+The result asks the site to fetch missing files on demand. Pass
+``fetch_missing=False`` to check only the local copy. If no file is available,
+the call raises ``FileNotFoundError``. If several files match, it raises
+``ValueError``, even when only one has been downloaded.
+
+A survey can produce multiple files at one frequency when the solver
+processes the shots in batches. For a static property grid, choose one
+shot for the output and request the desired units directly:
+
+.. code-block:: python
+
+   velocity = fs.VtkOutput.grid(
+       name="velocity",
+       grid=grid,
+       items=[fs.output_property("vp", units="km/s")],
+       sources=[1],
+   )
+
+This selects which results to write. The simulation still uses the full survey.
+
+For a transient output named ``"pulse"``, select the collection by suffix
+or list all the snapshots:
+
+.. code-block:: python
+
+   collection = result.output_file("pulse", suffix=".pvd")
+   snapshots = result.output_files(base="pulse", suffix=".vtu")
+
+For an existing project, ``job.run_metadata.output_file("pv")``
+checks the saved inventory and requires the file to be local.
+
+Besides material properties, two element labels can be requested:
+``Domain`` is the model domain (layer or material region) id of each element,
+and ``Rank`` is the MPI rank that owns it (all zeros on one rank). Outputs
+written by older solvers call ``Rank`` ``Subdomain``; ``plot_vtu`` reads either
+name, and matches property names such as ``Vp`` and ``vp`` without regard to
+case. Material arrays take the lowercase property name, so a request for
+``"Vp"`` writes ``vp``. Frequency-domain field arrays are named
+``<field>_<source>_re``, ``_im`` and ``_abs``; transient samples are real and
+are named ``<field>_<source>``, such as ``pressure_1``.
+
+VTU point coordinates are always in metres, whatever length unit the model was
+authored in, and the files record that unit (``fs_units``). 2D meshes
+(``.vtu``) and grids (``.vtr``) both lie in the x-y plane, with the model's
+vertical axis along y, so they overlay in ParaView. Grids written by older
+solvers lie in the x-z plane instead; ``plot_vtu`` shows either layout in the
+same x-depth view.
+
+A domain output writes the result of each solve by default. The following
+request saves the final mesh with the P-wave speed on it.
+
+.. code-block:: python
+
+   fs.VtkOutput.domain(name="mesh", properties=["vp"], show_pml=False)
 
 ``order`` controls the :term:`polynomial order` used when exporting fields for
 visualization. The domain and surface helpers accept ``upscale`` values from 0
@@ -408,18 +527,70 @@ for a native, low-cost mesh :term:`QC` view, and increase it when smoother field
 images are more important than smaller files. Grid targets do not accept
 ``upscale``.
 
+With a solver that supports ``target.mesh.high_order``, opt in to one VTU
+Lagrange cell per element or selected side with
+
+.. code-block:: python
+
+   fs.VtkOutput.domain(name="wave", fields=["pressure", "velocity"], high_order=True)
+   fs.VtkOutput.surface(name="skin", shell=True, fields=["pressure"], high_order=True)
+
+This option ignores visualization ``order`` and forces ``upscale=0`` for that
+request. Quads and hexes support different degrees per element and per axis.
+The writer rotates their local axes so ``HigherOrderDegrees`` lists the active
+degrees in ascending order. This prevents ParaView from confusing faces with
+swapped degrees such as 3 × 4 and 4 × 3. Physical coordinates, vector
+components and the optional ``Order`` property keep their original axes.
+
+Curves, triangles and tetrahedra use one degree. Wedges have a triangular
+degree and an independent axial degree. VTK reserves 21-node wedges for a
+special quadratic basis, so a (1, 1, 6) wedge is sampled as one (1, 1, 7)
+cell. Pyramid volumes, grids, property meshes and XDMF are unsupported.
+Older solvers may ignore this option.
+
+The writer samples physical fields at element-local nodes, preserving jumps
+across elements. ParaView interpolates the components as nodal data. It does
+not receive native H(curl) or H(div) coefficients. Curved geometry and
+derived fields can introduce interpolation error. The writer leaves hanging
+sides at their own sample positions, so curved nonconforming interfaces can
+show small gaps.
+
+In ParaView, **Nonlinear Subdivision Level** 1 uses all face nodes. Level 0
+uses only corners. Increase the level to smooth curved surfaces. If distinct
+degree pairs still have the same node count after sorting (for example,
+2 × 5 and 1 × 8), use level 1 to avoid distortion in ParaView 6.2.0.
+
 VTK/PyVista Helpers
 -------------------
 
 ``read_vtu`` and ``plot_vtu`` provide quick Python inspection of solver :term:`VTU`
-files:
+files and of the ``.vtr`` rectilinear grids written by ``VtkOutput.grid``:
 
 .. code-block:: python
 
-   files = result.output_files(suffix=".vtu", existing=True)
-   mesh = fs.read_vtu(files[0])
+   mesh = fs.read_vtu(result.output_file("pv"))
    fs.vtu_fields(mesh)
    fs.plot_vtu(mesh, field="pressure", part="real", scalar_bar=True)
+
+A strong source can wash out the rest of a wavefield picture. Pass
+``clim_percentile=98`` to set the colour limits so that about 2 % of the
+picture is drawn in the end colours; values count by the area they cover, so
+the small cells around sources and receivers do not decide the scale. To show
+part of the model, pass ``bounds=(xmin, xmax, zmin, zmax)`` in the file's
+coordinate units (metres) or as Pint quantities, and ``vertical_exaggeration``
+to stretch depth. Use ``points`` for sources or receivers and ``lines`` for
+interfaces. Both accept coordinates in mesh units or as Pint quantities.
+
+Pass a dictionary of titles and files to compare meshes. To compare regions
+of a single mesh, pass a dictionary of titles and extents as ``bounds``.
+Use ``clim`` to give all panels the same colour scale.
+
+.. code-block:: python
+
+   fs.plot_vtu(mesh, "pressure", clim_percentile=98, bounds=(2000, 6000, 0, 1500))
+   clim = fs.vtu_clim(mesh, "pressure", percentile=98)
+   fs.plot_vtu({"Baseline": baseline, "Monitor": monitor}, "pressure", clim=clim)
+   fs.plot_vtu(mesh, "vp", bounds={"Full": (0, 6000, 0, 1500), "Detail": (2000, 3000, 0, 250)})
 
 :term:`ParaView` remains the recommended application for large meshes, multiple
 datasets, and interactive analysis. :term:`PyVista` is best for lightweight notebook
@@ -436,9 +607,14 @@ objects on the requested grid with ``(z, x)`` dimensions:
 
 .. code-block:: python
 
+   import numpy as np
    from frequensolve import imaging as im
 
-   grid = fs.CartesianGrid(n=[161, 81], x0=[0.0, 0.0], x1=[1.2, 0.5])
+   u = fs.ureg
+   grid = fs.CartesianGrid(
+       x=np.linspace(0, 1.2, 161) * u.km,
+       z=np.linspace(0, 0.5, 81) * u.km,
+   )
    kernels = im.sensitivity_kernel(problem, grid, properties=["vp", "rho"], condition="fwi")
    kernels.raw["vp"].plot.imshow(x="x", y="z", yincrease=False)
    kernels.image_file()                     # the aggregate image.h5
@@ -501,9 +677,14 @@ The discrete transform is ``sum(x[n] * exp(-2*pi*i*(f+i*laplace)*t[n]))``.
 Default ``normalization="dft"`` matches trace-store extraction; the explicit
 ``"integral"`` option multiplies this sum by ``dt``. Choose the convention to
 match the data being compared: these differ in amplitude by the sample
-interval. DFT coefficients belong to their recording clock; changing the
-inverse-FFT length changes its amplitude normalization. No automatic
-sample-rate compensation is applied to an authored measured spectrum.
+interval. DFT coefficients belong to their recording clock: frequency-domain
+gathers (``traces.fd(..., wavelet)``) and exported source signatures use the
+recording's spectrum as given. Time synthesis (``traces.td(..., wavelet)``)
+treats the recording as a continuous signal and moves its spectrum onto the
+synthesis clock ``1/(2*f_max)``, so trace amplitudes do not depend on the
+recording's ``dt`` or ``normalization``. Traces that already include a source
+signature are reconstructed as stored: sample that signature on the
+synthesis clock for physical time-domain amplitudes.
 ``relative_to`` divides the sample amplitudes by a reference strength; it
 does not change the Fourier convention. Direct evaluation above recording
 Nyquist fails. Time reconstruction treats frequencies above that band as zero.

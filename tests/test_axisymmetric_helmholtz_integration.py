@@ -34,7 +34,7 @@ def test_axisymmetric_physical_velocity_projection(tmp_path, physics, method):
     sim = simulation(tmp_path / "project", physics)
     sim.physics = physics + "_axisym"
     sim.axisymmetric = True
-    sim.discretization = fs.Discretization(method=method)
+    sim.discretization = fs.Discretization._from_native({"method": method})
     sim.mesh.set_adapt(order=3, elems_per_wave=1, f_adapt=8, adapt_sources=0)
     sim.BCs = fs.BoundaryConditions(
         [
@@ -170,15 +170,18 @@ def test_transient_coupled_velocity_cadence_and_restart(tmp_path):
         "s_projection": "complement",
     }
     fields = ["velocity", "p_velocity", "s_velocity"]
-    job = fs.TransientJob(
-        "dense",
-        sim,
-        time=fs.TimeIntegration(start=-0.4, end=0.25, dt=0.01),
-        source=fs.TimeFunction.ricker(frequency=8, delay=0.05),
-        output_schedule=fs.TimeOutput(stride=5, write_initial=False),
-        checkpoint=fs.CheckpointSchedule(stride=50),
-        outputs=[fs.VtkOutput(name="split", fields=fields, order=2)],
-    )
+    with pytest.warns(
+        DeprecationWarning, match="(?:TransientJob|TimeOutput) scheduling arguments"
+    ):
+        job = fs.TransientJob(
+            "dense",
+            sim,
+            time=fs.TimeIntegration(start=-0.4, end=0.25, dt=0.01),
+            source=fs.TimeFunction.ricker(frequency=8, delay=0.05),
+            output_schedule=fs.TimeOutput(stride=5, write_initial=False),
+            checkpoint=fs.CheckpointSchedule(stride=50),
+            outputs=[fs.VtkOutput(name="split", fields=fields, order=2)],
+        )
 
     def run(current):
         site = LocalSite(
@@ -201,22 +204,28 @@ def test_transient_coupled_velocity_cadence_and_restart(tmp_path):
     shutil.copytree(job._result_path / "checkpoints", checkpoint)
     resumed = job.with_restart(checkpoint, name="resumed")
     resumed.checkpoint = fs.CheckpointSchedule()
-    resumed.output_schedule = fs.TimeOutput(times=[0.2, 0.25], write_initial=False)
+    with pytest.warns(
+        DeprecationWarning, match="(?:TransientJob|TimeOutput) scheduling arguments"
+    ):
+        resumed.output_schedule = fs.TimeOutput(times=[0.2, 0.25], write_initial=False)
     resumed_fields = run(resumed)
     assert set(resumed_fields) == {0.25}  # final checkpoint is always retained
-    sparse = fs.TransientJob(
-        "sparse",
-        sim,
-        time=job.time,
-        source=job.source,
-        outputs=[fs.VtkOutput(name="split", fields=fields, order=2)],
-        output_schedule=fs.TimeOutput(times=[0.2, 0.25], write_initial=False),
-    )
+    with pytest.warns(
+        DeprecationWarning, match="(?:TransientJob|TimeOutput) scheduling arguments"
+    ):
+        sparse = fs.TransientJob(
+            "sparse",
+            sim,
+            time=job.time,
+            source=job.source,
+            outputs=[fs.VtkOutput(name="split", fields=fields, order=2)],
+            output_schedule=fs.TimeOutput(times=[0.2, 0.25], write_initial=False),
+        )
     sparse_fields = run(sparse)
     for time in (0.2, 0.25):
         reference = dense[time]
-        v, p, s = [reference[f"{field}_1_re"] for field in fields]
-        assert set(reference.point_data) == {f"{field}_1_re" for field in fields}
+        v, p, s = [reference[f"{field}_1"] for field in fields]
+        assert set(reference.point_data) == {f"{field}_1" for field in fields}
         assert not reference.cell_data
         assert float(reference.field_data["TimeValue"][0]) == pytest.approx(time)
         assert all(np.isfinite(a).all() for a in (v, p, s))
@@ -235,5 +244,5 @@ def test_transient_coupled_velocity_cadence_and_restart(tmp_path):
         for result in comparisons:
             np.testing.assert_array_equal(result.points, reference.points)
             for field in fields:
-                a, b = result[f"{field}_1_re"], reference[f"{field}_1_re"]
+                a, b = result[f"{field}_1"], reference[f"{field}_1"]
                 assert np.linalg.norm(a - b) <= 5e-4 * np.linalg.norm(b)

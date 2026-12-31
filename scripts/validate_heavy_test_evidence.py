@@ -10,6 +10,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Mapping
 
+if __package__:
+    from .validate_installed_run import validate_installed_run
+else:
+    from validate_installed_run import validate_installed_run
+
 SCHEMA = "frequensolve-heavy-test-evidence/v1"
 SCENARIO_MANIFEST_SCHEMA = "frequensolve-heavy-evidence-scenarios/v1"
 SCENARIO_MANIFEST_PATH = Path(__file__).with_name("heavy_evidence_scenarios.v1.json")
@@ -459,6 +464,16 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("evidence", type=Path)
     parser.add_argument("--commit", required=True)
+    parser.add_argument(
+        "--installed-run",
+        action="store_true",
+        help="Require the paired, source-derived no-push image and runner receipts",
+    )
+    parser.add_argument(
+        "--release-evidence",
+        type=Path,
+        help="Match the extracted installed run against the sealed release summaries",
+    )
     args = parser.parse_args()
     if not SHA_RE.fullmatch(args.commit):
         parser.error("--commit must be a lowercase 40-character Git SHA")
@@ -470,6 +485,8 @@ def main() -> int:
             args.commit,
             evidence_root=args.evidence.parent,
         )
+        if args.installed_run or args.release_evidence:
+            validate_installed_run(args.evidence, evidence, args.release_evidence)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         parser.error(str(exc))
 

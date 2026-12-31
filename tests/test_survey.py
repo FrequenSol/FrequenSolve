@@ -33,13 +33,14 @@ def _field(line, i1, i2, value):
 
 
 def _point(kind, line_number, point, index, x, z):
+    """An SPS 2.1 point record at easting ``x`` and elevation ``z``."""
     line = [" "] * 80
     line[0] = kind
-    _field(line, 2, 17, f"{line_number:.1f}")
-    _field(line, 18, 25, f"{point:.1f}")
-    _field(line, 26, 26, index)
+    _field(line, 2, 11, f"{line_number:.1f}")
+    _field(line, 12, 21, f"{point:.1f}")
+    _field(line, 24, 24, index)
     _field(line, 47, 55, f"{x:.1f}")
-    _field(line, 56, 65, f"{z:.1f}")
+    _field(line, 66, 71, f"{z:.1f}")
     return "".join(line) + "\n"
 
 
@@ -340,8 +341,8 @@ def test_offset_domain_survey_exports_compact_solver_rule():
         "offset_domain": {
             "metric": "horizontal",
             "absolute": True,
-            "min": 0.0,
-            "max": 1.0,
+            "min": {"value": 0.0, "units": "m"},
+            "max": {"value": 1.0, "units": "m"},
         },
     }
     assert SparseSurvey.from_fs(payload["surveys"][0]).to_fs() == payload["surveys"][0]
@@ -531,3 +532,24 @@ def test_survey_load_dispatches_supported_inputs(tmp_path):
 
     assert Survey.load((sps, spr, spx)).kind == "SPSFiles"
     assert Survey.load(sps, spr, spx).receiver_ids.tolist() == [1]
+
+
+def test_point_receiver_mapping_keeps_component_order_and_serialization():
+    fields = {"p": "pressure", "rate": "strain-rate"}
+    device = ReceiverNode(name="node", components=fields, sampling_interval=0.003)
+    expected = ReceiverNode(name="node", sampling_interval=0.003)
+    expected.add_component("p", "pressure")
+    expected.add_component("rate", "strain-rate")
+    fields.clear()
+    assert device.to_fs() == expected.to_fs()
+    assert [c.name for c in device.components] == ["p", "rate"]
+    device.add_component("vz", "velocity", direction=[0, 1])
+    assert ReceiverNode.from_fs(device.to_fs()).to_fs() == device.to_fs()
+
+
+@pytest.mark.parametrize(
+    "bad", [{"": "pressure"}, {"p": ""}, {"p": None}, {5: "pressure"}]
+)
+def test_point_receiver_mapping_checks_names(bad):
+    with pytest.raises(ValueError, match="nonempty strings"):
+        ReceiverNode(components=bad)

@@ -14,6 +14,7 @@ from frequensolve.seismic.sparse_survey import (
     SparseTrace,
 )
 from frequensolve.simulation import FrequencyDomainJob
+from tests.native_solver_fixture import native_candidate_solver
 from tests.test_imaging_integration import (
     FREQUENCY,
     START_VP,
@@ -25,21 +26,34 @@ from tests.test_imaging_integration import (
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(1800)]
 
 
+# The shared layered model supplies bare values in km, km/s and g/cm³.
+_MODEL_UNITS = {"length": "km", "velocity": "km/s", "density": "g/cm^3"}
+
+
 @pytest.fixture
 def site():
-    with LocalSite(
-        solver=_executable(),
-        n_workers=1,
-        threads_per_worker=4,
-        shutdown_on_completion=False,
-        # Unreleased local builds have no immutable release-pair declaration.
-        solver_policy="warn",
-    ) as local:
+    solver = _executable()
+    with (
+        native_candidate_solver(solver),
+        LocalSite(
+            solver=solver,
+            n_workers=1,
+            threads_per_worker=4,
+            shutdown_on_completion=False,
+            # Unreleased local builds have no immutable release-pair declaration.
+            solver_policy="warn",
+        ) as local,
+    ):
         yield local
 
 
 def _problem(tmp_path, site, *, sparse=False, loss="l2"):
-    project = Project(name="workflows", path=tmp_path / "project", load_if_exists=False)
+    project = Project(
+        name="workflows",
+        path=tmp_path / "project",
+        load_if_exists=False,
+        units=_MODEL_UNITS,
+    )
     truth = _simulation(project, "truth", TRUTH_VP)
     initial = _simulation(project, "initial", START_VP)
     if sparse:
@@ -68,6 +82,35 @@ def _problem(tmp_path, site, *, sparse=False, loss="l2"):
         name="workflows",
         misfit=im.Misfit(loss=loss),
     )
+
+
+def test_resume_discovers_mesh_layout_on_a_fresh_problem(tmp_path, site):
+    project = Project(name="mesh_resume", path=tmp_path / "project", units=_MODEL_UNITS)
+    truth = _simulation(project, "truth", TRUTH_VP)
+    initial = _simulation(project, "initial", START_VP)
+    observed = FrequencyDomainJob("observed", truth, [FREQUENCY])
+    assert site.run(observed, check=True).successful
+
+    def workflow():
+        problem = im.ImagingProblem(
+            initial,
+            controls=im.MeshParameters("vp", "layer_2", frequency=FREQUENCY, epw=2.0),
+            observed=im.ObservedData(observed),
+            site=site,
+            name="mesh_resume",
+        )
+        return im.FWI(
+            problem,
+            im.Stage([FREQUENCY], iterations=1),
+            step_limit=0.1,
+            checkpoint=tmp_path / "checkpoint.h5",
+        )
+
+    result = workflow().run()
+    restart = workflow()
+    assert not restart.problem.full_space.resolved
+    restored = restart.run(resume=True)
+    np.testing.assert_array_equal(restored.state.values, result.state.values)
 
 
 def test_lsrtm_solvers_and_fwi_checkpoint_through_public_api(tmp_path, site):
@@ -237,6 +280,7 @@ def test_native_tv_fwi_objective_through_local_orchestration(tmp_path, site):
 def test_reference_wavelength_weights_match_the_sdk_resolution(tmp_path, site):
     """Sauce resolves ``lambda*reference_wavelength`` (no 2*pi) like the SDK."""
     from frequensolve.imaging._native_regularization import bind_workflow_regularization
+    from frequensolve.units import ureg as u
 
     problem = _problem(tmp_path, site)
     linearization = problem.linearize()
@@ -245,7 +289,7 @@ def test_reference_wavelength_weights_match_the_sdk_resolution(tmp_path, site):
         wavelength = im.Smoothing(
             kind=kind,
             wavelength_fraction=0.25,
-            reference_wavelength=0.4,
+            reference_wavelength=0.4 * u.km,
             tgv_ratio=2.0,
             normalize_amplitude=False,
         )
@@ -272,7 +316,12 @@ def test_multifrequency_zero_data_kernel_stacks_native_task_images(tmp_path, sit
     """Observed-RMS problems can request a zero-data kernel and native frequency mean."""
     from frequensolve.geometry.grids import CartesianGrid
 
-    project = Project(name="kernel", path=tmp_path / "project", load_if_exists=False)
+    project = Project(
+        name="kernel",
+        path=tmp_path / "project",
+        load_if_exists=False,
+        units=_MODEL_UNITS,
+    )
     truth = _simulation(project, "truth", TRUTH_VP)
     initial = _simulation(project, "initial", START_VP)
     frequencies = [FREQUENCY - 1, FREQUENCY]
@@ -294,3 +343,54 @@ def test_multifrequency_zero_data_kernel_stacks_native_task_images(tmp_path, sit
     parts = [images.read_images("raw", part=task)["vp"].values for task in (1, 2)]
     assert np.all(np.isfinite(raw)) and np.linalg.norm(raw) > 0
     np.testing.assert_allclose(raw, (parts[0] + parts[1]) / 2, rtol=1e-4, atol=1e-12)
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_phase_reliability_keeps_objective_and_gradient_scale(tmp_path, site, sparse):
+    """Native frozen and SDK-bound reliability agree at the same model."""
+    project = Project(
+        name="phase",
+        path=tmp_path / "project",
+        load_if_exists=False,
+        units={"length": "km", "velocity": "km/s", "density": "g/cm^3"},
+    )
+    truth = _simulation(project, "truth", TRUTH_VP)
+    initial = _simulation(project, "initial", START_VP)
+    if sparse:
+        for sim in (truth, initial):
+            survey = SparseSurvey(
+                "selected",
+                traces=[
+                    SparseTrace(source=1, receiver=r, component="p", trace_id=t)
+                    for r, t in [(1, 3), (9, 1), (17, 2)]
+                ],
+            )
+            sim.acquisition.add_survey(survey)
+            sim.acquisition.receiver_groups[0].sampling = ReceiverSampling.sparse(
+                survey
+            )
+            sim.save()
+    observed = FrequencyDomainJob(
+        "data", truth, [FREQUENCY], phase_derivatives=1, source_derivative="frozen"
+    )
+    site.run(observed, check=True)
+    problem = im.ImagingProblem(
+        initial,
+        site=site,
+        name="confidence",
+        controls=im.DepthProfile("vp", "layer_2", count=4),
+        observed=im.ObservedData(observed, derivatives={"df": observed}),
+        misfit=im.Misfit(
+            comparison=im.Comparison.phase_derivative(
+                relative_amplitude_floor=0.5, reliability="predicted"
+            ),
+            normalization=im.Normalization.explicit(1, reduction="weighted_mean"),
+            include_default_preprocess=False,
+        ),
+    )
+    frozen = problem.freeze_reliability().linearize()
+    direct = problem.linearize()
+    assert frozen.value == pytest.approx(direct.value, rel=5.0e-3)
+    assert np.linalg.norm(
+        frozen.gradient.values - direct.gradient.values
+    ) < 5.0e-3 * np.linalg.norm(direct.gradient.values)

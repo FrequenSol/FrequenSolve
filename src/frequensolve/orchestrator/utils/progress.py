@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import builtins
 import html
 import time
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from frequensolve.orchestrator.sites.base import (
     JobStatus,
@@ -15,7 +17,132 @@ from frequensolve.orchestrator.sites.base import (
 )
 from frequensolve.orchestrator.utils.status_errors import TransientStatusReadError
 
-__all__ = ["RunMonitor", "status_table_html", "status_text", "wait", "wait_all"]
+__all__ = [
+    "ProgressGroup",
+    "RunMonitor",
+    "status_table_html",
+    "status_text",
+    "wait",
+    "wait_all",
+]
+
+_ACTIVE_GROUP: ContextVar[Optional["ProgressGroup"]] = ContextVar(
+    "frequensolve_progress_group", default=None
+)
+
+
+def _notebook_cell() -> Optional[int]:
+    """Return the execution count of the running notebook cell, if any."""
+
+    get_ipython = getattr(builtins, "get_ipython", None)
+    if not callable(get_ipython):
+        return None
+    count = getattr(get_ipython(), "execution_count", None)
+    return count if isinstance(count, int) else None
+
+
+class ProgressGroup:
+    """Name the combined notebook display for a series of waits.
+
+    Notebook waits automatically share one live display per cell. Use a group
+    to give a comparison a descriptive heading. An enclosing group takes
+    precedence over progress labels supplied by individual imaging problems.
+    Terminal output is unaffected.
+
+    Example::
+
+        with fs.ProgressGroup("Source count"):
+            for job in jobs:
+                site.submit(job).wait()
+    """
+
+    def __init__(self, label: str = "FrequenSolve runs") -> None:
+        self.label = str(label)
+        self._widget: Any = None
+        self._cell: Optional[int] = None
+        self._finished: Dict[str, int] = {}
+        self._failures: List[str] = []
+        self._tokens: List[Token] = []
+
+    def __enter__(self) -> "ProgressGroup":
+        self._tokens.append(_ACTIVE_GROUP.set(_ACTIVE_GROUP.get() or self))
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        _ACTIVE_GROUP.reset(self._tokens.pop())
+
+    def _sync_cell(self) -> None:
+        cell = _notebook_cell()
+        if cell != self._cell:
+            self._cell = cell
+            self._widget = None
+            self._finished = {}
+            self._failures = []
+
+    def _note(self, runs: List[RunHandle], statuses: Dict[int, JobStatus]) -> str:
+        total = sum(self._finished.values())
+        if not total:
+            return ""
+        done = sum(
+            statuses.get(i, run._last_status).is_complete for i, run in enumerate(runs)
+        )
+        text = f"{total + done}/{total + len(runs)} complete"
+        failed = sum(
+            count
+            for state, count in self._finished.items()
+            if state in {"failed", "timeout", "cancelled", "canceled"}
+        )
+        if failed:
+            text += f" · {failed} earlier unsuccessful ({', '.join(self._failures)})"
+        return text
+
+    def _update(
+        self,
+        runs: List[RunHandle],
+        statuses: Dict[int, JobStatus],
+        html_type: Any,
+        display: Any,
+    ) -> None:
+        self._sync_cell()
+        payload = html_type(
+            status_table_html(
+                runs, statuses, title=self.label, note=self._note(runs, statuses)
+            )
+        )
+        if self._widget is None:
+            self._widget = display(payload, display_id=True)
+        else:
+            self._widget.update(payload)
+
+    def _record(self, results: Iterable[RunResult]) -> None:
+        self._sync_cell()
+        for result in results:
+            state = str(result.status.state).lower()
+            self._finished[state] = self._finished.get(state, 0) + 1
+            if (
+                state in {"failed", "timeout", "cancelled", "canceled"}
+                and len(self._failures) < 3
+            ):
+                self._failures.append(str(getattr(result.job, "name", state)))
+
+
+_CELL_GROUP: ContextVar[Optional[ProgressGroup]] = ContextVar(
+    "frequensolve_cell_progress", default=None
+)
+
+
+def _notebook_group() -> Optional[ProgressGroup]:
+    """Share a display for sequential waits without retaining completed jobs."""
+    cell = _notebook_cell()
+    active = _ACTIVE_GROUP.get()
+    if cell is None:
+        return active
+    group = _CELL_GROUP.get()
+    if group is None or group._cell != cell:
+        group = ProgressGroup()
+        _CELL_GROUP.set(group)
+    group.label = active.label if active is not None else "FrequenSolve runs"
+    return group
 
 
 def wait(
@@ -192,6 +319,9 @@ class RunMonitor:
             time.sleep(interval)
 
         results = [_require_result(run) for run in handles]
+        group = _notebook_group() if self.is_notebook else None
+        if group is not None:
+            group._record(results)
         if check:
             for result in results:
                 result.raise_for_status()
@@ -245,12 +375,18 @@ class RunMonitor:
         if signature == self._signature:
             return
         self._signature = signature
+        for run in runs:
+            run._displayed = True
 
         if self.is_notebook:
             try:
                 from IPython.display import HTML, display
             except Exception:
                 self._emit_terminal(runs, statuses)
+                return
+            group = _notebook_group()
+            if group is not None:
+                group._update(runs, statuses, HTML, display)
                 return
             payload = status_table_html(runs, statuses)
             if self._widget is None:
@@ -298,95 +434,64 @@ def status_text(runs: list[RunHandle], statuses: Dict[int, JobStatus]) -> str:
     return "\n".join(lines)
 
 
-def status_table_html(runs: list[RunHandle], statuses: Dict[int, JobStatus]) -> str:
-    """Render the generic run progress table as HTML.
-
-    Args:
-        runs: Run handles being monitored.
-        statuses: Latest statuses keyed by run index.
-
-    Returns:
-        HTML table suitable for notebook display.
-    """
-
+def status_table_html(
+    runs: list[RunHandle],
+    statuses: Dict[int, JobStatus],
+    *,
+    title: str = "FrequenSolve runs",
+    note: str = "",
+) -> str:
+    """Render compact run rows that wrap in narrow notebook outputs."""
     rows = []
     complete = 0
     for index, run in enumerate(runs):
         status = statuses.get(index, run._last_status)
         complete += int(status.is_complete)
-        site = html.escape(_site_label(run))
-        name = html.escape(str(getattr(run.job, "name", f"run-{index + 1}")))
-        job_id = html.escape(str(status.job_id or run.id or ""))
-        state = html.escape(str(status.state))
-        counts = _status_counts(status)
+        name = str(getattr(run.job, "name", f"run-{index + 1}"))
+        job_id = str(status.job_id or run.id or "")
+        details = _site_label(run)
+        if job_id and job_id not in (name, f"local:{name}"):
+            details += f" · Job ID {job_id}"
         color = _status_html_color(status.state)
-        time_progress = status.raw.get("time_progress")
-        if time_progress is not None:
-            from .transient_progress import progress_summary
-
-            progress_cells = (
-                "<td colspan='5' style='padding:7px 10px; text-align:right; "
-                "font-variant-numeric:tabular-nums; font-weight:750'>"
-                f"{html.escape(progress_summary(time_progress))}</td>"
-            )
-        else:
-            progress_cells = (
-                _count_cell(counts["succeeded"], "#1a7f37", border_left=True)
-                + _count_cell(counts["failed"], "#cf222e")
-                + _count_cell(counts["running"], "#8250df")
-                + _count_cell(counts["pending"], "#9a6700")
-                + _count_cell(counts["total"], "#24292f")
-            )
+        progress = _task_progress_html(status)
         rows.append(
-            "<tr style='border-bottom:1px solid #d8dee4'>"
-            f"<td style='padding:7px 10px; color:#57606a'>{site}</td>"
-            f"<td style='padding:7px 10px; font-weight:650; color:#24292f'>"
-            f"{name}</td>"
-            f"<td style='padding:7px 10px; color:#57606a; font-variant-numeric:"
-            f"tabular-nums'>{job_id}</td>"
-            f"<td style='padding:7px 10px'><span style='background:{color}; "
-            "color:white; border-radius:999px; padding:2px 9px; "
-            "font-size:12px; font-weight:700; line-height:1.6'>"
-            f"{state}</span></td>"
-            f"{progress_cells}"
-            "</tr>"
+            "<div style='display:flex; flex-wrap:wrap; align-items:center; "
+            "gap:6px 16px; padding:8px 0; border-top:1px solid #d8dee4'>"
+            "<div style='flex:1 1 14em; min-width:0; overflow-wrap:anywhere'>"
+            f"<strong>{html.escape(name)}</strong>"
+            f"<div style='color:#57606a; font-size:12px'>{html.escape(details)}</div></div>"
+            f"<span style='font-weight:650; color:{color}'>{html.escape(str(status.state))}</span>"
+            f"{progress}</div>"
         )
-    only_transient = bool(runs) and all(
-        "time_progress" in statuses.get(i, run._last_status).raw
-        for i, run in enumerate(runs)
-    )
-    count_headers = (
-        "<th colspan='5' style='padding:6px 10px; text-align:right'>Time steps</th>"
-        if only_transient
-        else _header_cell("Succeeded", align="right", border_left=True)
-        + _header_cell("Failed", align="right")
-        + _header_cell("Running", align="right")
-        + _header_cell("Pending", align="right")
-        + _header_cell("Total", align="right")
-    )
+    summary = note or f"{complete}/{len(runs)} complete"
     return (
-        "<div style='background:#ffffff; border:1px solid #d0d7de; "
-        "border-radius:8px; padding:12px; color:#24292f; "
-        'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; '
-        "max-width:1040px; box-shadow:0 1px 2px rgba(31,35,40,0.08)'>"
-        "<div style='display:flex; justify-content:space-between; align-items:"
-        "center; gap:16px; margin-bottom:10px'>"
-        "<strong style='color:#24292f; font-size:14px'>FrequenSolve runs</strong>"
-        f"<span style='color:#57606a; font-size:12px; font-weight:700'>"
-        f"{complete}/{len(runs)} complete</span>"
-        "</div>"
-        "<table style='border-collapse:collapse; width:100%; font-size:13px; "
-        "color:#24292f'>"
-        "<thead><tr style='text-align:left; color:#57606a; background:#f6f8fa; "
-        "border-bottom:1px solid #d8dee4'>"
-        f"{_header_cell('Site')}"
-        f"{_header_cell('Job')}"
-        f"{_header_cell('Job ID')}"
-        f"{_header_cell('State')}"
-        f"{count_headers}"
-        "</tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table></div>"
+        "<div style='background:#ffffff; color:#24292f; border:1px solid #d0d7de; "
+        "border-radius:8px; padding:10px 14px 2px; max-width:100%; box-sizing:border-box; "
+        "font:13px/1.45 system-ui,sans-serif; font-variant-numeric:tabular-nums; "
+        "white-space:normal; overflow-wrap:anywhere'>"
+        "<div style='display:flex; flex-wrap:wrap; align-items:baseline; "
+        "justify-content:space-between; gap:4px 14px; padding-bottom:8px'>"
+        f"<strong>{html.escape(title)}</strong> "
+        f"<span style='color:#57606a'>{html.escape(summary)}</span></div>"
+        f"<div style='max-height:20em; overflow:auto'>{''.join(rows)}</div></div>"
     )
+
+
+def _task_progress_html(status: JobStatus) -> str:
+    if status.raw.get("time_progress") is not None:
+        from .transient_progress import progress_summary
+
+        return (
+            f"<span>{html.escape(progress_summary(status.raw['time_progress']))}</span>"
+        )
+    counts = _status_counts(status)
+    if counts["total"] == "-":
+        return ""
+    summary = [f"Succeeded {counts['succeeded']}/{counts['total']}"]
+    for key in ("failed", "running", "pending"):
+        if counts[key] not in (0, "-", None):
+            summary.append(f"{key.capitalize()} {counts[key]}")
+    return f"<span>{html.escape(' · '.join(summary))}</span>"
 
 
 def _status_signature(
@@ -456,44 +561,14 @@ def _status_summary(status: JobStatus) -> str:
 def _status_html_color(state: str) -> str:
     state = str(state).lower()
     if state in {"complete", "completed", "success", "successful", "skipped"}:
-        return "#16a34a"
+        return "#1a7f37"
     if state in {"failed", "cancelled", "canceled", "timeout"}:
-        return "#dc2626"
+        return "#b42318"
     if state == "running":
         return "#8250df"
     if state == "pending":
         return "#9a6700"
     return "#6b7280"
-
-
-def _header_cell(
-    label: str,
-    *,
-    align: str = "left",
-    border_left: bool = False,
-) -> str:
-    label = html.escape(label)
-    align = "right" if align == "right" else "left"
-    divider = (
-        "border-left:1px solid #d0d7de; padding-left:16px; " if border_left else ""
-    )
-    return (
-        "<th style='padding:6px 10px; font-size:11px; font-weight:800; "
-        f"letter-spacing:0.02em; text-transform:uppercase; {divider}"
-        f"text-align:{align}'>{label}</th>"
-    )
-
-
-def _count_cell(value: Any, color: str, *, border_left: bool = False) -> str:
-    value = html.escape(str(value))
-    divider = (
-        "border-left:1px solid #d0d7de; padding-left:16px; " if border_left else ""
-    )
-    return (
-        "<td style='padding:7px 10px; text-align:right; "
-        f"font-variant-numeric:tabular-nums; {divider}"
-        f"color:{color}; font-weight:750'>{value}</td>"
-    )
 
 
 def _site_label(run: RunHandle) -> str:

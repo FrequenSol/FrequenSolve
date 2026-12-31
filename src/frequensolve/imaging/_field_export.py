@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -16,9 +17,20 @@ import numpy as np
 import xarray as xr
 
 from frequensolve.geometry.grids import CartesianGrid
-from frequensolve.units import ureg
+from frequensolve.units import simulation_default_units, ureg
 
 from ._artifacts import ControlVectorFile, unqualified_block_name
+
+
+@dataclass(frozen=True)
+class StageFieldSource:
+    """Keep the geometry of a solved stage without retaining its wavefields."""
+
+    problem: Any
+    job: Any
+
+    def __call__(self, vector: Any) -> NativeControlField:
+        return NativeControlField(self, vector, input_role="primal")
 
 
 class NativeControlField:
@@ -88,7 +100,7 @@ class NativeControlField:
             tuple(grid.x1),
             tuple(grid.n),
             tuple(grid.dims),
-            grid.units,
+            tuple(self._grid_units(grid).items()),
             grid.system,
         )
         key = ("map", hashlib.sha256(repr(signature).encode()).hexdigest())
@@ -137,7 +149,10 @@ class NativeControlField:
             control_spaces={name: block.basis_identity},
         ).write(input_path)
         output = work / "map.h5"
-        km = float((1 * ureg(grid.units or "m")).to("km").magnitude)
+        units = self._grid_units(grid)
+        km = np.asarray(
+            [ureg.Quantity(1, units[d]).to("km").magnitude for d in grid.dims]
+        )
         payload["control_sensitivities"] = dict(
             active=[name],
             input=str(input_path),
@@ -150,8 +165,8 @@ class NativeControlField:
                 grid=dict(
                     origin_km=(np.asarray(grid.x0) * km).tolist(),
                     spacing_km=[
-                        (b - a) * km / (n - 1) if n > 1 else 0.0
-                        for a, b, n in zip(grid.x0, grid.x1, grid.n)
+                        (b - a) * scale / (n - 1) if n > 1 else 0.0
+                        for a, b, n, scale in zip(grid.x0, grid.x1, grid.n, km)
                     ],
                     counts=list(map(int, grid.n)),
                 ),
@@ -241,9 +256,27 @@ class NativeControlField:
             if self.input_role == "dual"
             else "primal_control_field"
         )
-        for dim in grid.dims:
-            field.coords[dim].attrs["units"] = grid.units or "m"
+        for dim, unit in self._grid_units(grid).items():
+            field.coords[dim].attrs["units"] = unit
         return field
+
+    def plot(
+        self, key: str, *, grid: CartesianGrid, ax: Any = None, **kwargs: Any
+    ) -> Any:
+        """Plot a 2D mesh field using the same grid options as ControlVector.plot.
+
+        Use ``lin.field(update, input_role="primal").plot("vp", grid=grid)``
+        for an update that should be sampled without mass scaling.
+        """
+        from .controls import _plot_sampled_field
+
+        return _plot_sampled_field(self.to_grid(grid, key), ax, **kwargs)
+
+    def _grid_units(self, grid: CartesianGrid) -> dict[str, str]:
+        """Resolve explicit and default coordinate units per axis."""
+        return grid._units_by_axis(
+            getattr(self.linearization.problem, "simulation", None)
+        )
 
     def to_mesh(
         self,
@@ -251,9 +284,13 @@ class NativeControlField:
         key: Any = None,
         *,
         material: Any = None,
-        units: Any = "m",
+        units: Any = None,
     ) -> Any:
         from .property_mesh import PropertyMesh
+
+        if units is None:
+            simulation = getattr(self.linearization.problem, "simulation", None)
+            units = simulation_default_units(simulation, "length")
 
         if key is None:
             if len(self.vector.space.blocks) != 1:

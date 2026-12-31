@@ -59,7 +59,13 @@ from frequensolve.simulation.artifact_contract import (
 )
 from frequensolve.simulation.artifact_transfer import fetch_artifact_payloads
 from frequensolve.simulation.jobs import BaseJob, SkipPolicy
+from frequensolve.simulation.jobs.artifacts import _matches_visualization_output
 from frequensolve.simulation.task_index import TaskIndex
+from frequensolve.solver_warnings import (
+    SolverWarning,
+    read_solver_warnings,
+    select_warning_files,
+)
 from frequensolve.util.atomic import atomic_output_path
 from frequensolve.util.setup_logger import init_logger
 
@@ -836,22 +842,7 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
 
         job = self._result_job(job)
 
-        paraview_kinds = {"vtk", "vtu", "vtr", "vtp", "vts", "xmf", "xdmf"}
-        normalized_kind = str(kind).strip().lower() if kind is not None else None
-        suffixes = (suffix,) if isinstance(suffix, str) else (suffix or ())
-        paraview_suffixes = (".vtk", ".vtu", ".vtr", ".vtp", ".vts", ".xmf")
-        suffix_can_match_paraview = not suffixes or any(
-            not str(requested_suffix)
-            or str(requested_suffix).lower().endswith(paraview_suffixes)
-            for requested_suffix in suffixes
-        )
-        can_fetch_paraview = (
-            normalized_kind in {None, *paraview_kinds} and suffix_can_match_paraview
-        )
-
-        if can_fetch_paraview and getattr(
-            getattr(job, "outputs", None), "paraview", None
-        ):
+        if _matches_visualization_output(job, kind, suffix):
             self.fetch_paraview(job)
         return job._result_path
 
@@ -1091,6 +1082,8 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
         Args:
             job: The task to submit.
             **kwargs: Run options, including name and status email preferences.
+                With ``accept_credit_quote=callback``, the callback receives the
+                server quote before execution. Return True to accept its fingerprint.
                 Pass ``check=True`` to make ``wait()`` raise by
                 default for failed runs, or ``validate=False`` to skip SDK
                 pre-run validation. Pass ``allow_cpu_sharing=True`` to allow up to
@@ -1124,6 +1117,9 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
             )
         if "sizing_policy" in kwargs:
             return self.submit_automatically(job, **kwargs)
+        accept_quote = kwargs.pop("accept_credit_quote", None)
+        if accept_quote is not None and not callable(accept_quote):
+            raise ValueError("accept_credit_quote must be callable")
         unsupported = kwargs.keys() - {
             "cluster_id",
             "partition",
@@ -1264,7 +1260,7 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
             project_identity_arguments: Dict[str, Any] = (
                 {"project_id": identity.project_id} if identity else {}
             )
-            result = self.graphql_client.submit_job(
+            submission_arguments: dict[str, Any] = dict(
                 job_file_s3_key=str(s3_job_key),
                 job_name=kwargs.get("name", f"frequensolve-{uuid.uuid4().hex[:8]}"),
                 **project_identity_arguments,
@@ -1277,6 +1273,24 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
                 **retry_arguments,
                 **execution_arguments,
             )
+            if accept_quote is not None:
+                preview = self.graphql_client.submit_job(
+                    **submission_arguments, quote_only=True
+                )
+                quote = preview.get("creditQuote")
+                fingerprint = (
+                    quote.get("fingerprint") if isinstance(quote, dict) else None
+                )
+                if (
+                    preview.get("status") != "CREDIT_QUOTE"
+                    or not isinstance(fingerprint, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+                ):
+                    raise ValueError("Cloud returned an invalid credit quote")
+                if accept_quote(quote) is not True:
+                    raise ValueError("Credit quote declined")
+                submission_arguments["accepted_credit_quote_fingerprint"] = fingerprint
+            result = self.graphql_client.submit_job(**submission_arguments)
 
             simulation_id = result["simulationId"]
             self._emit(
@@ -1458,18 +1472,19 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
                 )
             scoped = deepcopy(payload)
             scoped["result_path"] = f"{authored_relative}/runs/{simulation_id}"
-            image = scoped.get("Image")
-            if isinstance(image, dict) and image.get("save_path"):
-                image_path = project_relative(image["save_path"])
-                if not image_path.startswith(authored_relative + "/"):
-                    raise ValueError(
-                        "Cloud staged imaging path escapes the job results"
+            for key in ("Image", "Imaging"):
+                image = scoped.get(key)
+                if isinstance(image, dict) and image.get("save_path"):
+                    image_path = project_relative(image["save_path"])
+                    if not image_path.startswith(authored_relative + "/"):
+                        raise ValueError(
+                            "Cloud staged imaging path escapes the job results"
+                        )
+                    image["save_path"] = (
+                        scoped["result_path"]
+                        + "/"
+                        + image_path.removeprefix(authored_relative + "/")
                     )
-                image["save_path"] = (
-                    scoped["result_path"]
-                    + "/"
-                    + image_path.removeprefix(authored_relative + "/")
-                )
             descriptor = (json.dumps(scoped, sort_keys=True) + "\n").encode()
             result._frozen_staged_provenance["AWSSite"]["job"] = {
                 "digest": "sha256:" + hashlib.sha256(descriptor).hexdigest()
@@ -1495,7 +1510,24 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
         """Capture the submitted job's result layout without mutating its authoring state."""
         if getattr(job, "_cloud_result_run_id", None) == simulation_id:
             return job
-        return cls._bind_run_snapshot(cls._prepare_run_snapshot(job), simulation_id)
+        snapshot = cls._prepare_run_snapshot(job)
+        # A restored legacy project can have a different directory name. Only
+        # the original, digest-checked staged descriptor can suggest its key.
+        # New submissions and immutable projects never use this recovery path.
+        payload = getattr(snapshot, "_cloud_staged_job_payload", None)
+        if payload and not hasattr(snapshot, "_cloud_project_prefix"):
+            key, _, relative = payload.get("result_path", "").partition("/")
+            if (
+                key != Path(job.project_path).name
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}", key)
+                and not key.startswith("pi_")
+                and relative == f"jobs/{job.simulation.name}/{job.name}/results"
+            ):
+                name, _ = cls._authored_project_metadata(job)
+                if name and snapshot.staged_artifact_fingerprints("AWSSite"):
+                    snapshot._cloud_project_prefix = key
+                    snapshot._cloud_legacy_project_name = name
+        return cls._bind_run_snapshot(snapshot, simulation_id)
 
     def _result_job(self, job: _JobT) -> _JobT:
         """Resolve an owned run's frozen S3 location before downloading any artifacts."""
@@ -1505,21 +1537,51 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
                 "Cloud results require a valid simulation id from submission"
             )
         result = self._snapshot_run_job(job, simulation_id)
-        if getattr(result, "_cloud_output_identity", None) is not None:
+        cached = getattr(result, "_cloud_output_identity", None)
+        legacy_name = getattr(result, "_cloud_legacy_project_name", None)
+        if cached is not None and legacy_name is None:
             return result
         if self.graphql_client is None:
             raise RuntimeError("Authenticated GraphQL client is unavailable")
-        details = self.graphql_client.get_simulation_status_details(simulation_id)
         project = Path(result.project_path).resolve()
+        project_prefix = getattr(result, "_cloud_project_prefix", project.name)
         prefix = (
-            f"{project.name}/{result._result_path.relative_to(project).as_posix()}/"
+            f"{project_prefix}/{result._result_path.relative_to(project).as_posix()}/"
         )
         expected = f"s3://{self.config.s3_bucket}/{prefix}"
+        if legacy_name is not None:
+            if cached is not None:
+                if (
+                    cached != expected
+                    or self.graphql_client.result_owner() != result._cloud_legacy_owner
+                ):
+                    raise RuntimeError(
+                        "Cloud result location does not match the requested run"
+                    )
+                return result
+            details = self.graphql_client.get_legacy_result_details(simulation_id)
+            job_path = f"{project_prefix}/jobs/{result.simulation.name}/{result.name}"
+            if (
+                details.get("projectKey") != project_prefix
+                or details.get("projectName") != legacy_name
+                or details.get("simulationName") != result.simulation.name
+                or details.get("jobName") != result.name
+                or details.get("jobFileDataS3Key") != f"{job_path}/{result.name}.json"
+                or details.get("resultPrefix") != prefix
+            ):
+                raise RuntimeError(
+                    "Cloud result location does not match the requested run"
+                )
+        else:
+            details = self.graphql_client.get_simulation_status_details(simulation_id)
         if (
             details.get("id") != simulation_id
             or details.get("outputIdentity") != expected
         ):
-            raise RuntimeError("Cloud result location does not match the requested run")
+            raise RuntimeError(
+                "Cloud result location does not match the requested run. "
+                "Reopen the original saved project with its submission staging metadata."
+            )
         strict_retry = details.get("strictRetryFingerprint")
         if strict_retry is not None:
             if not isinstance(strict_retry, str) or not re.fullmatch(
@@ -1540,6 +1602,8 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
                 result._frozen_task_fingerprints = result.staged_task_fingerprints(
                     "AWSSite"
                 )
+        if legacy_name is not None:
+            result._cloud_legacy_owner = (details["accountId"], details["userId"])
         result._cloud_output_identity = expected
         return result
 
@@ -1728,6 +1792,28 @@ class AWSSite(ProjectIdentityMixin, ExecutionPlanningMixin, BaseSite):
         job = self._result_job(job)
         self.fetch_artifact_catalog(job)
         return job._result_path / "_fs_run"
+
+    def _solver_warnings(self, job: BaseJob) -> tuple[SolverWarning, ...]:
+        """List the run's warning objects, fetch them, and read them locally."""
+
+        prefix = self._s3_result_prefix(job)
+        paginator = self.s3_client.get_paginator("list_objects_v2")
+        listed: list[str] = []
+        for directory in ("_fs_run/operations/", "_fs_run/tasks/"):
+            for page in paginator.paginate(
+                Bucket=self.config.s3_bucket, Prefix=f"{prefix}/{directory}"
+            ):
+                listed.extend(
+                    str(item["Key"]).removeprefix(f"{prefix}/")
+                    for item in page.get("Contents", [])
+                )
+        files = select_warning_files(listed)
+        if not files:
+            return ()
+        with tempfile.TemporaryDirectory(prefix=".fs-warnings-") as temporary:
+            stage = Path(temporary)
+            self._download_s3_files(prefix, stage, files)
+            return read_solver_warnings(stage)
 
     def fetch_image(self, job: Any) -> Any:
         """Fetch the committed ``image`` artifacts and open them.

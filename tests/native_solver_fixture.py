@@ -7,11 +7,15 @@ from pathlib import Path
 
 import pytest
 
-from frequensolve.solver import SolverCompatibilityWarning, query_local_solver_identity
+from frequensolve.solver import (
+    SolverCompatibilityWarning,
+    SolverIdentity,
+    query_local_solver_identity,
+)
 
 
 @contextmanager
-def native_candidate_solver(solver: Path) -> Iterator[None]:
+def native_candidate_solver(solver: Path) -> Iterator[SolverIdentity]:
     identity = query_local_solver_identity(solver)
     if identity.identity is None:
         pytest.fail(
@@ -27,4 +31,4 @@ def native_candidate_solver(solver: Path) -> Iterator[None]:
             ),
             category=SolverCompatibilityWarning,
         )
-        yield
+        yield identity.identity

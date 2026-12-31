@@ -32,7 +32,6 @@ def test_receiver_blocks_match_selected_columns(tmp_path, mode, probes):
         acquisition.add_receiver_group("surface", receiver, [[0.45, 0.05]])
         simulation.acquisition = acquisition
         simulation += fs.SolverConfig(
-            solve_on="final",
             max_iter=300,
             tolerance=1e-4,
             precision="single",

@@ -7,6 +7,35 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Iterator, Mapping, Optional, Union
 
+from frequensolve.orchestrator.sites.curvature import positive_count
+
+RANK_ALIASES = {
+    "procs_per_node": "ranks_per_node",
+    "procs_per_job": "ranks_per_task",
+    "procs_per_task": "ranks_per_task",
+}
+
+
+def normalize_rank_options(values: Mapping[str, Any]) -> dict[str, Any]:
+    """Return keyword values with legacy process names normalized to ranks."""
+
+    normalized = dict(values)
+    for name in ("ranks_per_task", "procs_per_job", "procs_per_task"):
+        if normalized.get(name) is not None:
+            normalized[name] = positive_count(normalized[name], name)
+    for old, new in RANK_ALIASES.items():
+        if old not in normalized:
+            continue
+        old_value = normalized.pop(old)
+        if old_value is None:
+            continue
+        new_value = normalized.get(new)
+        if new_value is not None and new_value != old_value:
+            raise ValueError(f"Pass either {new!r} or {old!r}, not both")
+        normalized[new] = old_value
+    return normalized
+
+
 _EXECUTORS: ContextVar[dict[int, Any]] = ContextVar(
     "frequensolve_executors", default={}
 )

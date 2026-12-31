@@ -23,6 +23,148 @@ Related tutorials:
 - :download:`Coupled modeling <../../../tutorials/01_modeling_basics/04_coupled.ipynb>`
   for mixed material families in one model.
 
+Frequency-domain geophysical EM
+-------------------------------
+
+Use a Cartesian ``physics="em"`` simulation, an ``em:geophysics`` layer with
+conductivity in S/m or resistivity in ohm metres, and a frequency-domain job.
+
+.. code-block:: python
+
+   from frequensolve import em
+
+   stations = [[2.0, 0.035], [3.0, 0.035], [4.0, 0.035]]
+   mt = em.magnetotelluric(
+       stations, resistivity_ohm_m=[30, 100], thickness_m=[500]
+   )
+   csem = em.controlled_source(
+       stations, [[1.0, 0.16]], direction=[0, 0, -1], moment=1000
+   )
+
+Choose one acquisition per simulation. Coordinates follow the simulation's
+length units. MT thickness and surface elevation use metres. Set impedance
+faces for the two MT plane waves. Their background supplies incident data.
+Model the finite-element interior separately, including any air layer.
+For conductive earth a representative ``sim.extra["em_reference_conductivity"]`` in S/m
+can improve scaling. Recheck element conditioning when including air.
+
+For a conductive survey with a known spatial scale, choose the physical
+length represented by one solver unit. This example uses half a 432 m
+minimum transmitter offset at 10 Hz. It keeps the DPG graph weight at one
+and leaves mesh sizing to adaptivity.
+
+.. code-block:: python
+
+   sim.extra.update(em.conductive_scaling(
+       conductivity_s_m=0.01, length_m=216.0, scale_frequency_hz=10.0
+   ))
+
+Use the larger of the absolute solve frequency and the adaptation frequency
+for ``scale_frequency_hz``. For a sweep with ``f_adapt`` fixed at the band
+maximum, use that maximum throughout. A single ``time_scale`` cannot hold
+the physical length fixed if the scaling frequency varies across the band.
+Freeze the reference during inversion. Recheck conditioning and accuracy
+when changing offsets, conductivity contrast or frequency band.
+
+Point electric current, impressed magnetic current and physical magnetic
+dipole moments use A m, V m and A m² in 3D. Divide by one metre in 2D.
+Specify three direction components even in 2D. Solver components in a 2D
+profile are north, down and minus east. The 3D helper assumes north, east
+and down. The native magnetic channel is μ₀H in tesla. In a permeable medium
+it differs from magnetic flux density B.
+
+.. code-block:: python
+
+   fields = em.read_fields(shard, frequency_hz=4.0)
+   response = em.MTResponse(fields, frequency_hz=4.0, dimension=2)
+   rho_ne = response.apparent_resistivity_ohm_m[:, 0, 1]
+   phase_ne = response.phase_deg[:, 0, 1]
+
+The dense shard must contain the six channels authored by the survey
+helpers. Use positive real frequencies and two independent incident
+polarizations. Phases are signed for exp(+iωt). The transfer matrix stacks
+the dimensionless downward tipper below the two impedance rows in ohms.
+Use compatible weights when combining them. ``response.jvp`` accepts SI
+field increments and ``response.vjp`` returns SI field covectors. Both keep
+the incident background fixed. For secondary fields,
+compare the background and target on a common mesh. A change in mesh near
+the source can overwhelm a small scattered signal. Check the difference
+against a more tightly converged pair of solves before interpreting it.
+
+Weighting uncertain measurements
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+For observations in physical units, assign separate floors to the impedance
+rows (ohms) and tipper (dimensionless). For CSEM use the channel's field
+units. The following arrays describe one frequency and have shape
+``(stations, 3, 2)``. Set ``valid`` to a boolean mask of usable observations.
+
+.. code-block:: python
+
+   floor = np.array([z_floor, z_floor, tipper_floor])[:, None]
+   weights = em.DataWhitening(observed, floor=floor, relative=fraction, mask=valid)
+   residual = weights.apply(response.transfer - observed)
+   objective = 0.5 * np.vdot(residual, residual).real
+   column = weights.apply(response.jvp(born_fields))
+   field_dual = response.vjp(weights.adjoint(residual))
+
+Supply standard errors per real or imaginary component. The variance is
+``floor**2 + (relative * abs(observed))**2``. Hold these weights fixed during
+the inversion. Apply them after forming the observable so impedance and
+tipper include the magnetic denominator. If data are rescaled, transform
+their errors by the same scale.
+
+For correlated errors, reshape the MT array to ``(stations, 6)`` and pass
+``covariance=`` with one real 12 by 12 block per station, interleaving real
+and imaginary parts. Flatten tangents the same way and restore the transfer
+shape before ``vjp``. Masked channels are dropped before Cholesky
+factorization. Each frequency can use its own uncertainties.
+
+.. _user-guide-simulation-dimensions:
+
+Simulation Dimensions
+---------------------
+
+``project.new_simulation(..., dimension=...)`` selects one of four geometries:
+
+- ``dimension=3``: a full 3D model with 3D point sources.
+- ``dimension=2``: a plain 2D Cartesian section in ``x``-``z``. The model is
+  invariant along the omitted axis ``y``, so every point source is a line
+  source along ``y``.
+- ``dimension=2.5``: a 2D model with 3D point sources, obtained by summing the
+  job's out-of-plane wavenumbers ``k_list`` (with ``k_weights``).
+- ``dimension=2, axisymmetric=True``: a 2D ``r``-``z`` model rotated about the
+  axis ``r = 0``; a source on the axis is a 3D point source.
+
+A plain 2D simulation has an out-of-plane line length ``L``, set with
+``line_length`` (default 1 m):
+
+.. code-block:: python
+
+   from frequensolve.units import ureg as u
+
+   sim = project.new_simulation(
+       name="section", physics="acoustic", dimension=2, line_length=100 * u.m
+   )
+
+A 2D point source of strength ``A`` (a force in N, a moment in N*m, a volume
+rate in m^3/s or a pressure monopole in m^3/s^2) loads the line density
+``A / L``. The same ``L`` applies to every source kind, so changing it scales
+every 2D trace by the same factor: doubling ``L`` halves the traces. Source
+metadata keeps the authored point strength ``A``.
+
+A 2D trace equals the 3D response to a line of length ``L`` and strength ``A``,
+in the far-field-free sense: it is the response to an infinite line of density
+``A / L``, which is ``1 / L`` times the ``y``-integral of the 3D point-source
+response, or equivalently the 2.5D response at ``k_y = 0`` divided by ``L``.
+Near a real line of length ``L`` the two agree until waves from the line ends
+arrive. To compare 2D traces with a 3D point source, account for the 2D
+geometrical spreading as well as for ``L``.
+
+Strengths that are already per unit length keep their meaning: 2D Maxwell
+currents and heat sources, seafloor velocities and interface-aperture
+accelerations. 2.5D, axisymmetric and 3D simulations reject ``line_length``.
+
 Model Material Properties
 -------------------------
 
@@ -56,24 +198,29 @@ Model Material Properties
      - Shear :term:`quality factor` for attenuation.
    * - ``epsilon``
      - ``1``
-     - ``elastic:vti``, ``elastic:tti``, ``poroelastic:vti``, ``poroelastic:tti``
+     - ``elastic:vti``, ``elastic:tti``, ``elastic:hti``, ``poroelastic:vti``,
+       ``poroelastic:tti``
      - Thomsen-style P-wave :term:`anisotropy` parameter.
    * - ``gamma``
      - ``1``
-     - ``elastic:vti``, ``elastic:tti``, ``poroelastic:vti``, ``poroelastic:tti``
+     - ``elastic:vti``, ``elastic:tti``, ``elastic:hti``, ``poroelastic:vti``,
+       ``poroelastic:tti``
      - Thomsen-style S-wave anisotropy parameter.
    * - ``delta``
      - ``1``
-     - ``elastic:vti``, ``elastic:tti``, ``poroelastic:vti``, ``poroelastic:tti``
+     - ``elastic:vti``, ``elastic:tti``, ``elastic:hti``, ``poroelastic:vti``,
+       ``poroelastic:tti``
      - Thomsen-style near-vertical P-wave anisotropy parameter.
    * - ``phi``
      - angle
-     - ``elastic:tti``, ``poroelastic:tti``
-     - Symmetry-axis azimuth or rotation for tilted transverse isotropy.
+     - ``elastic:tti``, ``elastic:hti``, ``poroelastic:tti``
+     - Symmetry-axis azimuth from ``+x`` for tilted or horizontal transverse
+       isotropy (no effect in 2D).
    * - ``theta``
      - angle
      - ``elastic:tti``, ``poroelastic:tti``
-     - Symmetry-axis tilt for tilted transverse isotropy.
+     - Symmetry-axis tilt from ``+z`` for tilted transverse isotropy
+       (``elastic:hti`` fixes it at 90 degrees).
    * - ``k_dry``
      - ``M/(L*T^2)``
      - ``poroelastic:direct``, ``poroelastic:direct_jkd``
@@ -137,7 +284,31 @@ units.
 
 Required fields depend on the selected physics. ``acoustic`` requires
 ``Vp`` and ``Rho``. ``elastic:iso`` requires ``Vp``, ``Vs``, and ``Rho``;
-``elastic:vti`` and ``elastic:tti`` also require ``epsilon``. Direct
+``elastic:vti``, ``elastic:tti`` and ``elastic:hti`` also require ``epsilon``.
+``elastic:hti`` is horizontal transverse isotropy: a tilted medium whose
+symmetry axis is horizontal, at azimuth ``phi`` from ``+x`` (along ``x`` in
+2D). It accepts ``Qp``, ``Qs``, ``gamma``, ``delta`` and ``phi``; its tilt is
+fixed, so a ``theta`` property is ignored with a warning. The solver never
+infers HTI from the properties: select it with ``physics="elastic:hti"`` on the
+layer or simulation, for example
+
+.. code-block:: python
+
+   model.add_layer(
+       name="fractured",
+       physics="elastic:hti",
+       properties={
+           "Vp": 3000.0,  # m/s
+           "Vs": 1500.0,  # m/s
+           "Rho": 2400.0,  # kg/m^3
+           "epsilon": 0.1,
+           "delta": 0.05,
+           "gamma": 0.08,
+           "phi": 30.0,  # degrees
+       },
+   )
+
+Direct
 :term:`poroelastic` modes require ``k_dry``, ``mu_dry``, and the shared
 :term:`Biot` solid/fluid/transport properties. Elastic-frame poroelastic modes require
 ``Vp``, ``Vs``, ``Rho``, and the shared Biot properties. :term:`JKD` modes also
@@ -152,20 +323,19 @@ Attenuation
 
 Elastic :term:`attenuation` is controlled by ``Qp`` and ``Qs``. Poroelastic
 direct-Biot attenuation uses ``qk`` and ``qmu`` where supported. The model-wide
-attenuation configuration selects how those quality factors are interpreted:
+attenuation configuration selects how the solver interprets those quality factors.
 
 .. code-block:: python
 
    model = fs.LayeredModel(
        dimension=2,
        x_limits=[0.0, 10.0] * fs.ureg.km,
-       attenuation_model="kjartansson",
-       reference_frequency=10.0 * fs.ureg.Hz,
    )
+   model.attenuation = fs.AttenuationConfig("kjartansson", f_ref=10 * fs.ureg.Hz)
 
 ``kjartansson`` is the default attenuation law and uses a 10 Hz reference when
-``reference_frequency`` is omitted. Model names are case-insensitive. A bare
-reference-frequency scalar is interpreted as hertz; Pint quantities and
+``f_ref`` is omitted. Model names are case-insensitive. Bare frequencies are
+in hertz. Pint quantities and
 ``{"value": ..., "units": ...}`` mappings may use any compatible frequency
 unit.
 
@@ -173,10 +343,13 @@ Set ``attenuation_model="none"`` on a model to ignore ``Qp``, ``Qs``, ``Qk``,
 and ``Qmu``. This disables solid-frame Q attenuation but does not disable
 :term:`JKD` hydraulic dispersion.
 
-Solver payloads may spell the reference-frequency field ``reference_frequency``,
-``f0``, or ``f_ref``. They are mutually exclusive. FrequenSolve accepts all
-three when loading dictionaries and emits the canonical ``reference_frequency``
-spelling.
+For :doc:`transient` attenuation, use ``fs.AttenuationConfig("gsls", f_ref=10,
+f_min=2, f_max=40)``. The fitting band must contain the reference frequency.
+
+``AttenuationConfig`` accepts ``reference_frequency`` or ``f0`` as aliases for
+``f_ref``, and ``frequency_min`` and ``frequency_max`` as aliases for ``f_min``
+and ``f_max``. Use one spelling per frequency. Solver files keep the keys
+``reference_frequency``, ``frequency_min`` and ``frequency_max``.
 
 Simulation Boundary Conditions
 ------------------------------
@@ -189,33 +362,34 @@ Boundary conditions are added directly to simulations:
        conditions=["free"],
        boundaries=["z_min"],
    )
-   sim += fs.BoundaryCondition(
-       conditions=["pml"],
-       boundaries=["x_min", "x_max", "z_max"],
-       pml_wavelengths=0.75,
-   )
+   sim += fs.PML(boundaries=["x_min", "x_max", "z_max"])
 
 Common boundary names for generated 2D meshes are ``x_min``, ``x_max``,
 ``z_min``, and ``z_max``. For generated 3D meshes, ``y_min`` and ``y_max`` are
 also available. Labeled external meshes may use mesh boundary labels instead.
 
-:term:`PML` is not authored as an extra material layer. When a boundary is marked
-``pml``, the solver auto-extrudes an absorbing layer outside that
-boundary. ``pml_wavelengths`` specifies the width in wavelengths, so the
-physical PML thickness is frequency-dependent: lower frequencies produce wider
-physical PMLs for the same setting, and higher frequencies produce thinner
-ones. ``pml_reflectivity`` defaults to ``1e-2`` unless supplied explicitly. For
-conditioning, prefer increasing ``pml_wavelengths`` before making the
-reflection target extremely small.
+Choose a PML preset based on the cost and reflection you can accept:
 
-Elastic and coupled transient PMLs use a frequency shift. When the actual
-layer is thinner than half a wavelength at the source-band floor, including
-layers clipped by a thickness limit, the solver also enables a 0.1 multiaxial
-stretch to control free-surface growth in soft solids. Band-floor-sized layers
-at least that thick retain the matched stretch; sizing above the band floor
-also enables the safeguard. ``pml_multiaxial`` explicitly overrides this policy,
-including ``pml_multiaxial=0`` to disable it; ``pml_cfs_frequency`` sets a
-positive shift frequency in Hz.
+- ``balanced`` is the default automatic sizing and damping.
+- ``fast`` uses a smaller layer and relaxes resolution toward the outer edge
+  when all absorbing boundaries use this preset.
+- ``low_reflection`` uses a wider layer and a larger volume budget.
+
+Set ``max_thickness`` when geometry or cost imposes a maximum width:
+
+.. code-block:: python
+
+   sim += fs.PML(
+       boundaries=["x_min", "x_max", "z_max"],
+       preset="fast",
+       max_thickness=fs.Q_(10, "m"),
+   )
+
+A bare ``max_thickness`` is in metres. In transient jobs all presets use
+``f_adapt`` for sizing. The solver reports layer width, estimated added
+volume, and damping before refinement with ``--init-no-size``. If the
+width is clipped, the solver reduces the damping strength to preserve its
+peak rate. Set ``pml_advanced`` on a ``BoundaryCondition`` for expert configurations.
 
 .. list-table::
    :header-rows: 1
@@ -274,17 +448,12 @@ trace variables in the authoring API:
 
 .. code-block:: python
 
-   pressure = xr.DataArray(
-       pressure_values,
+   u = fs.ureg
+   pressure = fs.DataArray(
+       pressure_values * u.Pa,
        dims=("source", "x", "frequency"),
-       coords={
-           "source": ["wind_sea", "swell"],
-           "x": xr.DataArray(x, dims="x", attrs={"units": "m"}),
-           "frequency": xr.DataArray(
-               frequencies, dims="frequency", attrs={"units": "Hz"}
-           ),
-       },
-       attrs={"units": "Pa", "system": "global"},
+       coords={"source": ["wind_sea", "swell"], "x": x * u.m, "frequency": frequencies * u.Hz},
+       attrs={"system": "global"},
    )
 
    sim += fs.GravitySurfaceBC(

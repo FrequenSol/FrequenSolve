@@ -18,8 +18,7 @@ FrequenSolve scripts usually follow the same authoring pattern:
 
 1. Create a :class:`frequensolve.Project` to own paths, logs, and simulations.
 2. Create a project-owned :term:`simulation` with ``project.new_simulation(...)``.
-3. Add a model, mesh generator, boundary conditions, acquisition geometry, and
-   solver settings.
+3. Add the model, mesh generator, boundary conditions and acquisition geometry.
 4. Create a :term:`time-domain` or :term:`frequency-domain` job.
 5. Submit the job to a :term:`site` and read outputs from the returned result.
 
@@ -97,18 +96,14 @@ absorption.
 .. code-block:: python
 
    sim += model.hex_mesh_generator([8, 4])
-   sim.mesh.set_adapt(elems_per_wave=2.0, order=4, f_low=5.0, f_high=30.0)
+   sim.mesh.set_adapt(elems_per_wave=2.0, order=4)
    sim.mesh.set_source_grading(d1=0.08, d0=0.02, factor=2.0)
 
    sim += fs.BoundaryCondition(
        conditions=["free"],
        boundaries=["z_min"],
    )
-   sim += fs.BoundaryCondition(
-       conditions=["pml"],
-       boundaries=["x_min", "x_max", "z_max"],
-       pml_wavelengths=0.75,
-   )
+   sim += fs.PML(boundaries=["x_min", "x_max", "z_max"])
 
    acq = fs.Acquisition()
    acq.add_sources(kind="scalar", coords=[[0.5, 0.025]])
@@ -120,8 +115,7 @@ absorption.
    acq.add_receiver_group(name="surface", device=hydrophone, coords=receiver_coords)
    sim += acq
 
-   sim += fs.Discretization()
-   sim += fs.SolverConfig(tolerance=1.0e-4, grids=3)
+The simulation uses the default discretization and solver settings.
 
 Build and Inspect Before Running
 --------------------------------
@@ -155,19 +149,30 @@ under the project directory.
 .. code-block:: python
 
    site = fs.Site()
+   f_peak = 12.0  # Hz
    job = fs.TimeDomainJob(
        name="time",
        simulation=sim,
        f_min=0.0,
-       f_max=45.0,
+       f_max=3 * f_peak,
        T_max=1.0,
    )
 
    result = site.submit(job).wait()
+   print(job.task_summary(job.n_tasks))
    traces = result.traces(upscale=4)
    traces.summary
 
-Expected output: ``traces.summary`` lists receiver groups, components, source
+The task summary reports the status of the last frequency, wall time and,
+when available, memory and convergence. Memory is the largest reading
+across ranks at the sampling point. Allow headroom for higher usage at
+other times. Use ``job.task_timings()`` to compare the whole sweep.
+
+For a Ricker pulse, setting ``f_max`` to three times the peak frequency
+keeps the spectral amplitude at the cutoff to about 0.3% of the peak.
+This reduces ringing from truncating the spectrum.
+
+``traces.summary`` lists receiver groups, components, source
 ids, frequency samples, and time-domain sampling metadata. The project
 directory should now contain a saved job, logs, and result files under
 ``jobs/quickstart_acoustic/time/``.
@@ -179,7 +184,7 @@ time functions.
 
 .. code-block:: python
 
-   wavelet = fs.RickerWavelet(f=12.0)
+   wavelet = fs.RickerWavelet(f=f_peak)
    group = traces.groups[0]
    component = traces.components(group)[0]
    source = traces.sources(group)[0]
@@ -213,7 +218,7 @@ feature set.
                name="pv",
                path="paraview",
                fields=["pressure", "velocity_z"],
-               properties=["vp", "rho", "Subdomain"],
+               properties=["vp", "rho", "Domain", "Rank"],
                show_pml=True,
                upscale=1,
                order=2,
@@ -221,14 +226,13 @@ feature set.
        ],
    )
 
-   pv_result = site_fd.submit(pv_job).wait()
-   pv_result.output_files(base="pv", suffix=".vtu", existing=True)
+   pv_run = site_fd.submit(pv_job)
+   pv_result = pv_run.wait()
+   path = pv_result.output_file("pv")
 
-Expected output: ``output_files(...)`` returns the generated ``.vtu`` files for
-the ``pv`` :term:`output request`. Here ``base="pv"`` filters the output name,
-such as ``pv_00000.vtu``; it is not a directory. Open those files in ParaView for interactive
-inspection, or use the ``visual`` extra for lightweight PyVista checks in
-Python.
+The argument ``"pv"`` names the :term:`output request`. The result retrieves the
+file if needed and returns its local path. Open it in ParaView or use the
+``visual`` extra for PyVista inspection in Python.
 
 Next Steps
 ----------

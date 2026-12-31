@@ -28,6 +28,78 @@ def transient(sim, name="pulse", f_max=8, **kwargs):
     )
 
 
+def test_wave_jobs_share_a_simulation_without_pinning_a_formulation(tmp_path):
+    sim = simulation_at(tmp_path)
+    sim += fs.Discretization(quadrature="gauss")
+    frequency = fs.FrequencyDomainJob("frequency", sim, [8])
+    pulse = transient(sim)
+    for job in (frequency, pulse):
+        job.save()
+        assert job.effective_simulation.discretization.to_fs() == {
+            "quadrature": "gauss"
+        }
+        payload = job.to_fs()
+        reference = payload["simulation"]
+        if isinstance(reference, dict):
+            assert "Discretization" not in reference.get("overrides", {})
+        assert fs.BaseJob.load(job.job_file).to_fs() == payload
+    assert json.loads(sim._file.read_text())["Discretization"] == {
+        "quadrature": "gauss"
+    }
+    assert pulse.to_fs()["Time"]["method"] == pulse.time.method_name
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"Discretization": {"method": "Galerkin"}},
+        {"/Discretization/method": "DPG"},
+    ],
+)
+def test_wave_jobs_reject_formulation_overrides(tmp_path, overrides):
+    sim = simulation_at(tmp_path)
+    with pytest.raises(ValueError, match="automatically"):
+        fs.FrequencyDomainJob("bad", sim, [8], simulation_overrides=overrides)
+    with pytest.raises(ValueError, match="automatically"):
+        transient(sim, simulation_overrides=overrides)
+    job = fs.FrequencyDomainJob("good", sim, [8])
+    with pytest.raises(ValueError, match="automatically"):
+        job.override_simulation(overrides)
+    assert job.simulation_overrides == {}
+
+
+def test_reload_prior_transient_default_preserves_quadrature(tmp_path):
+    job = transient(simulation_at(tmp_path))
+    job.save()
+    payload = json.loads(job.job_file.read_text())
+    payload["simulation"]["overrides"]["Discretization"] = {
+        "method": "Galerkin",
+        "quadrature": "gauss",
+    }
+    job.job_file.write_text(json.dumps(payload))
+    loaded = fs.BaseJob.load(job.job_file)
+    assert loaded.effective_simulation.discretization.to_fs() == {"quadrature": "gauss"}
+    assert loaded.simulation_overrides["Discretization"] == {"quadrature": "gauss"}
+
+
+def test_quadrature_override_preserves_imported_native_document(tmp_path):
+    payload = simulation_at(tmp_path).to_fs()
+    payload["Discretization"] = {"method": "Galerkin"}
+    simulation = fs.SeismicSimulation.from_fs(payload)
+    job = fs.FrequencyDomainJob(
+        "frequency",
+        simulation,
+        [8],
+        simulation_overrides={"Discretization/quadrature": "gauss"},
+    )
+    assert job.effective_simulation.discretization.to_fs() == {
+        "method": "Galerkin",
+        "quadrature": "gauss",
+    }
+    assert simulation.discretization.to_fs() == payload["Discretization"]
+    assert job.simulation_overrides == {"Discretization": {"quadrature": "gauss"}}
+
+
 def test_transient_jobs_share_definition_but_resolve_own_defaults(tmp_path):
     sim = simulation_at(tmp_path)
     original = copy.deepcopy(sim.to_fs())
@@ -65,10 +137,11 @@ def test_transient_mesh_and_job_override_precedence(tmp_path):
     assert transient(sim, "base").effective_simulation.mesh.adapt.f_adapt == 6.4
     job.override_simulation(Mesh={"adapt": {"order": 4}})
     assert job.effective_simulation.mesh.adapt.order == 4
-    with pytest.raises(ValueError, match="Galerkin"):
+    with pytest.raises(ValueError, match="default discretization") as error:
         transient(
             sim, "bad", simulation_overrides={"Discretization": {"method": "DPG"}}
         )
+    assert "Galerkin" not in str(error.value) and "DPG" not in str(error.value)
 
 
 def test_generic_overrides_roundtrip_and_invalidate_fingerprints(tmp_path):
@@ -83,7 +156,7 @@ def test_generic_overrides_roundtrip_and_invalidate_fingerprints(tmp_path):
     assert loaded.simulation_overrides == job.simulation_overrides
     assert loaded.effective_simulation.solver.tolerance == 0.001
     assert loaded.to_fs() == job.to_fs()
-    job.override_simulation(Solver={"tolerance": 0.002})
+    job.override_simulation(Solver={"tolerance": 0.0005})
     job.save()
     assert job.fingerprint() != whole and job.task_fingerprint(1) != task
     assert sim._file.read_bytes() == source
@@ -220,7 +293,7 @@ def test_solver_overrides_respect_compatible_skip_policy(tmp_path):
     job.save()
     compatible = job.task_policy_fingerprint(1, "compatible")
     strict = job.task_fingerprint(1)
-    job.override_simulation(Solver={"tolerance": 0.002})
+    job.override_simulation(Solver={"tolerance": 0.0005})
     job.save()
     assert compatible == job.task_policy_fingerprint(1, "compatible")
     assert strict != job.task_fingerprint(1)
@@ -250,9 +323,9 @@ def test_expanded_fingerprint_cache_tracks_source_and_override_changes(
     calls = []
     original = module.expanded_simulation_hash
 
-    def counted(*args):
+    def counted(*args, **kwargs):
         calls.append(1)
-        return original(*args)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(module, "expanded_simulation_hash", counted)
     first = job._artifact_contract_fingerprints()
@@ -260,12 +333,15 @@ def test_expanded_fingerprint_cache_tracks_source_and_override_changes(
     assert len(calls) == 1
     job.override_simulation(Mesh={"adapt": {"f_adapt": 5.6}})
     job.save()
-    assert job._artifact_contract_fingerprints()["simulation"] != first["simulation"]
+    overridden = job._artifact_contract_fingerprints()
+    assert overridden["simulation"] != first["simulation"]
     assert len(calls) == 2
     payload = json.loads(sim._file.read_text())
     payload["Mesh"]["adapt"]["order"] = 4
     sim._file.write_text(json.dumps(payload))
-    job._artifact_contract_fingerprints()
+    updated = job._artifact_contract_fingerprints()
+    assert updated["simulation"] != overridden["simulation"]
+    assert updated == job._artifact_contract_fingerprints()
     assert len(calls) == 3
 
 
@@ -382,3 +458,78 @@ def test_invalid_or_array_index_paths_do_not_partially_update_job(tmp_path, path
     with pytest.raises(ValueError):
         job.override_simulation({"Solver/tolerance": 1e-4, path: 5.6})
     assert job.simulation_overrides == original
+
+
+def test_saved_overrides_digest_does_not_depend_on_solver_subnormal_reading(
+    tmp_path,
+):
+    """Flush-to-zero Sauce builds read a subnormal as a signed zero and
+    fingerprint the expanded simulation they write back out; the digest the
+    SDK expects must not depend on how the solver reads the saved files."""
+
+    import hashlib
+    import math
+    import sys
+
+    from frequensolve.imaging._canonical_json import canonical_json_text
+    from frequensolve.simulation.overrides import effective_simulation_payload
+
+    subnormal = -4.30465325676659e-309
+    sim = simulation_at(tmp_path)
+    job = fs.FrequencyDomainJob(
+        "f",
+        sim,
+        [8],
+        simulation_overrides={"Solver": {"weights": [1.0, subnormal, 2.0]}},
+    )
+    job.save()
+
+    def solver_digest(flush_to_zero):
+        def parse_float(text):
+            value = float(text)
+            if flush_to_zero and abs(value) < sys.float_info.min:
+                return math.copysign(0.0, value)
+            return value
+
+        saved_job = json.loads(job.job_file.read_text(), parse_float=parse_float)
+        saved_simulation = json.loads(sim._file.read_text(), parse_float=parse_float)
+        text = canonical_json_text(
+            effective_simulation_payload(saved_job, saved_simulation), indent=2
+        )
+        return "sha256:" + hashlib.sha256((text + "\n").encode()).hexdigest()
+
+    weights = json.loads(job.job_file.read_text())["simulation"]["overrides"]["Solver"][
+        "weights"
+    ]
+    assert weights == [1.0, 0.0, 2.0] and math.copysign(1.0, weights[1]) == -1.0
+    expected = job._artifact_contract_fingerprints()["simulation"]
+    assert solver_digest(flush_to_zero=True) == expected
+    assert solver_digest(flush_to_zero=False) == expected
+
+
+def test_rebuilt_unsaved_transient_job_reopens_its_result(tmp_path):
+    from frequensolve.simulation.artifact_contract import operation_result_path
+
+    saved = transient(simulation_at(tmp_path))
+    saved.save()
+    path = operation_result_path(saved._result_path, "transient")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "fs-operation-result-1",
+                "operation": {"name": "transient", "generation": "generation-1"},
+                "fingerprints": saved._artifact_contract_fingerprints(),
+                "status": {"state": "success", "code": 0},
+                "artifacts": [],
+            }
+        )
+    )
+
+    rebuilt = transient(simulation_at(tmp_path))
+    assert rebuilt._file is None
+    assert rebuilt.operation_result().successful
+
+    changed = transient(simulation_at(tmp_path), f_max=6)
+    with pytest.raises(ValueError, match="does not match the saved job inputs"):
+        changed.operation_result()

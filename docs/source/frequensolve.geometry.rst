@@ -16,3 +16,10 @@ Grids
    :members:
    :show-inheritance:
    :noindex:
+
+Volumes and surfaces
+--------------------
+
+.. automodule:: frequensolve.geometry.volumes
+   :members: Line, Plane, Cylinder, Sphere, GraphSurface, Volume
+   :noindex:

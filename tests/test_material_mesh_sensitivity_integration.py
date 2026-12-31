@@ -15,18 +15,22 @@ from frequensolve.imaging._artifacts import ControlVectorFile, ObjectiveReport
 from frequensolve.imaging.jobs import FWIOperatorJob
 from frequensolve.mesh import BoundaryCondition, BoundaryConditions
 from frequensolve.orchestrator.sites.local import LocalSite
-from frequensolve.project import Project
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
-from tests.test_imaging_integration import _executable, _simulation
+from tests.native_solver_fixture import native_candidate_solver
+from tests.test_imaging_integration import _executable, _project, _simulation
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(600)]
 
 
-@pytest.mark.parametrize("material_frequency", [1.0, 24.0], ids=["coarse", "fine"])
-def test_independent_material_mesh_gradient(tmp_path, material_frequency):
-    project = Project(
-        name="mesh_derivative", path=tmp_path / "project", load_if_exists=False
-    )
+@pytest.mark.parametrize(
+    "material_frequency, wavefield_only",
+    [(1.0, False), (24.0, False), (24.0, True)],
+    ids=["coarse", "fine", "fine-wavefield-only"],
+)
+def test_independent_material_mesh_gradient(
+    tmp_path, material_frequency, wavefield_only
+):
+    project = _project(tmp_path, "mesh_derivative")
     truth = _simulation(project, "truth", 2.5)
     initial = _simulation(project, "initial", 2.2)
     for simulation in (truth, initial):
@@ -38,7 +42,10 @@ def test_independent_material_mesh_gradient(tmp_path, material_frequency):
             ]
         )
         simulation.mesh.set_adapt(elems_per_wave=4.0, order=3, adapt_order=False)
-        simulation += Discretization(method="Galerkin", form_execution="compiled")
+        options = {"material_quadrature": "wavefield"} if wavefield_only else {}
+        simulation += Discretization._from_native(
+            {"method": "Galerkin", "form_execution": "compiled", **options}
+        )
         simulation += SolverConfig(
             tolerance=1e-10,
             relaxed_assembly=False,
@@ -49,13 +56,16 @@ def test_independent_material_mesh_gradient(tmp_path, material_frequency):
             mumps_precision="double",
         )
         simulation.save()
-    with LocalSite(
-        solver=_executable(),
-        n_workers=1,
-        threads_per_worker=2,
-        shutdown_on_completion=False,
-        solver_policy="warn",
-    ) as site:
+    solver = _executable()
+    with (
+        native_candidate_solver(solver),
+        LocalSite(
+            solver=solver,
+            n_workers=1,
+            threads_per_worker=2,
+            shutdown_on_completion=False,
+        ) as site,
+    ):
         observed = FrequencyDomainJob("observed", truth, [6.0 - 0.3j])
         site.run(observed, check=True)
         problem = im.ImagingProblem(
@@ -103,14 +113,14 @@ def test_independent_material_mesh_gradient(tmp_path, material_frequency):
             intersected - lin.gradient.values
         ) / np.linalg.norm(lin.gradient.values)
         assert np.all(np.isfinite(intersected))
-        if material_frequency == 1.0:
+        if wavefield_only:
+            # Changing only the pullback still changes the fine-grid gradient.
+            assert relative_change > 1e-5
+        else:
+            # Both meshes inherit the material cuts in forward and reverse.
             np.testing.assert_allclose(
                 intersected, lin.gradient.values, rtol=1e-8, atol=1e-14
             )
-        else:
-            assert (
-                relative_change > 1e-5
-            )  # The opt-in mode must actually reach the pullback.
 
         direction = np.random.default_rng(79).normal(size=lin.space.size)
         direction /= np.max(np.abs(direction))
@@ -133,18 +143,7 @@ def test_independent_material_mesh_gradient(tmp_path, material_frequency):
             material_frequency=material_frequency,
             controls=lin.space.size,
             objective=lin.value,
-            discrete_native=json.loads(
-                (
-                    lin.job.report_file(1).parent
-                    / "_fs_run/tasks/task_000001/result.json"
-                ).read_text()
-            )["timings"],
-            intersected_native=json.loads(
-                (
-                    comparison.report_file(1).parent
-                    / "_fs_run/tasks/task_000001/result.json"
-                ).read_text()
-            )["timings"],
+            wavefield_only=wavefield_only,
             intersected_relative_change=float(relative_change),
             discrete_seconds=discrete_seconds,
             intersected_seconds=intersected_seconds,

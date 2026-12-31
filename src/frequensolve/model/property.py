@@ -5,19 +5,54 @@ from __future__ import annotations
 import copy
 import shlex
 from collections.abc import MutableMapping, Sequence
+from numbers import Real
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import numpy as np
 import xarray as xr
 from numpy.typing import ArrayLike
 
 from frequensolve._property_names import (
+    PROPERTY_UNITS,
+)
+from frequensolve._property_names import (
     canonical_property_name as _canonical_property_name,
 )
+from frequensolve._property_names import (
+    property_default_units,
+)
+from frequensolve.geometry.frame import (
+    _ANGLE_AXES,
+    _axis_default_units,
+    _axis_units,
+    _fixed_value_dimension,
+    _resolve_frame,
+)
 from frequensolve.geometry.grids import CartesianGrid
+from frequensolve.model import _interpolation
 from frequensolve.model.dispersion import DispersionScaling
-from frequensolve.units import is_quantity, quantity_to_fs, unit_expression, ureg
+from frequensolve.units import (
+    UnitInputs,
+    _as_unit_defaults,
+    _is_unitless,
+    default_units,
+    is_quantity,
+    quantity_to_fs,
+    unit_expression,
+    ureg,
+)
 from frequensolve.util.mixins import ExportContext, merge_extra
 from frequensolve.util.stochastic_fields import von_karman_stochastic_field
 
@@ -114,6 +149,187 @@ def _normalize_fill_invalid(value: Optional[Any]) -> Optional[str]:
     if normalized not in {"nearest", "none"}:
         raise ValueError("Property fill_invalid must be one of: nearest, none")
     return normalized
+
+
+def _bare_range(valid_range: Any) -> bool:
+    """Return whether a normalized ``valid_range`` has a bound without units."""
+
+    if not isinstance(valid_range, Mapping):
+        return False
+    return any(
+        bound is not None and not isinstance(bound, Mapping) and _is_unitless(bound)
+        for bound in (valid_range.get("lower"), valid_range.get("upper"))
+    )
+
+
+def _write_default_units(payload: Dict[str, Any], units: str) -> None:
+    """Give a property payload without units the default ``units``.
+
+    Values, files and stored datasets of a property without units are read in
+    ``units``, and so are bare ``valid_range`` bounds. Expressions keep their
+    own units.
+    """
+
+    if "expr" in payload:
+        return
+    if "units" not in payload:
+        payload["units"] = units
+    _tag_valid_range(payload, payload["units"])
+
+
+def _tag_valid_range(payload: Dict[str, Any], units: str) -> None:
+    """Give the bare ``valid_range`` bounds of a property payload ``units``."""
+
+    valid_range = payload.get("valid_range")
+    if isinstance(valid_range, dict):
+        for key in ("lower", "upper"):
+            bound = valid_range.get(key)
+            if bound is not None and not isinstance(bound, Mapping):
+                valid_range[key] = {"value": bound, "units": units}
+
+
+def _is_controlled(prop: Any) -> bool:
+    """Return whether a property, or a blend branch of it, has a material control."""
+
+    return any(
+        getattr(branch, "control", None) is not None
+        for branch in (
+            prop,
+            getattr(prop, "inside", None),
+            getattr(prop, "outside", None),
+        )
+    )
+
+
+def _scale_bare_references(node: Any, factor: float, key: str, units: str) -> None:
+    """Convert a bare controlled property payload to its registered units in place.
+
+    ``factor`` converts ``units``, the default units the bare values are read
+    in, to the registered units the payload is written in. Reference values
+    and identity control coefficients are multiplied by it and inverse
+    coefficients divided by it, as Sauce scales them; log and logit
+    coefficients are dimensionless. A reference expression keeps ``units`` for
+    a plain-number or magnitude result, which Sauce reads in the reference's
+    own units.
+    """
+
+    if not isinstance(node, dict):
+        return
+    if "parameterized" in node:
+        block = node["parameterized"]
+        _scale_coefficients(block, factor)
+        _scale_bare_references(block.get("reference"), factor, key, units)
+        return
+    if "blend" in node:
+        for branch in ("inside", "outside"):
+            _scale_bare_references(node["blend"].get(branch), factor, key, units)
+        return
+    if node.get("units"):
+        return
+    if "expr" in node:
+        if _result_frame(node) in (_PLAIN, _MAGNITUDE):
+            node["units"] = units
+        return
+    if factor == 1.0:
+        return
+    for name in ("value", "data"):
+        if name in node:
+            node[name] = _plain_scaled(node[name], factor)
+            return
+    raise ValueError(
+        f"Property {key!r} has a material control and a file-backed reference "
+        "without units; give the reference units (e.g. attrs['units'])"
+    )
+
+
+def _scale_coefficients(block: Dict[str, Any], factor: float) -> None:
+    """Convert the inline control coefficients of a parameterized block."""
+
+    transform = str(block.get("transform", "identity")).strip().lower()
+    control = block.get("control")
+    if (
+        factor == 1.0
+        or transform not in ("identity", "inverse")
+        or not isinstance(control, dict)
+        or control.get("coefficients") is None
+    ):
+        return
+    scale = factor if transform == "identity" else 1.0 / factor
+    control["coefficients"] = _plain_scaled(control["coefficients"], scale)
+
+
+def _plain_scaled(value: Any, factor: float) -> Any:
+    return (np.asarray(value, dtype=float) * factor).tolist()
+
+
+def _reciprocal_units(units: str) -> str:
+    return unit_expression(ureg.Unit(units) ** -1)
+
+
+# DataArray attribute naming the length unit that lengths with units were
+# converted to when they were combined with bare lengths: a perturbation
+# amplitude or correlation length with units on bare depths or coordinates, or
+# a sampling grid's spacing with units between bare model limits. The export
+# checks it against the simulation's default length.
+_BARE_LENGTH_UNITS = "frequensolve_bare_length_units"
+
+
+def _record_bare_lengths(data: Optional[xr.DataArray], *units: Optional[str]) -> None:
+    """Record on ``data`` the length unit its bare lengths were combined in.
+
+    Raises:
+        ValueError: The bare lengths were combined in two different units.
+    """
+
+    if data is None:
+        return
+    for item in units:
+        if not item:
+            continue
+        recorded = data.attrs.get(_BARE_LENGTH_UNITS)
+        if recorded and not _same_length_unit(recorded, item):
+            raise ValueError(
+                f"These bare lengths were combined with lengths converted to "
+                f"{recorded} and to {item}; give the lengths units"
+            )
+        data.attrs[_BARE_LENGTH_UNITS] = recorded or item
+
+
+def _check_bare_lengths(what: str, data: Optional[xr.DataArray]) -> None:
+    """Reject bare lengths combined in another length unit than the export's.
+
+    Raises:
+        ValueError: ``data`` combines bare lengths with lengths converted to
+            a unit other than the default length in scope.
+    """
+
+    recorded = None if data is None else data.attrs.get(_BARE_LENGTH_UNITS)
+    current = default_units("length")
+    if recorded and not _same_length_unit(recorded, current):
+        raise ValueError(
+            f"{what} combines bare lengths with lengths converted to {recorded}, "
+            f"but this simulation reads bare lengths in {current}. Give the "
+            "lengths units, or build the values inside "
+            "fs.using_unit_defaults(project)."
+        )
+
+
+def _same_length_unit(left: str, right: str) -> bool:
+    return bool(np.isclose(float(ureg.Quantity(1.0, left).to(right).magnitude), 1.0))
+
+
+def _property_arrays(prop: Any) -> Iterator[xr.DataArray]:
+    """Yield the in-memory arrays of a property, its reference and branches."""
+
+    for branch in (
+        prop,
+        getattr(prop, "reference", None),
+        getattr(prop, "inside", None),
+        getattr(prop, "outside", None),
+    ):
+        data = getattr(branch, "darr", None)
+        if isinstance(data, xr.DataArray):
+            yield data
 
 
 def _range_bound_units(value: Any) -> Optional[str]:
@@ -341,13 +557,59 @@ def _coords_in_data_units(
     coords: Mapping[str, xr.DataArray],
     data_coords: Mapping[str, xr.DataArray],
     dims: Optional[Sequence[str]] = None,
+    default_units: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, xr.DataArray]:
+    """Convert query coordinates to the data's coordinate units.
+
+    ``default_units`` gives the units of data coordinates that carry no units
+    attribute; without an entry such coordinates are compared by value.
+    """
     dims = list(dims if dims is not None else data_coords.keys())
     out = {}
     for dim in dims:
         coord = coords[dim]
         target_units = _coord_units(data_coords[dim]) if dim in data_coords else None
+        if target_units is None and default_units is not None:
+            target_units = default_units.get(dim)
         out[dim] = _convert_coord_units(coord, target_units)
+    return out
+
+
+def _interp_holding_edges(
+    data: xr.DataArray,
+    coords: Mapping[str, Any],
+) -> xr.DataArray:
+    """Apply spatial interpolation rules and hold edge values outside the data span.
+
+    Each query coordinate is clamped into the data's coordinate span, as the
+    solver does when it evaluates gridded data, so points outside the data take
+    the multilinear value on the nearest edge. This works the same for one- and
+    multi-dimensional interpolation. Points that are still undefined because
+    the data hold NaNs take the nearest data value.
+    """
+
+    if "interpolation" in data.attrs:
+        return _interpolation.sample(data, coords)
+
+    out = data.interp(coords=coords, method="linear")
+    if not np.isnan(out.values).any():
+        return out
+    clamped = {}
+    for dim, coord in coords.items():
+        if dim not in data.coords:
+            clamped[dim] = coord
+            continue
+        span = np.asarray(data.coords[dim].values)
+        lower, upper = span.min(), span.max()
+        if isinstance(coord, xr.DataArray):
+            clamped[dim] = coord.clip(lower, upper)
+        else:
+            clamped[dim] = np.clip(np.asarray(coord), lower, upper)
+    out.values[...] = data.interp(coords=clamped, method="linear").values
+    nan_mask = np.isnan(out.values)
+    if nan_mask.any():
+        nearest = data.interp(coords=clamped, method="nearest")
+        out.values[nan_mask] = nearest.values[nan_mask]
     return out
 
 
@@ -385,6 +647,23 @@ class PropertyExpression:
         """Create an expression from an already-normalized expression node."""
 
         self.node = copy.deepcopy(dict(node))
+        self._inputs: Dict[str, Any] = {}
+
+    def _compose(
+        self, node: Dict[str, Any], *others: "PropertyExpression"
+    ) -> "PropertyExpression":
+        result = PropertyExpression(node)
+        for child in (self, *others):
+            for name, field in child._inputs.items():
+                if (
+                    name in result._inputs
+                    and result._inputs[name].identity != field.identity
+                ):
+                    raise ValueError(
+                        f"Distinct material inputs named {name!r} in one expression"
+                    )
+                result._inputs[name] = field
+        return result
 
     @classmethod
     def ref(cls, name: str) -> "PropertyExpression":
@@ -675,7 +954,7 @@ class PropertyExpression:
         return self._rbinary("or", other)
 
     def __invert__(self) -> "PropertyExpression":
-        return PropertyExpression({"op": "not", "arg": self.to_fs()})
+        return self._compose({"op": "not", "arg": self.node})
 
     def __bool__(self) -> bool:
         raise TypeError(
@@ -684,7 +963,7 @@ class PropertyExpression:
         )
 
     def __neg__(self) -> "PropertyExpression":
-        return PropertyExpression({"op": "neg", "arg": self.to_fs()})
+        return self._compose({"op": "neg", "arg": self.node})
 
     def magnitude(self, units: Any) -> "PropertyExpression":
         """Convert a quantity expression to a scalar magnitude.
@@ -696,10 +975,10 @@ class PropertyExpression:
             A new expression node representing the magnitude conversion.
         """
 
-        return PropertyExpression(
+        return self._compose(
             {
                 "op": "magnitude",
-                "arg": self.to_fs(),
+                "arg": self.node,
                 "units": unit_expression(units),
             }
         )
@@ -714,10 +993,10 @@ class PropertyExpression:
             A new expression node representing the unit conversion.
         """
 
-        return PropertyExpression(
+        return self._compose(
             {
                 "op": "convert",
-                "arg": self.to_fs(),
+                "arg": self.node,
                 "units": unit_expression(units),
             }
         )
@@ -726,20 +1005,11 @@ class PropertyExpression:
         return f"PropertyExpression({self.node!r})"
 
     def _binary(self, op: str, other: Any) -> "PropertyExpression":
-        return PropertyExpression(
-            {
-                "op": op,
-                "args": [self.to_fs(), PropertyExpression.from_value(other).to_fs()],
-            }
-        )
+        rhs = PropertyExpression.from_value(other)
+        return self._compose({"op": op, "args": [self.node, rhs.node]}, rhs)
 
     def _rbinary(self, op: str, other: Any) -> "PropertyExpression":
-        return PropertyExpression(
-            {
-                "op": op,
-                "args": [PropertyExpression.from_value(other).to_fs(), self.to_fs()],
-            }
-        )
+        return PropertyExpression.from_value(other)._binary(op, self)
 
 
 def _expression_operand(value: Any) -> Any:
@@ -750,6 +1020,132 @@ def _expression_operand(value: Any) -> Any:
     if units is None:
         return values
     return ureg.Quantity(values, unit_expression(units))
+
+
+_LENGTH_AXES = ("x", "y", "z")
+# Length axis names of cylindrical, spherical and geographic frames, used when
+# the frame a property names cannot be resolved.
+_FRAME_LENGTH_AXES = ("r", "radius", "axial", "depth")
+
+
+def _spatial_dimension(system: Any, dim: Any) -> Optional[str]:
+    """Return ``"angle"``/``"length"`` when ``dim`` is a coordinate axis of ``system``.
+
+    The frame decides when it is in scope (a simulation exporting or checking
+    its inputs): its axes and their aliases are coordinates, angle axes by the
+    frame kind. ``x``/``y``/``z`` are lengths in every system. When a named
+    system cannot be resolved, the usual angle (``theta``, ``lon``, ...) and
+    radial names count too. Other dimensions (``time``, components) are not
+    coordinates.
+    """
+
+    frame = _resolve_frame(system if system is not None else "global")
+    name = str(dim).strip().lower()
+    if frame is not None and frame.storage_axis_slot(name) is not None:
+        return frame.axis_dimension(name)
+    if name in _LENGTH_AXES:
+        return "length"
+    if frame is not None:
+        return None
+    if system is None or str(system) == "global":
+        return None
+    if name in _ANGLE_AXES:
+        return "angle"
+    if name in _FRAME_LENGTH_AXES:
+        return "length"
+    return None
+
+
+def _bare_axes(
+    data: Optional[xr.DataArray],
+    system: Any = None,
+    axes: Optional[Mapping[str, str]] = None,
+) -> Iterator[Tuple[str, str, Any]]:
+    """Yield ``(dim, dimension, values)`` for coordinate axes given as bare numbers.
+
+    ``dimension`` is ``"angle"`` on angle axes of ``system``, else ``"length"``.
+    ``axes`` maps dimensions to the axes they follow, as for
+    :func:`_with_axis_units`.
+    """
+
+    if data is None:
+        return
+    for dim in data.dims:
+        dimension = _spatial_dimension(system, (axes or {}).get(str(dim), str(dim)))
+        if dimension is None or dim not in data.coords:
+            continue
+        coord = data.coords[dim]
+        if not coord.attrs.get("units") and _is_unitless(coord.values):
+            yield str(dim), dimension, coord.values
+
+
+def _bare_axis_inputs(
+    path: str,
+    data: Optional[xr.DataArray],
+    system: Any,
+    defaults: Any,
+    axes: Optional[Mapping[str, str]] = None,
+) -> Iterator[Tuple[str, str, Any]]:
+    """Yield ``check_units`` entries for the bare coordinates of ``data``.
+
+    Angles are read in the system's ``angle_units`` when it states them (not
+    reported), else in the default angle.
+    """
+
+    frame = _resolve_frame(system) if system is not None else None
+    for dim, dimension, values in _bare_axes(data, system, axes):
+        if dimension == "angle" and frame is not None and frame.angle_units:
+            continue
+        yield f"{path}.coords[{dim!r}]", defaults.unit_for(dimension), values
+
+
+def _with_axis_units(
+    data: xr.DataArray,
+    system: Any = None,
+    *,
+    what: str = "Property",
+    axes: Optional[Mapping[str, str]] = None,
+) -> xr.DataArray:
+    """Return ``data`` with units on every coordinate axis of ``system``.
+
+    Coordinate units must fit their axis: angle units on the angle axes of a
+    cylindrical, spherical or geographic system (``theta``, ``lon``, ...),
+    length units elsewhere. Bare coordinates take the axis default: the
+    system's ``angle_units`` or the default angle on angle axes, the default
+    length on the others.
+
+    Args:
+        data: Array whose dimension coordinates are checked and completed.
+        system: Coordinate system (object or name) of the coordinates;
+            defaults to the array's ``system`` attribute.
+        what: Name of the value in error messages.
+        axes: Axis of ``system`` each dimension follows, when its name
+            differs from the dimension's.
+
+    Raises:
+        ValueError: A coordinate's units do not fit its axis.
+    """
+
+    if system is None:
+        system = data.attrs.get("system") or data.attrs.get("coordinate_system")
+    frame_name = system if system is not None else "global"
+    out = data
+    for dim in data.dims:
+        axis = (axes or {}).get(str(dim), str(dim))
+        if dim not in data.coords or _spatial_dimension(system, axis) is None:
+            continue
+        given = data.coords[dim].attrs.get("units") or None
+        units = _axis_units(
+            frame_name, axis, given, what=f"{what} coordinate {str(dim)!r}"
+        )
+        if given is not None and unit_expression(given) == units:
+            continue
+        if out is data:
+            out = data.copy()
+        coord = out.coords[dim].copy()
+        coord.attrs = {**coord.attrs, "units": units}
+        out = out.assign_coords({dim: coord})
+    return out
 
 
 def _inline_dataarray_coordinates_to_fs(data: xr.DataArray) -> Dict[str, Any]:
@@ -1158,7 +1554,7 @@ def remap(
             "op": "clamp",
             "args": [expression.to_fs(), clamp_lower, clamp_upper],
         }
-        return PropertyExpression(
+        return value_expr._compose(
             {
                 "op": "case",
                 "branches": [
@@ -1178,7 +1574,7 @@ def remap(
         if lower_mag <= upper_mag
         else (to_upper_node, to_lower_node)
     )
-    return PropertyExpression(
+    return value_expr._compose(
         {
             "op": "clamp",
             "args": [expression.to_fs(), clamp_lower, clamp_upper],
@@ -1521,7 +1917,459 @@ def _normalize_expression_symbol_binding(name: str, binding: Any) -> Dict[str, A
     return payload
 
 
-class PropertyMap(MutableMapping):
+# --- Bare numbers in expressions ----------------------------------------------
+#
+# Sauce reads each expression node in one of four frames. A literal without
+# units is a plain number; references, subdomain fields, literals with units
+# and coordinates without units are solver-unit values; coordinates with units
+# and ``magnitude``/``convert`` results are magnitudes; combining solver-unit
+# values with magnitudes is mixed. A property's ``units`` apply to its result
+# only when that is a plain number or a magnitude, and a plain literal added to
+# or compared with solver-unit values is taken as a solver-unit value. So the
+# SDK writes, on export: coordinate symbols in their default units; such
+# literals in the default units of the values they are combined with (else of
+# the property); the property's default units for a plain-number or magnitude
+# result; and the property's units on the subdomain fields an expression uses
+# as property values.
+
+_PLAIN, _SOLVER, _MAGNITUDE, _MIXED = range(4)
+_ADDITIVE_OPS = frozenset({"add", "sub", "min", "max", "clamp"})
+_COMPARISON_OPS = frozenset({"<", "<=", ">", ">=", "==", "!="})
+_SAME_FRAME_OPS = frozenset({"neg", "sqrt", "abs"})
+_MAGNITUDE_OPS = frozenset({"convert", "magnitude"})
+_COORDINATE_OPS = frozenset({"coord", "coordinate"})
+
+
+def _merge_frames(frames: Iterable[int]) -> int:
+    out = _PLAIN
+    for frame in frames:
+        if frame in (_PLAIN, out):
+            continue
+        out = frame if out == _PLAIN else _MIXED
+    return out
+
+
+def _node_op(node: Mapping[str, Any]) -> str:
+    return str(node.get("op", "")).strip().lower()
+
+
+def _node_args(node: Mapping[str, Any]) -> List[Any]:
+    if "args" in node:
+        return list(node["args"] or [])
+    if "arg" in node:
+        return [node["arg"]]
+    return []
+
+
+def _case_values(node: Mapping[str, Any]) -> List[Any]:
+    branches = node.get("branches") or []
+    thens = [branch.get("then") for branch in branches if isinstance(branch, Mapping)]
+    return [*thens, node.get("else")]
+
+
+def _expression_nodes(node: Any) -> Iterator[Dict[str, Any]]:
+    """Yield every mapping node of an expression tree."""
+
+    if isinstance(node, dict):
+        yield node
+        for child in node.values():
+            yield from _expression_nodes(child)
+    elif isinstance(node, list):
+        for child in node:
+            yield from _expression_nodes(child)
+
+
+def _symbol_binding(symbols: Mapping[str, Any], name: str) -> Any:
+    """Return the binding of symbol ``name``, matched without case as Sauce does."""
+
+    if name in symbols:
+        return symbols[name]
+    key = name.lower()
+    return next(
+        (binding for item, binding in symbols.items() if str(item).lower() == key),
+        None,
+    )
+
+
+def _binding_frame(binding: Any) -> int:
+    has_units = isinstance(binding, Mapping) and bool(binding.get("units"))
+    return _MAGNITUDE if has_units else _SOLVER
+
+
+def _node_frame(node: Any, symbols: Mapping[str, Any]) -> int:
+    """Return the frame in which Sauce reads an expression node."""
+
+    if not isinstance(node, Mapping):
+        return _PLAIN
+    if "value" in node:
+        return _SOLVER if node.get("units") else _PLAIN
+    if "ref" in node or "field" in node:
+        return _SOLVER
+    if "var" in node:
+        return _binding_frame(_symbol_binding(symbols, str(node["var"])))
+    if "coord" in node:
+        return _binding_frame(node["coord"])
+    op = _node_op(node)
+    if op in _COORDINATE_OPS:
+        return _binding_frame(node)
+    if op in _MAGNITUDE_OPS:
+        return _MAGNITUDE
+    if op in _SAME_FRAME_OPS:
+        return _node_frame(node.get("arg"), symbols)
+    if op == "case":
+        return _merge_frames(_node_frame(v, symbols) for v in _case_values(node))
+    if op in _ADDITIVE_OPS or op in ("mul", "div", "pow"):
+        return _merge_frames(_node_frame(a, symbols) for a in _node_args(node))
+    return _PLAIN
+
+
+def _result_frame(payload: Mapping[str, Any]) -> int:
+    """Return the frame of an expression property payload's result."""
+
+    return _node_frame(payload.get("expr"), payload.get("symbols") or {})
+
+
+def _bare_literal(node: Any) -> Optional[Dict[str, Any]]:
+    """Return the literal node of a bare number or its negation, else ``None``."""
+
+    if isinstance(node, dict) and _node_op(node) == "neg":
+        node = node.get("arg")
+    if not isinstance(node, dict) or "value" not in node or node.get("units"):
+        return None
+    value = node["value"]
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        return None
+    return node
+
+
+def _is_factor(node: Any) -> bool:
+    """Whether ``node`` is dimensionless: bare numbers and functions of anything."""
+
+    if not isinstance(node, Mapping):
+        return False
+    if "value" in node:
+        return not node.get("units")
+    if any(key in node for key in ("ref", "field", "var", "coord")):
+        return False
+    op = _node_op(node)
+    if not op or op in _COORDINATE_OPS or op in _MAGNITUDE_OPS:
+        return False
+    if op == "case":
+        return all(_is_factor(value) for value in _case_values(node))
+    if op in _ADDITIVE_OPS or op in _SAME_FRAME_OPS or op in ("mul", "div", "pow"):
+        args = _node_args(node)
+        return bool(args) and all(_is_factor(arg) for arg in args)
+    return True
+
+
+def _quiet_property_units(name: Any) -> Optional[str]:
+    try:
+        return property_default_units(name)
+    except Exception:
+        return None
+
+
+def _coordinate_units(binding: Mapping[str, Any], label: str) -> str:
+    """Return the default units of a coordinate binding's axis."""
+
+    system = binding.get("system") or "global"
+    axis = str(binding.get("axis") or label)
+    try:
+        return _axis_default_units(system, axis)
+    except Exception:
+        return default_units(_fixed_value_dimension(axis))
+
+
+class _ExpressionUnits:
+    """The units in which the bare numbers of one property expression are read.
+
+    Construction completes ``payload`` (``{"expr", "symbols"}``, a copy owned
+    by the caller) in place, as described above, using the default units in
+    scope, and records what it assumed.
+
+    Args:
+        payload: Expression payload to complete.
+        name: Canonical property name.
+        declared: The property's own units, if any.
+
+    Attributes:
+        coordinates: ``(path, units)`` of coordinates given default units.
+        literals: ``(value, units)`` of literals given default units.
+        fields: ``{field: (units, assumed)}`` of fields used as property
+            values; ``assumed`` is false for the property's declared units.
+        plain: Bare literals read in the property's units.
+        default: The property's default units, if it has a dimension.
+        frame: Frame of the result.
+    """
+
+    def __init__(
+        self, payload: Dict[str, Any], name: str, declared: Optional[str]
+    ) -> None:
+        self.symbols: Dict[str, Any] = payload.get("symbols") or {}
+        self.coordinates: List[Tuple[str, str]] = []
+        self.literals: List[Tuple[Any, str]] = []
+        self.fields: Dict[str, Tuple[str, bool]] = {}
+        self.plain: List[Any] = []
+        self.default = _quiet_property_units(name)
+        result: Optional[Tuple[str, bool]] = None
+        if declared:
+            result = (unit_expression(declared), False)
+        elif self.default:
+            result = (self.default, True)
+        root = payload.get("expr")
+        self._give_coordinates_units(root)
+        literal = _bare_literal(root)
+        if literal is None:
+            self._visit(root, result)
+        elif result is not None:
+            self.plain.append(literal["value"])
+        self.frame = _node_frame(root, self.symbols)
+
+    @property
+    def reads_result_units(self) -> bool:
+        """Whether Sauce reads the result in the property's units."""
+
+        return self.frame in (_PLAIN, _MAGNITUDE)
+
+    def _give_coordinates_units(self, root: Any) -> None:
+        for name, binding in self.symbols.items():
+            kind = (
+                str(binding.get("kind", "coordinate"))
+                if isinstance(binding, dict)
+                else ""
+            )
+            if kind.lower() == "coordinate" and not binding.get("units"):
+                binding["units"] = _coordinate_units(binding, str(name))
+                self.coordinates.append((f".symbols[{name!r}]", binding["units"]))
+        for node in _expression_nodes(root):
+            binding = node.get("coord") if "coord" in node else None
+            if binding is None and _node_op(node) in _COORDINATE_OPS:
+                binding = node
+            if isinstance(binding, dict) and not binding.get("units"):
+                binding["units"] = _coordinate_units(binding, "coord")
+                self.coordinates.append((".expr", binding["units"]))
+
+    def _known_units(self, node: Any) -> Optional[str]:
+        """Default units of what ``node`` adds up to, from a reference or literal."""
+
+        if not isinstance(node, Mapping):
+            return None
+        if "value" in node:
+            if not node.get("units"):
+                return None
+            try:
+                return default_units(unit_expression(node["units"]))
+            except Exception:
+                return None
+        if "ref" in node:
+            return _quiet_property_units(node["ref"])
+        op = _node_op(node)
+        if op in ("neg", "abs"):
+            return self._known_units(node.get("arg"))
+        if op in _ADDITIVE_OPS:
+            operands = _node_args(node)
+        elif op == "case":
+            operands = _case_values(node)
+        else:
+            return None
+        return next(
+            (units for units in map(self._known_units, operands) if units), None
+        )
+
+    def _visit(self, node: Any, want: Optional[Tuple[str, bool]]) -> None:
+        """Complete ``node``; ``want`` is set where its value is the property's."""
+
+        if not isinstance(node, dict):
+            return
+        if "field" in node:
+            if want is not None:
+                self.fields.setdefault(str(node["field"]), want)
+            return
+        if any(key in node for key in ("value", "ref", "var", "coord")):
+            return
+        op = _node_op(node)
+        args = _node_args(node)
+        if op in _ADDITIVE_OPS:
+            self._group(args, want)
+        elif op == "case":
+            for branch in node.get("branches") or []:
+                if isinstance(branch, dict):
+                    self._visit(branch.get("if"), None)
+            self._group(_case_values(node), want)
+        elif op in _COMPARISON_OPS:
+            self._group(args, None)
+        elif op in ("neg", "abs"):
+            self._visit(node.get("arg"), want)
+        elif op == "mul" and len(args) == 2:
+            self._visit(args[0], want if _is_factor(args[1]) else None)
+            self._visit(args[1], want if _is_factor(args[0]) else None)
+        elif op == "div" and len(args) == 2:
+            self._visit(args[0], want if _is_factor(args[1]) else None)
+            self._visit(args[1], None)
+        else:
+            for arg in args:
+                self._visit(arg, None)
+
+    def _group(self, operands: List[Any], want: Optional[Tuple[str, bool]]) -> None:
+        """Complete operands that Sauce adds, compares or selects between.
+
+        Bare literals among solver-unit values take the property's declared
+        units where they are its value, else the default units of a sibling
+        reference or literal with units, else the property's default units.
+        """
+
+        known = next(
+            (units for units in map(self._known_units, operands) if units), None
+        )
+        if want is not None and not want[1]:
+            units: Optional[Tuple[str, bool]] = want
+        else:
+            units = (known, True) if known else want
+        frame = _merge_frames(_node_frame(op, self.symbols) for op in operands)
+        for operand in operands:
+            literal = _bare_literal(operand)
+            if literal is None:
+                self._visit(operand, units)
+            elif frame == _SOLVER and units is not None:
+                literal["units"] = units[0]
+                if units[1]:
+                    self.literals.append((literal["value"], units[0]))
+            elif want is not None and frame in (_PLAIN, _MAGNITUDE):
+                self.plain.append(literal["value"])
+
+
+def _expression_branch(prop: Any) -> Tuple[Optional["Property"], str]:
+    """Return the expression a property's values come from, and its path."""
+
+    branch, path = prop, ""
+    while (
+        isinstance(branch, Property)
+        and branch.expression is None
+        and isinstance(getattr(branch, "reference", None), Property)
+    ):
+        branch, path = getattr(branch, "reference"), f"{path}.reference"
+    if isinstance(branch, Property) and branch.expression is not None:
+        return branch, path
+    return None, ""
+
+
+def _expression_units(name: str, prop: Any) -> Tuple[Optional[_ExpressionUnits], str]:
+    """Resolve a copy of a property's expression in the default units in scope."""
+
+    branch, path = _expression_branch(prop)
+    if branch is None or branch.expression is None:
+        return None, ""
+    payload = {
+        "expr": branch.expression.to_fs(),
+        "symbols": copy.deepcopy(branch.expression_symbols),
+    }
+    return _ExpressionUnits(payload, name, prop.units), path
+
+
+def _expression_payload(item: Any) -> Optional[Dict[str, Any]]:
+    """Return the expression payload a property payload's values come from."""
+
+    while isinstance(item, dict) and "parameterized" in item:
+        item = item["parameterized"].get("reference")
+    return item if isinstance(item, dict) and "expr" in item else None
+
+
+def _expression_field_units(properties: Any) -> Dict[str, Tuple[str, bool]]:
+    """Return ``{field: (units, assumed)}`` for fields used as property values.
+
+    A subdomain field that an expression of ``properties`` takes as the
+    property's value (a ``case`` branch, an addend, a scaled operand) is read
+    in that property's units: its declared units (``assumed`` false), else
+    its default units in scope.
+    """
+
+    out: Dict[str, Tuple[str, bool]] = {}
+    if not getattr(properties, "canonicalize_keys", False):
+        return out
+    for name, prop in properties.items():
+        analysis, _ = _expression_units(name, prop)
+        for field, units in (analysis.fields if analysis else {}).items():
+            out.setdefault(field, units)
+    return out
+
+
+def _expression_inputs(
+    name: str, prop: Any, derived: Iterable[str] = ()
+) -> Iterator[Tuple[str, str, Any]]:
+    """Yield ``check_units`` entries for the bare numbers of an expression."""
+
+    analysis, path = _expression_units(name, prop)
+    if analysis is None:
+        return
+    prefix = f"[{name!r}]{path}"
+    skipped = {f".symbols[{symbol!r}]" for symbol in derived}
+    for where, units in analysis.coordinates:
+        if where not in skipped:
+            yield f"{prefix}{where}", units, None
+    for value, units in analysis.literals:
+        yield f"{prefix}.expr", units, value
+    if prop.units is None and analysis.default and analysis.reads_result_units:
+        yield prefix, analysis.default, analysis.plain or None
+
+
+def _resolve_property_units(item: Dict[str, Any], key: str, prop: Any) -> None:
+    """Write the units a material property payload's bare numbers are read in.
+
+    Values without units take the property's default units, and a bare
+    controlled property is written in its registered units (see
+    :func:`_scale_bare_references`). Expressions are completed as described
+    above.
+    """
+
+    expression = _expression_payload(item)
+    analysis = (
+        None if expression is None else _ExpressionUnits(expression, key, prop.units)
+    )
+    units = property_default_units(key)
+    if units is None or "units" in item:
+        return
+    if _is_controlled(prop):
+        # Sauce keeps control coefficients, states and covectors in the
+        # property's registered units; until it reads controls in authored
+        # units, a bare controlled property is written in those: its
+        # reference and coefficients are converted from the default units.
+        registered = PROPERTY_UNITS[_canonical_property_name(key)]
+        factor = float(ureg.Quantity(1.0, units).to(registered).magnitude)
+        _scale_bare_references(item, factor, key, units)
+        units = registered
+    elif analysis is not None:
+        if analysis.reads_result_units:
+            item["units"] = units
+        _tag_valid_range(item, units)
+        return
+    _write_default_units(item, units)
+
+
+def _coefficient_inputs(
+    name: str, prop: Any, units: str
+) -> Iterator[Tuple[str, str, Any]]:
+    """Yield ``check_units`` entries for bare identity and inverse coefficients."""
+
+    for path, branch in (
+        ("", prop),
+        (".inside", getattr(prop, "inside", None)),
+        (".outside", getattr(prop, "outside", None)),
+    ):
+        while branch is not None and getattr(branch, "transform", None) is not None:
+            transform = branch.transform
+            coefficients = getattr(branch.control, "coefficients", None)
+            if transform in ("identity", "inverse") and _is_unitless(
+                None if coefficients is None else np.asarray(coefficients)
+            ):
+                yield (
+                    f"[{name!r}]{path}.control.coefficients",
+                    units if transform == "identity" else _reciprocal_units(units),
+                    coefficients,
+                )
+            branch, path = branch.reference, f"{path}.reference"
+
+
+class PropertyMap(UnitInputs, MutableMapping):
     """Mutable mapping of names to ``Property`` objects.
 
     Args:
@@ -1563,6 +2411,54 @@ class PropertyMap(MutableMapping):
         self.canonicalize_keys = bool(canonicalize_keys)
         if values:
             self.update(values)
+
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        defaults = _as_unit_defaults(defaults)
+        length = defaults.unit_for("length")
+        for name, prop in self.items():
+            yield from _bare_axis_inputs(
+                f"[{name!r}]", prop.darr, prop.system, defaults
+            )
+            width = getattr(prop, "width", None)
+            if _is_unitless(width) and not isinstance(width, Mapping):
+                yield f"[{name!r}].width", length, width
+            for path, branch in (
+                ("", prop),
+                (".inside", getattr(prop, "inside", None)),
+                (".outside", getattr(prop, "outside", None)),
+            ):
+                # Mesh controls have no coordinates and no bare positions.
+                bare = getattr(
+                    getattr(branch, "control", None), "_bare_positions", None
+                )
+                for field, dimension, values in bare() if bare else ():
+                    yield (
+                        f"[{name!r}]{path}.control.{field}",
+                        defaults.unit_for(dimension),
+                        values,
+                    )
+            if not self.canonicalize_keys:
+                continue
+            yield from _expression_inputs(
+                name, prop, getattr(prop, "_derived_symbols", ())
+            )
+            units = property_default_units(name, defaults)
+            if not units or prop.units is not None:
+                continue
+            yield from _coefficient_inputs(name, prop, units)
+            for path, branch in (
+                ("", prop),
+                (".inside", getattr(prop, "inside", None)),
+                (".outside", getattr(prop, "outside", None)),
+            ):
+                # A parameterized property's values are its reference's.
+                values = getattr(branch, "reference", branch)
+                if isinstance(values, Property) and _is_unitless(values.darr):
+                    if branch is prop and hasattr(prop, "inside"):
+                        continue
+                    yield f"[{name!r}]{path}", units, values.darr
+            if _bare_range(prop.valid_range):
+                yield f"[{name!r}].valid_range", units, prop.valid_range
 
     def __getitem__(self, key: str) -> "Property":
         """Return a property by its configured key normalization.
@@ -1631,30 +2527,35 @@ class PropertyMap(MutableMapping):
             Mapping from canonical property name to serialized property payload.
         """
 
+        from frequensolve.model.parameterization import ParameterizedProperty
+
         payload = {}
         for key, prop in self._store.items():
+            # Controls have no array of their own. Allocate storage for the
+            # reference grid before the wrapper adds its /reference suffix.
+            field = prop.reference if isinstance(prop, ParameterizedProperty) else prop
             file = None
             dataset = None
             use_store = ctx is not None and getattr(ctx, "store", None) is not None
             if (
-                file_factory is not None
-                and not use_store
-                and not prop.is_constant
-                and prop.darr is not None
+                not field.is_constant
+                and field.darr is not None
+                and "time" not in field.darr.dims
             ):
-                file = file_factory(key, prop)
-            if (
-                dataset_factory is not None
-                and not prop.is_constant
-                and prop.darr is not None
-            ):
-                dataset = dataset_factory(key, prop)
+                if file_factory is not None and not use_store:
+                    file = file_factory(key, field)
+                if dataset_factory is not None:
+                    dataset = dataset_factory(key, field)
             payload[key] = prop.to_fs(
                 ctx=ctx,
                 file=file,
                 dataset=dataset,
                 preserve_inline_coordinates=preserve_inline_coordinates,
             )
+            if self.canonicalize_keys:
+                for data in _property_arrays(prop):
+                    _check_bare_lengths(f"Property {key!r}", data)
+                _resolve_property_units(payload[key], key, prop)
         return payload
 
     def __repr__(self) -> str:
@@ -1694,6 +2595,9 @@ class Property:
         ValueError: If ``data`` has an unsupported type or conflicting
             coordinate-system aliases are supplied.
     """
+
+    _project_root: Path
+    _derived_symbols: frozenset[str]
 
     def __init__(
         self,
@@ -1746,6 +2650,10 @@ class Property:
         self.format = format if data_is_sympy else format or _infer_file_format(data)
         self.absolute = bool(absolute)
         self.extra = dict(kwargs)
+        if "interpolation" in self.extra:
+            self.extra["interpolation"] = _interpolation.validate(
+                self.extra["interpolation"]
+            )
         self.file_path: Optional[Union[Path, str]] = None
         self.file_grid = grid
         self.darr: Optional[xr.DataArray] = None
@@ -1858,9 +2766,21 @@ class Property:
         else:
             raise ValueError(f"Unknown property type: {type(data)}")
 
+        if self.darr is not None:
+            self._bind_interpolation(self.darr)
+
         if self.scale != 1.0 and self.darr is not None and self.file_path is None:
             self.darr = self.darr.copy(deep=True)
             self.darr.values = self.darr.values * self.scale
+
+    def _bind_interpolation(self, data: xr.DataArray) -> None:
+        """Keep solver descriptors and in-memory sampling on the same axis rules."""
+        if "interpolation" in self.extra or "interpolation" in data.attrs:
+            mode = self.extra.get("interpolation", data.attrs.get("interpolation"))
+            mode = _interpolation.validate(mode, data)
+            data.attrs["interpolation"] = mode
+            if self.darr is not None:
+                self.extra.pop("interpolation", None)
 
     @classmethod
     def file(
@@ -2106,6 +3026,46 @@ class Property:
 
         return self.darr
 
+    def _loaded_data(self) -> Optional[xr.DataArray]:
+        """Return the values for sampling, reading a local file reference once.
+
+        A loaded simulation keeps gridded properties as lazy file references,
+        usually relative to its project (``_project_root``, set when the
+        simulation is bound to a project). Their values are read on first use
+        and cached privately: ``darr`` stays ``None``, so the property keeps
+        serializing as the same file reference. Remote references, unknown
+        roots and missing files return ``None``.
+        """
+
+        if self.darr is not None:
+            return self.darr
+        if self.expression is not None or self.is_remote or self.file_path is None:
+            return None
+        cached = self.__dict__.get("_file_data")
+        if cached is not None:
+            return cached
+        locator = str(self.file_path)
+        dataset = self.extra.get("dataset")
+        if _is_hdf5_locator(locator):
+            locator, dataset = locator.split(":", 1)
+        path = Path(locator).expanduser()
+        if not path.is_absolute():
+            root = self.__dict__.get("_project_root")
+            if root is None:
+                return None
+            path = Path(root) / path
+        if not path.exists():
+            return None
+        grid = self.file_grid
+        if grid is not None and not isinstance(grid, xr.DataArray):
+            grid = self.grid.as_xarray()
+        data = Property.read(f"{path}:{dataset}" if dataset else path, grid=grid)
+        if self.scale != 1.0:
+            data = data * self.scale
+        self._bind_interpolation(data)
+        self._file_data = data
+        return data
+
     @property
     def is_constant(self) -> bool:
         """Return whether the property is a materialized scalar constant.
@@ -2168,8 +3128,9 @@ class Property:
 
         Args:
             grid: Optional target xarray grid. Constants are broadcast to this
-                grid; gridded data are linearly interpolated to matching
-                coordinate names with nearest extrapolation used for edge NaNs.
+                grid. Gridded data follow the DataArray's ``interpolation``
+                attribute. The default is linear, with edge values held outside
+                the data range.
 
         Returns:
             A scalar value or ``xarray.DataArray`` on the requested grid.
@@ -2179,42 +3140,47 @@ class Property:
                 or its dimensions are incompatible with the requested grid.
         """
 
+        return self._get(grid)
+
+    def _get(
+        self,
+        grid: Optional[xr.DataArray] = None,
+        coordinate_units: Optional[Mapping[str, str]] = None,
+    ) -> Union[np.ndarray, xr.DataArray]:
+        """Return ``get(grid)``, reading unitless data coordinates in given units."""
+
         if self.expression is not None:
             raise ValueError("Cannot access data from a derived property expression")
-        if self.is_remote or self.darr is None:
+        data = self._loaded_data()
+        if self.is_remote or data is None:
             raise ValueError(f"Cannot access data from file property: {self.file_path}")
+        constant = len(data.coords) == 0
 
         if grid is None:
-            if self.is_constant:
-                return self.darr.values
-            coords = self.darr.coords
+            return data.values if constant else data
+        coords = grid.coords
+        if "interpolation" not in data.attrs and _coords_compatible(
+            coords, data.coords
+        ):
+            result = data
         else:
-            coords = grid.coords
-
-        if _coords_compatible(coords, self.darr.coords):
-            result = self.darr
-        else:
-            if self.is_constant:
+            if constant:
                 dims = grid.dims
                 shape = tuple(len(coords[dim]) for dim in dims)
                 result = xr.DataArray(
-                    data=np.full(shape, self.darr.values), dims=dims, coords=coords
+                    data=np.full(shape, data.values), dims=dims, coords=coords
                 )
-            elif _dims_compatible(self.darr.dims, coords):
+            elif _dims_compatible(data.dims, coords):
                 coords2 = _coords_in_data_units(
                     coords,
-                    self.darr.coords,
-                    self.darr.dims,
+                    data.coords,
+                    data.dims,
+                    coordinate_units,
                 )
-                out = self.darr.interp(coords=coords2, method="linear")
-                if np.isnan(out.values).any():
-                    nearest_interp = self.darr.interp(
-                        coords=coords2,
-                        method="nearest",
-                        kwargs={"fill_value": "extrapolate"},
-                    )
-                    nan_mask = np.isnan(out.values)
-                    out.values[nan_mask] = nearest_interp.values[nan_mask]
+                out = _interp_holding_edges(data, coords2)
+                if "interpolation" in data.attrs:
+                    # Unit conversion is private to lookup. Keep the caller's labels.
+                    out = out.assign_coords({dim: coords[dim] for dim in coords2})
                 if len(coords.keys()) != len(out.coords.keys()):
                     out = out.broadcast_like(grid)
                 result = out
@@ -2247,6 +3213,7 @@ class Property:
             or ``expr`` plus optional units, system, grid, and extra fields.
         """
 
+        payload: Dict[str, Any]
         if self.expression is not None:
             payload = {"expr": self.expression.to_fs(ctx)}
             depends_on = self.expression.depends_on()
@@ -2256,9 +3223,40 @@ class Property:
                 payload["symbols"] = copy.deepcopy(self.expression_symbols)
         elif self.file_path is not None and self.darr is None:
             payload = self._file_payload(ctx)
+        elif self.darr is not None and "time" in self.darr.dims:
+            # The solver's temporal provider consumes inline, first-axis-fastest frames.
+            max_inline_samples = 1_000_000
+            if self.darr.size > max_inline_samples:
+                raise ValueError(
+                    f"Temporal property has {self.darr.size:,} samples. Inline temporal "
+                    f"properties support at most {max_inline_samples:,} samples per field. "
+                    "Reduce the spatial grid or select fewer time frames before export."
+                )
+            times = self.darr.coords.get("time")
+            if times is None:
+                raise ValueError(
+                    "Temporal properties require explicit time coordinates"
+                )
+            samples = np.asarray(times.values, dtype=float)
+            if (
+                samples.size == 0
+                or not np.all(np.isfinite(samples))
+                or np.any(np.diff(samples) <= 0)
+            ):
+                raise ValueError(
+                    "Property time coordinates must be finite and strictly increasing"
+                )
+            payload = _inline_dataarray_coordinates_to_fs(
+                _with_axis_units(self.darr, self.system)
+            )
+            payload["data"] = np.asarray(self.darr.values).ravel(order="F").tolist()
         elif self.is_constant:
             value = self.get()
             payload = {"value": value.tolist() if hasattr(value, "tolist") else value}
+        elif self.darr is None:
+            raise ValueError(
+                "A gridded property needs in-memory data or a file reference"
+            )
         else:
             if (
                 ctx is not None
@@ -2270,23 +3268,33 @@ class Property:
                     attrs["units"] = self.units
                 if self.system is not None:
                     attrs["system"] = self.system
-                ref = ctx.store.put_dataarray(dataset, self.darr, attrs=attrs)
+                ref = ctx.store.put_dataarray(
+                    dataset,
+                    _with_axis_units(self.darr, self.system),
+                    attrs=attrs,
+                )
                 payload = ref.to_fs()
             elif file is None:
                 payload = {"value": self.darr.values.tolist()}
-                if preserve_inline_coordinates:
-                    payload.update(_inline_dataarray_coordinates_to_fs(self.darr))
+                if preserve_inline_coordinates or "interpolation" in self.darr.attrs:
+                    payload.update(
+                        _inline_dataarray_coordinates_to_fs(
+                            _with_axis_units(self.darr, self.system)
+                        )
+                    )
             else:
                 path = Path(file)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 self.write(path)
                 rel = ctx.relative_to_project(path) if ctx else path
                 payload = {"file": rel}
-                payload["grid"] = (
-                    self.grid.to_fs()
-                    if hasattr(self.grid, "to_fs")
-                    else self.grid.to_fs()
-                )
+                if self.file_grid is None:
+                    grid = CartesianGrid.from_xarray(
+                        _with_axis_units(self.darr, self.system)
+                    )
+                else:
+                    grid = self.grid
+                payload["grid"] = self._grid_payload(grid)
 
         if self.units is not None:
             payload["units"] = self.units
@@ -2296,6 +3304,10 @@ class Property:
             payload["fill_invalid"] = self.fill_invalid
         if self.valid_range is not None:
             payload["valid_range"] = copy.deepcopy(self.valid_range)
+        if self.darr is not None and "interpolation" in self.darr.attrs:
+            payload["interpolation"] = _interpolation.validate(
+                self.darr.attrs["interpolation"], self.darr
+            )
         return merge_extra(payload, self.extra, "Property")
 
     def _file_payload(self, ctx: Optional[ExportContext] = None) -> Dict[str, Any]:
@@ -2332,10 +3344,21 @@ class Property:
             payload["scale"] = self.scale
         try:
             grid = self.grid
-            payload["grid"] = grid.to_fs()
         except ValueError:
-            pass
+            return payload
+        payload["grid"] = self._grid_payload(grid)
         return payload
+
+    def _grid_payload(self, grid: CartesianGrid) -> Dict[str, Any]:
+        """Serialize a binary file's grid in the property's system.
+
+        The solver reads a binary property's axes in its grid's ``system``.
+        """
+
+        if grid.system is None and self.system is not None:
+            grid = copy.copy(grid)
+            grid.system = self.system
+        return grid.to_fs()
 
     def _dimension_error(self, coords: Mapping[str, Any]) -> ValueError:
         return ValueError(
@@ -2352,15 +3375,20 @@ class Property:
                 f"Cannot perform addition on file property: {self.file_path}"
             )
 
+        rule = self.darr.attrs.get("interpolation")
         if isinstance(other, float):
             self.darr = self.darr + other
         elif isinstance(other, xr.DataArray):
-            if self.is_constant or _coords_compatible(self.darr.coords, other.coords):
+            if rule is not None:
+                self.darr = self.get(other) + other
+            elif self.is_constant or _coords_compatible(self.darr.coords, other.coords):
                 self.darr = self.darr + other
             else:
                 self.darr = self.darr.interp(other.coords) + other
         else:
             raise ValueError(f"Unknown type for addition: {type(other)}")
+        if rule is not None:
+            self.darr.attrs["interpolation"] = rule
         return self
 
     def __add__(self, other: Union[float, xr.DataArray]) -> "Property":
@@ -2594,7 +3622,15 @@ class Property:
             else:
                 dims = f["coords"].attrs["dims"]
                 coords = {dim: f["coords"][dim][()] for dim in dims}
-            return xr.DataArray(dset_obj[()], coords=coords, dims=dims)
+            data = xr.DataArray(dset_obj[()], coords=coords, dims=dims)
+            if "axis_units" in dset_obj.attrs:
+                axis_units = np.atleast_1d(dset_obj.attrs["axis_units"])
+                for dim, unit in zip(dims, axis_units):
+                    if unit:
+                        data[dim].attrs["units"] = (
+                            unit.decode() if isinstance(unit, bytes) else str(unit)
+                        )
+            return data
 
     @staticmethod
     def _netcdf_reader(file: Path, **kwargs) -> xr.DataArray:
@@ -2648,6 +3684,8 @@ class Property:
     def _like(self, da: xr.DataArray) -> xr.DataArray:
         if self.is_remote or self.darr is None:
             raise ValueError(f"Cannot interpolate file property: {self.file_path}")
+        if "interpolation" in self.darr.attrs:
+            return self.get(da)
         dims = set(self.darr.dims).intersection(set(da.dims))
         coords = {dim: da.coords[dim] for dim in dims}
         return self.darr.interp(
@@ -2693,6 +3731,11 @@ class Property:
         anisotropy = kwargs.get("anisotropy", [1.0] * len(self.darr.dims))
         seed = kwargs.get("seed", None)
         grid = grid if grid is not None else self.darr
+        if not grid.dims:
+            raise ValueError(
+                "A constant property has no grid to perturb; pass grid=, for "
+                "example grid=model.sampling_grid(10 * u.m) for a LayeredModel"
+            )
         da = von_karman_stochastic_field(grid, 0.0, std, k0, nu, anisotropy, seed)
 
         base = (
@@ -2700,10 +3743,17 @@ class Property:
             if _coords_compatible(self.darr.coords, grid.coords)
             else self._like(grid)
         )
+        # Keep the record of the units bare lengths and angles were read in.
+        kept = {
+            key: value
+            for key, value in self.darr.attrs.items()
+            if key == "interpolation" or key.startswith("frequensolve_bare_")
+        }
         if type == "additive":
             self.darr = base + da
         elif type == "multiplicative":
             self.darr = base * (1 + da)
+        self.darr.attrs.update(kept)
 
 
 def _ensure_minimum_coordinates(da: xr.DataArray) -> xr.DataArray:

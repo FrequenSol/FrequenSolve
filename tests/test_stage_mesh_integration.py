@@ -31,6 +31,7 @@ from frequensolve.orchestrator.sites.local import LocalSite
 from frequensolve.simulation import FrequencyDomainJob
 from frequensolve.simulation.simulation import BaseSimulation
 from frequensolve.units import ureg
+from tests.native_solver_fixture import native_candidate_solver
 from tests.test_root_patch_integration import _child, _parent, _solver
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(1200)]
@@ -50,13 +51,16 @@ def test_frequency_stage_mesh_capture_and_candidate_replay(
     parent.solver.extra["mumps_precision"] = "double"
     parent.solver.tolerance = 1e-10
     parent.mesh.set_adapt(elems_per_wave=0.5, order=2, f_low=3, f_high=7.5)
-    with LocalSite(
-        solver=_solver(dimension),
-        n_workers=1,
-        threads_per_worker=2,
-        shutdown_on_completion=False,
-        solver_policy="warn",
-    ) as site:
+    with (
+        native_candidate_solver(_solver(dimension)),
+        LocalSite(
+            solver=_solver(dimension),
+            n_workers=1,
+            threads_per_worker=2,
+            shutdown_on_completion=False,
+            solver_policy="warn",
+        ) as site,
+    ):
         observed = FrequencyDomainJob("observed", parent, [3, 7.5])
         assert site.run(observed, check=True).successful
         problem = ImagingProblem(
@@ -375,3 +379,83 @@ def test_frequency_stage_mesh_capture_and_candidate_replay(
             site.run(bad, check=False)
             errors = list(Path(bad._result_path).glob("_fs_run/tasks/*/error.json"))
             assert errors and "execution context differs" in errors[0].read_text()
+
+
+@pytest.mark.parametrize("basis", ["profile", "internal_grid"])
+def test_full_wave_mesh_reopen_and_tangent(tmp_path, monkeypatch, basis):
+    from frequensolve.imaging import GridParameters, WaveMeshBand
+    from frequensolve.project import Project
+
+    # This fixture is 1 km wide with a 1.5 km/s water layer. SI defaults
+    # would scale the source, receiver data and finite-difference floor.
+    project = Project(
+        name="patches",
+        path=tmp_path / "project",
+        load_if_exists=False,
+        units={"length": "km", "velocity": "km/s", "density": "g/cm^3"},
+        missing_units="assume",
+    )
+    sim = _parent(tmp_path, 2, "acoustic", project=project)
+    if basis == "internal_grid":
+        # Preserve the original tensor regression without changing SDK defaults.
+        monkeypatch.setenv("FS_INTERNAL_GRID_CONTROLS", "1")
+        vp = GridParameters(
+            "vp",
+            "lower",
+            nodes={"x": [0.15, 0.45, 0.75], "z": [0.29, 0.4, 0.53]},
+            transform="log",
+        )
+    else:
+        monkeypatch.delenv("FS_INTERNAL_GRID_CONTROLS", raising=False)
+        vp = DepthProfile("vp", "lower", count=9, transform="log")
+    # Use the imaging integration suite's resolution for the Taylor test.
+    # Freezing hp alone does not remove the DPG test-map error.
+    sim.mesh.set_adapt(elems_per_wave=2.0, order=4, f_low=3, f_high=3)
+    sim.solver.precision = "double"
+    sim.solver.extra["mumps_precision"] = "double"
+    with (
+        native_candidate_solver(_solver(2)),
+        LocalSite(
+            solver=_solver(2),
+            n_workers=1,
+            threads_per_worker=2,
+            shutdown_on_completion=False,
+            solver_policy="warn",
+        ) as site,
+    ):
+        observed = FrequencyDomainJob("observed", sim, [3.0], point_source="dirac")
+        site.run(observed, check=True)
+        p = ImagingProblem(
+            sim,
+            controls=ControlSpace(vp=vp),
+            observed=ObservedData(observed),
+            frequencies=[3.0],
+            site=site,
+            name="fixed",
+            sensitivity_quadrature="wavefield",
+        )
+        # The replay keeps the PML continuation at the reference model.
+        # Its coefficients are excluded from the native sensitivity.
+        ref = np.linspace(-0.04, -0.025, 9)
+        band = WaveMeshBand.capture(p, tmp_path / "band", reference=ref)
+        again = WaveMeshBand.open(p, band.directory, identity=band.identity)
+        assert again.problems[0].identity() != p.identity()
+        x = 0.5 * ref
+        lin = again.linearize(x, gradient=True)
+        d = np.linspace(0.1, -0.2, 9)
+        jv = lin.jvp(d)
+        assert np.linalg.norm(jv.values) > 0
+        np.testing.assert_allclose(
+            lin.vjp(jv).values, lin.apply_normal_batch([d])[0].values, rtol=1.0e-5
+        )
+        # Relative log changes of a few 1e-4 keep the subtraction above
+        # the finite-precision floor of the native scalar reports.
+        h = 3.0e-3
+        fd = (
+            band.linearize(x + h * d, gradient=False).value
+            - band.linearize(x - h * d, gradient=False).value
+        ) / (2 * h)
+        np.testing.assert_allclose(fd, d @ lin.gradient.values, rtol=1.0e-3)
+        (band.directory / "frequency_0/final.h5").write_bytes(b"changed")
+        with pytest.raises(ValueError, match="changed"):
+            WaveMeshBand.open(p, band.directory, identity=band.identity)

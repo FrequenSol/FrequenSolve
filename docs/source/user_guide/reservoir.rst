@@ -1,12 +1,13 @@
-Reservoir model authoring
-=========================
+Compositional reservoirs
+========================
 
-The ``fs.ReservoirModel`` family authors the standalone
-``fs-reservoir-model-1`` input contract for Sauce's compositional HDG reservoir
-application. It is separate from seismic ``Simulation`` and ``Job`` workflows:
-there is currently no ``ReservoirJob`` or ``Site.run(model)`` adapter. Execution
-requires the matching dedicated Sauce reservoir driver. The SDK's domain
-builder currently describes rectangular 2D domains.
+Use ``fs.ReservoirModel`` to prepare and validate inputs for the dedicated
+Sauce reservoir application. The model describes a 2D rectangle or a 3D
+slab with an optional gravity vector and directional permeability factors.
+The application consumes the exported ``fs-reservoir-model-1`` document.
+
+Model construction
+------------------
 
 All reservoir classes are available through ``import frequensolve as fs``.
 Build a model from ``ReservoirFluid``, ``ReservoirRock``, ``CoreyStoneII``,
@@ -39,3 +40,21 @@ Permeability is the ``kappa`` property of one ``reservoir:compositional`` materi
 subdomain; it may be a scalar, file-backed property, or expression. Serialized
 input is validated against the matching contract by the dedicated executor.
 Authoring a document does not launch a simulation.
+
+Spatial rock properties
+-----------------------
+
+Use the model's ``material_fields`` mapping to supply named inputs to permeability
+and porosity expressions. The optional ``porosity`` property gives the local
+reference pore fraction. Without it, the rock's scalar reference fraction
+applies throughout the domain.
+
+.. code-block:: python
+
+   from dataclasses import replace
+
+   heterogeneous = replace(
+       model,
+       material_fields={**(model.material_fields or {}), "phi": 0.24},
+       porosity={"units": "1", "expr": {"field": "phi"}},
+   )

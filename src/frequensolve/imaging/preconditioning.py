@@ -19,6 +19,8 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from frequensolve.units import is_quantity, simulation_unit_defaults
+
 from ._backend import fingerprint
 from .controls import ControlSpace, ControlVector
 from .curvature import _integer, _relative_tolerance
@@ -36,7 +38,11 @@ class ReceiverBlockDiagonal(Preconditioner):
 
     All active controls must be the selected mesh controls with shared support.
     ``scales`` are optional positive physical parameter scales for stabilizing
-    the inverse; they do not change the objective or the returned units.
+    the inverse; they do not change the objective or the returned units. A
+    bare scale is read in its property's default units (SI unless
+    ``Project(units=...)`` says otherwise; the reciprocal for ``inverse``
+    blocks) and a Pint quantity keeps its units; each is converted to its
+    block's units when the blocks are factored.
     ``relative_damping`` bounds unilluminated directions by a positive ridge.
     The regularization curvature diagonal is included before factoring.
     """
@@ -46,7 +52,7 @@ class ReceiverBlockDiagonal(Preconditioner):
     source_samples: int | None = None
     seed: int = 0
     relative_damping: float = 0.01
-    scales: Mapping[str, float] | None = None
+    scales: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.controls, str):
@@ -67,17 +73,17 @@ class ReceiverBlockDiagonal(Preconditioner):
 
             if not isinstance(self.scales, Mapping):
                 raise TypeError("scales must map material names to positive values")
-            for value in self.scales.values():
-                _positive(value, "scale")
-            scales = {
-                str(k).removeprefix("model."): float(v) for k, v in self.scales.items()
-            }
+            scales = {}
+            for key, value in self.scales.items():
+                magnitude = value.magnitude if is_quantity(value) else value
+                _positive(magnitude, "scale")
+                scales[str(key).removeprefix("model.")] = (
+                    value if is_quantity(value) else float(value)
+                )
             if set(scales) != set(names) or len(scales) != len(self.scales):
                 raise ValueError(
                     "scales must specify each selected control exactly once"
                 )
-            for value in scales.values():
-                _positive(value, "scale")
             object.__setattr__(self, "scales", MappingProxyType(scales))
 
     def receiver_probe_request(self) -> dict:
@@ -124,12 +130,7 @@ class _BoundReceiverBlocks(BoundPreconditioner):
             )
         selected = indices[:, 0] >= 0
         indices = indices[selected]
-        scale = np.array(
-            [
-                1.0 if config.scales is None else config.scales[n]
-                for n in config.controls
-            ]
-        )
+        scale = np.array([self._scale(n, space) for n in config.controls])
         matrix = np.array(blocks.matrices[selected], copy=True)
         if regularization is not None:
             diagonal = np.asarray(
@@ -162,6 +163,19 @@ class _BoundReceiverBlocks(BoundPreconditioner):
         inverse.flags.writeable = indices.flags.writeable = False
         self.space, self._indices, self._inverse = space, indices, inverse
         self.info = dict(blocks=len(matrix), ridge=ridge)
+
+    def _scale(self, name: str, space: Any) -> float:
+        """Return the scale of control ``name`` in its block's units."""
+
+        scales = self.preconditioner.scales
+        if scales is None:
+            return 1.0
+        from ._native_regularization import _material_blocks, _scale_in
+
+        defaults = simulation_unit_defaults(getattr(space, "simulation", None))
+        return _scale_in(
+            name, scales[name], _material_blocks(space).get(name), defaults, "scale"
+        )
 
     def apply(self, g: Any) -> ControlVector:
         if self._inverse is None:

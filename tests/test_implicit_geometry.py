@@ -72,6 +72,8 @@ def test_rbf_surface_without_control_matches_implicit_geometry_contract():
         "bias": 700.0,
         "centers": [[-2400.0, 1800.0], [0.0, 2700.0], [2400.0, 1750.0]],
         "coefficients": [-900.0, -1400.0, -850.0],
+        # Bare lengths are written in the default length.
+        "units": "m",
     }
     _surface_validator().validate(payload)
     _validator(IMPLICIT_SCHEMA).validate(
@@ -278,6 +280,7 @@ def test_layered_model_rbf_control_surface_matches_pinned_layered_example():
         bias=0.1,
         centers=[[0.45, 0.39], [0.58, 0.39]],
         coefficients=[-0.4, -0.3],
+        units="km",
         control={
             "id": "salt_rbf",
             "maximum_displacement": 0.05,
@@ -291,10 +294,11 @@ def test_layered_model_rbf_control_surface_matches_pinned_layered_example():
     surface = next(
         entry for entry in payload["surfaces"] if entry.get("_type") == "rbf_level_set"
     )
-    # The emitter spells the defaulted ``kernel`` explicitly; every key of the
-    # pinned example is present with the same value.
-    assert set(surface) - set(example_surface) == {"kernel"}
+    # The emitter spells the defaulted ``kernel`` and the length units
+    # explicitly; every key of the pinned example is present with the same value.
+    assert set(surface) - set(example_surface) == {"kernel", "units"}
     assert surface["kernel"] == "wendland_c2"
+    assert surface["units"] == "km"
     assert {key: surface[key] for key in example_surface} == example_surface
     graph_entries = [
         entry for entry in payload["surfaces"] if entry.get("_type") is None
@@ -376,3 +380,17 @@ def test_base_model_round_trips_implicit_surfaces_and_pass_through_surfaces():
     mixed = ModelBase.from_fs({**payload, "surfaces": [graph] + payload["surfaces"]})
     assert mixed.extra["surfaces"] == [graph]
     assert mixed.to_fs()["surfaces"] == [graph] + payload["surfaces"]
+
+
+def test_preview_wendland_field_preserves_point_shape_and_units():
+    from frequensolve.units import ureg as u
+
+    surface = RBFSurface("lens", 2, [[0, 0], [2, 0]], [-2, -1], bias=1, units="km")
+    xy = np.array([[[0, 0], [1000, 0]], [[2000, 0], [4000, 0]]]) * u.m
+    np.testing.assert_allclose(
+        surface.evaluate(xy).to("km").magnitude, [[-1, 1 - 3 * 0.1875], [0, 1]]
+    )
+    assert surface.evaluate([0, 0]) == -1 * u.km
+    for bad in ([0, 0, 0], [0, np.inf], 0):
+        with pytest.raises(ValueError, match="finite points"):
+            surface.evaluate(bad)

@@ -100,6 +100,18 @@ def test_missing_and_malformed_files_preserve_last_good_progress(run):
     assert run.status().progress == 0.4
 
 
+def test_progress_learns_cfl_step_count_from_current_solver(run):
+    run.job.time = SimpleNamespace(dt=None)
+    status = run.status()
+    assert status.raw["time_progress"]["total_steps"] is None
+    publish(run, 3, total_steps=12, started_at="1970-01-01T00:00:00+00:00")
+    assert run.status().progress is None
+    path = publish(run, 3, total_steps=12)
+    assert run.status().progress == 0.25
+    path.unlink()
+    assert run.status().progress == 0.25
+
+
 def test_solver_start_in_submission_second_is_current(run):
     run.backend["progress_not_before"] = 1000.9
     publish(run, 20)
@@ -126,6 +138,16 @@ def test_completed_steps_do_not_complete_a_running_or_failed_job(run):
     assert not status.is_successful
     assert "output failed" in status_text([run], {0: status})
     assert "100/100 time steps completed" in status.message
+
+
+def test_failure_before_any_step_keeps_only_the_diagnostic(run):
+    run._status_fn = lambda run: JobStatus(
+        state="failed", return_code=1, message="task 1 (bad mechanism)"
+    )
+
+    status = run.status()
+
+    assert status.message == "task 1 (bad mechanism)"
 
 
 def test_successful_old_solver_needs_no_progress_file(run):

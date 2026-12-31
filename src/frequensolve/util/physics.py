@@ -18,6 +18,7 @@ __all__ = [
 _PHYSICS_ALIASES = {
     "acoustic": "acoustic",
     "acoustic_axisym": "acoustic_axisym",
+    "anisotropic_acoustic": "anisotropic_acoustic",
     "elastic": "elastic",
     "elastic_axisym": "elastic_axisym",
     "elastic_axisym_torsion": "elastic_axisym_torsion",
@@ -25,10 +26,12 @@ _PHYSICS_ALIASES = {
     "coupled_aep": "coupled_aep",
     "coupled-aep": "coupled_aep",
     "coupledaep": "coupled_aep",
+    "coupled_aep_axisym": "coupled_aep_axisym",
     "coupled_axisym": "coupled_axisym",
     "coupled_axisym_torsion": "coupled_axisym_torsion",
     "poro": "poroelastic",
     "poroelastic": "poroelastic",
+    "poroelastic_axisym": "poroelastic_axisym",
     "poro-elastic": "poroelastic",
     "poro_elastic": "poroelastic",
     "biot": "poroelastic",
@@ -37,6 +40,7 @@ _PHYSICS_ALIASES = {
     "electro-magnetic": "em",
     "electro_magnetic": "em",
     "maxwell": "em",
+    "gravity": "gravity",
 }
 
 _AXISYMMETRIC_PHYSICS = {
@@ -44,13 +48,17 @@ _AXISYMMETRIC_PHYSICS = {
     "elastic_axisym",
     "elastic_axisym_torsion",
     "coupled_axisym",
+    "coupled_aep_axisym",
     "coupled_axisym_torsion",
+    "poroelastic_axisym",
 }
 
 _AXISYMMETRIC_DEFAULTS = {
     "acoustic": "acoustic_axisym",
     "elastic": "elastic_axisym",
     "coupled": "coupled_axisym",
+    "coupled_aep": "coupled_aep_axisym",
+    "poroelastic": "poroelastic_axisym",
 }
 
 
@@ -102,7 +110,9 @@ def supported_dimensions_for_physics(
     """
 
     canonical = canonical_physics(physics)
-    if canonical in _AXISYMMETRIC_PHYSICS:
+    if canonical == "gravity":
+        return (3,)
+    if canonical in _AXISYMMETRIC_PHYSICS or canonical == "anisotropic_acoustic":
         return (2,)
     return (2, 2.5, 3)
 
@@ -151,6 +161,12 @@ def normalize_simulation_physics(
     """
 
     canonical = canonical_physics(physics)
+    if (
+        canonical == "gravity"
+        and dimension is not None
+        and canonical_dimension(dimension) != 3
+    ):
+        raise ValueError("Gravity requires a 3D simulation")
     explicit_axisym = canonical in _AXISYMMETRIC_PHYSICS
     axisymmetric = bool(axisymmetric or explicit_axisym)
 
@@ -160,11 +176,18 @@ def normalize_simulation_physics(
         except KeyError as exc:
             raise ValueError(
                 "axisymmetric simulations are currently supported for acoustic, "
-                "elastic, and coupled elastic physics only"
+                "elastic, poroelastic and coupled physics"
             ) from exc
 
     if axisymmetric and dimension is not None and canonical_dimension(dimension) != 2:
         raise ValueError("axisymmetric simulations require dimension=2")
+
+    if (
+        canonical == "anisotropic_acoustic"
+        and dimension is not None
+        and canonical_dimension(dimension) != 2
+    ):
+        raise ValueError("anisotropic_acoustic requires Cartesian dimension=2")
 
     return canonical, axisymmetric
 

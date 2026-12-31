@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from frequensolve.orchestrator.utils.credentials import Credentials as Credentials
     from frequensolve.orchestrator.utils.pool import PoolInfo as PoolInfo
     from frequensolve.orchestrator.utils.pool import PoolStatus as PoolStatus
+    from frequensolve.orchestrator.utils.progress import ProgressGroup as ProgressGroup
     from frequensolve.orchestrator.utils.progress import RunMonitor as RunMonitor
     from frequensolve.orchestrator.utils.progress import (
         status_table_html as status_table_html,
@@ -25,6 +26,7 @@ _EXPORT_MODULES: Final[dict[str, str]] = {
     "Credentials": "frequensolve.orchestrator.utils.credentials",
     "PoolInfo": "frequensolve.orchestrator.utils.pool",
     "PoolStatus": "frequensolve.orchestrator.utils.pool",
+    "ProgressGroup": "frequensolve.orchestrator.utils.progress",
     "RunMonitor": "frequensolve.orchestrator.utils.progress",
     "SSHClientClass": "frequensolve.orchestrator.utils.ssh",
     "SSHProxy": "frequensolve.orchestrator.utils.ssh",

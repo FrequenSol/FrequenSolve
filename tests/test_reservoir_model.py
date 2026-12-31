@@ -53,6 +53,23 @@ def test_showcase_round_trips_exactly(validator):
     assert [c.name for c in model.fluid.components] == ["methane", "butane", "decane"]
 
 
+def test_scenario_documents_do_not_mutate_the_parent_model():
+    document = json.loads((EXAMPLES / "wag-channel-baffle.json").read_text())
+    original = copy.deepcopy(document)
+    base = ReservoirModel.from_fs(document)
+    document["numerics"]["time_stepping"]["maximum_step"]["value"] = 0.5
+    document["schedule"]["phases"][0]["rate"]["value"] /= 2
+    assert base.to_fs() == original
+
+    exported = base.to_fs()
+    exported["numerics"]["adaptation"]["maximum_level_z"] = 4
+    exported["numerics"]["amount_scale"][0] *= 2
+    exported["wells"][0]["completion"]["radius"]["value"][0] /= 2
+    variant = ReservoirModel.from_fs(exported)
+    assert variant.to_fs() == exported
+    assert base.to_fs() == original
+
+
 def test_minimal_example_reserializes_to_a_valid_document(validator):
     minimal = json.loads((EXAMPLES / "minimal-gas-flood.json").read_text())
     payload = ReservoirModel.from_fs(minimal).to_fs()
@@ -164,3 +181,92 @@ def test_unit_aware_schedule_and_component_exports(validator):
         replace(phase, duration=fs.Q_(1, "m"))
     with pytest.raises(ValueError, match="compatible"):
         replace(component, critical_pressure=fs.Q_(1, "s"))
+
+
+def test_hdg_model_extensions(validator):
+    from dataclasses import replace
+
+    doc = json.loads((EXAMPLES / "wag-channel-baffle.json").read_text())
+    doc["gravity_vector"] = [0, -9.81]
+    doc["rock"]["permeability_anisotropy"] = [1, 0.2]
+    doc["numerics"]["checkpoint"] = {"stride": 5, "at_control_changes": True}
+    model = ReservoirModel.from_fs(doc)
+    assert model.to_fs() == doc
+    validator.validate(model.to_fs())
+    with pytest.raises(ValueError, match="gravity_vector"):
+        replace(model, gravity_vector=[0, 0])
+    with pytest.raises(ValueError, match="permeability_anisotropy"):
+        replace(model.rock, permeability_anisotropy=[1, -1])
+    with pytest.raises(ValueError, match="stride"):
+        replace(model, numerics={"checkpoint": {"stride": True}})
+    doc["domain"].update(width=40, root_elements=[12, 2, 6])
+    doc["gravity_vector"] = [0, 0, -9.81]
+    doc["rock"]["permeability_anisotropy"] = [1, 1, 0.2]
+    slab = ReservoirModel.from_fs(doc)
+    validator.validate(slab.to_fs())
+    assert slab.to_fs() == doc
+
+
+def test_auxiliary_material_fields(validator):
+    doc = json.loads((EXAMPLES / "wag-channel-baffle.json").read_text())
+    layer = doc["Model"]["subdomains"][0]
+    layer["fields"] = {
+        "offset": 0.1,
+        "log_k": dict(
+            file="/data/geology.h5",
+            absolute=True,
+            format="h5",
+            dataset="/shift",
+            interpolation="linear",
+            fill_invalid="none",
+            units="1",
+        ),
+    }
+    k = layer["properties"]["kappa"]
+    k["expr"] = {
+        "op": "mul",
+        "args": [k["expr"], {"op": "exp", "arg": {"field": "log_k"}}],
+    }
+    model = ReservoirModel.from_fs(doc)
+    validator.validate(model.to_fs())
+    assert model.to_fs() == doc
+    layer["fields"]["log_k"]["file"] = "changed"
+    assert model.material_fields["log_k"]["file"] == "/data/geology.h5"
+    for bad in (
+        {},
+        {" ": 1},
+        {"a": {}},
+        {"a": {"value": 1, "file": "x"}},
+        {"a": float("nan")},
+        {"a": {"value": float("nan")}},
+        {"grid": 2},
+        {"a": {"file": ""}},
+    ):
+        layer["fields"] = bad
+        with pytest.raises(ValueError):
+            ReservoirModel.from_fs(doc)
+
+
+def test_porosity_property_contract(validator):
+    from dataclasses import replace
+
+    model = ReservoirModel.from_fs(
+        json.loads((EXAMPLES / "wag-channel-baffle.json").read_bytes())
+    )
+    field = {"units": "1", "expr": {"field": "porosity_reference"}}
+    configured = replace(
+        model, porosity=field, material_fields={"porosity_reference": 0.24}
+    )
+    validator.validate(configured.to_fs())
+    assert ReservoirModel.from_fs(configured.to_fs()).to_fs() == configured.to_fs()
+    assert model.porosity is None
+    for bad in (
+        0.0,
+        1.0,
+        -1.0,
+        float("nan"),
+        dict(field, units="m"),
+        {"file": "untracked"},
+    ):
+        with pytest.raises((ValueError, TypeError)):
+            replace(model, porosity=bad)

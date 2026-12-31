@@ -126,6 +126,10 @@ context for a future agent to reproduce the problem without relying on chat.
 
 ## Numerical tolerances
 
+For wave simulations, leave `simulation.units.f0` unset for automatic numerical
+scaling. Set physical frequencies on the source, frequency job, or transient
+mesh bandwidth. Use `units.f0` only to deliberately tune nondimensionalization.
+
 Use relative tolerance `1e-4` by default for iterative solvers, smoothers,
 regularization/proximal solves, and similar numerical routines, not only TV.
 This tolerance rarely needs to change; most seismic imaging problems do not

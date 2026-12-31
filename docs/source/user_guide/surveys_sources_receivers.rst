@@ -8,14 +8,13 @@ layouts. Coordinates are physical global coordinates by default, or
 
 Related tutorials:
 
-- :download:`Receivers <../../../tutorials/05_surveys/01_receivers.ipynb>`
-  for multi-component :term:`receiver devices <receiver device>` and dense groups.
-- :download:`DAS <../../../tutorials/05_surveys/02_das.ipynb>`
-  for fiber-style strain receivers.
-- :download:`Sources <../../../tutorials/05_surveys/03_sources.ipynb>`
-  for physical point catalogs and sparse encoded-source fields.
-- :download:`Sparse surveys <../../../tutorials/05_surveys/04_sparse_surveys.ipynb>`
-  for offset windows and explicit source-receiver layouts.
+- :download:`Receivers and DAS <../../../tutorials/05_acquisition/01_receivers_and_das.ipynb>`
+  for multi-component :term:`receiver devices <receiver device>`, dense groups,
+  and fiber-style strain receivers.
+- :download:`Sources and mechanisms <../../../tutorials/05_acquisition/02_sources_and_mechanisms.ipynb>`
+  for point forces, moment tensors, and source mechanisms.
+- :download:`Moving acquisition <../../../tutorials/05_acquisition/03_moving_acquisition.ipynb>`
+  for moving sources and receivers.
 
 Calibrated airgun sources
 -------------------------
@@ -35,14 +34,15 @@ existing acoustic ``volume_injection`` source and source-spectrum contract:
    )
    acq = airgun.acquisition(
        coords=[[0.5, 0.02]], frequencies=[1, 1.5, 2, 2.5, 3],
-       out_of_plane_thickness=100 * u.m,
    )
 
-Add receivers and source encoding to ``acq`` normally. In planar 2D an explicit
-thickness is required: the total volume rate is divided by that thickness.
-This does not equate 2D line-source spreading with a 3D airgun at every range.
-For Cartesian 3D omit the thickness. These sources currently require acoustic
-physics and frequency-domain/frequency-synthesis jobs.
+Add receivers and source encoding to ``acq`` normally. Each source injects the
+airgun's total volume rate. A plain 2D simulation spreads it over the
+simulation's ``line_length`` (default 1 m; see
+:ref:`simulation dimensions <user-guide-simulation-dimensions>`), for example
+``project.new_simulation(..., dimension=2, line_length=100 * u.m)``. This does
+not equate 2D line-source spreading with a 3D airgun at every range. These sources currently require acoustic physics and
+frequency-domain/frequency-synthesis jobs.
 
 To calibrate a synthetic shape, use ``AirgunSignature.from_wavelet(shape,
 strength=10*u.bar*u.m, measure="peak_to_peak", ghost="excluded")`` with a
@@ -63,7 +63,15 @@ Survey Receivers
 
 A :term:`receiver device` owns one or more :term:`components <component>`.
 Device names are optional; the receiver group name is the public survey
-identifier.
+identifier. For a hydrophone, map the recorded component name to the field
+it measures. The key ``p`` is the name to request when reading traces.
+
+.. code-block:: python
+
+   hydrophone = fs.ReceiverNode(components={"p": "pressure"})
+
+Use ``add_component`` or a list of ``ReceiverComponent`` objects when specifying
+directions, units or instrument responses.
 
 .. code-block:: python
 
@@ -88,9 +96,98 @@ Supported fields depend on physics:
    * - Acoustic
      - ``pressure``, ``velocity``
    * - Elastic
-     - ``velocity``, ``stress``, ``strain``, ``pressure``
+     - ``velocity``, ``displacement``, ``stress``, ``strain``, ``pressure``
    * - Poroelastic
      - ``velocity``, ``fluid_flux``, ``stress``, ``pressure``, ``strain``, ``displacement``, ``fluid_displacement``
+
+For Cartesian elastic and coupled surveys, a receiver such as
+``fs.ReceiverComponent(name="uz", field="displacement", direction=[0, 1], units="m")``
+samples solid motion. The qualified name ``elastic:displacement`` selects the
+same field. Use pressure or particle velocity in the fluid. The acoustic
+receiver registry does not expose particle displacement. Receiver support
+is independent of the fields available to a volume writer.
+
+Radial and tangential receivers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A named coordinate axis follows the receiver position. For a ring in the
+2D x–z plane, centre a cylindrical frame on the source. With its local x
+axis pointing east and y axis pointing up, positive angles run
+counterclockwise from the right on a depth plot.
+
+.. code-block:: python
+
+   polar = fs.CoordinateSystem.cylindrical(
+       "polar", origin=source_point, axis_alignment={"x": "east", "y": "up"}
+   )
+   sim.add_coordinate_system(polar)
+   ring = fs.ReceiverNode()
+   ring.add_component("radial", "velocity", direction=polar.r)
+   ring.add_component("tangential", "velocity", direction=polar.theta)
+   coords = fs.CoordsArray(
+       coordinates=[[400, angle] for angle in range(0, 360, 5)],
+       units=["m", "deg"],
+       system=polar,
+   )
+   acq.add_receiver_group("ring", ring, coords=coords)
+
+The radial channel is positive outward. The tangential channel is positive
+in the direction of increasing angle. Both measure total velocity here.
+For separate P and S waves, use ``p_velocity`` and ``s_velocity`` with the
+same directions, as in tutorial 5.2. The frame stays centred on its
+declared origin for every shot.
+
+Surface and geographic receivers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When a geophone follows the ground, use the same surface to place the
+station and orient its channels. The solver evaluates the directions at
+each receiver. For the 2D hill in tutorial 3.4, positive normal motion
+points into the ground and positive tangential motion follows increasing x.
+
+.. code-block:: python
+
+   ground = sim.model_surface("topography", normal="down")
+   geophone = fs.ReceiverNode()
+   geophone.add_component("vn", "velocity", direction=ground.normal)
+   geophone.add_component("vt", "velocity", direction=ground.tangent)
+   acq.add_receiver_group("surface", geophone, coords=ground.on(line_x))
+
+The default ``normal="up"`` points out of the ground. In 3D,
+``ground.tangent_x`` is the same as ``ground.tangent``, the projection of the
+local x axis onto the surface. The other tangent, ``ground.tangent_y``, is
+the cross product of the normal with the first tangent. Reversing the
+normal also reverses this second tangent.
+
+Use the frame's direction properties when the frame is already registered
+on the simulation.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
+
+   * - Frame
+     - Receiver directions
+   * - Cartesian
+     - ``local.x``, ``local.y``, ``local.z``
+   * - Cylindrical
+     - ``polar.r``, ``polar.theta``, ``polar.z``
+   * - Spherical
+     - ``sphere.r``, ``sphere.theta`` (azimuth), ``sphere.phi`` (polar angle)
+   * - Geographic
+     - ``geo.east``, ``geo.north``, ``geo.down``, ``geo.up``
+
+Geographic points use longitude, latitude and depth. For a vertical
+geophone, choose ``geo.up`` for positive motion away from the Earth's centre
+or ``geo.down`` for positive motion toward it. Both directions follow the
+local vertical at each station.
+
+.. code-block:: python
+
+   geo = fs.CoordinateSystem.geographic("stations")
+   sim.add_coordinate_system(geo)
+   geophone = fs.ReceiverNode()
+   geophone.add_component("vu", "velocity", direction=geo.up)
 
 Typed Fields and Material Expressions
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -325,8 +422,8 @@ used along the gauge. If ``sample_spacing`` is omitted,
 ``radius`` and exactly one of ``angle`` or ``pitch``. ``angle`` is the winding
 angle from the cable axis and must be strictly between 0 and 90 degrees. Plain
 angle values are degrees, and angular :term:`Pint` quantities may use degrees
-or radians. Length-like DAS fields accept plain solver-scaled numbers or Pint
-quantities with explicit units.
+or radians. Length-like DAS fields accept Pint quantities, or bare numbers in
+the simulation's default length.
 
 .. code-block:: python
 
@@ -385,8 +482,26 @@ centers and omits ``channel_spacing`` and helical parameters. A field of
 Survey Sources
 --------------
 
-Point source kinds include ``scalar``, ``vector``, ``tensor``, ``monopole``,
-and ``dipole``. ``SourceGeometry`` describes physical source points. When
+Use ``kind="force"`` for a point force. Supply a unit vector for the
+direction and a force for the amplitude. This example applies 20 kN along
+the positive z axis in a 2D model.
+
+.. code-block:: python
+
+   survey = fs.Acquisition()
+   survey.add_sources(
+       kind="force",
+       coords=[[0.6, 0.02]] * fs.ureg.km,
+       direction=[0, 1],
+       amplitude=20 * fs.ureg.kN,
+   )
+
+``kind="vector"`` remains a compatibility alias. The SDK preserves the
+spelling you supply when exporting the acquisition. Use the alias when
+targeting an older solver that only accepts ``vector``.
+
+Other point source kinds include ``scalar``, ``tensor``, ``monopole`` and
+``dipole``. ``SourceGeometry`` describes physical source points. When
 ``source_encoding`` is omitted, each point is one identity :term:`source field`.
 ``SourceEncoding.named`` can instead combine named points into sparse fields:
 
@@ -468,13 +583,20 @@ Source Amplitudes
 ``amplitude`` follows the Sauce ``fs-acquisition-2`` source-basis contract.
 Without a physical strength, a source uses its kind's default strength:
 
-- ``vector`` (force) sources: 1e6 N.
+- ``force`` sources default to 1e6 N.
 - Opt-in acoustic ``volume_injection``: volume injection rate, 1 m³/s in every
-  dimension. Planar 2D distributes this rate over a fixed 1 m out-of-plane thickness;
-  the internal line-source rate is Q / 1 m, independent of coordinate units.
+  dimension.
 - Acoustic/coupled ``scalar`` and ``pressure_monopole``: 1 m³/s².
 - Elastic ``scalar``, explicit ``isotropic_moment``, legacy ``monopole``,
   ``gradient``, ``dipole`` and ``tensor``: 1e9 N·m.
+
+These are point strengths in every dimension. A plain 2D simulation spreads each
+one over its ``line_length`` L. The default of 1 m gives a line rate of 1 m²/s
+for a 1 m³/s volume rate and a line force of 250 kN/m for a 250 kN force.
+Set ``line_length=1 * fs.ureg.km`` to spread the same total force over 1 km,
+giving 250 N/m. See
+:ref:`simulation dimensions <user-guide-simulation-dimensions>` for the relation
+between 2D and 3D traces.
 
 The default scales the direction or mechanism, so a force direction of length 2
 gives 2e6 N. A plain number is a dimensionless multiplier. It scales explicit
@@ -495,7 +617,7 @@ or explicit ``value``/``units`` mapping is an exact physical source strength:
 
    elastic = fs.Acquisition()
    elastic.add_sources(
-       kind="vector",
+       kind="force",
        coords=[[0.5, 0.05]],
        direction=[0.0, 1.0],
        amplitude=20.0 * u.kN,
@@ -538,6 +660,36 @@ inside the ``defaults`` mapping for inline, HDF5, and SPS source geometries.
 Traces are responses to this physical strength, not to a unit source. Trace
 reads record it in ``source_strength``, ``source_strength_units`` and
 ``source_strength_origin``; see :doc:`traces_paraview_outputs`.
+
+Writing SPS survey files
+------------------------
+
+Use ``Survey.to_sps`` to share a Cartesian acquisition as source, receiver and
+relation files. This spread records receivers within 600 m of each shot.
+Channels restart at one for each shot, in receiver order.
+
+.. code-block:: python
+
+   spread = fs.Survey.offset_domain(
+       sources=[[0, 10], [1000, 10]],
+       receivers=[[0, 50], [500, 50], [1000, 50]],
+       units="m",
+       max=600 * fs.ureg.m,
+   )
+   paths = spread.to_sps("line", field_records=[101, 102])
+   survey = fs.Survey.from_sps(*paths, units="m")
+
+The returned paths are ``line.s``, ``line.r`` and ``line.x``. Export uses metres by
+default and rounds coordinates to a tenth of the output unit. Supply both
+catalogs in the same Cartesian frame. The final coordinate keeps its sign
+and is written as elevation with zero point depth. For 3D, pass
+``dimension=3`` when reading the files.
+
+Export assigns source and receiver IDs as station numbers on lines 1 and 2.
+Reimport assigns IDs in file order. Existing relations keep their field
+records and channels, but original line names and station labels are not
+preserved. Use the imported survey for
+:doc:`SEG-Y trace matching <traces_paraview_outputs>`.
 
 Sparse Survey Layouts
 ---------------------
@@ -599,7 +751,8 @@ For a wavelet applied directly to the acoustic pressure equation, use
 ``m^3/s^2`` and default to 1. The wavelet is not differentiated in transient
 Galerkin. A Ricker produces a Ricker-shaped direct pressure arrival in a
 homogeneous 3D medium, including an on-axis axisymmetric source; planar 2D
-propagation and heterogeneous media may alter the received shape.
+propagation and heterogeneous media may alter the received shape. Planar 2D
+spreads the strength over the simulation's ``line_length``.
 
 Explicit ``volume_injection`` remains a volume-rate history in ``m^3/s``.
 Acoustic/coupled ``scalar`` now aliases ``pressure_monopole`` in both
@@ -611,29 +764,39 @@ backends reject it rather than silently reinterpret the source.
 Compact spatial sources
 -----------------------
 
-Cartesian acoustic/elastic ``TransientJob`` uses compact Gaussian point loads by
-default. Sauce chooses a physical width from the local material sizing speed and
-``time.f_max`` (or the larger of the mesh and source bandwidth). The default
-homogeneous-Gaussian transfer is 0.98 at that frequency: approximately
-``sigma = 0.032 * c_min / f_max``. It reports the resolved width and clipping.
-This preserves total strength and leaves the time wavelet unchanged. Explicit
-supports take precedence; ``TransientJob(..., point_source="dirac")`` opts out.
-Frequency-domain and axisymmetric defaults remain unchanged. Bandwidth-based
-smoothing does not replace adequate mesh resolution.
+Omit ``support`` to use a compact Gaussian with automatic width on new
+Cartesian seismic forward jobs. The job supplies the bandwidth and Sauce
+samples the local material speed at each source. The same acquisition can
+therefore serve several jobs without storing a guessed width.
+
+- ``TransientJob`` uses ``time.f_max`` or, when omitted, the larger of
+  the mesh and source bandwidths. The nominal transfer of 0.98 gives
+  approximately ``sigma = 0.032 * c_min / f_max`` throughout the run.
+- ``FrequencyDomainJob`` and standard ``TimeDomainJob`` sweeps use the
+  same frequency-domain rule. The nominal transfer defaults to 0.99.
+  Each task uses the largest of its absolute real frequency, ``f_low``
+  and ``f_adapt``. With no positive frequency it keeps the original load.
+
+Pass ``point_source="dirac"`` to the job for singular point loads.
+Explicit supports always take precedence. Automatic sizing does not apply
+to frequency derivatives, axisymmetric or 2.5D sweeps. See
+:doc:`projects_jobs_sites` for details. Check mesh resolution near the
+source even when the width is selected automatically.
 
 ``GaussianSupport`` attaches a finite spatial profile to one physical source.
 Its width has physical units and remains unchanged when the mesh is refined::
 
     source = fs.PointSource(
         "shot", coordinates=[0, 0] * fs.ureg.m,
-        kind="vector", direction=[0, 1], amplitude=1e6 * fs.ureg.N,
+        kind="force", direction=[0, 1], amplitude=1e6 * fs.ureg.N,
         support=fs.GaussianSupport(sigma=2 * fs.ureg.m),
     )
-    geometry = fs.SourceGeometry.inline(kind="vector", sources=[source], domain=2)
+    geometry = fs.SourceGeometry.inline(kind="force", sources=[source], domain=2)
     simulation.acquisition.set_sources(geometry)
 
-``SourceGeometry.points(..., support=fs.GaussianSupport(...))`` applies the same
-profile to every source without combining their identities. Time functions and
+``simulation.acquisition.add_sources(..., support=fs.GaussianSupport(...))``
+and ``SourceGeometry.points(..., support=fs.GaussianSupport(...))`` apply the same
+profile to each new source without combining their identities. Time functions and
 source encoding are authored normally. The installed Sauce solver must support
 the spatial-support contract; older solvers must not be used with this option.
 

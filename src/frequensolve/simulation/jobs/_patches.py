@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from frequensolve.simulation.simulation import SeismicSimulation
+from frequensolve.units import contract_value
 from frequensolve.util.mixins import ExportContext
 
 if TYPE_CHECKING:
@@ -185,7 +186,8 @@ def mesh_sizing_frequency(
 
     mesh = simulation_payload.get("Mesh")
     adapt = mesh.get("adapt") if isinstance(mesh, Mapping) else None
-    f_low = float(adapt.get("f_low", 0.0)) if isinstance(adapt, Mapping) else 0.0
+    floor = adapt.get("f_low", 0.0) if isinstance(adapt, Mapping) else 0.0
+    f_low = float(contract_value(floor, "Hz", "f_low"))
     real = np.abs(np.real(np.asarray(f_list, dtype=complex)))
     return max(float(np.max(real)), f_low)
 

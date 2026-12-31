@@ -12,9 +12,12 @@ a scalar, file-backed, or expression property.
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from dataclasses import dataclass, fields
 from numbers import Integral, Real
 from typing import Any, Mapping, Optional, Sequence
+
+import numpy as np
 
 from frequensolve.units import _scalar_in_units, is_quantity, value_and_units_to_fs
 
@@ -31,6 +34,7 @@ __all__ = [
     "SchedulePhase",
     "InitialState",
     "ReservoirModel",
+    "load_reservoir_frames",
 ]
 
 SCHEMA = "fs-reservoir-model-1"
@@ -41,6 +45,7 @@ _NUMERICS = {
     "adaptation",
     "output",
     "stabilization",
+    "checkpoint",
 }
 
 
@@ -252,6 +257,16 @@ class ReservoirFluid:
         )
 
 
+def _si_vector(values: Sequence[float], name: str) -> tuple[float, ...]:
+    vector = tuple(values)
+    if len(vector) not in (2, 3) or any(
+        isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v)
+        for v in vector
+    ):
+        raise ValueError(f"{name} requires two or three finite numbers")
+    return tuple(float(v) for v in vector)
+
+
 @dataclass(frozen=True)
 class ReservoirRock:
     """Compressible rock: porosity = reference_porosity exp(compressibility (p - reference_pressure))."""
@@ -259,15 +274,26 @@ class ReservoirRock:
     reference_pressure: Any
     reference_porosity: float
     compressibility: Any
+    permeability_anisotropy: Optional[tuple] = None
 
     def __post_init__(self) -> None:
         if not 0 < _magnitude(self.reference_porosity, "reference_porosity") < 1:
             raise ValueError("reference_porosity must lie in (0, 1)")
 
+        if self.permeability_anisotropy is not None:
+            k = _si_vector(self.permeability_anisotropy, "permeability_anisotropy")
+            if min(k) <= 0:
+                raise ValueError("permeability_anisotropy must be positive")
+            object.__setattr__(self, "permeability_anisotropy", k)
+
     def to_fs(self) -> dict:
         return {
             "model": "compressible",
-            **{f.name: _emit(getattr(self, f.name)) for f in fields(self)},
+            **{
+                f.name: _emit(getattr(self, f.name))
+                for f in fields(self)
+                if getattr(self, f.name) is not None
+            },
         }
 
     @classmethod
@@ -328,21 +354,26 @@ class CoreyStoneII:
 
 @dataclass(frozen=True)
 class ReservoirDomain:
-    """Rectangle [0, length] x [0, height] (z upward) on nx-by-nz native roots."""
+    """Rectangle (x, z) or fixed slab (x, y, z), with z upward."""
 
     length: Any
     height: Any
     root_elements: tuple
     degree: Optional[int] = None
+    width: Any = None
 
     def __post_init__(self) -> None:
         _positive(self.length, "length")
         _positive(self.height, "height")
         roots = tuple(self.root_elements)
-        if len(roots) != 2 or any(
+        if self.width is not None:
+            _positive(self.width, "width")
+        if len(roots) != (2 if self.width is None else 3) or any(
             isinstance(n, bool) or not isinstance(n, Integral) or n < 1 for n in roots
         ):
-            raise ValueError("root_elements must be two positive integers")
+            raise ValueError(
+                "root_elements must match domain dimension and be positive integers"
+            )
         object.__setattr__(self, "root_elements", roots)
         if self.degree is not None and self.degree not in range(1, 7):
             raise ValueError("degree must be in 1..6")
@@ -353,7 +384,7 @@ class ReservoirDomain:
             "height": _emit(self.height),
             "root_elements": list(self.root_elements),
         }
-        return _optional(payload, degree=self.degree)
+        return _optional(payload, degree=self.degree, width=self.width)
 
     @classmethod
     def from_fs(cls, data: Mapping[str, Any]) -> ReservoirDomain:
@@ -525,7 +556,7 @@ class InitialState:
 
 @dataclass(frozen=True)
 class ReservoirModel:
-    """Complete ``fs-reservoir-model-1`` case for Sauce's 2D compositional HDG executor."""
+    """Complete ``fs-reservoir-model-1`` case for compositional HDG flow."""
 
     temperature: Any
     fluid: ReservoirFluid
@@ -542,6 +573,9 @@ class ReservoirModel:
     name: Optional[str] = None
     description: Optional[str] = None
     geology_name: Optional[str] = None
+    gravity_vector: Optional[tuple] = None
+    material_fields: Optional[Mapping[str, Any]] = None
+    porosity: Any = None
 
     def __post_init__(self) -> None:
         for key in ("wells", "injection_streams", "schedule"):
@@ -576,8 +610,67 @@ class ReservoirModel:
             )
         if not self.schedule:
             raise ValueError("Reservoir schedule requires a phase")
+        dim = len(self.domain.root_elements)
+        if self.gravity_vector is not None:
+            g = _si_vector(self.gravity_vector, "gravity_vector")
+            if len(g) != dim or not any(g):
+                raise ValueError("gravity_vector must be nonzero and match the domain")
+            object.__setattr__(self, "gravity_vector", g)
+        if self.porosity is not None:
+            spec_phi = _emit(self.porosity)
+            if isinstance(spec_phi, Mapping) and "expr" in spec_phi:
+                if (
+                    set(spec_phi) - {"expr", "units", "symbols"}
+                    or spec_phi.get("units", "1") != "1"
+                ):
+                    raise ValueError(
+                        "Expected a dimensionless reference porosity expression"
+                    )
+            elif not 0 < _scalar_in_units(spec_phi, "1", "porosity") < 1:
+                raise ValueError("Reference porosity must lie in (0, 1)")
+            object.__setattr__(self, "porosity", deepcopy(spec_phi))
+        if self.material_fields is not None:
+            if (
+                not isinstance(self.material_fields, Mapping)
+                or not self.material_fields
+            ):
+                raise ValueError("Expected a nonempty material_fields mapping")
+            for name, spec in self.material_fields.items():
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("Expected named material field definitions")
+                if name == "grid":
+                    if not isinstance(spec, Mapping):
+                        raise ValueError("Expected shared material grid metadata")
+                    continue
+                if isinstance(spec, Mapping):
+                    if len({"file", "value", "parameterized"}.intersection(spec)) != 1:
+                        raise ValueError("Expected one material field source")
+                    if "value" in spec:
+                        _magnitude(spec["value"], "material field")
+                    if "file" in spec and (
+                        not isinstance(spec["file"], str) or not spec["file"].strip()
+                    ):
+                        raise ValueError("Expected a material field file name")
+                else:
+                    _magnitude(spec, "material field")
+            object.__setattr__(
+                self, "material_fields", deepcopy(dict(self.material_fields))
+            )
+        k = self.rock.permeability_anisotropy
+        if k is not None and len(k) != dim:
+            raise ValueError("permeability_anisotropy must match the domain")
         if self.numerics is not None:
             numerics = _fields(self.numerics, _NUMERICS, "numerics")
+            checkpoint = _fields(
+                numerics.get("checkpoint", {}),
+                {"stride", "at_control_changes"},
+                "checkpoint",
+            )
+            stride = checkpoint.get("stride", 0)
+            if type(stride) is not int or stride < 0:
+                raise ValueError("checkpoint.stride must be a nonnegative integer")
+            if not isinstance(checkpoint.get("at_control_changes", False), bool):
+                raise ValueError("checkpoint.at_control_changes must be boolean")
             scale = numerics.get("amount_scale")
             if scale is not None and len(scale) != nc + 1:
                 raise ValueError(
@@ -597,14 +690,20 @@ class ReservoirModel:
         payload["temperature"] = _emit(self.temperature)
         if self.gravity is not None:
             payload["gravity"] = _emit(self.gravity)
+        if self.gravity_vector is not None:
+            payload["gravity_vector"] = list(self.gravity_vector)
         subdomain: dict[str, Any] = (
             {"name": self.geology_name} if self.geology_name is not None else {}
         )
+        if self.material_fields is not None:
+            subdomain["fields"] = _emit(self.material_fields)
         subdomain.update(
             mesh_block_id=1,
             physics="reservoir:compositional",
             properties={"kappa": _emit(self.permeability)},
         )
+        if self.porosity is not None:
+            subdomain["properties"]["porosity"] = _emit(self.porosity)
         payload.update(
             fluid=self.fluid.to_fs(),
             rock=self.rock.to_fs(),
@@ -617,7 +716,7 @@ class ReservoirModel:
             initial_state=self.initial_state.to_fs(),
         )
         if self.numerics is not None:
-            payload["numerics"] = dict(self.numerics)
+            payload["numerics"] = _emit(self.numerics)
         return payload
 
     @classmethod
@@ -630,6 +729,7 @@ class ReservoirModel:
                 "description",
                 "temperature",
                 "gravity",
+                "gravity_vector",
                 "fluid",
                 "rock",
                 "relative_permeability",
@@ -645,6 +745,9 @@ class ReservoirModel:
         )
         if data.get("schema") != SCHEMA:
             raise ValueError(f"Expected schema {SCHEMA!r}")
+        # Scenarios commonly reuse and edit the same nested input document.
+        # Detach well controls, geological expressions and numerical settings.
+        data = deepcopy(data)
         model = _fields(data["Model"], {"schema", "subdomains"}, "Model")
         if (
             model.get("schema", "fs-material-model-1") != "fs-material-model-1"
@@ -655,24 +758,27 @@ class ReservoirModel:
             )
         layer = _fields(
             model["subdomains"][0],
-            {"name", "mesh_block_id", "physics", "properties"},
+            {"name", "mesh_block_id", "physics", "properties", "fields"},
             "subdomain",
         )
         if layer.get("physics") != "reservoir:compositional" or set(
             layer["properties"]
-        ) != {"kappa"}:
+        ) not in ({"kappa"}, {"kappa", "porosity"}):
             raise ValueError(
-                "The subdomain must be reservoir:compositional with only a kappa property"
+                "The subdomain must be reservoir:compositional with kappa and optional porosity"
             )
         schedule = _fields(data["schedule"], {"phases"}, "schedule")
         return cls(
             temperature=data["temperature"],
             gravity=data.get("gravity"),
+            gravity_vector=data.get("gravity_vector"),
             name=data.get("name"),
             description=data.get("description"),
             fluid=ReservoirFluid.from_fs(data["fluid"]),
             rock=ReservoirRock.from_fs(data["rock"]),
             relative_permeability=CoreyStoneII.from_fs(data["relative_permeability"]),
+            material_fields=layer.get("fields"),
+            porosity=layer["properties"].get("porosity"),
             permeability=layer["properties"]["kappa"],
             geology_name=layer.get("name"),
             domain=ReservoirDomain.from_fs(data["domain"]),
@@ -684,3 +790,102 @@ class ReservoirModel:
             initial_state=InitialState.from_fs(data["initial_state"]),
             numerics=data.get("numerics"),
         )
+
+
+def load_reservoir_frames(path: Any, *, width: Any = None) -> Any:
+    """Use a Sauce PVD time series as a model for gravity monitoring.
+
+    Times are in days. Supply the cross-line width of a 2D x-z section,
+    centred at y=0. A 3D run supplies all three lengths. Coordinates retain
+    the axes of the reservoir export. Only changes in pore-fluid mass are
+    included, assuming stationary rock. Mesh topology may change between epochs.
+    """
+    from pathlib import Path
+
+    from frequensolve.model.model import ModelBase
+    from frequensolve.units import Q_, default_units
+
+    path = Path(path).expanduser().resolve(strict=True)
+    if path.suffix.lower() != ".pvd":
+        raise ValueError("Expected a Sauce .pvd collection")
+    if width is not None:
+        if isinstance(width, Real):
+            width = Q_(width, default_units("length"))
+        width = _scalar_in_units(width, "m", "width")
+        if not math.isfinite(width) or width <= 0:
+            raise ValueError("width must be positive")
+    return ModelBase(
+        dimension=3,
+        name="reservoir",
+        extra={"reservoir_frames": {"path": str(path), "width": width}},
+    )
+
+
+def _fluid_density(grid: Any) -> np.ndarray:
+    """Pore-fluid mass per bulk volume at the exported reservoir nodes."""
+
+    def field(key: str) -> np.ndarray:
+        values = np.asarray(grid.point_data[key], float).reshape(-1)
+        if values.size != grid.n_points or not np.isfinite(values).all():
+            raise ValueError(f"Invalid reservoir field {key}")
+        return values
+
+    phi = field("porosity")
+    mass = np.zeros_like(phi)
+    total = np.zeros_like(phi)
+    for phase in ("water", "oil", "gas"):
+        sat = field(phase + "_saturation")
+        rho = field(phase + "_density_kg_m3")
+        if np.any(sat < -1.0e-6) or np.any(rho < 0):
+            raise ValueError("Invalid reservoir saturation or density")
+        mass += sat * rho
+        total += sat
+    if np.any((phi < 0) | (phi > 1)) or not np.allclose(
+        total, 1.0, atol=1.0e-6, rtol=0
+    ):
+        raise ValueError("Invalid reservoir porosity or saturation sum")
+    return mass * phi
+
+
+def _frame_density(
+    path: Any, width: Any, *, ctx: Any, arrays: Any
+) -> tuple[np.ndarray, Any]:
+    from pathlib import Path
+    from xml.etree import ElementTree
+
+    import pyvista as pv
+
+    from frequensolve.mesh._volume import stage_volume
+    from frequensolve.model.model import ModelBase, ModelSubdomain
+
+    material = ModelBase(dimension=3)
+    material.add_subdomain(ModelSubdomain(1, name="fluid", properties={"rho": 0.0}))
+    root = Path(path).parent
+    times: list[float] = []
+    frames = []
+    for entry in ElementTree.parse(path).iter("DataSet"):
+        t = float(entry.attrib["timestep"])
+        if (
+            not math.isfinite(t)
+            or (times and t <= times[-1])
+            or entry.get("part", "0") != "0"
+        ):
+            raise ValueError("Expected one reservoir frame per increasing finite time")
+        source = (root / entry.attrib["file"]).resolve()
+        if source.suffix.lower() != ".vtu" or not source.is_relative_to(root):
+            raise ValueError("Expected a local .vtu frame in the reservoir collection")
+        grid = pv.read(source)
+        if not grid.n_cells:
+            raise ValueError("Empty reservoir frame")
+        if (width is None) != (max(c.dimension for c in grid.cell) == 3):
+            raise ValueError("Specify width only for 2D reservoir sections")
+        density = _fluid_density(grid)
+        mesh_file, used = stage_volume(
+            grid, ctx, f"frame_{len(times)}", blocks=np.ones(grid.n_cells), width=width
+        )
+        arrays[f"vertex_density_{len(times)}"] = density[used % grid.n_points]
+        frames.append(dict(material.to_fs(), mesh_file=mesh_file))
+        times.append(t)
+    if len(times) < 2:
+        raise ValueError("Monitoring requires at least two reservoir frames")
+    return np.array(times), frames

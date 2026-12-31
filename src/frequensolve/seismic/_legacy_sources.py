@@ -20,7 +20,9 @@ from frequensolve.seismic.sources import (
     PointSource,
     SourceEncoding,
     SourceGeometry,
+    _canonical_source_kind,
 )
+from frequensolve.units import is_quantity
 from frequensolve.util.named_list import NamedList
 
 
@@ -103,6 +105,10 @@ def add_compound_source(
         "add_sources() plus add_encoded_source()",
     )
 
+    coord_units = None
+    if is_quantity(coords):
+        coord_units = coords.units
+        coords = coords.magnitude
     coords = np.asarray(coords, dtype=np.float64)
     weights = np.asarray(weights, dtype=float)
     if coords.ndim != 2:
@@ -131,6 +137,7 @@ def add_compound_source(
     geometry = SourceGeometry.points(
         kind=kind,
         coords=coords,
+        units=coord_units,
         names=point_names,
         domain=domain,
         direction=direction if direction is None or direction.ndim == 1 else None,
@@ -208,7 +215,10 @@ def migrate_source_groups(
         if source_kind is None:
             source_kind = str(kind)
             source_domain = domain
-        elif str(kind) != source_kind or domain != source_domain:
+        elif (
+            _canonical_source_kind(str(kind)) != _canonical_source_kind(source_kind)
+            or domain != source_domain
+        ):
             raise ValueError(
                 "fs-acquisition-2 requires one homogeneous source kind and "
                 "domain per source geometry"
@@ -451,8 +461,10 @@ def _weighted_direction(direction: Any, coefficient: Any) -> np.ndarray:
 
 def _coordinate_rows(coords: Any) -> Any:
     extra = {}
+    frame = None
     if isinstance(coords, CoordinateValue):
         extra = copy.deepcopy(coords.extra)
+        frame = coords.__dict__.get("_frame")
 
     values, units, system = coordinate_array_metadata(coords)
     if values.ndim == 1:
@@ -461,13 +473,16 @@ def _coordinate_rows(coords: Any) -> Any:
         raise ValueError("source coordinates must be a 2D array")
 
     if units is not None or system is not None:
-        return [
-            CoordinateValue(
+        rows = []
+        for row in values:
+            value = CoordinateValue(
                 row.tolist(),
-                units=units,
+                units=copy.copy(units),
                 system=system,
                 extra=copy.deepcopy(extra),
             )
-            for row in values
-        ]
+            if frame is not None:
+                value.__dict__["_frame"] = frame
+            rows.append(value)
+        return rows
     return values

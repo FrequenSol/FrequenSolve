@@ -1076,6 +1076,94 @@ def test_held_controls_require_a_solver_that_lists_hold(tmp_path, kind):
         solver.require_held_control_support([held], catalog())
 
 
+def test_per_axis_control_units_and_angular_systems_are_found():
+    payload = {
+        "coordinate_systems": [
+            {"type": "cartesian", "name": "rotated"},
+            {"type": "cylindrical", "name": "well", "angle_units": "deg"},
+        ],
+        "global_coordinate_system": {"type": "geographic", "name": "global"},
+        "Model": {
+            "hat": {
+                "kind": "tensor_hat",
+                "axes": ["r", "theta"],
+                "units": ["m", "deg"],
+            },
+            "shared": {"kind": "tensor_hat", "axes": ["x", "z"], "units": "m"},
+            "spline": {
+                "kind": "tensor_bspline",
+                "axes": [{"axis": "r", "units": "m"}, {"axis": "theta"}],
+            },
+            "plain": {"kind": "tensor_bspline", "units": "m", "axes": [{"axis": "x"}]},
+        },
+    }
+    assert solver.axis_unit_control_maps(payload) == ["/Model/hat", "/Model/spline"]
+    assert solver.angular_coordinate_systems(payload) == [
+        "/coordinate_systems/1",
+        "/global_coordinate_system",
+    ]
+
+
+@pytest.mark.parametrize(
+    "gate, operation, payload, message",
+    [
+        (
+            solver.require_control_axis_unit_support,
+            solver.CONTROL_AXIS_UNITS,
+            {"control": {"kind": "tensor_hat", "units": ["m", "deg"]}},
+            "its own units",
+        ),
+        (
+            solver.require_angle_unit_support,
+            solver.UNIT_TAGGED_QUANTITIES,
+            {"coordinate_systems": [{"type": "spherical", "name": "earth"}]},
+            "angle_units",
+        ),
+    ],
+)
+def test_unit_features_require_a_solver_that_lists_them(
+    tmp_path, gate, operation, payload, message
+):
+    plain = tmp_path / "plain.json"
+    plain.write_text(json.dumps({"coordinate_systems": [{"type": "cartesian"}]}))
+    used = tmp_path / "used.json"
+    used.write_text(json.dumps(payload))
+    queries = []
+
+    def catalog(*operations):
+        def query():
+            queries.append(operations)
+            return solver.SolverCapabilities("fs2d_s", frozenset(operations))
+
+        return query
+
+    gate([plain, tmp_path / "absent.json"], catalog())
+    assert queries == []
+    gate([used], catalog(operation))
+    gate([used], lambda: None)
+    with pytest.raises(SolverFeatureError, match="used.json:/") as raised:
+        gate([used], catalog())
+    assert message in str(raised.value)
+    assert "fs2d_s --capabilities-json" in str(raised.value)
+
+
+def test_prepare_rejects_angular_systems_without_solver_support(tmp_path):
+    job = _HeldControlJob(tmp_path / "job")
+    job.simulation._file.write_text(
+        json.dumps({"coordinate_systems": [{"type": "cylindrical", "name": "well"}]})
+    )
+    site = _bare_local_site()
+    site.solver_capabilities = lambda **_: solver.SolverCapabilities(
+        "fs2d", frozenset()
+    )
+    with pytest.raises(SolverFeatureError, match="sim.json:/coordinate_systems/0"):
+        site.prepare_job(job, validate=False)
+    site.solver_capabilities = lambda **_: solver.SolverCapabilities(
+        "fs2d", frozenset({solver.UNIT_TAGGED_QUANTITIES})
+    )
+    assert site.prepare_job(job, validate=False) is job
+
+
 class _HeldControlJob:
     """Saved job whose simulation file holds one ``extrapolate: hold`` map."""
 
@@ -1128,7 +1216,9 @@ def test_solver_feature_check_selects_the_jobs_overridden_backend(tmp_path):
     site.solver_capabilities = capabilities
     with pytest.raises(SolverFeatureError, match="does not list"):
         site.prepare_job(job, validate=False)
-    assert queries == [{"dimension": 3, "precision": "double"}]
+    # Sites cache reports per backend; every query names the job's backend.
+    assert queries
+    assert all(query == {"dimension": 3, "precision": "double"} for query in queries)
 
 
 def test_slurm_capabilities_query_the_login_node_once_per_backend(tmp_path):

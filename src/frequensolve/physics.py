@@ -550,6 +550,8 @@ _PORO = {
     "viscosity": "Pa*s",
     "viscous_length": "m",
     "biot_frequency": "Hz",
+    "biot_coefficient": "1",
+    "biot_modulus": "Pa",
     "epsilon": "1",
     "gamma": "1",
     "delta": "1",

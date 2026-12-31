@@ -1,9 +1,20 @@
-"""Deterministic Hypothesis profiles for FrequenSolve contract tests."""
+"""Shared test environment and deterministic Hypothesis profiles."""
 
 import os
 import sys
 
 import pytest
+
+# Dask's local dashboard imports Jupyter in both the scheduler and worker processes.
+os.environ.setdefault("JUPYTER_PLATFORM_DIRS", "1")
+
+
+@pytest.fixture
+def rwi_enabled(monkeypatch):
+    """Switch on the disabled RWI implementation so its tests keep running."""
+    import frequensolve.imaging.rwi as rwi
+
+    monkeypatch.setattr(rwi, "_ENABLED", True)
 
 
 @pytest.fixture(autouse=True)

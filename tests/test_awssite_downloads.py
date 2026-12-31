@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import traceback
@@ -263,6 +264,7 @@ def test_fetch_image_downloads_only_the_aggregate_image(tmp_path):
         f"{job.project_path.name}/jobs/{job.simulation.name}/{job.name}/results"
     )
     job = object.__new__(ImageKernelJob)
+    job.extra = {}
     job.simulation = SimpleNamespace(project_path=project)
     job.save_path = image.parent
     job.load_images = lambda: "image reader"
@@ -360,6 +362,21 @@ def test_fetch_image_normalizes_missing_output_after_credential_refresh(
     assert s3_client.attempts == 2
 
 
+@pytest.mark.parametrize("suffix", [None, ".vtp", ".vtu"])
+def test_fetch_implicit_visualizations_without_vtk_requests(tmp_path, suffix):
+    site = AWSSite.__new__(AWSSite)
+    site._result_job = lambda job: job
+    calls = []
+    site.fetch_paraview = calls.append
+    job = SimpleNamespace(
+        _result_path=tmp_path,
+        outputs=SimpleNamespace(paraview=[]),
+        run_metadata=SimpleNamespace(artifacts=[SimpleNamespace(role="visualization")]),
+    )
+    site.fetch_output_files(job, suffix=suffix)
+    assert calls == [job]
+
+
 def test_fetch_output_files_downloads_paraview_outputs(tmp_path):
     site = AWSSite.__new__(AWSSite)
     site._result_job = lambda job: job
@@ -389,10 +406,13 @@ def test_fetch_output_files_downloads_paraview_outputs(tmp_path):
         ("xdmf", None),
         (None, ".xmf"),
         (" XDMF ", ".XMF"),
+        (None, ".pvd"),
+        ("vtk", ".pvtu"),
+        ("pvtu", None),
         (None, (".h5", ".xmf")),
     ],
 )
-def test_fetch_output_files_downloads_xdmf_outputs(tmp_path, kind, suffix):
+def test_fetch_output_files_downloads_visualization_outputs(tmp_path, kind, suffix):
     site = AWSSite.__new__(AWSSite)
     site._result_job = lambda job: job
     site._snapshot_run_job = lambda job, run_id: job
@@ -982,8 +1002,8 @@ def result_job(project_path, run_id="simulation-1"):
     return job
 
 
-def result_api(site, job):
-    prefix = f"{job.project_path.name}/{job._result_path.relative_to(job.project_path).as_posix()}"
+def result_api(site, job, project_prefix=None):
+    prefix = f"{project_prefix or job.project_path.name}/{job._result_path.relative_to(job.project_path).as_posix()}"
     fingerprint = "sha256:" + "a" * 64
     job._frozen_staged_provenance = {
         "AWSSite": {
@@ -1152,10 +1172,20 @@ def test_run_and_result_logs_remain_bound_when_the_job_is_resubmitted(tmp_path):
 
 
 @pytest.mark.parametrize("attach", [False, True])
+@pytest.mark.parametrize("immutable", [False, True])
 def test_rerun_handles_and_results_keep_their_own_downloads(
-    tmp_path, monkeypatch, attach
+    tmp_path, monkeypatch, attach, immutable
 ):
-    prefix = "project-a/jobs/simulation-a/job-a/results/runs/"
+    from frequensolve.project_identity import ProjectIdentity
+
+    project = tmp_path / "project-a"
+    project_prefix = project.name
+    if immutable:
+        project.mkdir()
+        identity = ProjectIdentity.new()
+        identity.save_new(project)
+        project_prefix = identity.storage_prefix
+    prefix = f"{project_prefix}/jobs/simulation-a/job-a/results/runs/"
     client = FakeS3Client(
         {
             prefix + "simulation-1/paraview/mesh.vtu": "first mesh",
@@ -1170,7 +1200,7 @@ def test_rerun_handles_and_results_keep_their_own_downloads(
     job = result_job(tmp_path / "project-a")
     job.outputs.paraview = [SimpleNamespace(path="paraview")]
     job.outputs.traces.path = "nested/traces"
-    result_api(site, job)
+    result_api(site, job, project_prefix)
     handle = site.handle if attach else site._make_run_handle
     first = handle(job, "simulation-1")
     job._job_id = "simulation-2"
@@ -1309,6 +1339,7 @@ def test_imaging_results_keep_each_run_separate(tmp_path, monkeypatch):
     site.config = SimpleNamespace(s3_bucket="bucket")
     site._emit = lambda *_: None
     job = object.__new__(ImageKernelJob)
+    job.extra = {}
     job.__dict__.update(result_job(tmp_path / "project-a").__dict__)
     job.save_path = job._result_path / "imaging"
     result_api(site, job)
@@ -1424,7 +1455,7 @@ def staged_cloud_job(tmp_path, *, image=False):
     return job, payload, staged
 
 
-@pytest.mark.parametrize("image", [False, True])
+@pytest.mark.parametrize("image", [None, "Image", "Imaging"])
 def test_cloud_catalog_checks_exact_run_scoped_descriptor(tmp_path, image):
     from frequensolve.simulation.artifact_contract import (
         ArtifactCatalog,
@@ -1432,7 +1463,14 @@ def test_cloud_catalog_checks_exact_run_scoped_descriptor(tmp_path, image):
         TaskResult,
     )
 
-    job, payload, staged = staged_cloud_job(tmp_path, image=image)
+    job, payload, staged = staged_cloud_job(tmp_path, image=bool(image))
+    if image == "Imaging":
+        payload["Imaging"] = payload.pop("Image")
+        raw = json.dumps(payload, indent=3).encode()
+        staged.write_bytes(raw)
+        job._frozen_staged_provenance["AWSSite"]["job"] = {
+            "digest": "sha256:" + hashlib.sha256(raw).hexdigest()
+        }
     prepared = AWSSite._prepare_run_snapshot(job)
     other_prepared = AWSSite._prepare_run_snapshot(job)
     # Later authoring/staging changes must not replace the accepted snapshot.
@@ -1440,7 +1478,7 @@ def test_cloud_catalog_checks_exact_run_scoped_descriptor(tmp_path, image):
     run = AWSSite._bind_run_snapshot(prepared, "simulation-1")
     payload["result_path"] = "jobs/simulation-a/job-a/results/runs/simulation-1"
     if image:
-        payload["Image"]["save_path"] = payload["result_path"] + "/image.h5"
+        payload[image]["save_path"] = payload["result_path"] + "/image.h5"
     # Exact installed runtime serialization, independent of the SDK hash helper.
     remote_digest = (
         "sha256:"
@@ -1900,3 +1938,206 @@ def test_transient_fetch_uses_operation_without_frequency_tasks(tmp_path):
         f"{prefix}/field/step_000000000001.h5",
     ]
     assert not client.paginate_calls
+
+
+def relocated_run(tmp_path):
+    from frequensolve.orchestrator.sites.aws.graphql_client import GraphQLClient
+
+    job, payload, staged = staged_cloud_job(tmp_path)
+    job.simulation._project = SimpleNamespace(name="saved-project")
+    original = "project/jobs/simulation-a/job-a"
+    payload["result_path"] = f"{original}/results"
+    payload["simulation"] = "project/simulations/simulation-a/simulation-a.json"
+    raw = json.dumps(payload, indent=3).encode()
+    staged.write_bytes(raw)
+    prefix = f"{original}/results/runs/simulation-1/"
+    trace = "traces/shards/sample.h5"
+    site = make_site(FakeS3Client({prefix + trace: "saved trace"}))
+    site._emit = lambda *_: None
+    result_api(site, job, "project")
+    # Keep the original local job fingerprint, independently of remote metadata.
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    job._frozen_staged_provenance["AWSSite"]["job"]["digest"] = digest
+    key = prefix + "_fs_run/tasks/task_000001/result.json"
+    task = json.loads(site.s3_client.objects[key])
+    task["fingerprints"]["job"] = digest
+    site.s3_client.objects[key] = json.dumps(task)
+    claims = {"sub": "test-owner", "custom:accountId": "test-account"}
+
+    def token():
+        encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
+        return f"synthetic.{encoded}.synthetic"
+
+    details = {
+        "id": "simulation-1",
+        "accountId": "test-account",
+        "userId": "test-owner",
+        "projectId": None,
+        "projectKey": "project",
+        "projectName": "saved-project",
+        "simulationName": "simulation-a",
+        "jobName": "job-a",
+        "jobFileDataS3Key": f"{original}/job-a.json",
+        "outputIdentity": "s3://bucket/" + prefix,
+        "resultPrefix": prefix,
+        "strictRetryFingerprint": "b" * 64,
+    }
+    api = GraphQLClient("https://example.invalid", SimpleNamespace(get_id_token=token))
+
+    def query(_, variables):
+        assert variables == {"id": "simulation-1"}
+        return {"getSimulation": details.copy()}
+
+    api.execute = query
+    site.graphql_client = api
+    return site, job, details, claims
+
+
+def test_reopen_relocated_legacy_traces_uses_frozen_staging(tmp_path, monkeypatch):
+    site, job, details, _ = relocated_run(tmp_path)
+    run = site.handle(job, job_id="simulation-1")
+    job.simulation._project.name = "edited-after-attachment"
+    monkeypatch.setattr(
+        "frequensolve.orchestrator.sites.aws.aws.TraceDataset.from_job",
+        lambda bound, *args, **kwargs: bound._result_path,
+    )
+    monkeypatch.setattr(
+        "frequensolve.simulation.jobs.artifacts.TraceOutputHandle.open",
+        lambda handle: handle.job.trace_outputs.path,
+    )
+    root = run.traces()
+    assert root == job._result_path / "runs/simulation-1"
+    assert (root / "traces/shards/sample.h5").read_text() == "saved trace"
+    assert site.s3_client.downloads
+    assert all(
+        d["Bucket"] == "bucket" and d["Key"].startswith(details["resultPrefix"])
+        for d in site.s3_client.downloads
+    )
+    assert not hasattr(job, "_cloud_project_prefix")
+
+
+@pytest.mark.parametrize(
+    "field, wrong",
+    [
+        ("id", "other-run"),
+        ("accountId", "another-account"),
+        ("userId", "another-user"),
+        ("projectId", "immutable"),
+        ("projectKey", "another-key"),
+        ("projectName", "another-name"),
+        ("simulationName", "other-simulation"),
+        ("jobName", "other-job"),
+        ("jobFileDataS3Key", "other/job-a.json"),
+        (
+            "outputIdentity",
+            "s3://other/project/jobs/simulation-a/job-a/results/runs/simulation-1/",
+        ),
+        (
+            "outputIdentity",
+            "s3://bucket/project/jobs/simulation-a/job-a/results/runs/other/",
+        ),
+        ("resultPrefix", "project/jobs/simulation-a/job-a/results/"),
+    ],
+)
+def test_relocated_run_rejects_remote_mismatch_before_s3(tmp_path, field, wrong):
+    site, job, details, _ = relocated_run(tmp_path)
+    details[field] = wrong
+    with pytest.raises(RuntimeError, match="Cloud result location"):
+        site.handle(job, job_id="simulation-1").traces()
+    client = site.s3_client
+    assert client.head_calls == client.downloads == client.paginate_calls == []
+
+
+def test_relocated_run_requires_tenant_even_if_metadata_is_missing(tmp_path):
+    site, job, details, claims = relocated_run(tmp_path)
+    del claims["custom:accountId"]
+    del details["accountId"]
+    with pytest.raises(RuntimeError, match="Cloud result location"):
+        site.handle(job, job_id="simulation-1").traces()
+    assert not site.s3_client.head_calls
+
+
+def test_relocated_run_cache_cannot_cross_tenants(tmp_path):
+    site, job, _, claims = relocated_run(tmp_path)
+    bound = site.handle(job, job_id="simulation-1").job
+    site._result_job(bound)
+    claims["custom:accountId"] = "different-account"
+    with pytest.raises(RuntimeError, match="Cloud result location"):
+        site.fetch_traces(bound)
+    assert not site.s3_client.head_calls
+
+
+def test_relocated_run_cannot_guess_a_key_from_remote_metadata(tmp_path):
+    site, job, _, _ = relocated_run(tmp_path)
+    (job._result_path / "_fs_run/remote/AWSSite/job-a.json").unlink()
+    site.graphql_client.get_simulation_status_details = lambda _: {
+        "id": "simulation-1",
+        "outputIdentity": "s3://bucket/project/jobs/simulation-a/job-a/results/runs/simulation-1/",
+    }
+    with pytest.raises(RuntimeError, match="original saved project"):
+        site.handle(job, job_id="simulation-1").traces()
+    assert not site.s3_client.head_calls
+
+
+def test_relocated_run_never_overrides_immutable_identity(tmp_path):
+    from frequensolve.project_identity import ProjectIdentity
+
+    site, job, _, _ = relocated_run(tmp_path)
+    ProjectIdentity.new().save_new(job.project_path)
+    with pytest.raises(ValueError, match="staged result path"):
+        site.handle(job, job_id="simulation-1")
+    assert not site.s3_client.head_calls
+
+
+def test_immutable_cloud_run_rejects_output_under_legacy_folder(tmp_path):
+    from frequensolve.project_identity import ProjectIdentity
+
+    project = tmp_path / "project-a"
+    project.mkdir()
+    ProjectIdentity.new().save_new(project)
+    job = result_job(project)
+    site = make_site(FakeS3Client({}))
+    site.config = SimpleNamespace(s3_bucket="bucket")
+    result_api(site, job)
+    with pytest.raises(RuntimeError, match="Cloud result location"):
+        site.fetch_vtk(job)
+    assert site.s3_client.downloads == []
+
+
+@pytest.mark.parametrize("reject", [False, True])
+def test_local_rerun_selects_local_traces_and_preserves_cloud_handle(
+    tmp_path, monkeypatch, reject
+):
+    from frequensolve.imaging.data import _job_trace_stem
+    from frequensolve.orchestrator.sites.local.site import LocalSite
+
+    job = result_job(tmp_path / "project-a")
+    local_stem = _job_trace_stem(job)
+    cloud = AWSSite._snapshot_run_job(job, job._job_id)
+    cloud_stem = _job_trace_stem(cloud)
+    job._cloud_result_binding = cloud._cloud_result_binding
+    assert _job_trace_stem(job) == cloud_stem != local_stem
+
+    monkeypatch.setattr(LocalSite, "_get_solver_path", lambda self: "/bin/echo")
+    site = LocalSite(solver_policy="off")
+    monkeypatch.setattr(site, "prepare_job", lambda *args, **kwargs: None)
+
+    def submit_tasks(job, **kwargs):
+        assert _job_trace_stem(job) == local_stem
+        if reject:
+            raise ValueError("rejected local submission")
+        return []
+
+    monkeypatch.setattr(site, "_submit_local_tasks", submit_tasks)
+    if reject:
+        with pytest.raises(ValueError, match="rejected local submission"):
+            site.submit(job, force=True, pack=False, shutdown_on_completion=False)
+        assert _job_trace_stem(job) == cloud_stem
+    else:
+        handle = site.submit(job, force=True, pack=False)
+        assert _job_trace_stem(handle.job) == local_stem
+        assert job._job_id is None
+    assert _job_trace_stem(cloud) == cloud_stem
+    assert cloud._job_id == "simulation-1"
+    with pytest.raises(ValueError, match="authored job"):
+        site.submit(cloud)

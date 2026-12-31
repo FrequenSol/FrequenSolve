@@ -370,7 +370,7 @@ class TensorControlRepresentation(FieldRepresentation):
                     origin=float(control.origin[k]),
                     coefficients=np.zeros(control.shape[k]),
                     coordinate_system=control.coordinate_system,
-                    units=control.units,
+                    units=control.axis_units[k],
                     extrapolate=control.extrapolate,
                 )
                 for k, axis in enumerate(control.axes)

@@ -53,9 +53,12 @@ class Stampede3Site(SlurmSite):
             ``$SCRATCH/frequensolve``; ``"work"`` (default) keeps ``$WORK``.
         scratch_dir: Optional remote scratch directory reserved for future
             model and high-I/O storage.
-        modules: Environment modules loaded before solver execution.
+        modules: Environment modules loaded before solver execution when the
+            solver installation ships no runtime script.
         environment: Non-secret environment values exported before solver
             execution.
+        solver_runtime: Whether runs source the solver installation's
+            ``runtime/env.sh`` when it exists (default ``True``).
         verbose: Whether to enable verbose site logging.
         background_layout: Files of a background capture, ``"rank"``
             (default) or ``"shared"``.
@@ -98,6 +101,7 @@ class Stampede3Site(SlurmSite):
         curvature_run_config: Optional[SlurmRunConfig] = None,
         storage: Optional[str] = None,
         background_layout: str = "rank",
+        solver_runtime: Optional[bool] = None,
     ):
         super().__init__(
             rel_path=rel_path,
@@ -119,4 +123,5 @@ class Stampede3Site(SlurmSite):
             curvature_run_config=curvature_run_config,
             storage=storage,
             background_layout=background_layout,
+            solver_runtime=solver_runtime,
         )

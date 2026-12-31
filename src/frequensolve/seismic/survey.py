@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping as ABCMapping
 from collections.abc import Sequence as ABCSequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Union
+from tempfile import TemporaryDirectory
+from typing import Any, Dict, Iterable, Iterator, Mapping, Optional, Sequence, Union
 
 import numpy as np
 
@@ -14,7 +16,13 @@ from frequensolve.geometry.frame import CoordinateValue
 from frequensolve.seismic.acquisition import Acquisition
 from frequensolve.seismic.receivers import ReceiverDevice
 from frequensolve.seismic.sparse_survey import SparseSurvey
-from frequensolve.units import is_quantity, value_and_units_to_fs
+from frequensolve.units import (
+    Q_,
+    contract_value,
+    default_units,
+    is_quantity,
+    value_and_units_to_fs,
+)
 
 __all__ = ["Survey"]
 
@@ -107,6 +115,176 @@ def _field_real(line: str, i1: int, i2: int, default: float) -> float:
         return float(text)
     except ValueError:
         return default
+
+
+# SEG SPS fixed columns (1-based, inclusive), as Sauce's importer reads them.
+# Easting, northing and elevation share their columns in both revisions.
+_SPS_DEFAULT_REVISION = "2.1"
+_SPS_POINT_COLUMNS = {
+    "1.0": {"line": (2, 17), "point": (18, 25), "index": (26, 26), "depth": (33, 36)},
+    "2.1": {"line": (2, 11), "point": (12, 21), "index": (24, 24), "depth": (31, 34)},
+}
+_SPS_EASTING, _SPS_NORTHING, _SPS_ELEVATION = (47, 55), (56, 65), (66, 71)
+_SPS_RELATION_COLUMNS = {
+    "1.0": {
+        "record": (8, 11),
+        "source_line": (14, 29),
+        "source_point": (30, 37),
+        "source_index": (38, 38),
+        "from_channel": (39, 42),
+        "to_channel": (43, 46),
+        "channel_increment": (47, 47),
+        "receiver_line": (48, 63),
+        "from_receiver": (64, 71),
+        "to_receiver": (72, 79),
+        "receiver_index": (80, 80),
+    },
+    "2.1": {
+        "record": (8, 15),
+        "source_line": (18, 27),
+        "source_point": (28, 37),
+        "source_index": (38, 38),
+        "from_channel": (39, 43),
+        "to_channel": (44, 48),
+        "channel_increment": (49, 49),
+        "receiver_line": (50, 59),
+        "from_receiver": (60, 69),
+        "to_receiver": (70, 79),
+        "receiver_index": (80, 80),
+    },
+}
+
+
+def _sps_record(kind: str, fields: Mapping[tuple[int, int], Any]) -> str:
+    """Right-align each field in the same columns used by the reader."""
+    row = [" "] * 80
+    row[0] = kind
+    for (start, end), value in fields.items():
+        width = end - start + 1
+        text = str(value)
+        if len(text) > width:
+            raise ValueError(
+                f"SPS {kind} value {value!r} exceeds columns {start}-{end}"
+            )
+        row[start - 1 : end] = text.rjust(width)
+    return "".join(row) + "\n"
+
+
+def _offset_receivers(
+    sources: np.ndarray, receivers: np.ndarray, ids: np.ndarray, spec: Mapping[str, Any]
+) -> Iterator[np.ndarray]:
+    """Apply the solver's inclusive offset bounds in metres, one shot at a time."""
+    metric = spec["metric"].lower()
+    if metric == "horizontal":
+        sources, receivers = sources[:, :-1], receivers[:, :-1]
+    elif metric == "axis":
+        dim = sources.shape[1]
+        axis = np.asarray(spec.get("axis", np.eye(dim)[0]), dtype=float)
+        norm = np.linalg.norm(axis)
+        if axis.shape != (dim,) or not np.isfinite(norm) or norm == 0:
+            raise ValueError(
+                "Offset axis must be a finite nonzero vector of survey dimension"
+            )
+        axis = axis / norm
+    elif metric != "euclidean":
+        raise ValueError(f"Unsupported offset metric {metric!r}")
+
+    limits = {}
+    for name in ("min", "max"):
+        if name in spec:
+            bound = spec[name]
+            if not isinstance(bound, Mapping) and not is_quantity(bound):
+                bound = Q_(bound, default_units("length"))
+            limits[name] = float(contract_value(bound, "m", name))
+    lower = limits.get("min", -np.inf)
+    upper = limits.get("max", np.inf)
+    if not all(np.isfinite(list(limits.values()))) or lower > upper:
+        raise ValueError("Offset limits must be finite and min must not exceed max")
+    scale = max([1.0, *(abs(v) for v in limits.values())])
+    for source in sources:
+        delta = receivers - source
+        if metric == "axis":
+            distance = delta @ axis
+            if spec.get("absolute", True):
+                distance = np.abs(distance)
+        else:
+            distance = np.linalg.norm(delta, axis=1)
+        tol = 64 * np.finfo(float).eps * np.maximum(scale, np.abs(distance))
+        yield ids[(distance + tol >= lower) & (distance - tol <= upper)]
+
+
+def _sps_spans(
+    sources: np.ndarray,
+    receivers: np.ndarray,
+    records: np.ndarray,
+    channels: np.ndarray,
+) -> Iterator[tuple[int, int, int, int, int, int]]:
+    """Coalesce contiguous receiver runs without crossing a gap or changing order."""
+    if not len(sources):
+        return
+    cut = (
+        (np.diff(sources) != 0)
+        | (np.diff(records) != 0)
+        | (np.diff(channels) != 1)
+        | (np.diff(receivers) != 1)
+    )
+    start = 0
+    for last in np.append(np.flatnonzero(cut), len(sources) - 1):
+        yield (
+            records[start],
+            sources[start],
+            channels[start],
+            channels[last],
+            receivers[start],
+            receivers[last],
+        )
+        start = last + 1
+
+
+def _sps_revision_name(value: Any) -> str:
+    """Normalize an SPS revision as Sauce's ``sps_revision`` names it."""
+
+    text = str(value).strip().lower()
+    if text in {"1", "1.0", "rev1", "sps001"}:
+        return "1.0"
+    if text in {"2", "2.1", "rev2", "sps 2.1"}:
+        return "2.1"
+    raise ValueError(f"Unsupported SPS revision {value!r} (expected '1.0' or '2.1')")
+
+
+def _detect_sps_revision(file: Union[str, Path], kind: str) -> Optional[str]:
+    """Return the revision named by H00, else implied by the first point record."""
+
+    with Path(file).open("r") as stream:
+        for line in stream:
+            if line.startswith("H00"):
+                text = line[3:].strip().lower()
+                if any(token in text for token in ("sps001", "sps 1", "sps1")):
+                    return "1.0"
+                if any(token in text for token in ("sps 2", "sps2", "sps002")):
+                    return "2.1"
+            elif line[0:1] == kind and kind != "X":
+                # 2.1 leaves columns 22-23 blank; 1.0 right-justifies the
+                # point number through column 25.
+                blank = not _field_str(line, 22, 23) and bool(_field_str(line, 12, 21))
+                return "2.1" if blank else "1.0"
+            elif line[0:1] == kind:
+                return None
+    return None
+
+
+def _sps_line_key(text: str) -> str:
+    """Return a line name key: numeric names compare by value, others by text."""
+
+    try:
+        return f"{float(text):g}"
+    except ValueError:
+        return text.upper()
+
+
+def _sps_point_key(line: str, point: float, index: int) -> tuple[str, int, int]:
+    # SPS point numbers carry at most two decimals.
+    return (_sps_line_key(line), int(round(point * 100.0)), index)
 
 
 def _as_ids(values: Optional[Union[int, Sequence[int], np.ndarray]]) -> Optional[set]:
@@ -264,6 +442,7 @@ class Survey:
     source_system: Optional[str] = None
     receiver_system: Optional[str] = None
     trace_tables: Dict[str, np.ndarray] = field(default_factory=dict)
+    sps_revision: Optional[str] = None
 
     def __post_init__(self) -> None:
         if isinstance(self.sources, CoordinateValue):
@@ -482,6 +661,189 @@ class Survey:
             receiver_system=receiver_system if receiver_system is not None else system,
         )
 
+    def _coordinates_in(self, units: str) -> tuple[np.ndarray, np.ndarray]:
+        """Convert Cartesian source and receiver catalogs to one length unit."""
+        if self.source_system != self.receiver_system:
+            raise ValueError(
+                "Export requires a shared source and receiver coordinate system"
+            )
+
+        def convert(points: np.ndarray, given: Any) -> np.ndarray:
+            if not len(points) or not np.isfinite(points).all():
+                raise ValueError("Survey coordinates must be nonempty and finite")
+            if isinstance(given, (list, tuple)):
+                if len(given) != points.shape[1]:
+                    raise ValueError("Provide one length unit per coordinate axis")
+                return np.column_stack(
+                    [Q_(axis, unit).m_as(units) for axis, unit in zip(points.T, given)]
+                )
+            return np.asarray(Q_(points, given or default_units("length")).m_as(units))
+
+        return convert(self.sources, self.source_units), convert(
+            self.receivers, self.receiver_units
+        )
+
+    def _sps_ranges(
+        self, field_records: Optional[Sequence[int]]
+    ) -> Iterator[tuple[int, int, int, int, int, int]]:
+        if self.relations.size:
+            if field_records is not None:
+                raise ValueError(
+                    "field_records cannot override existing survey relations"
+                )
+            rows = self.relations
+            for column, ids in (
+                ("source_id", self.source_ids),
+                ("receiver_id", self.receiver_ids),
+            ):
+                if not np.isin(rows[column], ids).all():
+                    raise ValueError(f"Survey relations reference an unknown {column}")
+            yield from _sps_spans(
+                rows["source_id"],
+                rows["receiver_id"],
+                rows["field_record"],
+                rows["channel_number"],
+            )
+            return
+
+        if self.kind not in ("Dense", "OffsetDomain"):
+            raise ValueError(
+                "SPS export requires relations or a dense or offset survey"
+            )
+        records = (
+            self.source_ids if field_records is None else np.asarray(field_records)
+        )
+        if records.dtype.kind not in "iu" or records.shape != self.source_ids.shape:
+            raise ValueError("field_records must contain one integer per source")
+        if np.unique(records).size != records.size:
+            raise ValueError("field_records must be unique")
+
+        def runs(ids: np.ndarray) -> Iterator[tuple[int, int, int, int]]:
+            if not len(ids):
+                return
+            start = 0
+            for end in np.append(np.flatnonzero(np.diff(ids) != 1), len(ids) - 1):
+                yield start + 1, end + 1, ids[start], ids[end]
+                start = end + 1
+
+        if self.kind == "Dense":
+            # A dense spread has the same channel runs for every source.
+            spans = list(runs(self.receiver_ids))
+            for source, record in zip(self.source_ids, records):
+                for span in spans:
+                    yield (record, source, *span)
+            return
+
+        sources, receivers = self._coordinates_in("m")
+        if not self.offset_domain_spec:
+            raise ValueError("Offset survey requires a selection rule")
+        selections = _offset_receivers(
+            sources, receivers, self.receiver_ids, self.offset_domain_spec
+        )
+        for source, record, ids in zip(self.source_ids, records, selections):
+            for span in runs(ids):
+                yield (record, source, *span)
+
+    def to_sps(
+        self,
+        prefix: Union[str, Path],
+        *,
+        field_records: Optional[Sequence[int]] = None,
+        units: str = "m",
+        revision: Optional[str] = None,
+        overwrite: bool = False,
+    ) -> tuple[Path, Path, Path]:
+        """Write a Cartesian survey to three fixed-width SPS files.
+
+        The prefix ``line`` produces ``line.s``, ``line.r`` and ``line.x``.
+        Pass the returned paths to ``Survey.from_sps(*paths, units="m")``.
+        Source and receiver IDs become point numbers on lines 1 and 2.
+        On import, IDs follow file order. Coordinates are rounded to 0.1
+        output unit. The last coordinate is written as elevation with zero
+        point depth, without changing the sign or vertical datum.
+
+        Existing relations retain their record and channel numbers. Dense
+        and offset surveys number live channels from one per shot, in receiver
+        order. Offset selection uses the original coordinates before rounding.
+
+        Args:
+            prefix: Output path without an extension.
+            field_records: One field record per shot for generated relations.
+                Defaults to the source IDs.
+            units: Output length unit, metres by default.
+            revision: SPS revision 1.0 or 2.1. Defaults to the input revision
+                for imported SPS surveys and 2.1 otherwise.
+            overwrite: Allow replacement of existing files.
+        """
+        rev = _sps_revision_name(revision or self.sps_revision or _SPS_DEFAULT_REVISION)
+        prefix = Path(prefix)
+        paths = (Path(f"{prefix}.s"), Path(f"{prefix}.r"), Path(f"{prefix}.x"))
+        for path in paths:
+            if path.is_dir():
+                raise IsADirectoryError(path)
+            if not overwrite and path.exists():
+                raise FileExistsError(path)
+        sources, receivers = self._coordinates_in(units)
+        header = "H00 SPS format version num.     " + (
+            "SPS001" if rev == "1.0" else "SPS 2.1"
+        )
+        points = _SPS_POINT_COLUMNS[rev]
+        cols = _SPS_RELATION_COLUMNS[rev]
+        prefix.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=prefix.parent) as tmp:
+            s, r, x = (Path(tmp) / path.name for path in paths)
+            for file, kind, line, coords, ids in (
+                (s, "S", 1, sources, self.source_ids),
+                (r, "R", 2, receivers, self.receiver_ids),
+            ):
+                with file.open("w", encoding="ascii") as stream:
+                    stream.write(header + "\n")
+                    for point, coord in zip(ids, coords):
+                        stream.write(
+                            _sps_record(
+                                kind,
+                                {
+                                    points["line"]: line,
+                                    points["point"]: point,
+                                    points["index"]: 1,
+                                    points["depth"]: "0.0",
+                                    _SPS_EASTING: f"{coord[0]:.1f}",
+                                    _SPS_NORTHING: f"{coord[1] if len(coord) == 3 else 0:.1f}",
+                                    _SPS_ELEVATION: f"{coord[-1]:.1f}",
+                                },
+                            )
+                        )
+            with x.open("w", encoding="ascii") as stream:
+                stream.write(header + "\n")
+                count = 0
+                for record, src, first, last, start, end in self._sps_ranges(
+                    field_records
+                ):
+                    stream.write(
+                        _sps_record(
+                            "X",
+                            {
+                                cols["record"]: record,
+                                cols["source_line"]: 1,
+                                cols["source_point"]: src,
+                                cols["source_index"]: 1,
+                                cols["from_channel"]: first,
+                                cols["to_channel"]: last,
+                                cols["channel_increment"]: 1,
+                                cols["receiver_line"]: 2,
+                                cols["from_receiver"]: start,
+                                cols["to_receiver"]: end,
+                                cols["receiver_index"]: 1,
+                            },
+                        )
+                    )
+                    count += 1
+                if not count:
+                    raise ValueError("No source-receiver pairs selected for SPS export")
+            for file, path in zip((s, r, x), paths):
+                file.replace(path)
+        return paths
+
     @classmethod
     def from_sps(
         cls,
@@ -497,8 +859,19 @@ class Survey:
         receiver_units: Optional[Any] = None,
         source_system: Optional[str] = None,
         receiver_system: Optional[str] = None,
+        revision: Optional[str] = None,
     ) -> "Survey":
         """Load a survey from SPS source, receiver, and relation files.
+
+        Every record type is read with the columns of one SEG SPS revision
+        (1.0 or 2.1), as Sauce's importer reads the same files. Without
+        ``revision`` it comes from the files' ``H00`` header, else from the
+        layout of the first point record; files that disagree raise. When
+        nothing decides it, revision 2.1 is assumed with a warning.
+
+        Point coordinates follow Sauce: ``(easting, elevation - point depth)``
+        in 2D and ``(easting, northing, elevation - point depth)`` in 3D, as
+        written in the files (the vertical coordinate is positive up).
 
         Args:
             source_file: SPS source file path.
@@ -512,21 +885,50 @@ class Survey:
             receiver_units: Receiver coordinate units override.
             source_system: Source coordinate-system override.
             receiver_system: Receiver coordinate-system override.
+            revision: SPS revision, ``"1.0"`` or ``"2.1"``; detected when
+                omitted. It is passed on to Sauce as ``sps_revision``.
 
         Returns:
             ``Survey`` populated from the SPS triplet.
         """
 
+        if revision is not None:
+            revision = _sps_revision_name(revision)
+        else:
+            found = {
+                str(file): detected
+                for file, kind in (
+                    (source_file, "S"),
+                    (receiver_file, "R"),
+                    (relation_file, "X"),
+                )
+                if (detected := _detect_sps_revision(file, kind)) is not None
+            }
+            if len(set(found.values())) > 1:
+                raise ValueError(
+                    f"SPS files mix revisions 1.0 and 2.1 ({found}); pass revision="
+                )
+            if found:
+                revision = next(iter(found.values()))
+            else:
+                revision = _SPS_DEFAULT_REVISION
+                warnings.warn(
+                    "Could not determine the SPS revision from an H00 header or "
+                    f"point records; reading revision {revision} columns. Pass "
+                    "revision='1.0' or '2.1' to choose.",
+                    stacklevel=2,
+                )
         sources, source_ids, source_names, source_keys = cls._read_sps_points(
-            source_file, "S", dimension
+            source_file, "S", dimension, revision=revision
         )
         receivers, receiver_ids, receiver_names, receiver_keys = cls._read_sps_points(
-            receiver_file, "R", dimension
+            receiver_file, "R", dimension, revision=revision
         )
         relations = cls._read_sps_relations(
             relation_file,
             source_keys=source_keys,
             receiver_keys=receiver_keys,
+            revision=revision,
         )
         return cls(
             name=name,
@@ -545,6 +947,7 @@ class Survey:
             receiver_units=receiver_units if receiver_units is not None else units,
             source_system=source_system if source_system is not None else system,
             receiver_system=receiver_system if receiver_system is not None else system,
+            sps_revision=revision,
         )
 
     @classmethod
@@ -1477,33 +1880,43 @@ class Survey:
 
     @staticmethod
     def _read_sps_points(
-        file: Union[str, Path], kind: str, dimension: int
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, Dict[tuple[float, float, int], int]]:
+        file: Union[str, Path],
+        kind: str,
+        dimension: int,
+        *,
+        revision: str = _SPS_DEFAULT_REVISION,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, Dict[tuple[str, int, int], int]]:
         if dimension not in (2, 3):
             raise ValueError("dimension must be 2 or 3")
+        columns = _SPS_POINT_COLUMNS[_sps_revision_name(revision)]
         coords = []
         names = []
         ids = []
-        keys: Dict[tuple[float, float, int], int] = {}
+        keys: Dict[tuple[str, int, int], int] = {}
         path = Path(file)
         with path.open("r") as stream:
             for line in stream:
                 if not line or line[0:1] != kind:
                     continue
                 row_id = len(ids) + 1
-                line_number = _field_real(line, 2, 17, 0.0)
-                point_number = _field_real(line, 18, 25, float(row_id))
-                point_index = _field_int(line, 26, 26, 1)
-                x = [
-                    _field_real(line, 47, 55, 0.0),
-                    _field_real(line, 56, 65, 0.0),
-                ]
-                if dimension == 3:
-                    x.append(_field_real(line, 66, 71, 0.0))
-                coords.append(x)
+                line_name = _field_str(line, *columns["line"])
+                point_number = _field_real(line, *columns["point"], float(row_id))
+                point_index = _field_int(line, *columns["index"], 1)
+                easting = _field_real(line, *_SPS_EASTING, 0.0)
+                northing = _field_real(line, *_SPS_NORTHING, 0.0)
+                vertical = _field_real(line, *_SPS_ELEVATION, 0.0) - _field_real(
+                    line, *columns["depth"], 0.0
+                )
+                coords.append(
+                    [easting, vertical]
+                    if dimension == 2
+                    else [easting, northing, vertical]
+                )
                 ids.append(row_id)
-                names.append(f"{line_number:g}_{point_number:g}_{point_index}")
-                keys[(line_number, point_number, point_index)] = row_id
+                names.append(
+                    f"{_sps_line_key(line_name)}_{point_number:g}_{point_index}"
+                )
+                keys[_sps_point_key(line_name, point_number, point_index)] = row_id
         return (
             np.asarray(coords, dtype=float).reshape(-1, dimension),
             np.asarray(ids, dtype=np.int64),
@@ -1515,20 +1928,32 @@ class Survey:
     def _read_sps_relations(
         file: Union[str, Path],
         *,
-        source_keys: Mapping[tuple[float, float, int], int],
-        receiver_keys: Mapping[tuple[float, float, int], int],
+        source_keys: Mapping[tuple[str, int, int], int],
+        receiver_keys: Mapping[tuple[str, int, int], int],
+        revision: str = _SPS_DEFAULT_REVISION,
     ) -> np.ndarray:
+        columns = _SPS_RELATION_COLUMNS[_sps_revision_name(revision)]
         rows = []
         path = Path(file)
         with path.open("r") as stream:
             for relation_row, line in enumerate(stream, start=1):
                 if not line or line[0:1] != "X":
                     continue
-                field_record = _field_int(line, 8, 15, 0)
-                source_key = (
-                    _field_real(line, 18, 27, 0.0),
-                    _field_real(line, 28, 37, 0.0),
-                    _field_int(line, 38, 38, 1),
+
+                def text(name: str) -> str:
+                    return _field_str(line, *columns[name])
+
+                def real(name: str, default: float) -> float:
+                    return _field_real(line, *columns[name], default)
+
+                def integer(name: str, default: int) -> int:
+                    return _field_int(line, *columns[name], default)
+
+                field_record = integer("record", 0)
+                source_key = _sps_point_key(
+                    text("source_line"),
+                    real("source_point", 0.0),
+                    integer("source_index", 1),
                 )
                 try:
                     source_id = source_keys[source_key]
@@ -1536,18 +1961,24 @@ class Survey:
                     raise ValueError(
                         f"SPX relation references unknown source {source_key}"
                     ) from None
-                from_channel = _field_int(line, 39, 43, 0)
-                to_channel = _field_int(line, 44, 48, from_channel)
-                channel_increment = max(1, _field_int(line, 49, 49, 1))
-                receiver_line = _field_real(line, 50, 59, 0.0)
-                from_receiver = _field_real(line, 60, 69, 0.0)
-                to_receiver = _field_real(line, 70, 79, from_receiver)
-                receiver_index = _field_int(line, 80, 80, 1)
+                from_channel = integer("from_channel", 0)
+                to_channel = integer("to_channel", from_channel)
+                channel_increment = max(1, integer("channel_increment", 1))
+                receiver_line = text("receiver_line")
+                from_receiver = real("from_receiver", 0.0)
+                to_receiver = real("to_receiver", from_receiver)
+                receiver_index = integer("receiver_index", 1)
                 n_group = ((to_channel - from_channel) // channel_increment) + 1
-                point_step = 1 if to_receiver >= from_receiver else -1
+                # The spread is uniform in point number between its recorded
+                # ends; the step need not be one.
+                point_step = (
+                    (to_receiver - from_receiver) / (n_group - 1) if n_group > 1 else 0
+                )
                 for group in range(max(0, n_group)):
                     receiver_point = from_receiver + group * point_step
-                    receiver_key = (receiver_line, receiver_point, receiver_index)
+                    receiver_key = _sps_point_key(
+                        receiver_line, receiver_point, receiver_index
+                    )
                     try:
                         receiver_id = receiver_keys[receiver_key]
                     except KeyError:
@@ -1664,6 +2095,11 @@ class Survey:
                 source_file=self.source_file,
                 receiver_file=self.receiver_file,
                 relation_file=self.relation_file,
+                **(
+                    {"sps_revision": self.sps_revision}
+                    if self.sps_revision is not None
+                    else {}
+                ),
             )
         elif self.kind.lower() == "offsetdomain":
             survey = SparseSurvey.offset_domain(

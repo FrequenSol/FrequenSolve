@@ -1,8 +1,8 @@
 """Auxiliary model extension (FWIME) on top of an :class:`ImagingProblem`.
 
 An :class:`Extension` attaches a tap space to material control blocks: one
-time-lag axis (:class:`Lags`) or one spatial half-offset axis
-(:class:`HalfOffsets`) per field.  :meth:`ImagingProblem.extend` returns an
+symmetric half time-lag axis (:class:`HalfLags`) or one spatial half-offset
+axis (:class:`HalfOffsets`) per field.  :meth:`ImagingProblem.extend` returns an
 :class:`ExtendedProblem` that shares the state, cache, site and simulation of
 the problem and exposes Sauce's extension actions:
 
@@ -40,6 +40,7 @@ import itertools
 import json
 import math
 import warnings
+from collections import OrderedDict
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -49,13 +50,16 @@ from typing import (
     Iterator,
     List,
     Mapping,
+    NoReturn,
     Optional,
     Sequence,
     Tuple,
     Union,
 )
 
+import h5py
 import numpy as np
+import xarray as xr
 
 from frequensolve.imaging._artifacts import (
     WORKSPACE_DEPRECATION,
@@ -74,9 +78,16 @@ from frequensolve.imaging._backend import (
     read_report,
     read_state_output,
     read_task_objective_vectors,
-    reduce_covectors,
     task_inputs,
     total_value,
+)
+from frequensolve.imaging._inner_damping import (
+    AUTO,
+    OUTER_IDENTITY,
+    DampingStore,
+    checkpoint_record,
+    resolve_damping,
+    restore_record,
 )
 from frequensolve.imaging._objective import (
     ObjectiveState,
@@ -88,6 +99,9 @@ from frequensolve.imaging.controls import (
     ControlState,
     ControlVector,
     ResolvedBlock,
+    _block_magnitudes,
+    _control_dataset,
+    _coordinate_order,
 )
 from frequensolve.imaging.data import DataSpace, DataVector
 from frequensolve.imaging.jobs import FWIOperatorJob
@@ -96,9 +110,20 @@ from frequensolve.imaging.operators import (
     ExtensionJacobian,
     ExtensionNormal,
     ReducedNormal,
+    adjoint_test_tolerance,
 )
 from frequensolve.inversion.validation import gradient_taylor_test, real_adjoint_test
-from frequensolve.units import is_quantity, unit_expression, ureg
+from frequensolve.solver import EXTENSION_HALF_LAGS, INNER_FIT_RELATIVE_DAMPING
+from frequensolve.units import (
+    UnitInputs,
+    _as_unit_defaults,
+    _assumed_inputs,
+    default_units,
+    is_quantity,
+    simulation_default_units,
+    unit_expression,
+    ureg,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from frequensolve.imaging.problem import ImagingProblem
@@ -110,6 +135,7 @@ __all__ = [
     "ExtensionManifest",
     "ExtensionSpace",
     "ExtensionVector",
+    "HalfLags",
     "HalfOffsets",
     "Lags",
 ]
@@ -125,12 +151,24 @@ _REDUCED_NORMAL_KEYS = ("relative_tolerance", "absolute_tolerance", "max_iterati
 # ---------------------------------------------------------------------------
 
 
+def _physical_input(value: Any) -> Any:
+    """Keep the declared units when unwrapping a labelled scalar or table."""
+    if not isinstance(value, xr.DataArray):
+        return value
+    data = value.data
+    units = value.attrs.get("units")
+    if units and not is_quantity(data):
+        return ureg.Quantity(data, units)
+    return data
+
+
 def _magnitude(value: Any, units: str, label: str) -> float:
     """Return ``value`` as a float in ``units`` (quantities are converted)."""
 
+    value = _physical_input(value)
     if is_quantity(value):
         try:
-            number = float(value.to(units).magnitude)
+            number = float(np.asarray(value.to(units).magnitude).item())
         except Exception as exc:
             raise ValueError(f"{label} {value!r} is not a {units} quantity") from exc
     else:
@@ -156,11 +194,18 @@ def _convert(values: np.ndarray, units: str, target: str) -> np.ndarray:
         raise ValueError(f"units {units!r} are not convertible to {target!r}") from exc
 
 
-def _scale_payload(value: Any, units: str, label: str) -> Optional[Dict[str, Any]]:
-    """Return ``{value, units}`` for a scale given as a quantity or a number."""
+def _scale_payload(
+    value: Any, units: Optional[str], label: str
+) -> Optional[Dict[str, Any]]:
+    """Return ``{value, units}`` for a scale given as a quantity or a number.
+
+    A bare number takes ``units``; ``None`` units mean the default of the
+    simulation the scale is bound to (see :meth:`Extension.with_default_length`).
+    """
 
     if value is None:
         return None
+    value = _physical_input(value)
     if is_quantity(value):
         text = unit_expression(value.units)
         return {"value": _magnitude(value, text, label), "units": text}
@@ -168,6 +213,8 @@ def _scale_payload(value: Any, units: str, label: str) -> Optional[Dict[str, Any
         if set(value) != {"value", "units"}:
             raise ValueError(f"{label} mapping needs exactly value and units")
         number = float(value["value"])
+        if value["units"] is None:
+            return {"value": number, "units": units}
         text = str(value["units"]).strip()
         if not text:
             raise ValueError(f"{label} units must be non-empty")
@@ -200,6 +247,46 @@ def _weights(view: Any, count: int) -> np.ndarray:
     return array
 
 
+def _packed_covector(
+    job: FWIOperatorJob,
+    manifests: Sequence[ExtensionManifest],
+    *,
+    registries: Optional[Sequence[str]] = None,
+) -> Path:
+    """Check the frequency-to-state bindings before exposing the aggregate."""
+    path = job.extension_stack_file()
+    assert job.extension is not None
+    with h5py.File(path, "r") as h:
+        band = json.loads(np.asarray(h["band"][()]).item())
+        frequencies = np.asarray(band["frequency"]) + 1j * np.asarray(band["laplace"])
+        if (
+            band["schema"] != "fs-extension-stack-1"
+            or band["action"] != job.action
+            or not np.array_equal(frequencies, job.f_list)
+            or not np.array_equal(band["weights"], job.extension["stack_weights"])
+            or [entry["baseline"] for entry in band["tasks"]]
+            != [m.baseline for m in manifests]
+        ):
+            raise ValueError(
+                "Packed extension does not match the requested action, frequencies, weights or saved states"
+            )
+        if registries is not None and [
+            task["registry"] for task in band["tasks"]
+        ] != list(registries):
+            raise ValueError("Packed extension has different control registries")
+        identity = h["control_identity"].asstr()[()]
+        if any(
+            m.control_identity is not None and m.control_identity != identity
+            for m in manifests
+        ):
+            raise ValueError("Packed extension has a different control identity")
+        if job.action != "solve":
+            fp = h["fingerprint"].asstr()[()]
+            if any(m.fingerprint != fp for m in manifests):
+                raise ValueError("Packed extension has different controls or shifts")
+    return path
+
+
 def _control_vector_from_file(
     file: ControlVectorFile, space: ControlSpace
 ) -> ControlVector:
@@ -214,15 +301,21 @@ def _control_vector_from_file(
 
 
 @dataclasses.dataclass(frozen=True)
-class Lags:
-    """Uniform time-lag axis on one material control.
+class HalfLags:
+    """Uniform symmetric half time-lag axis on one material control.
+
+    A half lag ``tau`` correlates the incident field at ``t - tau`` with the
+    adjoint field at ``t + tau`` (the time-shift imaging condition), so each tap
+    delays the scattering source by ``2 * tau``. This mirrors
+    :class:`HalfOffsets`, which samples the incident and adjoint fields at
+    ``x - h`` and ``x + h``. Lag taps are summed without a lag-spacing weight.
 
     Args:
         control: User block key of the problem's control space or the
             unqualified material control id.
-        count: Number of lags (``>= 1``).
-        origin: First lag (number in ``units`` or a time quantity).
-        spacing: Lag spacing (``> 0``; number in ``units`` or a quantity).
+        count: Number of half lags (``>= 1``).
+        origin: First half lag (number in ``units`` or a time quantity).
+        spacing: Half-lag spacing (``> 0``; number in ``units`` or a quantity).
         units: Time unit of ``origin`` and ``spacing`` (``"ms"`` by default).
     """
 
@@ -232,22 +325,23 @@ class Lags:
     spacing: Any
     units: str = "ms"
 
+    # Axis name in fs-extension-vector-1 files (``/fields/p/lag/k``).
     axis: str = dataclasses.field(default="lag", init=False, repr=False)
 
     def __post_init__(self) -> None:
         control = str(self.control).strip()
         if not control:
-            raise ValueError("Lags requires a control")
+            raise ValueError("HalfLags requires a control")
         units = str(self.units).strip()
         if not units:
-            raise ValueError("Lags requires non-empty time units")
+            raise ValueError("HalfLags requires non-empty time units")
         count = int(self.count)
         if count < 1:
-            raise ValueError("Lags count must be >= 1")
-        origin = _magnitude(self.origin, units, "Lags origin")
-        spacing = _magnitude(self.spacing, units, "Lags spacing")
+            raise ValueError("HalfLags count must be >= 1")
+        origin = _magnitude(self.origin, units, "HalfLags origin")
+        spacing = _magnitude(self.spacing, units, "HalfLags spacing")
         if spacing <= 0.0:
-            raise ValueError("Lags spacing must be positive")
+            raise ValueError("HalfLags spacing must be positive")
         object.__setattr__(self, "control", control)
         object.__setattr__(self, "units", units)
         object.__setattr__(self, "count", count)
@@ -259,54 +353,93 @@ class Lags:
         return self.count
 
     def coordinates(self) -> np.ndarray:
-        """Return the lags in seconds."""
+        """Return the half lags ``tau`` in seconds."""
 
-        lags = self.origin + self.spacing * np.arange(self.count, dtype=np.float64)
-        return _convert(lags, self.units, "s")
+        taus = self.origin + self.spacing * np.arange(self.count, dtype=np.float64)
+        return _convert(taus, self.units, "s")
 
-    def to_fs(self, control_id: Optional[str] = None) -> Dict[str, Any]:
-        """Return the ``fwi_operator.extension.fields[]`` entry."""
+    def to_fs(
+        self, control_id: Optional[str] = None, *, legacy_lags: bool = False
+    ) -> Dict[str, Any]:
+        """Return the ``fwi_operator.extension.fields[]`` entry.
 
+        ``legacy_lags`` writes the full-delay ``lags`` axis (``2 * tau``) read by
+        solvers without the ``imaging.extension.half_lags`` capability.
+        """
+
+        axis = {
+            "count": self.count,
+            "origin": self.origin,
+            "spacing": self.spacing,
+            "units": self.units,
+        }
+        if legacy_lags:
+            # Temporary (2026-12): FS_v0.9.0 and older read full source delays.
+            axis.update(origin=2.0 * self.origin, spacing=2.0 * self.spacing)
+            return {
+                "control": self.control if control_id is None else control_id,
+                "lags": axis,
+            }
         return {
             "control": self.control if control_id is None else control_id,
-            "lags": {
-                "count": self.count,
-                "origin": self.origin,
-                "spacing": self.spacing,
-                "units": self.units,
-            },
+            "half_lags": axis,
         }
 
 
+def Lags(*args: Any, **kwargs: Any) -> NoReturn:  # noqa: N802 - removed class name
+    """Removed: use :class:`HalfLags`.
+
+    ``Lags`` delayed the source by its full value ``lag``; :class:`HalfLags`
+    uses the symmetric half lag ``tau = lag / 2``.
+    """
+
+    raise TypeError(
+        "Lags (full source delay) was replaced by HalfLags (symmetric half lag "
+        "tau = lag / 2). For the same taps use HalfLags(control, count, "
+        "origin=origin / 2, spacing=spacing / 2); with lag_penalty, also halve "
+        "lag_scale. Gradients and taps are unchanged tap for tap."
+    )
+
+
 @dataclasses.dataclass(frozen=True)
-class HalfOffsets:
+class HalfOffsets(UnitInputs):
     """Spatial half-offset axis on one material control.
 
     Args:
         control: User block key or unqualified material control id.
         half_offsets: ``(n, dim)`` half-offset vectors (``dim`` 2 or 3), as
             numbers in ``units`` or one length quantity array.
-        units: Length unit (``"m"`` by default).
+        units: Length unit of bare ``half_offsets``; ``None`` (default) means
+            the simulation's default length (``m`` unless
+            ``Project(units=...)`` says otherwise), fixed when the extension
+            is bound to a problem.
         packet_mb: Optional native donor-exchange packet bound (``> 0``).
         artifact: Optional mesh-control halo artifact path override.
     """
 
     control: str
     half_offsets: Any
-    units: str = "m"
+    units: Optional[str] = None
     packet_mb: Optional[float] = None
     artifact: Optional[Union[str, Path]] = None
 
     axis: str = dataclasses.field(default="offset", init=False, repr=False)
 
+    # Reported while ``units`` is unset (bare numbers in the default length).
+    _unit_inputs = {"half_offsets": "length"}
+
     def __post_init__(self) -> None:
         control = str(self.control).strip()
         if not control:
             raise ValueError("HalfOffsets requires a control")
-        units = str(self.units).strip()
-        if not units:
-            raise ValueError("HalfOffsets requires non-empty length units")
-        raw = self.half_offsets
+        raw = _physical_input(self.half_offsets)
+        units = None if self.units is None else unit_expression(self.units).strip()
+        if units is None and is_quantity(raw):
+            units = unit_expression(raw.units)
+        if units is not None:
+            if not units:
+                raise ValueError("HalfOffsets requires non-empty length units")
+            _convert(np.ones(1), units, "m")
         if is_quantity(raw):
             try:
                 raw = raw.to(units).magnitude
@@ -350,17 +483,30 @@ class HalfOffsets:
     def n_axis(self) -> int:
         return int(self.half_offsets.shape[0])
 
+    @property
+    def length_units(self) -> str:
+        """Return the units of :attr:`half_offsets`, the default length if unset."""
+
+        return self.units or default_units("length")
+
+    def with_default_length(self, units: str) -> "HalfOffsets":
+        """Return this axis with bare half-offsets read in ``units``."""
+
+        if self.units is not None:
+            return self
+        return dataclasses.replace(self, units=unit_expression(units))
+
     def coordinates(self) -> np.ndarray:
         """Return the half-offset vectors in meters, shape ``(n, dim)``."""
 
-        return _convert(self.half_offsets, self.units, "m")
+        return _convert(self.half_offsets, self.length_units, "m")
 
     def to_fs(self, control_id: Optional[str] = None) -> Dict[str, Any]:
         """Return the ``fwi_operator.extension.fields[]`` entry."""
 
         offsets: Dict[str, Any] = {
             "half_offsets": self.half_offsets.tolist(),
-            "units": self.units,
+            "units": self.length_units,
         }
         if self.packet_mb is not None:
             offsets["packet_mb"] = self.packet_mb
@@ -372,7 +518,30 @@ class HalfOffsets:
         }
 
 
-ExtensionField = Union[Lags, HalfOffsets]
+ExtensionField = Union[HalfLags, HalfOffsets]
+
+
+def _field_fs(
+    field_: ExtensionField, control_id: Optional[str], legacy_lags: bool
+) -> Dict[str, Any]:
+    if isinstance(field_, HalfLags):
+        return field_.to_fs(control_id, legacy_lags=legacy_lags)
+    return field_.to_fs(control_id)
+
+
+def _unconverged_detail(report: Any, extension: "Extension") -> str:
+    """Explain an unconverged inner CG with its residual and the usual remedies."""
+    if not report.rhs_norm or report.residual_norm is None:
+        return ""
+    relative = report.residual_norm / report.rhs_norm
+    target = max(extension.tolerance, extension.absolute_tolerance / report.rhs_norm)
+    return (
+        f": relative residual {relative:.3g} > {target:.3g}. A damping far below "
+        "the normal's scale makes the fit ill conditioned; use damping='auto' or "
+        "raise relative_damping, damping or max_iterations. The single-precision "
+        "normal is consistent to only about 1e-4 relative, so tolerances near or "
+        "below that may not be met"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -381,20 +550,34 @@ ExtensionField = Union[Lags, HalfOffsets]
 
 
 @dataclasses.dataclass(frozen=True)
-class Extension:
+class Extension(UnitInputs):
     """Auxiliary model extension: fields plus the inner-solve settings.
 
+    The inner fit solves ``(BᴴWB + lambda I + P) t = BᴴW r`` for the taps
+    ``t`` (``P``: the lag/offset penalties), i.e. it adds ``lambda / 2 *
+    ||t||²`` to the objective.
+
     Args:
-        fields: One :class:`Lags` or :class:`HalfOffsets` per material control.
-        damping: Positive damping amplitude (``damping**2`` enters the normal).
+        fields: One :class:`HalfLags` or :class:`HalfOffsets` per material control.
+        damping: ``"auto"`` (default) sets ``lambda = relative_damping * rho``,
+            with ``rho`` the largest eigenvalue of the inner normal ``BᴴWB``
+            (frequency weights included), estimated by a short Lanczos run in
+            the first solve of each stage and then frozen for the stage
+            (:attr:`ExtendedProblem.inner_damping`). A positive number is
+            ``lambda`` itself. Before 2026-12 a number was an amplitude whose
+            square entered the normal; pass ``old**2`` for the same fit.
+        relative_damping: ``epsilon`` of ``damping="auto"`` (default 1e-3).
         lag_penalty, lag_scale: Squared lag penalty ``lag_penalty * tau /
-            lag_scale``; a nonzero penalty needs a positive time scale
+            lag_scale`` with half lag ``tau``; a nonzero penalty needs a positive time scale
             (quantity, ``(value, units)`` or seconds).
         offset_penalty, offset_scale: The same for spatial half-offsets
-            (``offset_penalty * |h| / offset_scale``; length scale).
+            (``offset_penalty * |h| / offset_scale``; a length scale: quantity,
+            ``(value, units)`` or a number in the simulation's default length).
         field_scales: Optional physical amplitude per field (Krylov
             coordinates ``z`` with ``taps = scale * z``).
-        tolerance, absolute_tolerance, max_iterations: Inner CG controls.
+        tolerance, absolute_tolerance, max_iterations: Inner CG controls
+            (relative tolerance 1e-3 and 200 iterations by default; with auto
+            damping the condition number is about 1/relative_damping).
         require_convergence: Fail an unconverged inner solve.
         gradient_checkpoints: Optional output prefix for a fixed-tap model
             gradient at selected L2 CG iterations. This adds three propagation
@@ -416,15 +599,15 @@ class Extension:
     """
 
     fields: Sequence[ExtensionField]
-    damping: float
+    damping: Any = AUTO
     lag_penalty: float = 0.0
     lag_scale: Any = None
     offset_penalty: float = 0.0
     offset_scale: Any = None
     field_scales: Optional[Sequence[float]] = None
-    tolerance: float = 1.0e-6
+    tolerance: float = 1.0e-3
     absolute_tolerance: float = 0.0
-    max_iterations: int = 100
+    max_iterations: int = 200
     require_convergence: bool = True
     gradient_checkpoints: Optional[str] = None
     gradient_checkpoint_interval: int = 1
@@ -436,6 +619,7 @@ class Extension:
     gradient_absolute_tolerance: Optional[float] = None
     reduced_normal: Optional[Mapping[str, Any]] = None
     frequency_coupling: str = "shared"
+    relative_damping: Optional[float] = None
 
     def __post_init__(self) -> None:
         interval = self.gradient_checkpoint_interval
@@ -456,24 +640,25 @@ class Extension:
             raise ValueError("frequency_coupling must be 'shared' or 'independent'")
         fields = (
             [self.fields]
-            if isinstance(self.fields, (Lags, HalfOffsets))
+            if isinstance(self.fields, (HalfLags, HalfOffsets))
             else list(self.fields)
         )
         if not fields:
             raise ValueError("Extension requires at least one field")
         seen = set()
         for field_ in fields:
-            if not isinstance(field_, (Lags, HalfOffsets)):
-                raise TypeError("Extension fields must be Lags or HalfOffsets")
+            if not isinstance(field_, (HalfLags, HalfOffsets)):
+                raise TypeError("Extension fields must be HalfLags or HalfOffsets")
             if field_.control in seen:
                 raise ValueError(f"duplicate extension control {field_.control!r}")
             seen.add(field_.control)
         object.__setattr__(self, "fields", tuple(fields))
 
-        damping = float(self.damping)
-        if not math.isfinite(damping) or damping <= 0.0:
-            raise ValueError("damping must be finite and positive")
+        damping, epsilon = resolve_damping(
+            self.damping, self.relative_damping, label="Extension"
+        )
         object.__setattr__(self, "damping", damping)
+        object.__setattr__(self, "relative_damping", epsilon)
 
         for key in ("lag_penalty", "offset_penalty"):
             penalty = float(getattr(self, key))
@@ -481,7 +666,7 @@ class Extension:
                 raise ValueError(f"{key} must be finite and nonnegative")
             object.__setattr__(self, key, penalty)
         lag_scale = _scale_payload(self.lag_scale, "s", "lag_scale")
-        offset_scale = _scale_payload(self.offset_scale, "m", "offset_scale")
+        offset_scale = _scale_payload(self.offset_scale, None, "offset_scale")
         for label, scale in (("lag_scale", lag_scale), ("offset_scale", offset_scale)):
             if scale is not None and (
                 not math.isfinite(scale["value"]) or scale["value"] <= 0.0
@@ -493,7 +678,7 @@ class Extension:
             raise ValueError("offset_penalty > 0 requires offset_scale")
         if lag_scale is not None:
             _convert(np.ones(1), lag_scale["units"], "s")
-        if offset_scale is not None:
+        if offset_scale is not None and offset_scale["units"] is not None:
             _convert(np.ones(1), offset_scale["units"], "m")
         object.__setattr__(self, "lag_scale", lag_scale)
         object.__setattr__(self, "offset_scale", offset_scale)
@@ -571,24 +756,47 @@ class Extension:
 
         return tuple(field_.control for field_ in self.fields)
 
-    def solver_fs(self) -> Dict[str, Any]:
-        """Return ``extension.solver`` without the ``solution``/``report`` paths."""
+    def solver_fs(
+        self, *, legacy_lags: bool = False, damping: Any = None
+    ) -> Dict[str, Any]:
+        """Return ``extension.solver`` without the ``solution``/``report`` paths.
 
-        solver: Dict[str, Any] = {
-            "damping": self.damping,
-            "relative_tolerance": self.tolerance,
-            "absolute_tolerance": self.absolute_tolerance,
-            "max_iterations": self.max_iterations,
-            "require_convergence": self.require_convergence,
-        }
+        ``legacy_lags`` doubles ``lag_scale`` for solvers that penalize the full
+        source delay ``2 * tau`` (see :meth:`HalfLags.to_fs`). ``damping`` is a
+        resolved weight ``lambda`` (or one per frequency task) for an auto
+        extension; without it an auto extension requests ``relative_damping``.
+        Sauce's ``damping`` is the amplitude ``sqrt(lambda)``.
+        """
+
+        weight = self.damping if damping is None else damping
+        solver: Dict[str, Any] = {}
+        if isinstance(weight, str):
+            solver["relative_damping"] = self.relative_damping
+        elif np.ndim(weight) == 0:
+            solver["damping"] = math.sqrt(float(weight))
+        else:
+            solver["damping"] = [math.sqrt(float(w)) for w in weight]
+        solver.update(
+            {
+                "relative_tolerance": self.tolerance,
+                "absolute_tolerance": self.absolute_tolerance,
+                "max_iterations": self.max_iterations,
+                "require_convergence": self.require_convergence,
+            }
+        )
         if self.lag_penalty > 0.0 or self.lag_scale is not None:
             solver["lag_penalty"] = self.lag_penalty
         if self.lag_scale is not None:
             solver["lag_scale"] = dict(self.lag_scale)
+            if legacy_lags:
+                solver["lag_scale"]["value"] = 2.0 * float(self.lag_scale["value"])
         if self.offset_penalty > 0.0 or self.offset_scale is not None:
             solver["offset_penalty"] = self.offset_penalty
         if self.offset_scale is not None:
-            solver["offset_scale"] = dict(self.offset_scale)
+            solver["offset_scale"] = {
+                "value": self.offset_scale["value"],
+                "units": self.offset_scale["units"] or default_units("length"),
+            }
         if self.field_scales is not None:
             solver["field_scales"] = list(self.field_scales)
         if self.gradient_checkpoints is not None:
@@ -609,19 +817,21 @@ class Extension:
         return solver
 
     def fields_fs(
-        self, ids: Optional[Mapping[str, str]] = None
+        self, ids: Optional[Mapping[str, str]] = None, *, legacy_lags: bool = False
     ) -> List[Dict[str, Any]]:
         """Return ``extension.fields`` (``ids`` maps controls to Sauce ids)."""
 
         table = dict(ids or {})
-        return [field_.to_fs(table.get(field_.control)) for field_ in self.fields]
+        return [_field_fs(f, table.get(f.control), legacy_lags) for f in self.fields]
 
-    def to_fs(self, ids: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    def to_fs(
+        self, ids: Optional[Mapping[str, str]] = None, *, legacy_lags: bool = False
+    ) -> Dict[str, Any]:
         """Return the ``fields`` and ``solver`` parts of ``fwi_operator.extension``."""
 
         payload: Dict[str, Any] = {
-            "fields": self.fields_fs(ids),
-            "solver": self.solver_fs(),
+            "fields": self.fields_fs(ids, legacy_lags=legacy_lags),
+            "solver": self.solver_fs(legacy_lags=legacy_lags),
         }
         if self.reduced_normal is not None:
             payload["reduced_normal"] = dict(self.reduced_normal)
@@ -636,21 +846,56 @@ class Extension:
             ]
         )
 
+    def _unitless_inputs(self, defaults: Any) -> Iterator[Tuple[str, str, Any]]:
+        """Yield a bare ``offset_scale`` (read in the default length)."""
+
+        yield from super()._unitless_inputs(defaults)
+        for name, units, value in self._bare_lengths():
+            yield name, _as_unit_defaults(defaults).unit_for(units), value
+
+    def _bare_lengths(self) -> Tuple[Tuple[str, str, Any], ...]:
+        """Return the ``(path, "length", value)`` inputs without units.
+
+        Paths are relative to this extension; half-offset fields report
+        their own when walked.
+        """
+
+        scale = self.offset_scale
+        if scale is None or scale.get("units") is not None:
+            return ()
+        return _assumed_inputs(("offset_scale", "length", scale["value"]))
+
     def offset_scale_meters(self) -> Optional[float]:
         if self.offset_scale is None:
             return None
-        return float(
-            _convert(
-                np.array([self.offset_scale["value"]]), self.offset_scale["units"], "m"
-            )[0]
+        units = self.offset_scale["units"] or default_units("length")
+        return float(_convert(np.array([self.offset_scale["value"]]), units, "m")[0])
+
+    def with_default_length(self, units: str) -> "Extension":
+        """Return this extension with bare lengths read in ``units``.
+
+        :class:`ExtendedProblem` binds an extension with its simulation's
+        default length (``m`` unless ``Project(units=...)`` says otherwise).
+        """
+
+        units = unit_expression(units)
+        fields = tuple(
+            f.with_default_length(units) if isinstance(f, HalfOffsets) else f
+            for f in self.fields
         )
+        scale = self.offset_scale
+        if scale is not None and scale["units"] is None:
+            scale = {"value": scale["value"], "units": units}
+        if fields == tuple(self.fields) and scale is self.offset_scale:
+            return self
+        return dataclasses.replace(self, fields=fields, offset_scale=scale)
 
     def axis_penalties(self, space: "ExtensionSpace") -> np.ndarray:
         """Return the squared axis penalty per packed tap of ``space``.
 
         ``(lag_penalty * tau / lag_scale)**2`` for lag fields and
         ``(offset_penalty * |h| / offset_scale)**2`` for offset fields, zero
-        when the penalty is off; ``damping**2`` is not included.
+        when the penalty is off; the damping weight is not included.
         """
 
         out = np.zeros(space.size, dtype=np.float64)
@@ -658,7 +903,7 @@ class Extension:
             field_ = space.field(control)
             count = space.spatial_counts[control]
             coordinates = space.axis_coordinates(control)
-            if isinstance(field_, Lags):
+            if isinstance(field_, HalfLags):
                 scale = self.lag_scale_seconds()
                 weights = (
                     np.zeros(field_.n_axis)
@@ -686,6 +931,33 @@ class Extension:
 # ---------------------------------------------------------------------------
 
 
+def _align_offsets(data: xr.DataArray, offsets: np.ndarray) -> xr.DataArray:
+    """Match whole physical rows, including repeated horizontal components."""
+    names = ("x", "y", "z") if offsets.shape[1] == 3 else ("x", "z")
+    columns = []
+    for name in names:
+        key = f"half_offset_{name}"
+        if key not in data.coords or data.coords[key].dims != ("offset",):
+            raise ValueError(f"Expected {key} along offset")
+        coord = data.coords[key]
+        columns.append(_block_magnitudes(coord.data, coord.attrs.get("units"), "m"))
+    actual = np.column_stack(columns)
+    # The exported integer index breaks ties if a physical row is repeated.
+    indices = np.arange(len(actual))
+    labels = data.coords["offset"].values if "offset" in data.coords else indices
+    if np.array_equal(labels, indices) and np.array_equal(actual, offsets):
+        return data
+    src = np.lexsort((labels, *actual.T))
+    dst = np.lexsort(offsets.T)
+    if actual.shape != offsets.shape or not np.allclose(
+        actual[src], offsets[dst], rtol=2 * float(np.finfo(np.float32).eps), atol=1e-10
+    ):
+        raise ValueError("Physical half offsets do not match the extension")
+    order = np.empty_like(src)
+    order[dst] = src
+    return data.isel(offset=order)
+
+
 class ExtensionSpace:
     """Tap space of an :class:`Extension` over the material blocks of a space.
 
@@ -702,7 +974,7 @@ class ExtensionSpace:
     def __init__(self, space: ControlSpace, fields: Any) -> None:
         if isinstance(fields, Extension):
             fields = fields.fields
-        elif isinstance(fields, (Lags, HalfOffsets)):
+        elif isinstance(fields, (HalfLags, HalfOffsets)):
             fields = [fields]
         self.space = space
         self.fields: Tuple[ExtensionField, ...] = tuple(fields)
@@ -778,7 +1050,7 @@ class ExtensionSpace:
         }
 
     def axis_coordinates(self, control: str) -> np.ndarray:
-        """Return the lags in seconds ``(n,)`` or half-offsets in meters ``(n, dim)``."""
+        """Return the half lags in seconds ``(n,)`` or half-offsets in meters ``(n, dim)``."""
 
         return self.field(control).coordinates()
 
@@ -792,11 +1064,12 @@ class ExtensionSpace:
             out.append(entry)
         return out
 
-    def fields_fs(self) -> List[Dict[str, Any]]:
+    def fields_fs(self, *, legacy_lags: bool = False) -> List[Dict[str, Any]]:
         """Return ``fwi_operator.extension.fields`` with Sauce control ids."""
 
         return [
-            field_.to_fs(self.control_ids[field_.control]) for field_ in self.fields
+            _field_fs(field_, self.control_ids[field_.control], legacy_lags)
+            for field_ in self.fields
         ]
 
     def equivalent(self, other: "ExtensionSpace") -> bool:
@@ -823,17 +1096,91 @@ class ExtensionSpace:
     def vector(self, values: Any) -> "ExtensionVector":
         return ExtensionVector(values, self)
 
-    def pack(self, fields: Mapping[str, Any]) -> "ExtensionVector":
-        """Pack ``control -> (spatial_count, n_axis)`` arrays into a vector."""
+    def _spatial_axes(self, control: str) -> Dict[str, np.ndarray]:
+        block = self.blocks[control]
+        count = self.spatial_counts[control]
+        if block.dims and block.coords and all(d in block.coords for d in block.dims):
+            axes = {d: np.asarray(block.coords[d]) for d in block.dims}
+            if np.prod([len(axis) for axis in axes.values()]) == count:
+                return axes
+        return {"coefficient": np.arange(count)}
 
+    def _labelled_field(self, control: str, data: xr.DataArray) -> np.ndarray:
+        block = self.blocks[control]
+        axes = self._spatial_axes(control)
+        units = self.space._axis_units(block)
+        field = self.field(control)
+        lag = isinstance(field, HalfLags)
+        shift = "tau" if lag else "offset"
+        rename = {
+            str(k): v.attrs["control_axis"]
+            for k, v in data.coords.items()
+            if "control_axis" in v.attrs
+        }
+        if rename:
+            data = data.rename(rename)
+        if not data.coords and all(str(d).startswith("dim_") for d in data.dims):
+            return _block_magnitudes(
+                data.data, data.attrs.get("units"), block.value_units
+            )
+        if (
+            not lag
+            and shift not in data.dims
+            and shift in data.coords
+            and data.coords[shift].ndim == 1
+        ):
+            data = data.swap_dims({data.coords[shift].dims[0]: shift})
+        if field.n_axis == 1 and shift not in data.dims:
+            data = data.expand_dims(shift)
+        if set(data.dims) != {*axes, shift}:
+            raise ValueError(f"Field {control!r} expects dimensions {(*axes, shift)}")
+        data = data.transpose(*axes, shift)
+        if data.shape != (*map(len, axes.values()), field.n_axis):
+            raise ValueError(
+                f"Field {control!r} has incompatible grid shape {data.shape}"
+            )
+        if lag:
+            axes[shift] = field.coordinates()
+            units[shift] = "s"
+        elif any(str(k).startswith("half_offset_") for k in data.coords):
+            data = _align_offsets(data, field.coordinates())
+        else:
+            axes[shift] = np.arange(field.n_axis)
+        for dim, expected in axes.items():
+            if dim in data.coords:
+                coord = data.coords[dim]
+                axis = _block_magnitudes(
+                    coord.data, coord.attrs.get("units"), units.get(dim)
+                )
+                order = _coordinate_order(axis, expected, dim)
+                if order is not None:
+                    data = data.isel({dim: order})
+        values = _block_magnitudes(
+            data.data, data.attrs.get("units"), block.value_units
+        )
+        return values.reshape(-1, field.n_axis, order="F")
+
+    def pack(self, fields: Mapping[str, Any]) -> "ExtensionVector":
+        """Pack positional arrays or align labelled fields by spatial and tap coordinates."""
         values = np.zeros(self.size, dtype=np.float64)
-        unknown = sorted(set(fields).difference(self.blocks))
-        if unknown:
-            raise KeyError(f"unknown extension field(s): {', '.join(unknown)}")
+        aliases = {name: key for key, name in self.control_ids.items()}
+        supplied = {}
+        for name, value in fields.items():
+            control = name if name in self.blocks else aliases.get(name, name)
+            if control not in self.blocks:
+                raise KeyError(f"unknown extension field(s): {name}")
+            if control in supplied:
+                raise ValueError(f"duplicate extension field {control!r}")
+            supplied[control] = value
         for control, shape in self.shapes().items():
-            if control not in fields:
+            if control not in supplied:
                 continue
-            array = np.asarray(fields[control], dtype=np.float64)
+            value = supplied[control]
+            if isinstance(value, xr.DataArray):
+                value = self._labelled_field(control, value)
+            elif is_quantity(value):
+                value = _block_magnitudes(value, None, self.blocks[control].value_units)
+            array = np.asarray(value, dtype=np.float64)
             if array.ndim == 1:
                 array = array.reshape(-1, 1)
             if array.shape != shape:
@@ -901,7 +1248,7 @@ class ExtensionVector:
         return iter(self._values.tolist())
 
     def copy(self) -> "ExtensionVector":
-        return ExtensionVector(np.array(self._values, copy=True), self.space)
+        return ExtensionVector(self._values, self.space)
 
     def _other(self, other: Any) -> Any:
         if isinstance(other, ExtensionVector):
@@ -974,45 +1321,52 @@ class ExtensionVector:
         """Return an ``xarray.Dataset`` with one array per control.
 
         Dimensions are the block's coordinate dimensions (or ``coefficient``)
-        times ``lag`` (seconds) or ``offset`` (index, with the half-offset
-        vectors in meters as the ``half_offset`` coordinate).
+        times ``tau`` (half lags in seconds) or ``offset`` (index). Half-offset
+        vector components in meters are ``half_offset_x`` and ``half_offset_z``
+        (and ``half_offset_y`` in 3D) coordinates along ``offset``; for example
+        ``image.swap_dims(offset="half_offset_x")`` indexes a horizontal gather.
         """
 
-        import xarray as xr
-
-        arrays: Dict[str, Any] = {}
+        arrays: Dict[str, xr.DataArray] = {}
         for control, values in self.fields().items():
             block = self.space.blocks[control]
             field_ = self.space.field(control)
-            count = values.shape[0]
-            dims: List[str] = []
-            coords: Dict[str, Any] = {}
-            shape: List[int] = []
-            block_coords = block.coords or {}
-            if block.dims and all(d in block_coords for d in block.dims):
-                sizes = [int(np.asarray(block_coords[d]).size) for d in block.dims]
-                if int(np.prod(sizes)) == count:
-                    dims = list(block.dims)
-                    shape = sizes
-                    coords = {d: np.asarray(block_coords[d]) for d in block.dims}
-            if not dims:
-                dims, shape = ["coefficient"], [count]
-                coords = {"coefficient": np.arange(count)}
+            spatial = self.space._spatial_axes(control)
+            dims = list(spatial)
+            shape = [len(v) for v in spatial.values()]
+            coords: Dict[str, Any] = dict(spatial)
             axis = field_.axis
-            if isinstance(field_, Lags):
-                coords[axis] = field_.coordinates()
+            if isinstance(field_, HalfLags):
+                axis = "tau"
+                coords[axis] = (
+                    axis,
+                    field_.coordinates(),
+                    {"units": "s", "long_name": "half time lag"},
+                )
             else:
                 offsets = field_.coordinates()
                 coords[axis] = np.arange(field_.n_axis)
-                coords["half_offset"] = ((axis, "component"), offsets)
+                names = ("x", "y", "z") if offsets.shape[1] == 3 else ("x", "z")
+                for name, component in zip(names, offsets.T):
+                    coords[f"half_offset_{name}"] = (
+                        axis,
+                        component,
+                        {"units": "m", "long_name": f"half offset {name}"},
+                    )
             data = values.reshape(shape + [field_.n_axis], order="F")
-            arrays[self.space.control_ids[control]] = xr.DataArray(
+            array = xr.DataArray(
                 data,
                 dims=dims + [axis],
                 coords=coords,
                 name=self.space.control_ids[control],
             )
-        return xr.Dataset(arrays)
+            for dim, unit in self.space.space._axis_units(block).items():
+                if dim in spatial:
+                    array.coords[dim].attrs["units"] = unit
+            if block.value_units:
+                array.attrs["coefficient_units"] = block.value_units
+            arrays[self.space.control_ids[control]] = array
+        return _control_dataset(arrays)
 
     def to_file(
         self,
@@ -1230,14 +1584,14 @@ class ExtensionLinearization:
         self.covector = covector
         self._objective_states: Optional[List[ObjectiveState]] = None
         self._data_space: Optional[DataSpace] = None
-        self._solutions: Optional[
-            List[Tuple[ExtensionVector, ExtensionSolveReport]]
-        ] = None
+        self._solution_vectors: Dict[int, ExtensionVector] = {}
+        self._solution_job: Optional[FWIOperatorJob] = None
+        self._solve_reports: Optional[List[ExtensionSolveReport]] = None
         self._gradient: Optional[ControlVector] = None
         self._jacobian: Optional[ExtensionJacobian] = None
         self._tap_normal: Optional[ExtensionNormal] = None
         self._normal: Optional[ReducedNormal] = None
-        self._ops: Dict[Tuple[str, str], Any] = {}
+        self._ops: Dict[str, OrderedDict[str, Any]] = {}
         self._counter = itertools.count(1)
 
     def __repr__(self) -> str:
@@ -1282,10 +1636,23 @@ class ExtensionLinearization:
     def _solve(self, *, model_gradient: bool = False, **options: Any) -> FWIOperatorJob:
         """Run the shared-band fit, or explicitly requested independent fits."""
 
+        record = self.problem._damping_record(self.state)
+        if self.extension.damping == AUTO and record is None:
+            if not self.view._solver_supports(INNER_FIT_RELATIVE_DAMPING):
+                raise ValueError(
+                    "Extension(damping='auto') needs a solver with "
+                    f"{INNER_FIT_RELATIVE_DAMPING!r}; pass an explicit damping"
+                )
         extension: dict[str, Any] = {
-            "fields": self.extension_space.fields_fs(),
+            "fields": self.extension_space.fields_fs(
+                legacy_lags=self.problem._uses_legacy_lags()
+            ),
+            "cache_solution": True,
             "solver": {
-                **self.extension.solver_fs(),
+                **self.extension.solver_fs(
+                    legacy_lags=self.problem._uses_legacy_lags(),
+                    damping=None if record is None else record["lambda"],
+                ),
                 "solution": "taps.h5",
                 "report": "inner_solve.json",
             },
@@ -1296,14 +1663,44 @@ class ExtensionLinearization:
             "solve", extension=extension, model_gradient=model_gradient, **options
         )
         self.view._run_job(job)
+        if self.extension.damping == AUTO and record is None:
+            self._freeze_damping(job)
         return job
 
-    def _read_solutions(
-        self, job: FWIOperatorJob
-    ) -> List[Tuple[ExtensionVector, ExtensionSolveReport]]:
-        out = []
+    def _freeze_damping(self, job: FWIOperatorJob) -> None:
+        """Freeze the stage's auto damping from the first solve's reports."""
+
+        raw = [
+            json.loads(job.extension_report_file(task).read_text())
+            for task in range(1, job.n_tasks + 1)
+        ]
+        weights = [float(r["damping_weight"]) for r in raw]
+        scales = [float(r["normal_scale"]) for r in raw]
+        actions = [int(r.get("normal_scale_actions", 0)) for r in raw]
+        common = self.shared_frequency_fit or len(raw) == 1
+        self.problem._damping_store.freeze(
+            self.problem._stage_key(),
+            self.state,
+            {
+                "lambda": weights[0] if common else weights,
+                "relative_damping": self.extension.relative_damping,
+                "normal_scale": scales[0] if common else scales,
+                "normal_actions": actions[0] if common else sum(actions),
+                "source": "estimated",
+            },
+        )
+
+    def _remember_fit(self, job: FWIOperatorJob) -> None:
+        """Keep reports available without downloading the fitted models."""
+        reports = []
         for task in range(1, job.n_tasks + 1):
             report = ExtensionSolveReport.load(job.extension_report_file(task))
+            if (report.fingerprint, report.baseline) != self.extension_fingerprints[
+                task - 1
+            ]:
+                raise ValueError(
+                    f"Extension solve report for task {task} has different shifts or saved state"
+                )
             if (
                 self.shared_frequency_fit
                 and report.raw.get("scope") != "frequency_band"
@@ -1311,28 +1708,34 @@ class ExtensionLinearization:
                 raise RuntimeError(
                     "Solver did not produce the requested shared-frequency fit"
                 )
-            taps = ExtensionVector.from_file(
-                job.extension_solution_file(task), self.extension_space
-            )
-            if self.extension.require_convergence and not report.converged:
-                raise RuntimeError(
+            if not report.converged:
+                message = (
                     f"extension inner solve of task {task} "
                     f"({self.frequencies[task - 1]} Hz) did not converge after "
                     f"{report.iterations} iterations"
+                    + _unconverged_detail(report, self.extension)
                 )
-            out.append((taps, report))
-        return out
+                if self.extension.require_convergence:
+                    raise RuntimeError(message)
+                warnings.warn(
+                    message + "; continuing because require_convergence=False "
+                    "(a background gradient is then the fixed-tap gradient)",
+                    RuntimeWarning,
+                    stacklevel=4,
+                )
+            reports.append(report)
+        self._solution_job = job
+        self._solve_reports = reports
+        self._solution_vectors.clear()
 
     def _ensure_solved(self, *, gradient: bool) -> None:
         if gradient:
-            if self._gradient is not None:
-                return
-            job = self._solve(model_gradient=True, covector="gradient.h5")
-            self._solutions = self._read_solutions(job)
-            self._gradient = self._reduce(job, weighted=True)
-            return
-        if self._solutions is None:
-            self._solutions = self._read_solutions(self._solve())
+            if self._gradient is None:
+                job = self._solve(model_gradient=True, covector="gradient.h5")
+                self._remember_fit(job)
+                self._gradient = self._model_result(job)._as_gradient()
+        elif self._solve_reports is None:
+            self._remember_fit(self._solve())
 
     @property
     def shared_frequency_fit(self) -> bool:
@@ -1341,13 +1744,49 @@ class ExtensionLinearization:
             len(self.frequencies) > 1 or np.any(self.frequency_weights != 1.0)
         )
 
+    def _fitted_taps(self, task: int) -> ExtensionVector:
+        """Read a requested fit once. Shared solves only need one copy."""
+        from frequensolve.simulation.artifact_contract import ArtifactRequest
+
+        job = self._solution_job
+        assert job is not None
+        common = self.shared_frequency_fit and len(self.frequencies) > 1
+        if common:
+            task = 1
+        if task in self._solution_vectors:
+            return self._solution_vectors[task]
+        site = self.view.site
+        if not self._solution_vectors and hasattr(site, "fetch_artifacts"):
+            site.fetch_artifacts(
+                job,
+                requests=(
+                    ArtifactRequest(role="model_extension_solution", retention="cache"),
+                ),
+                include_defaults=False,
+            )
+        stored = ExtensionVectorFile.read(job.extension_solution_file(task))
+        if (
+            stored.role != "tangent"
+            or (stored.fingerprint, stored.baseline)
+            != self.extension_fingerprints[task - 1]
+        ):
+            raise ValueError(
+                f"Fitted extension for task {task} has a different role, shifts or saved state"
+            )
+        vector = ExtensionVector.from_file(stored, self.extension_space)
+        if common:
+            # All task reports reference this one fit. Use copy() for writable taps.
+            vector.values.setflags(write=False)
+        self._solution_vectors[task] = vector
+        return vector
+
     @property
     def solutions(self) -> List[Tuple[ExtensionVector, ExtensionSolveReport]]:
-        """Return ``(taps, report)`` per frequency task (runs ``solve`` once)."""
-
-        self._ensure_solved(gradient=False)
-        assert self._solutions is not None
-        return list(self._solutions)
+        """Return each task's report with its fit. Shared fits use one read-only vector."""
+        return [
+            (self._fitted_taps(task), report)
+            for task, report in enumerate(self.solve_reports, 1)
+        ]
 
     @property
     def taps(self) -> List[ExtensionVector]:
@@ -1355,7 +1794,9 @@ class ExtensionLinearization:
 
     @property
     def solve_reports(self) -> List[ExtensionSolveReport]:
-        return [report for _, report in self.solutions]
+        self._ensure_solved(gradient=False)
+        assert self._solve_reports is not None
+        return list(self._solve_reports)
 
     @property
     def converged(self) -> bool:
@@ -1483,10 +1924,16 @@ class ExtensionLinearization:
         return path
 
     def _memo(self, action: str, digest: str, compute: Callable[[], Any]) -> Any:
-        key = (action, digest)
-        if key not in self._ops:
-            self._ops[key] = compute()
-        return self._ops[key]
+        # A Krylov solve may use many distinct directions at a fixed model.
+        # Bound each action separately so adjoints do not evict forward work.
+        recent = self._ops.setdefault(action, OrderedDict())
+        if digest in recent:
+            recent.move_to_end(digest)
+        else:
+            recent[digest] = compute()
+            if len(recent) > self.view.cache.capacity:
+                recent.popitem(last=False)
+        return recent[digest]
 
     def _action_job(self, action: str, **options: Any) -> FWIOperatorJob:
         """Build the one ``action`` job over every saved task of this point.
@@ -1497,6 +1944,13 @@ class ExtensionLinearization:
 
         view = self.view
         view._sync_simulation(self.state)
+        if action in {"vjp", "normal"} or options.get("covector") is not None:
+            weights = (
+                np.ones(len(self.frequencies))
+                if action == "vjp"
+                else self.frequency_weights
+            )
+            options["extension"]["stack_weights"] = weights.tolist()
         state = (
             self.job.state_file(1)
             if len(self.frequencies) == 1
@@ -1551,20 +2005,20 @@ class ExtensionLinearization:
             ).write(path)
         return stem
 
-    def _reduce(self, job: FWIOperatorJob, *, weighted: bool) -> ControlVector:
-        weights = self.frequency_weights.tolist() if weighted else [1.0] * job.n_tasks
-        return _control_vector_from_file(reduce_covectors(job, weights), self.space)
+    def _model_result(self, job: FWIOperatorJob) -> ControlVector:
+        path = _packed_covector(
+            job,
+            self.manifests,
+            registries=[registry for _, registry in self.task_fingerprints],
+        )
+        return _control_vector_from_file(
+            ControlVectorFile.read(path, native=True), self.space
+        )
 
-    def _reduce_taps(self, job: FWIOperatorJob, *, weighted: bool) -> ExtensionVector:
-        total = self.extension_space.zeros()
-        for task in range(1, job.n_tasks + 1):
-            part = ExtensionVector.from_file(
-                job.extension_covector_file(task), self.extension_space
-            )
-            if weighted:
-                part = part * float(self.frequency_weights[task - 1])
-            total = total + part
-        return total
+    def _tap_result(self, job: FWIOperatorJob) -> ExtensionVector:
+        return ExtensionVector.from_file(
+            _packed_covector(job, self.manifests), self.extension_space
+        )
 
     def weight_data(self, r: Any) -> DataVector:
         """Return ``W r`` (the per-frequency objective weights applied)."""
@@ -1588,7 +2042,9 @@ class ExtensionLinearization:
             job = self._action_job(
                 "jvp",
                 extension={
-                    "fields": self.extension_space.fields_fs(),
+                    "fields": self.extension_space.fields_fs(
+                        legacy_lags=self.problem._uses_legacy_lags()
+                    ),
                     "direction": self._tap_stem(taps, directory),
                 },
                 objective_vector="jvp.json",
@@ -1622,13 +2078,15 @@ class ExtensionLinearization:
             job = self._action_job(
                 "vjp",
                 extension={
-                    "fields": self.extension_space.fields_fs(),
+                    "fields": self.extension_space.fields_fs(
+                        legacy_lags=self.problem._uses_legacy_lags()
+                    ),
                     "covector": "vjp.h5",
                 },
                 objective_vector=stem,
             )
             self.view._run_job(job)
-            return self._reduce_taps(job, weighted=False)
+            return self._tap_result(job)
 
         return self._memo("vjp", _digest(dual.values), compute)
 
@@ -1642,13 +2100,15 @@ class ExtensionLinearization:
             job = self._action_job(
                 "normal",
                 extension={
-                    "fields": self.extension_space.fields_fs(),
+                    "fields": self.extension_space.fields_fs(
+                        legacy_lags=self.problem._uses_legacy_lags()
+                    ),
                     "direction": self._tap_stem(taps, directory),
                     "covector": "normal.h5",
                 },
             )
             self.view._run_job(job)
-            return self._reduce_taps(job, weighted=True)
+            return self._tap_result(job)
 
         return self._memo("normal", _digest(taps.values), compute)
 
@@ -1677,9 +2137,9 @@ class ExtensionLinearization:
                         f"reduced normal action of task {task} "
                         f"({self.frequencies[task - 1]} Hz) did not converge"
                     )
-            if self._solutions is None:
-                self._solutions = self._read_solutions(job)
-            return self._reduce(job, weighted=True)
+            if self._solution_job is None:
+                self._remember_fit(job)
+            return self._model_result(job)
 
         return self._memo("reduced_normal", _digest(direction.values), compute)
 
@@ -1704,15 +2164,38 @@ class ExtendedProblem:
         extension: Extension,
         *,
         _cache: Optional[Dict[str, ExtensionLinearization]] = None,
+        _damping_store: Optional[DampingStore] = None,
     ) -> None:
         if not isinstance(extension, Extension):
             raise TypeError("extension must be an Extension")
         self._problem = problem
-        self.extension = extension
+        # The authored extension keeps its bare lengths for check_units; the
+        # bound one reads them in the simulation's default length.
+        self._authored_extension = extension
+        self.extension = extension.with_default_length(
+            simulation_default_units(problem.simulation, "length")
+        )
+        self._assumed_units = _assumed_inputs(
+            *(
+                (f"extension.fields[{i}].half_offsets", "length", f.half_offsets)
+                for i, f in enumerate(extension.fields)
+                if isinstance(f, HalfOffsets) and f.units is None
+            ),
+            *(
+                (f"extension.{name}", dimension, value)
+                for name, dimension, value in extension._bare_lengths()
+            ),
+        )
+        self._damping_store = (
+            DampingStore(Path(problem.workdir) / "extension")
+            if _damping_store is None
+            else _damping_store
+        )
         self._extension_space: Optional[ExtensionSpace] = None
         self._cache: Dict[str, ExtensionLinearization] = (
             {} if _cache is None else _cache
         )
+        self._legacy_lags: Optional[bool] = None
         report = self.capabilities()
         if report["errors"]:
             raise ValueError(
@@ -1840,8 +2323,87 @@ class ExtendedProblem:
         """Return a stage view (see :meth:`ImagingProblem.restrict`) with the extension."""
 
         return ExtendedProblem(
-            self._problem.restrict(*args, **kwargs), self.extension, _cache=self._cache
+            self._problem.restrict(*args, **kwargs),
+            self._authored_extension,
+            _cache=self._cache,
+            _damping_store=self._damping_store,
         )
+
+    def check_units(self) -> Any:
+        """Find inputs of this problem given as bare numbers, the extension's included."""
+
+        from .problem import _check_authored
+
+        return _check_authored(
+            (
+                ("extension", self._authored_extension),
+                *self._problem._authored_inputs(),
+            ),
+            self.simulation,
+        )
+
+    # -- damping ----------------------------------------------------------------
+
+    def _stage_key(self) -> str:
+        """Identity of the inner normal: data, frequencies, weights and taps."""
+
+        identity = {
+            key: value
+            for key, value in self._problem.identity().items()
+            if key not in OUTER_IDENTITY
+        }
+        extension = self.extension
+        return fingerprint(
+            **identity,
+            fields=extension.fields_fs(),
+            field_scales=extension.field_scales,
+            frequency_coupling=extension.frequency_coupling,
+            relative_damping=extension.relative_damping,
+            rule="extension_lanczos_largest",
+        )
+
+    def _damping_record(self, state: Optional[ControlState]) -> Any:
+        """Return this stage's frozen auto record (``None`` before its first solve)."""
+
+        if self.extension.damping != AUTO:
+            return None
+        return self._damping_store.lookup(self._stage_key(), state)
+
+    @property
+    def inner_damping(self) -> Optional[Dict[str, Any]]:
+        """Return the inner fit's damping weight ``lambda`` and how it was obtained.
+
+        ``{"lambda", "source": "explicit"}`` for a number. For ``damping="auto"``:
+        ``lambda`` (one value, or one per frequency for independent fits),
+        ``relative_damping``, ``normal_scale`` (Sauce's Lanczos estimate of the
+        largest eigenvalue of the inner normal), the estimate's
+        ``normal_actions`` and ``source`` ``"estimated"``, ``"stored"`` (reused
+        from ``<workdir>/extension/damping.json``) or ``"checkpoint"``; ``None``
+        until the stage's first solve.
+        """
+
+        if self.extension.damping != AUTO:
+            return {"lambda": self.extension.damping, "source": "explicit"}
+        record = self._damping_store.frozen.get(self._stage_key())
+        return None if record is None else dict(record)
+
+    def _checkpoint_record(self) -> Dict[str, Any]:
+        """Return the stage's frozen damping, recorded in FWI checkpoints."""
+
+        return checkpoint_record(
+            "extension",
+            self.extension.damping,
+            self.extension.relative_damping,
+            self._damping_store.frozen.get(self._stage_key()),
+        )
+
+    def _restore_checkpoint_record(self, recorded: Any) -> None:
+        """Reuse the checkpoint's frozen damping instead of estimating it again."""
+
+        record = restore_record("extension", self.extension.relative_damping, recorded)
+        if record is not None:
+            self._damping_store.pin(self._stage_key(), record)
+            self._cache.clear()
 
     def with_misfit(self, misfit: Any = None, *, loss: Any = None) -> "ExtendedProblem":
         return self.restrict(misfit=misfit, loss=loss)
@@ -1856,6 +2418,18 @@ class ExtendedProblem:
 
     def is_authored(self, state: Optional[ControlState] = None) -> bool:
         return self._problem.is_authored(state)
+
+    def _uses_legacy_lags(self) -> bool:
+        """Whether the solver predates symmetric ``half_lags`` requests.
+
+        Temporary (2026-12): FS_v0.9.0 and older read full-delay ``lags``; the
+        request then carries ``2 * tau`` (see :meth:`HalfLags.to_fs`). Remove
+        once those solvers are retired.
+        """
+
+        if self._legacy_lags is None:
+            self._legacy_lags = not self._problem._solver_supports(EXTENSION_HALF_LAGS)
+        return self._legacy_lags
 
     # -- capabilities ---------------------------------------------------------
 
@@ -1958,7 +2532,7 @@ class ExtendedProblem:
     ) -> FWIOperatorJob:
         problem = self._problem
         shared = problem._shared
-        return FWIOperatorJob(
+        job = FWIOperatorJob(
             shared.backend.job_name("xlinearize"),
             shared.simulation,
             list(problem.frequencies),
@@ -1973,11 +2547,17 @@ class ExtendedProblem:
             min_support=problem.min_support,
             misfit=problem._misfit_payload,
             extension={
-                "fields": self.extension_space.fields_fs(),
+                "fields": self.extension_space.fields_fs(
+                    legacy_lags=self._uses_legacy_lags()
+                ),
                 "manifest": "extension.json",
                 "covector": "residual.h5",
+                "stack_weights": _weights(self, len(problem.frequencies)).tolist(),
             },
         )
+        # The request carries the bound lengths; report the authored bare ones.
+        job._assumed_units = (*job._assumed_units, *self._assumed_units)
+        return job
 
     def _linearize_state(self, state: Optional[ControlState]) -> ExtensionLinearization:
         problem = self._problem
@@ -2023,10 +2603,7 @@ class ExtendedProblem:
 
         reports = read_report(job)
         manifest_stem = job.extension_manifest_file()
-        covector_stem = job.extension_covector_file()
         manifests: List[ExtensionManifest] = []
-        weights = _weights(self, len(reports))
-        covector = self.extension_space.zeros()
         for task in range(1, len(reports) + 1):
             path = _task_file(manifest_stem, task)
             if len(reports) == 1 and not path.is_file():
@@ -2038,10 +2615,9 @@ class ExtendedProblem:
             manifest = ExtensionManifest.load(path)
             manifest.check(self.extension_space, path)
             manifests.append(manifest)
-            part_path = _task_file(covector_stem, task)
-            if part_path.is_file():
-                part = ExtensionVector.from_file(part_path, self.extension_space)
-                covector = covector + part * float(weights[task - 1])
+        covector = ExtensionVector.from_file(
+            _packed_covector(job, manifests), self.extension_space
+        )
         assert shared.manifest is not None
         state_fp = next(
             (r.state_fingerprint for r in reports if r.state_fingerprint), None
@@ -2102,8 +2678,8 @@ class ExtendedProblem:
         """Return ``(taps, report)`` of the inner solve per frequency task.
 
         One ``solve`` job carries every frequency of the view; Sauce solves
-        one common tap vector by default and writes task-suffixed copies with
-        their individual state identities, returned here in frequency order.
+        one common tap vector by default. Each frequency has its own report
+        and references the same read-only taps. Use ``taps.copy()`` to edit.
         Explicit ``frequency_coupling="independent"`` fits each task separately.
         """
 
@@ -2112,25 +2688,28 @@ class ExtendedProblem:
     def solve(self, v: Any = None) -> Tuple[ExtensionVector, ExtensionSolveReport]:
         """Return the common taps and band report, or a single-frequency fit.
 
+        Shared multi-frequency taps are read-only. Use ``taps.copy()`` to edit.
         Independent multi-frequency fits have no single answer: use
         :meth:`solve_all` or restrict the view to one frequency.
         """
 
-        solutions = self.solve_all(v)
+        if (
+            self.extension.frequency_coupling == "independent"
+            and len(self.frequencies) != 1
+        ):
+            raise ValueError(
+                f"solve() needs a single-frequency view ({len(self.frequencies)} tasks); "
+                "use solve_all() or restrict(frequencies=[...])"
+            )
+        linearization = self.linearize(v)
+        report = linearization.solve_reports[0]
         if self.extension.frequency_coupling == "shared":
-            linearization = self.linearize(v)
             report = dataclasses.replace(
-                solutions[0][1],
+                report,
                 reduced_objective=linearization.value,
                 data_objective=linearization.report.get("data_objective"),
             )
-            return solutions[0][0], report
-        if len(solutions) != 1:
-            raise ValueError(
-                f"solve() needs a single-frequency view ({len(solutions)} tasks); "
-                "use solve_all() or restrict(frequencies=[...])"
-            )
-        return solutions[0]
+        return linearization._fitted_taps(1), report
 
     def value(self, v: Any = None) -> float:
         """Return the reduced objective at ``v``."""
@@ -2188,7 +2767,7 @@ class ExtendedProblem:
         *,
         seed: int = 0,
         steps: Sequence[float] = (1.0e-1, 3.0e-2, 1.0e-2, 3.0e-3),
-        tolerance: float = 1.0e-8,
+        tolerance: Optional[float] = None,
         taylor: bool = True,
     ) -> Dict[str, Any]:
         """Run adjoint, normal and reduced-normal symmetry tests at ``v``.
@@ -2196,9 +2775,13 @@ class ExtendedProblem:
         Returns ``adjoint`` (``<B t, r>_Re`` versus ``<t, B^H r>``), ``normal``
         (``tap_normal @ t`` versus ``B^H W B t``), ``reduced_normal``
         (symmetry ``<H a, b>`` versus ``<a, H b>``), optionally ``taylor``
-        on ``value`` / ``gradient``, and ``passed``.
+        on ``value`` / ``gradient``, ``passed`` and the ``tolerance`` used.
+        ``tolerance`` (relative) defaults to :func:`~frequensolve.imaging.operators.adjoint_test_tolerance`
+        of the simulation's solver.
         """
 
+        if tolerance is None:
+            tolerance = adjoint_test_tolerance(self._problem.simulation)
         lin = self.linearize(v, gradient=taylor)
         B = lin.jacobian
         t = lin.extension_space.random(seed)
@@ -2228,6 +2811,7 @@ class ExtendedProblem:
         }
         report: Dict[str, Any] = {
             "fingerprint": lin.fingerprint,
+            "tolerance": tolerance,
             "adjoint": adjoint,
             "normal": normal,
             "reduced_normal": reduced,

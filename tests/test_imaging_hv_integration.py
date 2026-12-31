@@ -1,5 +1,8 @@
 """HV first-order SDK path against a native acoustic material derivative."""
 
+import os
+from pathlib import Path
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -7,18 +10,41 @@ import xarray as xr
 from frequensolve import imaging as im
 from frequensolve.mesh import BoundaryCondition, BoundaryConditions
 from frequensolve.model.layered import LayeredModel
+from frequensolve.orchestrator.sites.base import RunFailedError
 from frequensolve.orchestrator.sites.local import LocalSite
 from frequensolve.project import Project
 from frequensolve.seismic import SourceSignature, TabulatedSpectrum
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
 from frequensolve.units import ureg
+from tests.native_solver_fixture import native_candidate_solver
 from tests.test_imaging_integration import _executable, _simulation
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(600)]
 
 
+def test_stock_solver_rejects_hv(tmp_path):
+    solver = _executable()
+    with native_candidate_solver(solver):
+        _exercise_hv(tmp_path, False, False, solver, expect_rejection=True)
+
+
 @pytest.mark.parametrize("curved,meshed", [(False, False), (True, False), (True, True)])
 def test_hv_native_gradient_and_frequency_weight(tmp_path, curved, meshed):
+    capable_path = os.environ.get("FREQUENSOLVE_HV_TEST_EXECUTABLE")
+    if not capable_path:
+        pytest.skip("Set FREQUENSOLVE_HV_TEST_EXECUTABLE to test the H/V prototype")
+
+    capable = Path(capable_path)
+    with (
+        native_candidate_solver(_executable()) as stock,
+        native_candidate_solver(capable) as hv,
+    ):
+        assert (hv.version, hv.git_commit) == (stock.version, stock.git_commit)
+        assert hv.build_id != stock.build_id
+        _exercise_hv(tmp_path, curved, meshed, capable)
+
+
+def _exercise_hv(tmp_path, curved, meshed, solver, *, expect_rejection=False):
     project = Project(name="hv", path=tmp_path / "project", load_if_exists=False)
     truth = _simulation(project, "truth", 2.5, source_kind="pressure_monopole")
     initial = _simulation(project, "initial", 2.2, source_kind="pressure_monopole")
@@ -59,7 +85,9 @@ def test_hv_native_gradient_and_frequency_weight(tmp_path, curved, meshed):
             ]
         )
         sim.mesh.set_adapt(elems_per_wave=0.05, order=3, adapt_order=False)
-        sim += Discretization(method="Galerkin", form_execution="compiled")
+        sim += Discretization._from_native(
+            {"method": "Galerkin", "form_execution": "compiled"}
+        )
         sim += SolverConfig(
             grids=1,
             tolerance=1e-10,
@@ -72,7 +100,7 @@ def test_hv_native_gradient_and_frequency_weight(tmp_path, curved, meshed):
         )
         sim.save()
     with LocalSite(
-        solver=_executable(),
+        solver=solver,
         n_workers=1,
         threads_per_worker=2,
         shutdown_on_completion=False,
@@ -119,6 +147,13 @@ def test_hv_native_gradient_and_frequency_weight(tmp_path, curved, meshed):
             )
         )
         x = hv.vector().values.copy()
+        if expect_rejection:
+            with pytest.raises(
+                RunFailedError,
+                match="HV objective requires a build with FS_ENABLE_HV=1",
+            ):
+                hv.linearize(x)
+            return
         lin = hv.linearize(x)
         assert lin.value > 0
         assert np.isfinite(lin.gradient.values).all()

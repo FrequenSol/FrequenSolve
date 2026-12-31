@@ -12,8 +12,9 @@ FrequenSolve uses Stampede3 as a remote execution site. The normal setup is:
 
 Installing the Python package does not install or license the solver. Obtain
 the Stampede3 solver installation path from the FrequenSol administrator
-before trying to submit a job. The built-in site preset supplies the standard
-runtime modules; a different solver build may require an explicit override.
+before trying to submit a job. A solver installation that ships its runtime
+script selects its own compiler, MPI, and GPU runtime; for one without, the
+built-in site preset supplies the standard runtime modules.
 
 Prerequisites
 -------------
@@ -83,7 +84,11 @@ Enter your TACC username when prompted. The command writes
 ``~/.frequensolve/site.toml`` with conservative ``skx-dev`` defaults. Shared
 machine settings come from the packaged ``stampede3`` preset, including the
 login host, ``ibrun``, partition shapes, and the modules ``intel/25.1``,
-``impi/21.15``, ``petsc/3.23``, and ``phdf5``.
+``impi/21.15``, ``petsc/3.23``, and ``phdf5``. Those modules serve solver
+installations without a runtime script. An installation that ships
+``runtime/env.sh`` next to ``FS_seismic``, such as a GCC build, runs with the
+toolchain it was built with instead; ``frequensolve site check`` prints the
+runtime in use.
 
 The profile does not need explicit ``credential``, ``ssh_key``, ``hostname``,
 ``modules``, or partition-shape entries. It contains no password, private key,
@@ -223,11 +228,12 @@ same time get separate stacks, and each frequency's rank count accounts for the
 allows up to four ``pvc`` nodes and 48 hours per job; TACC also limits each user
 to two running ``pvc`` jobs.
 
-Ranks exchange data directly between GPU stacks through GPU-aware Intel MPI:
-the preset's ``pvc`` environment enables Intel MPI's GPU support with a
-compatible runtime, and the solver uses it whenever it is on. To stage the
-exchanges through host memory instead, add ``FS_CUDA_AWARE_MPI = "0"`` to the
-profile's ``[sites.stampede3.environment]`` table.
+With GPU-aware Intel MPI, the solver passes GPU buffers to MPI. The
+``pvc`` preset sets ``I_MPI_OFFLOAD_PIPELINE=0`` after loading either the
+solver runtime or the fallback modules. This avoids a stall during concurrent
+multi-node halo exchanges. Local GPU communication stays enabled. MPI may
+still use host memory internally between nodes. Explicit site environment
+values take precedence.
 
 To keep a job on the CPU of a ``pvc`` node, for example to compare results,
 disable the GPU solve before saving the simulation:

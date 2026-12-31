@@ -219,6 +219,9 @@ class JobRemoteMixin:
         _frozen_staged_provenance: Dict[str, Dict[str, Any]]
         _cloud_staged_job_payload: Dict[str, Any]
         _cloud_saved_plan_inputs: bool
+        _cloud_project_prefix: str
+        _cloud_legacy_project_name: str
+        _cloud_legacy_owner: tuple[str, str]
         _cloud_result_run_id: str
         _cloud_output_identity: str
         _frozen_artifact_fingerprints: Optional[Dict[str, str]]
@@ -269,7 +272,10 @@ class JobRemoteMixin:
         def _write_json_file(path: Path, payload: Dict[str, Any]) -> None: ...
 
     def save(self) -> Path:
-        """Save the simulation and project-relative job JSON to disk.
+        """Save the simulation, project-relative job JSON and project JSON.
+
+        The project JSON lists the job's simulation, so ``Project.load`` can
+        reopen a saved job before it is submitted.
 
         Returns:
             Path to the saved local job JSON.
@@ -304,7 +310,33 @@ class JobRemoteMixin:
         ctx.store.prune_unreferenced(data)
         if ctx.store.path.exists():
             compact_hdf5_file(ctx.store.path)
+        project = getattr(self.simulation, "_project", None)
+        if project is not None and hasattr(project, "_save_for_submission"):
+            project._save_for_submission()
         return file
+
+    @staticmethod
+    def _use_run_image_directory(
+        site: str, data: Dict[str, Any], layout: "JobLayout"
+    ) -> None:
+        """Keep the solver's output and task receipts under the same managed result root."""
+        if site != "AWSSite" or data.get("_type") != "ImageKernelJob":
+            return
+        image = data.get("Imaging")
+        if not isinstance(image, dict) or not image.get("save_path"):
+            return
+        legacy = data.get("Image")
+        if legacy is not None and legacy != image:
+            return
+        results = layout.result_dir.relative_to(layout.project)
+        if image["save_path"] != (results / "imaging").as_posix():
+            # Strict retries use the staged descriptor verbatim. Both paths
+            # resolve below the remote project, including for a custom directory.
+            data["result_path"] = results.as_posix()
+            return
+        del image["save_path"]
+        if isinstance(legacy, dict) and legacy is not image:
+            del legacy["save_path"]
 
     def save_for_remote(
         self,
@@ -349,6 +381,7 @@ class JobRemoteMixin:
             target=remote_layout,
             source_projects=source_projects,
         )
+        self._use_run_image_directory(site, data, local_layout)
         external_root = self._external_input_root(remote_layout)
         external = list(
             self._external_input_locations(
@@ -581,6 +614,9 @@ class JobRemoteMixin:
                         local_layout, local_job
                     ),
                 )
+                # Older staged jobs contain the explicit default. Keep their identities valid.
+                if staged_job != expected_job:
+                    self._use_run_image_directory(site, expected_job, local_layout)
                 expected_simulation = self._map_payload_project_roots(
                     local_simulation,
                     source_projects=self._remote_source_projects(
@@ -1241,7 +1277,7 @@ class JobRemoteMixin:
         """Yield operation inputs of the sections held directly by ``value``."""
 
         for section, input_keys in (
-            ("control_sensitivities", ("direction", "current", "input")),
+            ("control_sensitivities", ("direction", "current", "input", "observed")),
             ("Image", ("direction",)),
         ):
             config = value.get(section)

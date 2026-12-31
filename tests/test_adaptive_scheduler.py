@@ -581,6 +581,17 @@ def _write_job(tmp_path):
     return job
 
 
+def test_result_path_matches_native_launch_directory(tmp_path, monkeypatch):
+    scheduler = _load_scheduler_module()
+    monkeypatch.chdir(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    job = _write_job(project)
+    assert scheduler._job_result_path(job) == project / "results"
+    (tmp_path / "results").mkdir()
+    assert scheduler._job_result_path(job).resolve() == tmp_path / "results"
+
+
 def _write_error_json(tmp_path, relative, message, *, mtime=None):
     path = tmp_path / "results" / "_fs_run" / relative / "error.json"
     path.parent.mkdir(parents=True, exist_ok=True)

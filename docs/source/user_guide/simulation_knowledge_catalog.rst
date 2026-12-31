@@ -116,9 +116,10 @@ The first fully curated path is a known-small 2D acoustic setup:
    print(starter.setup)
    print(starter.limitations)
 
-``starter.setup`` contains every authoring section used by the tested
-:doc:`../quickstart`: project, simulation, layered model, mesh, boundaries,
-acquisition, discretization, solver settings, and one frequency-domain job.
+The :doc:`../quickstart` uses the same project, simulation, layered model,
+mesh, boundaries, acquisition and frequency-domain job as ``starter.setup``.
+Mesh frequency bounds and source grading are optional. Omitted or empty
+solver and discretization sections use the SDK defaults.
 It is structured input for an agent or setup tool, not an instruction to run
 the solver automatically. Catalog loading rejects mismatched scenario physics
 or dimensions, unsupported formulation dimensions, broken example links,

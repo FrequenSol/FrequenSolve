@@ -4,6 +4,7 @@ import json
 import shutil
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
 import h5py
 import numpy as np
@@ -165,11 +166,14 @@ def test_subdomain_fields_are_independent_expression_data_and_roundtrip():
     assert payload["fields"]["vp_base"] == {
         "value": [1.5, 2.0],
         "dims": ["z"],
-        "coords": {"z": {"data": [0.0, 1.0]}},
+        # Bare coordinates are written in the default length.
+        "coords": {"z": {"data": [0.0, 1.0], "units": "m"}},
         "units": "km/s",
     }
     assert payload["properties"]["vp"]["expr"]["args"][0] == {"field": "vp_base"}
-    xr.testing.assert_identical(loaded.fields["vp_base"].get(), vp_base)
+    expected = vp_base.copy()
+    expected.z.attrs["units"] = "m"  # the coordinates come back with units
+    xr.testing.assert_identical(loaded.fields["vp_base"].get(), expected)
     assert loaded.to_fs() == payload
 
 
@@ -590,15 +594,15 @@ def test_property_expression_evaluates_solver_sqrt_and_log10_operations():
 def test_branch_property_expression_exports_case_ast():
     vp = sp.Symbol("Vp")
     qp = sp.Piecewise(
-        (140.0, vp > 4.5),
-        (90.0, (vp >= 3.5) & (vp < 4.5)),
+        (140.0, vp > 4500.0),
+        (90.0, (vp >= 3500.0) & (vp < 4500.0)),
         (60.0, True),
         evaluate=False,
     )
     subdomain = ModelSubdomain(
         mesh_block_id=1,
         properties={
-            "Vp": 4.0,
+            "Vp": 4000.0,
             "Qp": qp,
         },
     )
@@ -612,7 +616,7 @@ def test_branch_property_expression_exports_case_ast():
                 {
                     "if": {
                         "op": ">",
-                        "args": [{"ref": "vp"}, {"value": 4.5}],
+                        "args": [{"ref": "vp"}, {"value": 4500.0, "units": "m/s"}],
                     },
                     "then": {"value": 140.0},
                 },
@@ -622,11 +626,17 @@ def test_branch_property_expression_exports_case_ast():
                         "args": [
                             {
                                 "op": ">=",
-                                "args": [{"ref": "vp"}, {"value": 3.5}],
+                                "args": [
+                                    {"ref": "vp"},
+                                    {"value": 3500.0, "units": "m/s"},
+                                ],
                             },
                             {
                                 "op": "<",
-                                "args": [{"ref": "vp"}, {"value": 4.5}],
+                                "args": [
+                                    {"ref": "vp"},
+                                    {"value": 4500.0, "units": "m/s"},
+                                ],
                             },
                         ],
                     },
@@ -1106,8 +1116,10 @@ def test_surface_coordinate_system_helpers_export_acquisition_metadata():
         "units": "km",
         "system": "depth_surface",
     }
+    # Bare surface coordinates are written in the default length.
     assert surface.on([[0.0, 1.0], [2.0, 3.0]], offset=[0.0, 10.0]).to_fs() == {
         "value": [[0.0, 1.0, 0.0], [2.0, 3.0, 10.0]],
+        "units": "m",
         "system": "free_surface",
     }
 
@@ -1552,10 +1564,14 @@ def test_acquisition_accepts_array_quantity_receiver_coordinates():
     }
 
 
-def test_ricker_wavelet_defaults_center_to_one_period():
+def test_ricker_wavelet_defaults_center_to_the_transient_quiet_onset():
+    from frequensolve.simulation.time import TimeFunction
+
     wavelet = RickerWavelet(f=10.0)
 
-    assert wavelet.center == pytest.approx(0.1)
+    # Frequency-domain synthesis and transient traces share the default delay.
+    assert wavelet.center == TimeFunction.ricker(10.0).delay
+    assert wavelet.center == pytest.approx(0.124)
 
     times = np.linspace(0.0, 0.5, 501)
     signal = wavelet.evaluate(times)
@@ -1632,9 +1648,9 @@ def test_receiver_fiber_exports_preferred_das_spacing_contract():
     payload = das.to_fs()
 
     assert payload["_type"] == "ReceiverFiber"
-    assert payload["gauge_length"] == 0.01
-    assert payload["channel_spacing"] == 0.0125
-    assert payload["sample_spacing"] == 0.002
+    assert payload["gauge_length"] == {"value": 0.01, "units": "m"}
+    assert payload["channel_spacing"] == {"value": 0.0125, "units": "m"}
+    assert payload["sample_spacing"] == {"value": 0.002, "units": "m"}
     assert payload["components"][0]["field"] == "strain"
     assert "points_per_gauge" not in payload
 
@@ -1645,8 +1661,8 @@ def test_receiver_fiber_exports_points_per_gauge_when_sample_spacing_is_omitted(
     assert das.gauge_length == 0.01
     assert das.channel_spacing == 0.01
     assert das.points_per_gauge == 5
-    assert das.to_fs()["gauge_length"] == 0.01
-    assert das.to_fs()["channel_spacing"] == 0.01
+    assert das.to_fs()["gauge_length"] == {"value": 0.01, "units": "m"}
+    assert das.to_fs()["channel_spacing"] == {"value": 0.01, "units": "m"}
     assert das.to_fs()["points_per_gauge"] == 5
 
     loaded = ReceiverFiber.from_fs(
@@ -1725,7 +1741,7 @@ def test_receiver_fiber_exports_helical_angle_quantities_and_roundtrips():
     assert mapped["angle"] == {"value": 1.0, "units": "radians"}
 
     numeric = ReceiverFiber(gauge_length=10, radius=0.5, angle=45).to_fs()
-    assert numeric["angle"] == 45
+    assert numeric["angle"] == {"value": pytest.approx(45.0), "units": "deg"}
 
 
 def test_receiver_fiber_rejects_invalid_helical_angle_configuration():
@@ -1736,7 +1752,7 @@ def test_receiver_fiber_rejects_invalid_helical_angle_configuration():
     with pytest.raises(ValueError, match="angular quantity"):
         ReceiverFiber(gauge_length=10, radius=0.5, angle=2 * u.m)
 
-    for angle in (0, 90, np.inf, 90 * u.deg, np.pi / 2 * u.rad):
+    for angle in (0, 90, np.inf, 90 * u.deg, np.pi / 2 * u.rad, 100):
         with pytest.raises(ValueError, match="strictly between 0 and 90 degrees"):
             ReceiverFiber(gauge_length=10, radius=0.5, angle=angle)
 
@@ -1760,8 +1776,8 @@ def test_receiver_device_name_is_optional_and_omitted_when_absent():
     assert das.name is None
     assert das_payload["_type"] == "ReceiverFiber"
     assert "name" not in das_payload
-    assert das_payload["gauge_length"] == 0.01
-    assert das_payload["channel_spacing"] == 0.01
+    assert das_payload["gauge_length"] == {"value": 0.01, "units": "m"}
+    assert das_payload["channel_spacing"] == {"value": 0.01, "units": "m"}
 
     loaded = ReceiverNode.from_fs({"components": [{"name": "p", "field": "pressure"}]})
 
@@ -2021,15 +2037,30 @@ def test_project_new_simulation_accepts_coupled_aep_physics(tmp_path):
     assert components_for_physics("coupled_aep") is CoupledAEPComponents
 
 
-def test_axisymmetric_rejects_unsupported_physics(tmp_path):
-    with pytest.raises(ValueError, match="acoustic, elastic, and coupled"):
-        SeismicSimulation(
-            name="bad",
-            physics="poro",
-            dimension=2,
-            axisymmetric=True,
-            project_path=tmp_path,
-        )
+def test_axisymmetric_normalizes_poroelastic_alias(tmp_path):
+    sim = SeismicSimulation(
+        name="biot",
+        physics="poro",
+        dimension=2,
+        axisymmetric=True,
+        project_path=tmp_path,
+    )
+    assert sim.physics == sim.to_fs()["physics"] == "poroelastic_axisym"
+
+
+def test_coupled_biot_axisymmetry_can_be_disabled_and_reloaded(tmp_path):
+    sim = SeismicSimulation(
+        name="biot",
+        physics="coupled_aep",
+        dimension=2,
+        axisymmetric=True,
+        project_path=tmp_path,
+    )
+    assert sim.physics == "coupled_aep_axisym"
+    sim.axisymmetric = False
+    restored = type(sim).from_fs(sim.to_fs())
+    assert restored.physics == sim.physics == "coupled_aep"
+    assert not restored.axisymmetric
 
 
 def test_project_new_simulation_preserves_typed_and_extra_options(tmp_path):
@@ -2166,6 +2197,7 @@ def test_trace_dataset_long_domain_methods_match_short_aliases():
 
     traces = TraceDataset.__new__(TraceDataset)
     traces._store = DummyStore()
+    traces.manifest = SimpleNamespace(moving_receivers={})
     wavelet = object()
 
     assert traces.frequency_domain("surface", "p", source=7) == traces.fd(
@@ -2460,6 +2492,68 @@ def test_vtk_output_defaults_to_domain_and_vtu_appended_binary():
         VtkOutput(name="pv", fields=["pressure"], format="vtk")
 
 
+def test_vtk_output_keeps_an_empty_property_list():
+    default = VtkOutput.domain(fields=["pressure"])
+    bare = VtkOutput.domain(fields=["pressure"], properties=[])
+
+    assert "properties" not in default.to_fs()
+    assert bare.to_fs()["properties"] == []
+    assert VtkOutput.from_fs(bare.to_fs()).to_fs()["properties"] == []
+
+
+@pytest.mark.parametrize("helper", [VtkOutput.domain, VtkOutput.surface])
+def test_vtk_high_order_uses_element_degrees_without_upscaling(helper):
+    output = helper(fields=["pressure"], high_order=True, order=1, upscale=2)
+    payload = output.to_fs()
+    mesh = payload["target"]["mesh"]
+    assert mesh["high_order"] is True
+    assert mesh["upscale"] == 0
+    assert "order" not in mesh and "order" not in payload
+    assert "high_order" not in payload
+    restored = VtkOutput.from_fs(payload)
+    assert restored.high_order
+    assert restored.to_fs() == payload
+    output.high_order = False
+    assert output.to_fs()["target"]["mesh"]["upscale"] == 2
+
+
+@pytest.mark.parametrize("order", [0, 3, 4, True, 1.5])
+def test_vtk_rejects_unavailable_descriptors(order):
+    with pytest.raises(ValueError, match="high_order=True"):
+        VtkOutput.domain(order=order)
+    with pytest.raises(ValueError, match="high_order=True"):
+        VtkOutput(target={"kind": "surface", "mesh": {"order": order}})
+    output = VtkOutput.domain()
+    output.order = order
+    with pytest.raises(ValueError, match="high_order=True"):
+        output.to_fs()
+
+
+def test_vtk_high_order_mapping_and_validation():
+    mesh = {"high_order": True, "order": 2, "upscale": 1, "domain": 3}
+    target = {"kind": "volume", "mesh": mesh}
+    output = VtkOutput(target=target)
+    assert output.to_fs()["target"]["mesh"] == {
+        "high_order": True,
+        "upscale": 0,
+        "domain": 3,
+    }
+    assert mesh["upscale"] == 1
+    with pytest.raises(ValueError, match="conflicts"):
+        VtkOutput(target=target, high_order=False)
+    for invalid in ("false", 1, []):
+        with pytest.raises(ValueError, match="boolean"):
+            VtkOutput(high_order=invalid)
+        with pytest.raises(ValueError, match="boolean"):
+            VtkOutput(target={"kind": "volume", "mesh": {"high_order": invalid}})
+    with pytest.raises(ValueError, match="high_order requires"):
+        VtkOutput.domain(high_order=True, format="xdmf")
+    with pytest.raises(ValueError, match="high_order requires"):
+        VtkOutput.grid({"axes": []}, high_order=True)
+    with pytest.raises(ValueError, match="high_order requires"):
+        VtkOutput.property_mesh("material", high_order=True)
+
+
 def test_paraview_upscale_is_only_available_on_volume_and_surface_meshes():
     volume = VtkOutput.domain(fields=["pressure"])
     surface = VtkOutput.surface(fields=["pressure"])
@@ -2740,6 +2834,15 @@ def test_extra_fields_are_preserved_but_cannot_collide():
         subdomain.to_fs()
 
 
+def test_frequency_scale_is_opt_in_and_preserves_explicit_units():
+    assert UnitConfig().to_fs() == {}
+    assert UnitConfig(f0=8).to_fs() == {"f0": 8}
+    assert UnitConfig(f0=Q_(1, "MHz")).to_fs() == {
+        "f0": 1,
+        "Units": {"scales": {"f0": "MHz"}},
+    }
+
+
 def test_unit_config_round_trips_defaults_scales_and_extra():
     config = UnitConfig.from_fs(
         {
@@ -2815,7 +2918,10 @@ def test_simulation_export_includes_units_coordinates_and_extra_without_mutating
         "type": "cartesian",
         "name": "global",
     }
-    assert payload["coordinate_systems"] == [{"type": "cylindrical", "name": "well"}]
+    # Saved input without angle_units keeps the solver's reading: radians.
+    assert payload["coordinate_systems"] == [
+        {"type": "cylindrical", "name": "well", "angle_units": "rad"}
+    ]
     assert payload["advanced_solver_flag"] is True
     assert payload["Model"]["subdomains"][0]["properties"]["vp"] == {
         "value": 1.5,
@@ -2887,16 +2993,16 @@ def test_mesh_surface_gradings_export_to_fast_solver_contract():
         {
             "surface": "top",
             "mode": "abs_band",
-            "d0": 0.0,
-            "d1": 0.05,
+            "d0": {"value": 0.0, "units": "m"},
+            "d1": {"value": 0.05, "units": "m"},
             "factor": 2.5,
             "power": 2.0,
         },
         {
             "surface": "interface",
             "mode": "inside",
-            "d0": 0.02,
-            "d1": 0.1,
+            "d0": {"value": 0.02, "units": "m"},
+            "d1": {"value": 0.1, "units": "m"},
             "factor_max": 4.0,
             "factor_min": 1.25,
             "power": 0.5,
@@ -2923,14 +3029,14 @@ def test_mesh_source_receiver_gradings_export_to_fast_solver_contract():
     payload = mesh.to_fs()
 
     assert payload["adapt"]["src_grading"] == {
-        "d0": 0.01,
-        "d1": 0.08,
+        "d0": {"value": 0.01, "units": "m"},
+        "d1": {"value": 0.08, "units": "m"},
         "factor": 4.0,
         "power": 2.0,
     }
     assert payload["adapt"]["rcv_grading"] == {
-        "d0": 0.02,
-        "d1": 0.12,
+        "d0": {"value": 0.02, "units": "m"},
+        "d1": {"value": 0.12, "units": "m"},
         "factor": 3.0,
         "power": 0.5,
     }
@@ -3045,22 +3151,22 @@ def test_mesh_gradings_accept_axis_mapped_factor_and_power():
     assert payload["elems_per_wave"] == {"offset": 2.0, "depth": 3.0}
     assert payload["order"] == {"offset": 4, "depth": 3}
     assert payload["src_grading"] == {
-        "d0": 0.0,
-        "d1": 25.0,
+        "d0": {"value": 0.0, "units": "m"},
+        "d1": {"value": 25.0, "units": "m"},
         "factor": {"offset": 2.0, "depth": 1.5},
         "power": {"offset": 1.0, "depth": 2.0},
     }
     assert payload["rcv_grading"] == {
-        "d0": 0.02,
-        "d1": 0.12,
+        "d0": {"value": 0.02, "units": "m"},
+        "d1": {"value": 0.12, "units": "m"},
         "factor": {"offset": 3.0, "depth": 1.5},
         "power": {"offset": 1.25, "depth": 2.0},
     }
     assert payload["surface_gradings"][0] == {
         "surface": "interface",
         "mode": "abs_band",
-        "d0": 0.0,
-        "d1": 0.05,
+        "d0": {"value": 0.0, "units": "m"},
+        "d1": {"value": 0.05, "units": "m"},
         "factor_max": {"offset": 4.0, "depth": 2.0},
         "factor_min": {"offset": 1.0, "depth": 1.0},
         "power": {"offset": 2.0, "depth": 1.2},
@@ -3068,8 +3174,8 @@ def test_mesh_gradings_accept_axis_mapped_factor_and_power():
     assert payload["surface_gradings"][1] == {
         "surface": "free_surface",
         "mode": "abs_band",
-        "d0": 0.0,
-        "d1": 10.0,
+        "d0": {"value": 0.0, "units": "m"},
+        "d1": {"value": 10.0, "units": "m"},
         "factor": {"offset": 2.0, "depth": 1.25},
         "power": {"offset": 1.5, "depth": 2.0},
     }
@@ -3086,7 +3192,7 @@ def test_mesh_source_receiver_gradings_are_editable():
     payload = mesh.adapt.to_fs()
 
     assert payload["src_grading"]["factor"] == 2.5
-    assert payload["rcv_grading"]["d1"] == 45.0
+    assert payload["rcv_grading"]["d1"] == {"value": 45.0, "units": "m"}
 
 
 def test_mesh_adapt_uses_elems_per_wave_and_accepts_epw_alias():
@@ -3413,8 +3519,17 @@ def test_mesh_surface_gradings_roundtrip_and_preserve_extra():
     assert "min_epw" not in payload["adapt"]
     assert payload["adapt"]["adapt_sources"] == 1
     assert payload["adapt"]["surface_gradings"][0]["custom_solver_flag"] is True
-    assert payload["adapt"]["src_grading"] == {"d0": 0.01, "d1": 0.08, "factor": 4.0}
-    assert payload["adapt"]["rcv_grading"] == {"d0": 0.02, "d1": 0.12, "factor": 3.0}
+    # Bare saved distances are written back in the default length.
+    assert payload["adapt"]["src_grading"] == {
+        "d0": {"value": 0.01, "units": "m"},
+        "d1": {"value": 0.08, "units": "m"},
+        "factor": 4.0,
+    }
+    assert payload["adapt"]["rcv_grading"] == {
+        "d0": {"value": 0.02, "units": "m"},
+        "d1": {"value": 0.12, "units": "m"},
+        "factor": 3.0,
+    }
 
 
 def test_mesh_manager_allows_solver_default_mesh_without_generator_or_file():
@@ -3806,6 +3921,46 @@ def test_loaded_receiver_coordinate_file_uses_json_location_not_cwd(
     assert loaded.project_path == copied_project.resolve()
     assert loaded_coords.file == copied_project / "inputs" / "receiver_coords.h5"
     np.testing.assert_allclose(loaded_coords.get(), copied_values)
+
+
+def test_loaded_and_copied_gridded_properties_sample_from_project_files(
+    tmp_path, monkeypatch
+):
+    x = np.linspace(0.0, 1.0, 5)
+    z = np.linspace(0.25, 0.6, 4)
+    vp = xr.DataArray(
+        2.0 + np.outer(z, 1.0 + x),
+        dims=("z", "x"),
+        coords={"z": ("z", z, {"units": "km"}), "x": ("x", x, {"units": "km"})},
+        attrs={"units": "km/s"},
+    )
+    model = LayeredModel(name="model", dimension=2, x_limits=[0.0, 1.0] * u.km)
+    model.add_surface(name="top", depth=0.0 * u.km)
+    model.add_layer(name="water", properties={"vp": 1.5 * u.km / u.s})
+    model.add_surface(name="seabed", depth=0.25 * u.km)
+    model.add_layer(name="sediment", properties={"vp": vp})
+    model.add_surface(name="bottom", depth=0.6 * u.km)
+    sim = SeismicSimulation(
+        name="start",
+        physics="acoustic",
+        dimension=2,
+        project_path=tmp_path / "project",
+        model=model,
+    )
+    sim.mesh = MeshManager(HexMeshGenerator(l_bound=[0, 0], u_bound=[1, 1], n=[1, 1]))
+    path = sim.save()
+    expected = sim.model.sample_uniform([5, 8], properties="vp")["vp"]
+    monkeypatch.chdir(tmp_path)
+
+    # Loading keeps the gridded values as project-relative file references;
+    # sampling (and so ``model.plot``) reads them relative to the project.
+    for copy_ in (SeismicSimulation.load(path), sim.copy("start_copy")):
+        prop = copy_.model.subdomains[1].properties["vp"]
+        assert prop.darr is None and prop.file_path is not None
+        sampled = copy_.model.sample_uniform([5, 8], properties="vp")["vp"]
+        np.testing.assert_allclose(sampled.values, expected.values)
+        # The values stay a file reference: saving does not inline them.
+        assert prop.darr is None and "file" in prop.to_fs()
 
 
 def test_simulation_relocate_remaps_project_local_receiver_file(tmp_path):
@@ -4843,10 +4998,9 @@ def test_trace_summary_is_not_ansi_escaped_in_notebook_repr(tmp_path, capsys):
     assert not repr(summary).startswith(("'", '"'))
     assert "\x1b[38;5;248mReceivers\x1b[0m" in traces.format_summary(colorize=True)
 
-    returned = traces.print_summary()
+    assert traces.print_summary() is None
     captured = capsys.readouterr()
 
-    assert returned == summary
     assert captured.out == str(summary)
     assert captured.err == ""
 
@@ -5698,7 +5852,7 @@ def test_trace_dataset_td_standard_taper_requires_first_derivative_group(tmp_pat
         derivative_order=0,
     )
 
-    with pytest.raises(ValueError, match="frequency-derivative.*surface_df"):
+    with pytest.raises(ValueError, match="frequency-derivative.*surface_df") as error:
         TraceDataset.open(packed_path).td(
             "surface",
             "p",
@@ -5706,6 +5860,8 @@ def test_trace_dataset_td_standard_taper_requires_first_derivative_group(tmp_pat
             wavelet=RickerWavelet(f=2.0),
             high_frequency_taper=True,
         )
+    # The message names the job setting that writes the derivative traces.
+    assert "TimeDomainJob(..., high_frequency_taper=True)" in str(error.value)
 
 
 def test_trace_dataset_td_hermite_phase_smoothing_removes_reference_delay(tmp_path):
@@ -6155,9 +6311,9 @@ def test_boundary_condition_serializes_pml_reflectivity():
     )
 
     assert bc.pml_reflectivity == 1e-2
-    assert bc.to_fs()["pml_reflectivity"] == 1e-2
+    assert bc.to_fs()["pml_advanced"]["reflectivity"] == 1e-2
     assert "pml_reflection" not in bc.to_fs()
-    assert from_fs.to_fs()["pml_reflectivity"] == 1e-3
+    assert from_fs.to_fs()["pml_advanced"]["reflectivity"] == 1e-3
     with pytest.raises(ValueError, match="pml_reflectivity or pml_reflection"):
         BoundaryCondition(
             conditions=["pml"],
@@ -6184,10 +6340,115 @@ def test_boundary_condition_accepts_legacy_pml_reflection_quietly():
 
     assert "pml_reflection" not in signature.parameters
     assert bc.pml_reflectivity == 2.5e-4
-    assert bc.to_fs()["pml_reflectivity"] == 2.5e-4
+    assert bc.to_fs()["pml_advanced"]["reflectivity"] == 2.5e-4
     assert "pml_reflection" not in bc.to_fs()
-    assert from_fs.to_fs()["pml_reflectivity"] == 3.5e-4
+    assert from_fs.to_fs()["pml_advanced"]["reflectivity"] == 3.5e-4
     assert "pml_reflection" not in from_fs.to_fs()
+
+
+def test_boundary_condition_advanced_group_round_trip():
+    bc = BoundaryCondition(
+        boundaries="x_min",
+        conditions="pml",
+        pml_advanced={"grading": False, "size_limit": {"value": 10, "units": "m"}},
+        pml_multiaxial=0.1,
+    )
+    payload = bc.to_fs()
+    assert payload == {
+        "boundaries": ["x_min"],
+        "conditions": ["pml"],
+        "pml_advanced": {
+            "grading": False,
+            "size_limit": {"value": 10, "units": "m"},
+            "multiaxial": 0.1,
+        },
+    }
+    assert BoundaryCondition.from_fs(payload).to_fs() == payload
+    with pytest.raises(ValueError, match="Duplicate PML option"):
+        BoundaryCondition(
+            boundaries="x_min",
+            conditions="pml",
+            pml_advanced={"multiaxial": 0.1},
+            pml_multiaxial=0.0,
+        )
+
+
+@pytest.mark.parametrize("preset", ["fast", "balanced", "low_reflection"])
+def test_pml_preset_round_trip_as_boundary_condition(preset):
+    from frequensolve import PML
+
+    default = PML("x_min")
+    assert default.preset == "balanced"
+    assert "pml_advanced" not in default.to_fs()
+    pml = PML(["x_min", "x_max"], preset=preset, max_thickness=Q_(0.005, "km"))
+    assert isinstance(pml, BoundaryCondition)
+    assert pml.has_condition("pml")
+    payload = pml.to_fs()
+    assert payload["pml_advanced"]["size_limit"] == {"value": 0.005, "units": "km"}
+    restored = BoundaryCondition.from_fs(payload)
+    assert isinstance(restored, PML)
+    assert restored.preset == preset
+    assert restored.max_thickness == 5
+    assert restored.to_fs() == payload
+
+
+@pytest.mark.parametrize("thickness", [0, -1, True, float("nan"), Q_(5, "s")])
+def test_pml_rejects_invalid_max_thickness(thickness):
+    from frequensolve import PML
+
+    with pytest.raises(ValueError, match="max_thickness"):
+        PML("x_min", max_thickness=thickness)
+
+
+def test_pml_rejects_unknown_preset():
+    from frequensolve import PML
+
+    with pytest.raises(ValueError, match="PML preset"):
+        PML("x_min", preset="unknown")
+
+
+def test_pml_fast_mesh_grading_round_trip(tmp_path):
+    from frequensolve import PML
+
+    simulation = SeismicSimulation(
+        name="absorber",
+        physics="elastic",
+        dimension=2,
+        project_path=tmp_path,
+        mesh=MeshManager(),
+    )
+    simulation.mesh.set_adapt(elems_per_wave=1.5, order=4, f_adapt=160)
+    simulation += PML(["x_min", "x_max"], preset="fast")
+    saved = simulation.to_fs()
+    assert saved["Mesh"]["adapt"]["absorbing_resolution"] == {
+        "outer_frequency_ratio": 0.5
+    }
+    assert "absorbing_resolution" not in simulation.mesh.adapt.extra
+
+    restored = SeismicSimulation.from_fs(saved)
+    assert isinstance(restored.BCs[0], PML)
+    assert restored.to_fs()["Mesh"]["adapt"] == saved["Mesh"]["adapt"]
+    restored.BCs[0] = PML(["x_min", "x_max"])
+    assert "absorbing_resolution" not in restored.to_fs()["Mesh"]["adapt"]
+
+    simulation.mesh.adapt.extra["absorbing_resolution"] = {"outer_frequency_ratio": 0.7}
+    manual = SeismicSimulation.from_fs(simulation.to_fs())
+    assert manual.to_fs()["Mesh"]["adapt"]["absorbing_resolution"] == {
+        "outer_frequency_ratio": 0.7
+    }
+    simulation.mesh.adapt.extra.pop("absorbing_resolution")
+    simulation += BoundaryCondition(boundaries="z_max", conditions="sponge")
+    assert "absorbing_resolution" not in simulation.to_fs()["Mesh"]["adapt"]
+
+
+def test_pml_load_preserves_edited_expert_options():
+    from frequensolve import PML
+
+    saved = PML("x_min", preset="fast").to_fs()
+    saved["pml_advanced"]["reflectivity"] = 0.05
+    restored = BoundaryCondition.from_fs(saved)
+    assert type(restored) is BoundaryCondition
+    assert restored.to_fs()["pml_advanced"]["reflectivity"] == 0.05
 
 
 def test_boundary_conditions_collection_allows_shared_boundary_conditions():
@@ -6265,9 +6526,6 @@ def test_simulation_accepts_boundary_conditions_directly(tmp_path):
         {
             "conditions": ["pml"],
             "boundaries": ["x_min"],
-            "pml_wavelengths": 0.5,
-            "pml_exponent": 3.0,
-            "pml_reflectivity": 0.01,
             "name": "pml_xmin",
         },
     ]
@@ -6315,3 +6573,16 @@ def test_derivative_channel_hermite_reports_missing_next_order(tmp_path):
             reconstruction="hermite",
             target_df=1.0,
         )
+
+
+def test_vtk_output_validates_execute_on():
+    output = VtkOutput.domain(name="m", execute_on="Solve")
+    assert output.to_fs()["execute_on"] == "solve"
+    for value in ("Adapt", "every_pass"):
+        with pytest.raises(ValueError, match="execute_on must be one of"):
+            VtkOutput.domain(name="m", execute_on=value)
+    with pytest.raises(ValueError, match="execute_on must be one of"):
+        VtkOutput.from_fs({**output.to_fs(), "execute_on": "adapt"})
+    output.extra["execute_on"] = "adapt"
+    with pytest.raises(ValueError, match="execute_on must be one of"):
+        output.to_fs()

@@ -44,6 +44,7 @@ OPERATION_NAMES = frozenset(
         "validate",
         "init",
         "eikonal",
+        "gravity",
         "transient",
         "patch_prepare",
     }
@@ -651,6 +652,19 @@ class TaskResult:
         """Return whether the task committed successful or skipped outputs."""
 
         return self.state in {"success", "skipped"} and self.code == 0
+
+    @property
+    def elapsed_seconds(self) -> Optional[float]:
+        """Return the task's wall-clock seconds as the solver measured them.
+
+        Sauce records each timing phase and the whole task's ``elapsed`` time,
+        which already contains the phases, so summing every entry counts the
+        phases twice. Results without ``elapsed`` fall back to the phase sum.
+        """
+
+        if "elapsed" in self.timings:
+            return self.timings["elapsed"]
+        return sum(self.timings.values()) if self.timings else None
 
     @property
     def material_artifacts(self) -> tuple[MaterialArtifactRecord, ...]:

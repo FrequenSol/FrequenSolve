@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import heapq
 import json
 import math
@@ -15,7 +16,7 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional, Union
+from typing import Any, Dict, Iterable, Mapping, NoReturn, Optional, Union
 
 _FAILURE_REASON_LIMIT = 300
 _LOG_TAIL_BYTES = 64 * 1024
@@ -189,7 +190,9 @@ def _job_result_path(job_file: Union[str, Path]) -> Optional[Path]:
     if not result_path:
         return None
     path = Path(str(result_path))
-    if path.is_absolute():
+    # Sauce honors an existing launch-relative result directory before
+    # resolving a relative path under the project (including staged jobs).
+    if path.is_absolute() or path.is_dir():
         return path
     project_path = data.get("project_path")
     if project_path:
@@ -207,6 +210,73 @@ def _step_run_dir(job_file: Union[str, Path], step: Union[int, str]) -> Optional
         return result_path / "_fs_run" / "tasks" / f"task_{step:06d}"
     if step in {"init", "smooth", "pack"}:
         return result_path / "_fs_run" / "operations" / step
+    return None
+
+
+def _task_result_error(
+    root: Path,
+    task: int,
+    task_count: int,
+    job_digest: Optional[str],
+    require_image: bool,
+    retry_identities: set[str],
+) -> Optional[str]:
+    """A normal process exit can still publish a failed numerical solve."""
+    folder = root / "_fs_run" / "tasks" / f"task_{task:06d}"
+    try:
+        receipt = json.loads((folder / "result.json").read_bytes())
+        if receipt["schema"] != "fs-task-result-2":
+            return "unsupported task result"
+        status = receipt["status"]
+        if status["state"] != "success" or status["code"] != 0:
+            return _read_error_json(folder, 0) or "task result reports failure"
+        partition = receipt["partition"]
+        if partition["task"] != task or partition["task_count"] != task_count:
+            return "task result belongs to a different partition"
+        if job_digest and receipt["fingerprints"]["job"] != job_digest:
+            return "task result belongs to a different job"
+        if job_digest is None:
+            # A retry may legitimately change solver controls. Every restored
+            # and newly solved frequency must still share the physical inputs.
+            identity = receipt["fingerprints"]["compatibility"]
+            if not isinstance(identity, str) or not re.fullmatch(
+                "sha256:[0-9a-f]{64}", identity
+            ):
+                return "invalid task compatibility fingerprint"
+            if retry_identities and identity not in retry_identities:
+                return "incompatible task inputs across frequencies"
+            retry_identities.add(identity)
+        convergence = receipt["solver"]["convergence"]
+        if (
+            convergence["converged"] is not True
+            or convergence["failure_count"] != 0
+            or convergence["status"] not in ("converged", "not_run")
+        ):
+            return "task solver did not converge"
+        artifacts = receipt["artifacts"]
+        if not isinstance(artifacts, list):
+            return "invalid task artifacts"
+        has_image = False
+        for artifact in artifacts:
+            image = artifact["role"] == "image"
+            if not image and artifact["retention"] != "durable":
+                continue
+            relative = Path(artifact["path"])
+            if relative.is_absolute() or ".." in relative.parts:
+                return "invalid task artifact path"
+            payload = root / relative
+            if not payload.resolve().is_relative_to(root.resolve()):
+                return "task artifact resolves outside the results"
+            size = artifact["bytes"]
+            if type(size) is not int or (image and size <= 0):
+                return "invalid task artifact size"
+            if not payload.is_file() or payload.stat().st_size != size:
+                return "missing or truncated task artifact"
+            has_image |= image
+        if require_image and not has_image:
+            return "task result does not declare an image"
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return "missing or invalid task result"
     return None
 
 
@@ -830,6 +900,9 @@ class AdaptiveScheduler:
             return_code,
             not_before=self.launched_at.get(task, 0.0),
         )
+        self._record_reason(task, reason)
+
+    def _record_reason(self, task: int, reason: str) -> None:
         print(f"[scheduler] task={task} failed: {reason}", flush=True)
         if len(self.failed_reasons) < _MAX_RECORDED_REASONS:
             self.failed_reasons[task] = reason
@@ -860,7 +933,7 @@ class AdaptiveScheduler:
         time.sleep(self.launch_delay)
         self._write_status("running")
 
-    def _abort(self, reason: str):
+    def _abort(self, reason: str) -> NoReturn:
         aborted = []
         for process, _, _, task_id, _, output in self.running:
             aborted.append(task_id)
@@ -906,6 +979,44 @@ class AdaptiveScheduler:
                 "--init-no-size scheduling requires exactly one submitted task "
                 "or pinned ranks for every task"
             )
+
+        result_root = None
+        job_digest = None
+        require_image = False
+        retry_identities: set[str] = set()
+        if self.require_all_tasks:
+            result_root = _job_result_path(self.job_file)
+            if result_root is None:
+                self._abort("Cannot resolve task results for postprocessing")
+            descriptor = Path(self.job_file).read_bytes()
+            job = json.loads(descriptor)
+            if job.get("_type") == "ImageKernelJob":
+                # External exports have no registry entry. Managed images must
+                # appear in the task catalog before the reducer can use them.
+                image = job.get("Imaging", job.get("Image", {}))
+                save_path = image.get("save_path")
+                require_image = not save_path or (
+                    Path(job.get("project_path") or Path(self.job_file).parent)
+                    / save_path
+                ).resolve().is_relative_to(result_root.resolve())
+            # A preserved-task retry may use a compatible descriptor with a
+            # different raw digest. Its restoration validates the input identity.
+            if self.fresh_flag or not job.get("preserve_task_outputs"):
+                job_digest = "sha256:" + hashlib.sha256(descriptor).hexdigest()
+            submitted = set(self.task_indices)
+            for task in range(1, self.job_task_count + 1):
+                if task in submitted:
+                    continue
+                error = _task_result_error(
+                    result_root,
+                    task,
+                    self.job_task_count,
+                    job_digest,
+                    require_image,
+                    retry_identities,
+                )
+                if error:
+                    self._abort(f"Restored task {task}: {error}")
 
         queue = deque(
             sorted(self.task_indices, key=lambda task: memory[task - 1], reverse=True)
@@ -972,12 +1083,27 @@ class AdaptiveScheduler:
                         )
                         continue
                     output.close()
-                    target = (
-                        self.successful_tasks if return_code == 0 else self.failed_tasks
-                    )
-                    target.append(task)
                     if return_code != 0:
+                        self.failed_tasks.append(task)
                         self._record_task_failure(task, return_code)
+                    else:
+                        error = (
+                            _task_result_error(
+                                result_root,
+                                task,
+                                self.job_task_count,
+                                job_digest,
+                                require_image,
+                                retry_identities,
+                            )
+                            if result_root is not None
+                            else None
+                        )
+                        if error:
+                            self.failed_tasks.append(task)
+                            self._record_reason(task, _compact_reason(error))
+                        else:
+                            self.successful_tasks.append(task)
                     self.free_intervals = _free_interval(
                         self.free_intervals, offset, ranks
                     )

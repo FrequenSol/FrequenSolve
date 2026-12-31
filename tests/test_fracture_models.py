@@ -57,9 +57,9 @@ def test_pml_termination_preserves_profile(termination):
         pml_exponent=4,
     )
     payload = bc.to_fs()
-    assert payload["pml_wavelengths"] == 3
-    assert payload["pml_reflectivity"] == 1e-4
-    assert payload["pml_exponent"] == 4
+    assert payload["pml_advanced"]["wavelengths"] == 3
+    assert payload["pml_advanced"]["reflectivity"] == 1e-4
+    assert payload["pml_advanced"]["exponent"] == 4
     assert BoundaryCondition.from_fs(payload).to_fs() == payload
 
 
@@ -144,7 +144,6 @@ def test_transient_job_rejects_reduced_fracture_without_elasticity(tmp_path, kin
 
     project = fs.Project(name="p", path=tmp_path / "p")
     sim = project.new_simulation(name="wave", physics="acoustic", dimension=2)
-    sim.discretization = fs.Discretization(method="Galerkin")
     model = make_model()
     model.add_fracture("f", depth=0.5, gap={"value": 0.01}, fracture_model=kind)
     model.add_surface(name="bottom", depth=1)
@@ -218,15 +217,16 @@ def test_reduced_geometry_dimension_preflight(tmp_path):
     ],
 )
 @pytest.mark.parametrize("count", [1, 3])
-@pytest.mark.parametrize("method", ["newmark", "gauss4", "radau3"])
+@pytest.mark.parametrize(
+    "scheme,method", [("newmark", "newmark"), ("gauss", "gauss4"), ("radau", "radau3")]
+)
 def test_native_transient_fracture_authoring(
-    tmp_path, kind, physics, dimension, count, method
+    tmp_path, kind, physics, dimension, count, scheme, method
 ):
     import frequensolve as fs
 
     project = fs.Project(name="p", path=tmp_path / "p")
     sim = project.new_simulation(name="wave", physics=physics, dimension=dimension)
-    sim.discretization = fs.Discretization(method="Galerkin")
     model = make_model()
     if dimension == 3:
         model = LayeredModel(dimension=3, x_limits=[0, 1], y_limits=[0, 1])
@@ -252,9 +252,7 @@ def test_native_transient_fracture_authoring(
             0,
             1,
             0.00025,
-            {"newmark": fs.Newmark(), "gauss4": fs.Gauss(), "radau3": fs.Radau()}[
-                method
-            ],
+            scheme=scheme,
         ),
         source=fs.TimeFunction.ricker(100, delay=0.015),
     )
@@ -299,3 +297,27 @@ def test_hydraulic_fracture_is_disabled(deserialize):
             Fracture.from_fs(payload)
         else:
             Fracture("f", 0.5, {"value": 0.01}, fracture_model="hydraulic")
+
+
+def test_reduced_fracture_aperture_map_roundtrip():
+    model = LayeredModel(dimension=3, x_limits=[0, 1], y_limits=[0, 1])
+    model.add_surface(name="top", depth=0)
+    model.add_layer(name="rock", mesh_block_id=1, properties={"Vp": 2})
+    gap = xr.DataArray(
+        [[0.0, 0.003, 0.0], [0.0, 0.002, 0.0]],
+        dims=["x", "y"],
+        coords={"x": [0, 1], "y": [0, 0.5, 1]},
+    )
+    model.add_fracture("disk", depth=0.5, gap=gap, fracture_model=REDUCED[1])
+    model.add_surface(name="bottom", depth=1)
+    payload = model.to_fs()
+    aperture = payload["surfaces"][1]["gap"]
+    assert aperture["dims"] == ["x", "y"]
+    assert aperture["data"] == gap.values.tolist()
+    assert LayeredModel.from_fs(payload).to_fs() == payload
+    with pytest.raises(ValueError, match="3D model"):
+        make_model().add_fracture("disk", depth=0.5, gap=gap)
+    with pytest.raises(ValueError, match="horizontal"):
+        Fracture("bad", 0.5, gap.rename(y="z"))
+    with pytest.raises(ValueError, match="profile or a surface map"):
+        Fracture("volume", 0.5, gap.expand_dims(z=[0, 1]))

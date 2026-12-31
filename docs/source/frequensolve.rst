@@ -16,6 +16,8 @@ a class by task, start here:
      - :doc:`frequensolve.knowledge`
    * - Build simulations and request outputs
      - :doc:`frequensolve.simulation`
+   * - Start from a model, material property or topographic surface
+     - :doc:`frequensolve.presets`
    * - Define materials, layers, surfaces, and boreholes
      - :doc:`frequensolve.model`
    * - Configure meshes and boundary conditions
@@ -34,7 +36,7 @@ a class by task, start here:
      - :doc:`frequensolve.validation`
    * - Declare an imaging problem: control spaces, observed data, misfit
      - :doc:`frequensolve.imaging` (``ControlSpace``, ``DepthProfile``,
-       ``GridParameters``, ``ObservedData``, ``Misfit``, ``ImagingProblem``)
+       ``MeshParameters``, ``ObservedData``, ``Misfit``, ``ImagingProblem``)
    * - Run FWI, LSRTM, RTM, sensitivity kernels, or coherent focusing
      - :doc:`frequensolve.imaging` (``FWI``, ``Stage``, ``LSRTM``, ``rtm``,
        ``sensitivity_kernel``, ``Focusing``, ``SourceAperture``)
@@ -42,7 +44,7 @@ a class by task, start here:
      - :doc:`frequensolve.imaging` (``Jacobian``, ``Normal``, ``Tikhonov``,
        ``TV``, ``Smoothing``, ``Diagonal``)
    * - Model extension (FWIME) and reflectivity
-     - :doc:`frequensolve.imaging` (``Extension``, ``Lags``, ``HalfOffsets``,
+     - :doc:`frequensolve.imaging` (``Extension``, ``HalfLags``, ``HalfOffsets``,
        ``ReflectivityParameters``)
    * - Author low-level Sauce imaging jobs and read their artifacts
      - :doc:`frequensolve.imaging` (``FWIOperatorJob``, ``ControlGradientJob``,
@@ -65,6 +67,7 @@ reference when you need constructor arguments, method names, or class members.
    frequensolve.knowledge
    frequensolve.mesh
    frequensolve.model
+   frequensolve.presets
    frequensolve.orchestrator
    frequensolve.plotting
    frequensolve.project

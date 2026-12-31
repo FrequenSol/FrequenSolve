@@ -182,3 +182,58 @@ def test_selected_group_export_and_standalone_reexport(tmp_path):
             [reopened, TraceDataset.open(second)], duplicate="first"
         )
     assert combined.manifest.pack is not None
+
+
+def physical_segment(tmp_path, name, frequencies, offset=0):
+    manifest = segment(tmp_path, name, frequencies, offset)
+    with h5py.File(manifest.files[0], "r+") as h:
+        for path in h["trace_index/datasets/packed_path"].asstr()[()]:
+            trace = h[path]
+            trace.attrs["value_convention_representation"] = ["physical"]
+            trace.attrs["units"] = ["Pa"]
+    return TraceDataset(manifest)
+
+
+def test_reference_traces_match_complex_frequency_and_preserve_inputs(tmp_path):
+    from frequensolve.simulation.jobs._reference import combine_traces
+
+    # Equal real frequencies, different damping, opposite storage order.
+    frequencies = [4 - 0.02j, 4 - 0.01j]
+    target = physical_segment(tmp_path, "target", frequencies, offset=10)
+    fixed = physical_segment(tmp_path, "fixed", frequencies[::-1])
+    with h5py.File(fixed.manifest.files[0], "r+") as h:
+        h["trace_data/surface/000001"][...] = 3
+    inputs = [target.manifest.files[0], fixed.manifest.files[0]]
+    original = [path.read_bytes() for path in inputs]
+
+    difference = combine_traces(target, fixed, tmp_path, sign=-1)
+    assert combine_traces(target, fixed, tmp_path, sign=-1) == difference
+    restored = combine_traces(TraceDataset.open(difference), fixed, tmp_path, sign=1)
+    with h5py.File(difference) as delta, h5py.File(restored) as total:
+        for group, reference in {"seabed": (2, 1), "surface": (2, 3)}.items():
+            for index, (value, baseline) in enumerate(zip((11, 12), reference), 1):
+                path = f"trace_data/{group}/{index:06d}"
+                np.testing.assert_array_equal(delta[path][()], value - baseline)
+                np.testing.assert_array_equal(total[path][()], value)
+    assert [path.read_bytes() for path in inputs] == original
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value", "message"),
+    [
+        ("units", "kPa", "components or units"),
+        ("value_convention_representation", "internal", "physical traces"),
+    ],
+)
+def test_reference_traces_reject_incompatible_values(
+    tmp_path, attribute, value, message
+):
+    from frequensolve.simulation.jobs._reference import combine_traces
+
+    target = physical_segment(tmp_path, "target", [4 - 0.02j])
+    fixed = physical_segment(tmp_path, "fixed", [4 - 0.02j])
+    with h5py.File(fixed.manifest.files[0], "r+") as h:
+        h["trace_data/surface/000001"].attrs[attribute] = [value]
+    with pytest.raises(ValueError, match=message):
+        combine_traces(target, fixed, tmp_path / "differences", sign=-1)
+    assert not list((tmp_path / "differences").iterdir())

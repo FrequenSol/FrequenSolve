@@ -249,6 +249,7 @@ def test_top_level_authoring_exports_are_available():
         "read_vtu",
         "vtu_fields",
         "plot_vtu",
+        "vtu_clim",
         "configure_fft",
         "load",
         "load_simulation_knowledge",
@@ -423,8 +424,6 @@ def test_simulation_settings_accept_immutable_mapping_payloads():
 
     assert discretization.to_fs() == {"geometry_tolerance": 1.0e-6}
     assert solver.to_fs() == {
-        "solve_on": "final",
-        "max_iter": 300,
         "precision": "double",
         "custom_option": True,
     }

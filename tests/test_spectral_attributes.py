@@ -204,7 +204,7 @@ def test_joint_curvature_preserves_moment_translation_and_separate_confidence():
 @pytest.mark.parametrize(
     "options",
     [
-        {"confidence_floor": 0},
+        {"confidence_floor": -0.1},
         {"confidence_floor": np.nan},
         {"curvature_regularization": "unknown"},
         {"loss": "unknown"},
@@ -733,3 +733,92 @@ def test_multiple_frequencies_have_distinct_keys_and_floor_groups(model_planes):
     np.testing.assert_array_equal(
         jets.through_order(2).predicted, jets.predicted[:, :3]
     )
+
+
+def test_group_rms_scattered_ids_and_silent_channel():
+    from frequensolve.imaging.spectral_attributes import _rms_floor
+
+    x = np.array([[1.0, 1j], [4j, 2], [3.0, 0], [0.0, 0]], complex)
+    groups = np.array(["left", "right", "left", "silent"])
+    np.testing.assert_allclose(
+        _rms_floor(x, groups, 0.02),
+        0.02
+        * np.array(
+            [np.sqrt(5.5), np.sqrt(20), np.sqrt(5.5), np.finfo(float).tiny ** 0.25]
+        ),
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize("kind", ["waveform", "windowed_waveform"])
+def test_waveform_floor_tracks_effective_survey_rms(kind):
+    op = SpectralAttribute(kind, early_window=(-0.5, 1.0))
+    for muted in [0.0, 1.0e-6]:
+        d = np.array([[1.0, 0.3], [1.0, 0.35], [1.0, 0.5 + muted], [1.0, 0.5 + muted]])
+        if kind == "waveform":
+            d = d[:, 1:] - 0.5
+        u = d.copy()
+        u[2:, -1] += 0.001
+        groups = ["loud", "loud", "quiet", "quiet"]
+        lin = op.linearize(u, d, groups=groups)
+        assert lin.value == pytest.approx(0.0064)
+        grad = lin.vjp(lin.residual)
+        assert np.linalg.norm(grad) < 12
+        step = 1.0e-6
+
+        def loss(x):
+            return op.linearize(x, d, groups=groups).value
+
+        assert (loss(u + step) - loss(u - step)) / (2 * step) == pytest.approx(
+            grad.sum().real
+        )
+        assert op.linearize(u, d, groups=groups, row_weights=[1, 1, 0, 0]).value == 0
+    with pytest.raises(ValueError, match="no energy"):
+        op.linearize(u, np.zeros_like(d))
+
+
+def test_l2_jet_applies_factored_diagonal_to_weighted_complex_rows():
+    rng = np.random.default_rng(913)
+    x, y, t, dual = rng.normal(size=(4, 11, 5)) + 1j * rng.normal(size=(4, 11, 5))
+    scales = np.arange(1.0, 6.0)
+    row = np.arange(11.0)
+    reliability = np.linspace(1.0, 0.0, 11)
+    op = SpectralAttribute("waveform_jet", order_scales=scales)
+    lin = op.linearize(x, y, row_weights=row, reliability=reliability)
+    factor = np.sqrt(row * reliability / x.size)[:, None] / scales
+    np.testing.assert_allclose(lin.residual, (x - y) * factor)
+    np.testing.assert_allclose(lin.jvp(t), t * factor)
+    np.testing.assert_allclose(lin.vjp(dual), dual * factor)
+    assert all(np.ndim(v) <= 2 for v in vars(lin).values())
+    np.testing.assert_allclose(
+        lin.jacobian[..., 1], 1j * factor[:, :, None] * np.eye(5)
+    )
+
+
+def test_named_trace_weights_retain_source_receiver_pairs():
+    import xarray as xr
+
+    jets = SpectralJetLinearization.__new__(SpectralJetLinearization)
+    jets.keys = [("p", s, r, 1) for s in (1, 2) for r in (1, 2)]
+    w = xr.DataArray(
+        [[[1.0, 2.0]], [[3.0, 4.0]]], dims=("source", "component", "receiver")
+    )
+    np.testing.assert_array_equal(jets.weights_from_traces(w.T), [1.0, 2.0, 3.0, 4.0])
+
+
+def test_time_scale_converted_before_linearization():
+    import xarray as xr
+
+    from frequensolve import ureg
+
+    x = np.array([[1.0, 0.3], [2.0, 0.2]])
+    y = np.array([[1.0, 0.2], [1.0, 0.4]])
+    ref = SpectralAttribute("phase_slope", time_scale=0.1).linearize(x, y)
+    for t in (100 * ureg.ms, xr.DataArray(100.0, attrs={"units": "ms"})):
+        op = SpectralAttribute("phase_slope", time_scale=t)
+        assert op.time_scale == pytest.approx(0.1)
+        lin = op.linearize(x, y)
+        np.testing.assert_allclose(lin.residual, ref.residual)
+        np.testing.assert_allclose(lin.vjp(lin.residual), ref.vjp(ref.residual))
+    with pytest.raises(ValueError, match="time_scale"):
+        SpectralAttribute("phase_slope", time_scale=10 * ureg.m)

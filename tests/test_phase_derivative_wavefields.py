@@ -96,9 +96,10 @@ def test_time_domain_job_combines_laplace_damping_and_phase_derivatives(tmp_path
 
     assert job.workflow == "forward_df"
     assert job.phase_derivatives == 3
-    assert [value.imag for value in job.f_list] == pytest.approx([-0.25] * 4)
+    assert [value.imag for value in job.f_list] == pytest.approx([-0.25] * 5)
     assert payload["derivative_order"] == 3
     assert payload["f_list"] == [
+        [0.0, -0.25],
         [1.0, -0.25],
         [2.0, -0.25],
         [3.0, -0.25],

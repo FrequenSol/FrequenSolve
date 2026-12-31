@@ -243,3 +243,25 @@ def test_native_array_comparison_roundtrip_and_routing(kind, source_policy):
         observed_groups=[SimpleNamespace(name="surface")],
     )
     assert not selected(problem)
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_explicit_zero_confidence_keeps_individual_notches(pooled):
+    jets = fake_jets([[1, 0.3], [1, 0.3], [1, 0.35]])
+    jets.observed = np.array([[1, 0.3], [1, 0.3], [0, 0]], complex)
+    options = (
+        dict(array=im.SyntheticArray.uniform(radius=1 * fs.ureg.m)) if pooled else {}
+    )
+    coords = fs.Q_([0, 10, 20], "m")
+    comparison = im.Comparison.phase_derivative(relative_amplitude_floor=0.1, **options)
+    bound = comparison.bind(jets, coordinates=coords)
+    np.testing.assert_array_equal(bound.data.confidence, [1.0, 1.0, 1.0])
+    expected = 0.35 / (1 + 0.1**2 * 2 / 3)
+    assert bound.value == pytest.approx(expected**2 / 6)
+    attenuated = im.Comparison.phase_derivative(
+        relative_amplitude_floor=0.1, confidence_floor=0.1, **options
+    ).bind(jets, coordinates=coords)
+    assert attenuated.value == 0
+    jets.groups = np.array([0, 0, 1])
+    masked = comparison.bind(jets, coordinates=coords)
+    np.testing.assert_array_equal(masked.data.confidence, [1.0, 1.0, 0.0])

@@ -279,6 +279,8 @@ def test_preview_and_renderer_are_deterministic_and_never_execute():
     assert preview["receiver_count"] == 9
     assert preview["output_kinds"] == ["receiver-traces", "vtk-domain"]
     assert render_starter_python(draft) == rendered
+    assert "fs.SolverConfig" not in rendered
+    assert "fs.Discretization" not in rendered
     compile(rendered, "<frequensolve-starter>", "exec")
     for forbidden in (
         ".save(",

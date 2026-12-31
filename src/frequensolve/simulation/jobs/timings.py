@@ -42,8 +42,9 @@ class JobTimingMixin:
 
         Returns:
             List of timing rows containing task number, frequency,
-            duration in seconds, optional core count/core-hours, status, and
-            trace file.
+            duration in seconds, optional core count/core-hours, status,
+            trace file, and the task's finest-mesh ``dofs`` (``None`` when the
+            solver did not record it).
         """
 
         rows = self.frequency_status()
@@ -71,6 +72,7 @@ class JobTimingMixin:
                     "core_hours": core_hours,
                     "status": row["status"],
                     "trace_file": row["trace_file"],
+                    "dofs": row.get("dofs"),
                 }
             )
         return timings

@@ -20,6 +20,7 @@ from frequensolve.imaging.jobs import FWIOperatorJob
 from frequensolve.imaging.workflows import _task_counters
 from frequensolve.project import Project
 from frequensolve.simulation import FrequencyDomainJob
+from tests.native_solver_fixture import native_candidate_solver
 from tests.test_imaging_integration import (
     FREQUENCY,
     START_VP,
@@ -55,15 +56,16 @@ def test_batched_normal_matches_single_direction_jobs(tmp_path, layout):
     from frequensolve.orchestrator.sites.local import LocalSite
 
     background = layout is not None
-    site = LocalSite(
-        solver=_executable(), n_workers=1, background_layout=layout or "rank"
-    )
+    solver = _executable()
+    site = LocalSite(solver=solver, n_workers=1, background_layout=layout or "rank")
     project = Project(name="batch", path=tmp_path / "project", load_if_exists=False)
-    truth = _simulation(project, "truth", TRUTH_VP)
-    initial = _simulation(project, "initial", START_VP)
+    # Keep wave-solve error below the 1e-4 batch-versus-single comparison.
+    truth = _simulation(project, "truth", TRUTH_VP, wave_tolerance=1e-5)
+    initial = _simulation(project, "initial", START_VP, wave_tolerance=1e-5)
     frequencies = [FREQUENCY - 1.0, FREQUENCY]
     observed_job = FrequencyDomainJob("observed", truth, frequencies)
-    assert site.run(observed_job, check=True).successful
+    with native_candidate_solver(solver):
+        assert site.run(observed_job, check=True).successful
     problem = ImagingProblem(
         initial,
         controls=DepthProfile("vp", "layer_2", count=4),

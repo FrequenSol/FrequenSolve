@@ -11,17 +11,35 @@ from __future__ import annotations
 import copy
 import warnings
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, TypeVar, Union
+from typing import (
+    Any,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+    TypeVar,
+    Union,
+    cast,
+    overload,
+)
 
 import numpy as np
 import xarray as xr
 from numpy.typing import ArrayLike
 
-from frequensolve.model.implicit_geometry import ImplicitSurface, RBFSurface
-from frequensolve.model.model import ModelSubdomain
+from frequensolve.model.implicit_geometry import (
+    ImplicitSurface,
+    RBFSurface,
+    is_implicit_surface_payload,
+)
+from frequensolve.model.model import ModelBase, ModelSubdomain
+from frequensolve.model.regions import ModelRegion
+from frequensolve.model.stiffness import Orientation
 from frequensolve.util.named_list import NamedList
 
-from ._utils import _convert_units, _property_units
+from ._utils import _convert_units, _surface_units
 from .borehole import (
     Borehole,
     BoreholeAnnularPadding,
@@ -32,9 +50,11 @@ from .borehole import (
     BoreholeSurface,
     _coerce_borehole_grading,
 )
-from .surfaces import Fracture, Layer, SimpleSurface
+from .surfaces import Fracture, Layer, SimpleSurface, _depth_dataarray
 
 _LayeredModelT = TypeVar("_LayeredModelT", bound="LayeredAuthoringMixin")
+_ImplicitSurface = Union[ImplicitSurface, RBFSurface]
+_DepthSurface = Union[float, str, Path, xr.DataArray, Mapping[str, Any]]
 
 
 class LayeredAuthoringMixin:
@@ -46,6 +66,7 @@ class LayeredAuthoringMixin:
     within their model collections.
     """
 
+    dimension: int | float | str
     subdomains: NamedList
 
     def add_layer(
@@ -58,6 +79,7 @@ class LayeredAuthoringMixin:
         units: Optional[Any] = None,
         system: Optional[str] = None,
         fields: Optional[dict] = None,
+        orientation: Orientation | str | None = None,
         **kwargs,
     ) -> None:
         """Add one stratigraphic material layer to the model.
@@ -69,7 +91,20 @@ class LayeredAuthoringMixin:
                 the id unlabeled until model export.
             physics: Optional material physics family or solver variant.
             properties: Mapping of property names to scalar, array, file, or
-                expression values accepted by ``Property``.
+                expression values accepted by ``Property``. The names select
+                the solver parameterization, and each material takes its
+                speeds or moduli from one set, with ``rho``: elastic ``vp, vs``;
+                ``sp, ss`` (slownesses); ``k, ks``; ``kp, ks``; or
+                ``lambda, mu``; acoustic ``vp``, ``sp``, ``k`` or ``beta``
+                (compressibility). Here ``k`` is the bulk modulus, ``kp`` the
+                P-wave modulus and ``ks`` the **shear** modulus (equal to
+                ``mu``), not a solid-grain bulk modulus; poroelastic grain
+                and fluid moduli are ``k_solid`` and ``k_fluid``. Mixing sets,
+                such as ``vp, mu, rho``, matches no parameterization.
+            orientation: Material frame as an Orientation, or "radial" to align
+                material z with the local radius. Supply named stiffness
+                coefficients or ``properties=dict(rho=..., stiffness=C)`` for
+                elastic:anisotropic or elastic:orthorhombic.
             fields: Mapping of independent named data fields referenced by
                 property-expression ``field`` nodes.
             grid: Default xarray grid metadata used when coercing file-backed
@@ -110,6 +145,7 @@ class LayeredAuthoringMixin:
             name=name,
             mesh_block_id=mesh_block_id,
             physics=physics,
+            orientation=orientation,
             properties=properties,
             fields=fields,
             grid=grid,
@@ -118,22 +154,65 @@ class LayeredAuthoringMixin:
         )
         self += layer
 
+    @overload
+    def add_surface(
+        self, *, surface: Union[_ImplicitSurface, Mapping[str, Any]]
+    ) -> _ImplicitSurface: ...
+
+    @overload
+    def add_surface(self, depth: _ImplicitSurface, /) -> _ImplicitSurface: ...
+
+    @overload
     def add_surface(
         self,
-        depth: Optional[Union[float, str, Path, xr.DataArray, Dict[str, Any]]] = None,
+        depth: Optional[_DepthSurface] = None,
         name: Optional[str] = None,
         grid: Optional[xr.DataArray] = None,
         scale: float = 1.0,
         units: Optional[Any] = None,
         system: Optional[str] = None,
         cutting: bool = False,
-        **kwargs,
-    ):
-        """Add a depth surface to the model.
+        *,
+        x: Any = None,
+        y: Any = None,
+        **kwargs: Any,
+    ) -> Optional[_ImplicitSurface]: ...
+
+    def add_surface(
+        self,
+        depth: Optional[Union[_DepthSurface, _ImplicitSurface]] = None,
+        name: Optional[str] = None,
+        grid: Optional[xr.DataArray] = None,
+        scale: float = 1.0,
+        units: Optional[Any] = None,
+        system: Optional[str] = None,
+        cutting: bool = False,
+        *,
+        surface: Optional[Union[_ImplicitSurface, Mapping[str, Any]]] = None,
+        x: Any = None,
+        y: Any = None,
+        **kwargs: Any,
+    ) -> Optional[_ImplicitSurface]:
+        """Register an implicit surface or add an ordered depth surface.
+
+        A depth tabulated along ``x`` can be given directly as Pint arrays::
+
+            x = np.linspace(0, 2, 201) * u.km
+            dome = 0.5 * u.km - 0.1 * u.km * np.exp(-(((x - 1 * u.km) / (0.3 * u.km)) ** 2))
+            model.add_surface(name="anticline", x=x, depth=dome)
 
         Args:
-            depth: Surface depth as a scalar, Pint quantity, path, serialized
-                property payload, or ``xarray.DataArray``.
+            depth: An implicit surface, or a depth supplied as a scalar, Pint
+                quantity, path, property payload, or ``xarray.DataArray``.
+                With ``x`` (and ``y`` in 3D), the depth values at those
+                positions, as a Pint array or bare numbers in ``units``.
+            x: Optional strictly increasing horizontal positions of a tabulated
+                ``depth``, as a Pint length array or bare numbers in
+                ``units`` (the default length by default). See
+                :func:`depth_curve`.
+            y: Optional second horizontal axis of a 3D tabulated ``depth``,
+                which then has shape ``(len(x), len(y))``.
+            surface: A named implicit surface supplied by keyword.
             name: Optional surface name. If omitted or duplicated, the model
                 assigns a unique name.
             grid: Optional grid metadata for file-backed or ungridded depth
@@ -155,6 +234,27 @@ class LayeredAuthoringMixin:
             ValueError: If no depth is provided or coordinate-system aliases
                 conflict.
         """
+
+        if surface is None:
+            if isinstance(depth, (ImplicitSurface, RBFSurface)):
+                surface, depth = depth, None
+            elif isinstance(depth, Mapping) and is_implicit_surface_payload(depth):
+                surface, depth = depth, None
+        if surface is not None:
+            if (
+                depth is not None
+                or name is not None
+                or grid is not None
+                or scale != 1.0
+                or units is not None
+                or system is not None
+                or cutting
+                or kwargs
+            ):
+                raise TypeError(
+                    "Pass the implicit surface on its own, with parameters set on the object"
+                )
+            return ModelBase.add_surface(cast(ModelBase, self), surface)
 
         interface = len(self.surfaces) == 0
 
@@ -179,21 +279,33 @@ class LayeredAuthoringMixin:
             )
         if depth is None:
             raise ValueError("LayeredModel.add_surface requires depth")
+        if x is not None or y is not None:
+            if x is None:
+                raise TypeError("LayeredModel.add_surface y requires x")
+            if grid is not None or isinstance(
+                depth, (str, Path, Mapping, xr.DataArray)
+            ):
+                raise TypeError(
+                    "LayeredModel.add_surface x/y tabulate array depths; pass "
+                    "file, payload or DataArray depths without x and y"
+                )
+            depth = _depth_dataarray(depth, x=x, y=y, units=units, name=name)
 
         name = self._get_unique_name(name, self._surface_names)
         self._surface_names.add(name)
 
-        surface = SimpleSurface(
+        depth_surface = SimpleSurface(
             name=name,
             interface=interface,
-            depth=depth,
+            depth=cast(_DepthSurface, depth),
             grid=grid,
             scale=scale,
             units=units,
             system=system,
             cutting=cutting,
         )
-        self += surface
+        self += depth_surface
+        return None
 
     def truncate(
         self: _LayeredModelT,
@@ -541,8 +653,8 @@ class LayeredAuthoringMixin:
     ) -> Fracture:
         """Add a fracture represented as an opened volume or a closed interface.
 
-        ``gap`` is the fracture aperture as a one-dimensional curve, usually an
-        ``xarray.DataArray`` over the horizontal coordinate. ``depth`` locates
+        ``gap`` is the fracture aperture as a constant, horizontal profile or
+        x-y map in a three-dimensional model. ``depth`` locates
         the fracture centerline. Fractures are ordered model surfaces, so adding
         one after a layer can close that layer just like ``add_surface(...)``.
         When ``properties`` are supplied, a matching material ``ModelSubdomain``
@@ -553,7 +665,7 @@ class LayeredAuthoringMixin:
                 assigns a unique name.
             depth: Fracture center depth as a scalar, Pint quantity, property
                 payload, file reference, or ``xarray.DataArray``.
-            gap: One-dimensional aperture curve as an array, property payload,
+            gap: Aperture profile or surface map as an array, property payload,
                 or array-like value.
             mesh_block_id: Optional solver mesh-block id for the opened
                 fracture material interval.
@@ -584,7 +696,7 @@ class LayeredAuthoringMixin:
 
         Raises:
             ValueError: If generated or supplied mesh-block ids collide, or if
-                the fracture gap is not one-dimensional.
+                the fracture aperture has incompatible dimensions.
         """
 
         name = self._get_unique_name(
@@ -620,6 +732,9 @@ class LayeredAuthoringMixin:
 
     def __iadd__(self, other):
         if isinstance(other, Fracture):
+            gap = other.gap.darr
+            if gap is not None and gap.ndim == 2 and self.dimension != 3:
+                raise ValueError("A fracture gap map requires a 3D model")
             if any(
                 other.mesh_block_id is not None
                 and surface.mesh_block_id == other.mesh_block_id
@@ -678,6 +793,8 @@ class LayeredAuthoringMixin:
 
                 self.layers[-1].lower = prev_upper
             self._last_added = "layer"
+        elif isinstance(other, ModelRegion):
+            self.add_region(other)
         elif isinstance(other, ModelSubdomain):
             self.add_subdomain(other)
         elif isinstance(other, Borehole):
@@ -687,13 +804,13 @@ class LayeredAuthoringMixin:
         elif isinstance(other, (RBFSurface, ImplicitSurface)):
             # Implicit surfaces live beside the ordered graph surfaces; they
             # never bound layers or count as interfaces.
-            self.add_implicit_surface(other)
+            self.add_surface(other)
         else:
             raise ValueError(f"Cannot add {type(other)} to LayeredModel")
         return self
 
     def _reserved_surface_names(self) -> set:
-        names = super()._reserved_surface_names()
+        names = ModelBase._reserved_surface_names(cast(ModelBase, self))
         names.update(surface.name for surface in self.surfaces)
         names.update(self._surface_names)
         return names
@@ -885,17 +1002,16 @@ class LayeredAuthoringMixin:
                 "materialized"
             )
 
-        target_units = _property_units(cutting_surface.depth) or _property_units(
-            surface.depth
-        )
+        # Bare depths are in the default length.
+        target_units = _surface_units(cutting_surface)
         surface_values = _convert_units(
             np.asarray(surface_data.values),
-            _property_units(surface.depth),
+            _surface_units(surface),
             target_units,
         )
         cutting_values = _convert_units(
             np.asarray(cutting_data.values),
-            _property_units(cutting_surface.depth),
+            _surface_units(cutting_surface),
             target_units,
         )
 
@@ -920,12 +1036,12 @@ class LayeredAuthoringMixin:
         _, cutting_max = cutting_surface.extrema
         surface_min = _convert_units(
             float(surface_min),
-            _property_units(surface.depth),
+            _surface_units(surface),
             target_units,
         )
         cutting_max = _convert_units(
             float(cutting_max),
-            _property_units(cutting_surface.depth),
+            _surface_units(cutting_surface),
             target_units,
         )
         return bool(

@@ -141,6 +141,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 
+import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
@@ -159,6 +160,7 @@ from frequensolve.simulation import (
     VtkOutput,
 )
 from frequensolve.solver import SolverCompatibilityWarning, query_local_solver_identity
+from frequensolve.units import ureg as u
 
 # =============================================================================
 # Test Parameters
@@ -206,11 +208,15 @@ BOUNDARY_PARAMS = {
 
 ACQUISITION_PARAMS = {
     "source": {
-        "kind": "scalar",
+        "kind": "pressure_monopole",
         "coords": [[0.5, 0.05]],
+        "amplitude": 1.0 * u("m^3/s^2"),
     },
     "receivers": {
-        "name": "surface_hydrophones",
+        # The pressure-release boundary has zero exact pressure. Plot the
+        # submerged line and check surface leakage in the Green function test.
+        "name": "submerged_hydrophones",
+        "depth": 0.03,
         "device": "hydrophone",
         "component": {"name": "p", "field": "pressure"},
         "coords": {"x_range": [0.0, 1.0], "n": 201},
@@ -220,7 +226,6 @@ ACQUISITION_PARAMS = {
 SIMULATION_PARAMS = {
     "discretization": {},
     "solver": {
-        "solve_on": "final",
         "max_iter": 300,
         "tolerance": 1.0e-4,
     },
@@ -281,6 +286,7 @@ def create_project(project_path):
         name="project",
         pretty_name="Simple Simulation",
         path=project_path,
+        units={"length": "km", "velocity": "km/s", "density": "g/cm^3"},
         load_if_exists=False,
     )
     return project
@@ -301,6 +307,7 @@ def create_simulation(project):
     """
     sim = project.new_simulation(
         name="simulation_01",
+        line_length=1.0 * u.m,
         physics="acoustic",
         dimension=2,
     )
@@ -362,7 +369,7 @@ def setup_complete_simulation(simulation):
 
     # Create receiver coordinates
     coords = [
-        [x, 0.0]
+        [x, ACQUISITION_PARAMS["receivers"]["depth"]]
         for x in np.linspace(
             ACQUISITION_PARAMS["receivers"]["coords"]["x_range"][0],
             ACQUISITION_PARAMS["receivers"]["coords"]["x_range"][1],
@@ -883,9 +890,8 @@ def test_simulation_setup(simulation):
     simulation += method
 
     # Add solver config with exact notebook parameters
-    solver = SolverConfig(solve_on="final", max_iter=300, tolerance=1.0e-4)
+    solver = SolverConfig(max_iter=300, tolerance=1.0e-4)
     simulation += solver
-    assert simulation.solver.solve_on == "final", "Should solve on final mesh"
     assert simulation.solver.max_iter == 300, "Maximum iterations should be 300"
     assert simulation.solver.tolerance == 1.0e-4, "Tolerance should be 1e-4"
 
@@ -972,6 +978,19 @@ def test_time_domain_simulation_basic(time_domain_results):
     assert td_results is not None, "Should have simulation results"
     assert td_results.groups, "Should have at least one receiver group"
 
+    group = ACQUISITION_PARAMS["receivers"]["name"]
+    pressure = td_results.fd(group, "p", source=1)
+    assert pressure.attrs["units"] == "Pa"
+    assert pressure.attrs["source_kind"] == "pressure_monopole"
+    assert pressure.attrs["source_strength_units"] == "m^3/s^2"
+    assert pressure.attrs["source_strength"] == 1.0
+    samples = pressure.values
+    assert np.isfinite(samples).all()
+    norm = np.linalg.norm(samples)
+    assert norm > 0.0
+    # The acquisition and layered model are mirrored about the source.
+    assert np.linalg.norm(samples - samples[:, ::-1]) < 1e-3 * norm
+
 
 # -----------------------------------------------------------------------------
 # Visualization Tests
@@ -1001,18 +1020,26 @@ def test_model_plot(simulation):
             )
         assert ax.get_aspect() == 1.0
         assert ax.yaxis_inverted()
-        assert ax.get_xlabel() == "X [km]"
-        assert ax.get_ylabel() == "Depth [km]"
+        # Plots default to the model's own (default) length units.
+        assert ax.get_xlabel() == "X [m]"
+        assert ax.get_ylabel() == "Depth [m]"
         assert len(fig.axes) == 2  # Model and its colorbar.
     finally:
         plt.close(fig)
 
 
+# Matplotlib 3.11 changed the bundled FreeType renderer. Text extents move
+# the axes of tight-layout figures even for identical pressure samples.
+def _pressure_baseline(view):
+    suffix = "_mpl310" if matplotlib.__version_info__[:2] < (3, 11) else ""
+    return f"ex01_30m_{view}{suffix}.png"
+
+
 @pytest.mark.integration
 @pytest.mark.visual
-# Containerized solver builds produced an equivalent plot at RMS 2.098; keep
-# the threshold narrowly above that measured cross-runner variation.
-@pytest.mark.mpl_image_compare(tolerance=2.2)
+@pytest.mark.mpl_image_compare(
+    tolerance=2.2, filename=_pressure_baseline("common_frequency")
+)
 def test_time_domain_common_frequency_plot(time_domain_results):
     """Test the common frequency plot from time domain simulation.
 
@@ -1032,7 +1059,7 @@ def test_time_domain_common_frequency_plot(time_domain_results):
 
 @pytest.mark.integration
 @pytest.mark.visual
-@pytest.mark.mpl_image_compare(tolerance=2.0)
+@pytest.mark.mpl_image_compare(tolerance=2.0, filename=_pressure_baseline("gather"))
 def test_time_domain_gather_plot(time_domain_results):
     """Test the gather plot from time domain simulation.
 
@@ -1044,6 +1071,6 @@ def test_time_domain_gather_plot(time_domain_results):
     component = trace_db.components(group)[0]
     source = trace_db.sources(group)[0]
     shot = trace_db.td(group, component, source, wavelet, upscale=4)
-    fig, _ = plot_gather(shot, cmap="gray")
+    fig, _ = plot_gather(shot, cmap="gray", receiver_coord="receiver")
 
     return fig

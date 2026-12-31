@@ -503,7 +503,7 @@ def _resolve_site_preset(site_config: Mapping[str, Any]) -> dict[str, Any]:
     if preset_name is None and compatibility_alias:
         preset_name = "stampede3"
     if preset_name is None:
-        return profile
+        return _explicit_modules_runtime(profile, profile)
     if not isinstance(preset_name, str) or not preset_name.strip():
         raise ValueError("FrequenSolve site config preset must be a non-empty string")
 
@@ -528,7 +528,33 @@ def _resolve_site_preset(site_config: Mapping[str, Any]) -> dict[str, Any]:
             f"FrequenSolve site type {raw_type!r} is incompatible with "
             f"preset {preset_name!r} ({preset_type!r})"
         )
-    return _deep_merge(preset, profile)
+    return _explicit_modules_runtime(profile, _deep_merge(preset, profile))
+
+
+def _explicit_modules_runtime(
+    profile: Mapping[str, Any], resolved: dict[str, Any]
+) -> dict[str, Any]:
+    """Select the solver runtime of a SLURM profile that does not set one.
+
+    Solver installations may ship a runtime script that replaces the preset's
+    modules, which then serve only installations without one. A profile that
+    lists its own modules has chosen the runtime explicitly, so the script
+    lookup stays off unless the profile also sets ``solver_runtime``. An empty
+    list adds no modules and chooses nothing.
+    """
+
+    site_type = resolved.get("type")
+    slurm = isinstance(site_type, str) and _normalize_site_type(site_type) in {
+        "slurm",
+        "slurmsite",
+        "stampede3",
+        "stampede3site",
+        "tacc",
+    }
+    if slurm and "solver_runtime" not in profile:
+        resolved = dict(resolved)
+        resolved["solver_runtime"] = not profile.get("modules")
+    return resolved
 
 
 def _deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:

@@ -54,6 +54,22 @@ def test_active_physical_source_ids_preserve_catalog_and_roundtrip():
     assert restored.extra["active_sources"] == [1, 3]
 
 
+def test_boundary_only_impedance_waves_provide_logical_rhs_fields():
+    wave = {"direction": [1, 0, 0], "electric": [0, 0, 1]}
+    acquisition = Acquisition(
+        impedance_sources={
+            "_type": "MaxwellPlaneWave",
+            "waves": [{"rhs": 1, **wave}, {"rhs": 1, **wave}, {"rhs": 2, **wave}],
+        },
+    )
+
+    payload = acquisition.to_fs()
+    assert "source_geometry" not in payload
+    restored = Acquisition.from_fs(payload)
+    assert restored.known_source_point_count() == 0
+    assert restored.source_field_ids() == [1, 2]
+
+
 from frequensolve.util.mixins import ExportContext
 from frequensolve.util.store import SimulationStore
 
@@ -277,7 +293,7 @@ def test_point_source_axis_direction_roundtrips_from_pinned_schema():
             "sources": [
                 {
                     "name": "shot",
-                    "coordinates": [0.5, 0.05],
+                    "coordinates": {"value": [0.5, 0.05], "units": "km"},
                     "direction": {"direction": "z"},
                 }
             ],
@@ -709,7 +725,7 @@ def test_duplicate_receiver_names_are_rejected_without_mutation():
 
 def test_encoded_receivers_share_geometry_and_support_complex_time_reversal(tmp_path):
     device = EncodedReceiver(
-        name="focused_arrays",
+        name="encoded_arrays",
         components=[ReceiverComponent(name="pressure", field="pressure")],
     )
     device.add_encoding(
@@ -1372,18 +1388,36 @@ def test_source_groups_compatibility_view_rejects_mutation_without_state_loss():
     assert acquisition.to_fs() == before
 
 
-def test_inline_point_kind_overrides_are_validated_and_preserved():
+@pytest.mark.parametrize("kind, alias", [("force", "vector"), ("vector", "force")])
+def test_point_force_catalog_accepts_both_spellings_and_preserves_export(kind, alias):
+    acquisition = Acquisition()
+    for index, spelling in enumerate((kind, alias)):
+        acquisition.add_sources(
+            kind=spelling, coords=[[index, 1]], direction=[0, 1], amplitude=2 * ureg.kN
+        )
+    payload = acquisition.to_fs()
+    _sauce_acquisition_validator().validate(payload)
+    catalog = payload["source_geometry"]
+    assert catalog["kind"] == kind
+    assert len(catalog["sources"]) == 2
+    assert catalog["defaults"]["direction"] == [0, 1]
+    assert catalog["defaults"]["amplitude"] == {"value": 2, "units": "kN"}
+    assert Acquisition.from_fs(payload).to_fs() == payload
+
+
+@pytest.mark.parametrize("kind", ["force", "vector"])
+def test_inline_point_kind_overrides_are_validated_and_preserved(kind):
     geometry = SourceGeometry.inline(
         kind="scalar",
         sources=[
             PointSource(
-                name="force", coordinates=[0.5, 0.05], kind="vector", direction=[0, 1]
+                name="force", coordinates=[0.5, 0.05], kind=kind, direction=[0, 1]
             )
         ],
     )
 
     mixed = Acquisition(source_geometry=geometry).to_fs()
-    assert mixed["source_geometry"]["sources"][0]["kind"] == "vector"
+    assert mixed["source_geometry"]["sources"][0]["kind"] == kind
     _sauce_acquisition_validator().validate(mixed)
     geometry.sources[0].kind = "unknown"
     with pytest.raises(ValueError, match="Unsupported inline source kind"):
@@ -1797,3 +1831,37 @@ def test_sparse_trace_round_trip_consumes_derived_point_count(points):
     assert restored.to_fs() == payload
     assert "n_points" not in restored.extra
     assert payload["n_points"] == points[1] - points[0] + 1
+
+
+def test_reciprocal_pair_storage_and_physical_source_indices(tmp_path):
+    geometry = SourceGeometry.points(
+        kind="pressure_monopole",
+        coords=np.array([[10, 0], [20, 0], [30, 0], [40, 0], [50, 0]]) * ureg.m,
+    )
+    weights = np.array(
+        [[[1, 2, 0, 0], [3, 0, 0, 4]], [[2j, 0.1, 0, 0], [3, 0, 0, 4j]]], np.complex64
+    )
+    encoding = SourceEncoding.frequency_dense(weights, [4, 8], reciprocal_pairs=True)
+    encoding.validate_dense_shape(5)
+    with pytest.raises(ValueError, match="source dimension"):
+        encoding.validate_dense_shape(4)
+    np.testing.assert_allclose(
+        [c.value for c in encoding.reference_coordinate_values(geometry)],
+        [[10, 0], [30, 0], [20, 0], [50, 0]],
+    )
+    scaled = encoding.scaled_source(1, 3).scaled_source(4, -1)
+    expect = weights.copy()
+    expect[:, 1, 0] *= 3
+    expect[:, :, 3] *= -1
+    np.testing.assert_allclose(scaled.weights, expect)
+    store = SimulationStore(tmp_path / "simulation.h5", project_path=tmp_path)
+    payload = encoding.to_fs(ExportContext(tmp_path, store=store))
+    assert payload["reciprocal_pairs"]
+    assert "field_names_dataset" not in payload
+    restored = SourceEncoding.from_fs(payload)
+    restored._resolve_project_reference(tmp_path)
+    assert restored.reciprocal_pairs and restored.field_count == 4
+    with h5py.File(tmp_path / "simulation.h5") as h5:
+        stored = h5[payload["dataset"]]
+        assert stored.shape == (2, 2, 4, 2)
+        np.testing.assert_allclose(stored[..., 0] + 1j * stored[..., 1], weights)

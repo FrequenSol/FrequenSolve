@@ -20,17 +20,20 @@ from typing import TYPE_CHECKING, Any, Sequence
 import h5py
 import numpy as np
 
-from frequensolve.imaging._artifacts import ControlStateFile
 from frequensolve.model.property import rsf_binary_path
+from frequensolve.simulation._legacy_units import write_metadata
 from frequensolve.simulation.jobs.remote import _PROJECT_FILE_REFERENCE_KEYS
 from frequensolve.simulation.simulation import CustomJSONEncoder
 
 if TYPE_CHECKING:
+    from frequensolve.imaging._artifacts import ControlStateFile
     from frequensolve.mesh._stage_mesh import PatchStageMesh
     from frequensolve.mesh.patches import PreparedPatchSet
+    from frequensolve.simulation.jobs._patches import PatchPreparationJob
     from frequensolve.simulation.simulation import SeismicSimulation
 
 _SCHEMA = "fs-patch-stage-1"
+_FULL_SCHEMA = "fs-pml-stage-1"
 _PATH_KEYS = _PROJECT_FILE_REFERENCE_KEYS | {"artifact"}
 
 
@@ -193,13 +196,13 @@ class PatchStageSnapshot:
         directory: Path,
         simulation: SeismicSimulation,
         state: ControlStateFile | str | Path,
-        prepared: PreparedPatchSet,
+        prepared: PreparedPatchSet | PatchPreparationJob | None,
         *,
         name: str,
         frequencies: Sequence[complex] | np.ndarray,
     ) -> PatchStageSnapshot:
         if not isinstance(name, str) or not name.strip():
-            raise ValueError("A patch stage requires a nonempty name")
+            raise ValueError("A PML stage requires a nonempty name")
         band = np.asarray(frequencies, dtype=complex)
         if (
             band.ndim != 1
@@ -210,6 +213,8 @@ class PatchStageSnapshot:
             raise ValueError(
                 "Patch stages require finite frequencies with positive real parts"
             )
+        from frequensolve.imaging._artifacts import ControlStateFile
+
         control_state = (
             deepcopy(state)
             if isinstance(state, ControlStateFile)
@@ -221,9 +226,32 @@ class PatchStageSnapshot:
                 f"Stage already published; reopen its verified manifest: {directory}"
             )
         directory.parent.mkdir(parents=True, exist_ok=True)
-        geometry = prepared.geometry
+        from frequensolve.simulation.jobs._patches import PatchPreparationJob
+
+        # A parent-only stage has no cuts, selection or additional PML policy.
+        # Use its root inventory directly, without expanding every shot/receiver pair.
+        if prepared is None:
+            owner = None
+            geometry = None
+            acquisition: list[Any] = []
+            pml: dict[str, Any] = {}
+        elif isinstance(prepared, PatchPreparationJob):
+            owner = prepared
+            geometry = deepcopy(owner.geometry_report)
+            if geometry["patches"]:
+                raise ValueError(
+                    "Expected full-domain geometry without patch selections"
+                )
+            acquisition = []
+            pml = {}
+        else:
+            owner = prepared.jobs[-1]
+            geometry = prepared.geometry
+            acquisition = prepared.acquisition
+            pml = prepared.pml.to_fs()
+        original_geometry = deepcopy(geometry)
         basis: dict[str, str] = {}
-        for patch in geometry["patches"]:
+        for patch in () if geometry is None else geometry["patches"]:
             for coverage in patch.get("material_coverage", ()):
                 space, identity = coverage["space"], coverage["basis_identity"]
                 if space in basis and basis[space] != identity:
@@ -244,15 +272,17 @@ class PatchStageSnapshot:
             payload = _InputCopier(root, export, Path(simulation.project_path)).rewrite(
                 payload
             )
-            parent = Path(prepared.jobs[-1]._result_path) / geometry["parent_file"]
-            before = _digest(parent)
-            shutil.copyfile(parent, root / "parent.gmp")
-            if _digest(root / "parent.gmp") != before or _digest(parent) != before:
-                raise ValueError("Prepared parent geometry changed while copying")
-            geometry["parent_file"] = "parent.gmp"
             _write_json(root / "simulation.json", payload)
-            _write_json(root / "geometry.json", geometry)
-            _write_json(root / "acquisition.json", prepared.acquisition)
+            write_metadata(root / "simulation.json")
+            if owner is not None and geometry is not None:
+                parent = Path(owner._result_path) / geometry["parent_file"]
+                before = _digest(parent)
+                shutil.copyfile(parent, root / "parent.gmp")
+                if _digest(root / "parent.gmp") != before or _digest(parent) != before:
+                    raise ValueError("Prepared parent geometry changed while copying")
+                geometry["parent_file"] = "parent.gmp"
+                _write_json(root / "geometry.json", geometry)
+                _write_json(root / "acquisition.json", acquisition)
             control_state.write(root / "control_state.h5")
             files = [
                 {
@@ -263,24 +293,27 @@ class PatchStageSnapshot:
                 for path in sorted(root.rglob("*"))
                 if path.is_file()
             ]
-            descriptor = {
-                "schema": _SCHEMA,
+            descriptor: dict[str, object] = {
+                "schema": _FULL_SCHEMA if prepared is None else _SCHEMA,
                 "name": name,
                 "frequencies": [[value.real, value.imag] for value in band],
-                "parent_geometry": geometry["parent_fingerprint"],
-                "parent_mesh": "parent.gmp",
-                "material_basis": basis,
-                "pml": prepared.pml.to_fs(),
-                "geometry_identity": _digest(root / "geometry.json"),
-                "acquisition_identity": _digest(root / "acquisition.json"),
                 "simulation": "simulation.json",
                 "control_state": "control_state.h5",
                 "files": files,
             }
+            if owner is not None and geometry is not None:
+                descriptor.update(
+                    parent_geometry=geometry["parent_fingerprint"],
+                    parent_mesh="parent.gmp",
+                    material_basis=basis,
+                    pml=pml,
+                    geometry_identity=_digest(root / "geometry.json"),
+                    acquisition_identity=_digest(root / "acquisition.json"),
+                )
             _write_json(root / "manifest.json", descriptor)
             identity = _digest(root / "manifest.json")
             cls.read(root / "manifest.json", identity=identity)
-            if prepared.jobs[-1].geometry_report != prepared.geometry:
+            if owner is not None and owner.geometry_report != original_geometry:
                 raise ValueError("Patch preparation changed while freezing the stage")
             # The complete nonempty directory appears at once; never replace an existing stage.
             root.rename(directory)
@@ -288,6 +321,8 @@ class PatchStageSnapshot:
 
     @classmethod
     def read(cls, manifest: str | Path, *, identity: str) -> PatchStageSnapshot:
+        from frequensolve.imaging._artifacts import ControlStateFile
+
         manifest_path = Path(manifest).resolve(strict=True)
         if (
             not re.fullmatch(r"sha256:[0-9a-f]{64}", identity)
@@ -295,8 +330,9 @@ class PatchStageSnapshot:
         ):
             raise ValueError("Patch stage manifest identity mismatch")
         payload = json.loads(manifest_path.read_text())
-        if payload.get("schema") != _SCHEMA:
-            raise ValueError("Unsupported patch stage schema")
+        schema = payload.get("schema")
+        if schema not in {_SCHEMA, _FULL_SCHEMA}:
+            raise ValueError("Unsupported PML stage schema")
         band = np.asarray(payload.get("frequencies", []), dtype=float)
         if (
             band.ndim != 2
@@ -321,16 +357,14 @@ class PatchStageSnapshot:
                 or _digest(path) != record["sha256"]
             ):
                 raise ValueError(f"Patch stage input changed: {name}")
-        for name in (
-            payload["simulation"],
-            payload["control_state"],
-            payload["parent_mesh"],
-            "geometry.json",
-            "acquisition.json",
-        ):
-            if name not in by_name:
-                raise ValueError(f"Patch stage omits required file: {name}")
-        if (
+        required = [payload["simulation"], payload["control_state"]]
+        if schema == _SCHEMA:
+            required.extend(
+                [payload["parent_mesh"], "geometry.json", "acquisition.json"]
+            )
+        if any(name not in by_name for name in required):
+            raise ValueError("PML stage omits required file")
+        if schema == _SCHEMA and (
             by_name["geometry.json"]["sha256"] != payload["geometry_identity"]
             or by_name["acquisition.json"]["sha256"] != payload["acquisition_identity"]
         ):
