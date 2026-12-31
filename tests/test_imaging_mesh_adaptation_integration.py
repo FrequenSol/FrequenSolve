@@ -9,6 +9,7 @@ from frequensolve import imaging as im
 from frequensolve.orchestrator.sites.local import LocalSite
 from frequensolve.project import Project
 from frequensolve.simulation import FrequencyDomainJob
+from frequensolve.units import ureg as u
 from tests.native_solver_fixture import native_candidate_solver
 from tests.test_imaging_integration import FREQUENCY, START_VP, _executable, _simulation
 
@@ -147,7 +148,7 @@ def test_mesh_adaptation_uses_recovered_material_and_transfers_constants(
     )
     problem.state = recovered
     adapted = problem.with_controls(
-        {"vp": target}, mesh_transfer=transfer, mesh_smoothing_length=length
+        {"vp": target}, mesh_transfer=transfer, mesh_smoothing_length=length * u.m
     )
     np.testing.assert_allclose(adapted.state.values, recovered.values[0], atol=1e-9)
     assert adapted.full_space.full_size > initial.space.full_size
@@ -163,13 +164,13 @@ def test_mesh_adaptation_uses_recovered_material_and_transfers_constants(
     assert Path(artifact).stat().st_mtime_ns == stamp
     assert adapted.full_space.resolved_blocks[0].basis_identity == basis
     coarse = adapted.with_controls(
-        {"vp": spec}, mesh_transfer=transfer, mesh_smoothing_length=length
+        {"vp": spec}, mesh_transfer=transfer, mesh_smoothing_length=length * u.m
     )
     np.testing.assert_allclose(coarse.state.values, recovered.values[0], atol=1e-9)
     assert coarse.full_space.full_size < adapted.full_space.full_size
     problem.state = initial
     fast = problem.with_controls(
-        {"vp": target}, mesh_transfer=transfer, mesh_smoothing_length=length
+        {"vp": target}, mesh_transfer=transfer, mesh_smoothing_length=length * u.m
     )
     assert fast.full_space.full_size < adapted.full_space.full_size
     np.testing.assert_array_equal(fast.state.values, 0)
@@ -224,7 +225,7 @@ def test_material_averaging_reduces_thin_slow_feature_refinement(tmp_path, site)
     problem.state = im.ControlState(initial.space, coefficients)
     # At this resolution the localized and averaged fields select distinct
     # dyadic refinement levels for the same thin feature.
-    target = dataclasses.replace(spec, frequency=FREQUENCY, epw=1.5)
+    target = dataclasses.replace(spec, frequency=FREQUENCY, epw=2.0)
     localized = problem.with_controls({"vp": target}, mesh_averaging_wavelengths=0.01)
     averaged = problem.with_controls({"vp": target})
     from frequensolve.imaging.property_mesh import read_reference_vertices
@@ -410,7 +411,7 @@ def test_mesh_smooth_project_matches_integral_equations(tmp_path, site, directio
     problem.state = im.ControlState(state.space, values)
     projected = problem.with_controls({"vp": target}, mesh_transfer="l2")
     smoothed = problem.with_controls(
-        {"vp": target}, mesh_transfer="l2", mesh_smoothing_length=50.0
+        {"vp": target}, mesh_transfer="l2", mesh_smoothing_length=50.0 * u.m
     )
     if direction != "crossed":
         assert (projected.full_space.full_size > len(values)) == (direction == "finer")
@@ -449,7 +450,6 @@ def test_mesh_smooth_project_matches_integral_equations(tmp_path, site, directio
 
 @pytest.mark.parametrize("direction", ["finer", "coarser"])
 def test_wavelength_smoothing_uses_accepted_local_wavespeed(tmp_path, site, direction):
-    from frequensolve.units import ureg as u
 
     problem, coarse = mesh_problem(tmp_path, site, fixed_geometry=True)
     fine = dataclasses.replace(coarse, frequency=12.0, epw=2.0)
@@ -553,11 +553,11 @@ def test_mesh_smoothing_is_rank_invariant(tmp_path, site):
     )
     target = dataclasses.replace(coarse, frequency=12.0, epw=2.0)
     serial = problem.with_controls(
-        {"vp": target}, mesh_transfer="l2", mesh_smoothing_length=50.0
+        {"vp": target}, mesh_transfer="l2", mesh_smoothing_length=50.0 * u.m
     )
     problem.backend.submit_options["procs_per_job"] = 2
     distributed = problem.with_controls(
-        {"vp": target}, mesh_transfer="l2", mesh_smoothing_length=50.0
+        {"vp": target}, mesh_transfer="l2", mesh_smoothing_length=50.0 * u.m
     )
     np.testing.assert_allclose(
         distributed.state.values, serial.state.values, rtol=2e-7, atol=2e-9

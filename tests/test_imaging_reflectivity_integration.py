@@ -43,6 +43,7 @@ from frequensolve.model.layered import LayeredModel
 from frequensolve.project import Project
 from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
+from frequensolve.units import ureg as u
 from tests.native_solver_fixture import native_candidate_solver
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("rwi_enabled")]
@@ -51,6 +52,8 @@ DEFAULT_EXECUTABLE = Path("/tmp/FS_stage-imaging-merge/agent/install/fs2d_s")
 FREQUENCY = 6.0
 TRUTH_VP = 2.5
 START_VP = 2.2
+# The fixtures state their models in these units, not the SI defaults.
+FIXTURE_UNITS = {"length": "km", "velocity": "km/s", "density": "g/cm^3"}
 VP_COUNT = 4
 
 
@@ -72,6 +75,7 @@ def _executable() -> Path:
 
 def _simulation(project: Project, name: str, vp_lower: float):
     simulation = project.new_simulation(name=name, physics="acoustic", dimension=2)
+    simulation.units.defaults.update(FIXTURE_UNITS)
     model = LayeredModel(dimension=2, x_limits=[0.0, 1.0])
     model.add_surface(name="top", depth=0.0)
     model.add_layer(name="layer_1", properties={"vp": 1.5, "rho": 1.0})
@@ -215,6 +219,7 @@ def _recovery_case(root, solver, *, precision, tolerance):
 
     def build(name, truth):
         sim = project.new_simulation(name=name, physics="acoustic", dimension=2)
+        sim.units.defaults.update(FIXTURE_UNITS)
         model = LayeredModel(dimension=2, x_limits=[0.0, 1.0])
         model.add_surface(name="top", depth=0.0)
         model.add_layer(name="water", properties={"vp": 1.5, "rho": 1.0})
@@ -243,6 +248,8 @@ def _recovery_case(root, solver, *, precision, tolerance):
             f_high=max(frequencies),
             adapt_order=True,
         )
+        # A receiver lies 30 m below each source, inside its singular near field.
+        sim.mesh.set_source_grading(d1=50 * u.m, factor=4.0)
         sim += BoundaryCondition(conditions=["free"], boundaries=["z_min"])
         sim += BoundaryCondition(
             conditions=["pml"],
@@ -495,12 +502,15 @@ def test_native_rwi_batched_storage_and_nonstationarity(reference_recovery_case)
             )
         )
         view = problem.restrict(frequencies=[FREQUENCY])
-        memory = view.rwi(
-            execution="native", reflectivity=["refl.ip"], damping=1e-8
-        ).linearize(point)
-        disk = view.rwi(
-            execution="native", reflectivity=["refl.ip"], damping=1e-8, cache_mb=0
-        ).linearize(point)
+        # Comparing the storage paths to 1e-4 needs fits at least that tight.
+        fit = dict(
+            execution="native",
+            reflectivity=["refl.ip"],
+            damping=1e-8,
+            relative_tolerance=1e-4,
+        )
+        memory = view.rwi(**fit).linearize(point)
+        disk = view.rwi(**fit, cache_mb=0).linearize(point)
         np.testing.assert_allclose(
             memory.state["refl.ip"], disk.state["refl.ip"], rtol=1e-4, atol=1e-6
         )
@@ -566,7 +576,7 @@ def test_sdk_rwi_matches_native_shared_fit_and_reduced_normal(reference_recovery
     np.testing.assert_allclose(p.dot(hq), q.dot(hp), rtol=2e-3, atol=1e-10)
     # Check the reference gradient against centered objective differences at two scales.
     differences = []
-    for step in (0.1, 0.05):
+    for step in (0.05, 0.025):
         fd = (
             portable.value(fit.point + step * p) - portable.value(fit.point - step * p)
         ) / (2 * step)
