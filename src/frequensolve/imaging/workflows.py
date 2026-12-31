@@ -5497,7 +5497,7 @@ def sensitivity_kernel_job(
         misfit = problem._misfit_payload
     smoothing = problem.smoothing if smoothing is None else smoothing
     keep = str(keep).strip().lower()
-    return ImageKernelJob(
+    job = ImageKernelJob(
         name or problem.backend.job_name("kernel"),
         _simulation_for(problem, v),
         list(view.frequencies),
@@ -5510,6 +5510,8 @@ def sensitivity_kernel_job(
         field_retention=None if keep == "none" else keep,
         workflow="rtm",
     )
+    job._incident_load = problem._shared.incident_load
+    return job
 
 
 def sensitivity_kernel(

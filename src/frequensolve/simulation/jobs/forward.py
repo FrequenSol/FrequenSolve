@@ -75,6 +75,28 @@ def _reconstruction_method(value: str) -> Literal["standard", "hermite"]:
     raise ValueError("reconstruction must be 'standard' or 'hermite'")
 
 
+def _supports_gaussian_loads(simulation: Any, overrides: Mapping[str, Any]) -> bool:
+    """Return whether a solve accepts automatic Gaussian widths for its sources."""
+    return (
+        overrides.get("dimension", simulation.dimension) in (2, 3)
+        and not overrides.get("axisymmetric", simulation.axisymmetric)
+        and overrides.get("physics", simulation.physics)
+        in {
+            "acoustic",
+            "anisotropic_acoustic",
+            "elastic",
+            "coupled",
+            "coupled_aep",
+            "poroelastic",
+        }
+    )
+
+
+def _gaussian_load(amplitude_ratio: float = 0.99) -> dict[str, Any]:
+    """Serialize the automatic Gaussian point-load policy."""
+    return {"type": "gaussian", "amplitude_ratio": float(amplitude_ratio)}
+
+
 class _SpectralForwardJob(BaseJob):
     """Shared spatial loading for individual frequencies and reconstructed traces."""
 
@@ -110,30 +132,13 @@ class _SpectralForwardJob(BaseJob):
         self._validate_point_source()
         if self.point_source == "dirac" or self.workflow != "forward":
             return False
-        sim = cast("SeismicSimulation", self.simulation)
-        overrides = self.simulation_overrides
-        return (
-            overrides.get("dimension", sim.dimension) in (2, 3)
-            and not overrides.get("axisymmetric", sim.axisymmetric)
-            and overrides.get("physics", sim.physics)
-            in {
-                "acoustic",
-                "anisotropic_acoustic",
-                "elastic",
-                "coupled",
-                "coupled_aep",
-                "poroelastic",
-            }
-        )
+        return _supports_gaussian_loads(self.simulation, self.simulation_overrides)
 
     def _point_source_spec(self) -> Optional[dict[str, Any]]:
         """Return the incident load shared by a forward solve and its migration."""
         if not self._automatic_point_sources():
             return None
-        return {
-            "type": "gaussian",
-            "amplitude_ratio": float(self.gaussian_amplitude_ratio),
-        }
+        return _gaussian_load(self.gaussian_amplitude_ratio)
 
     def to_fs(
         self, ctx: Optional[ExportContext] = None, *, project_relative: bool = False

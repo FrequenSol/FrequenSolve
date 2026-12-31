@@ -489,6 +489,7 @@ class _Shared:
         sensitivity_quadrature: Optional[str] = None,
         gram_derivative: Optional[str] = None,
         kernel_derivative: Optional[Mapping[str, Any]] = None,
+        point_source: Any = None,
         parent: Optional["_Shared"] = None,
         working_name: Optional[str] = None,
         time_domain: bool = False,
@@ -543,6 +544,9 @@ class _Shared:
         if not isinstance(misfit, Misfit):
             raise TypeError("misfit must be a Misfit")
         self.misfit = misfit
+        self.incident_load: Optional[Dict[str, Any]] = (
+            None if time_domain else self._resolve_incident_load(point_source)
+        )
         self.outputs = (
             outputs if outputs is not None else getattr(parent, "outputs", None)
         )
@@ -673,10 +677,29 @@ class _Shared:
                 submit_options=self.submit_options,
                 prefix=self.name,
             )
+            self._backend.incident_load = self.incident_load
             self._backend.unit_sources = functools.partial(
                 _control_unit_sources, self.family
             )
         return self._backend
+
+    def _resolve_incident_load(self, choice: Any) -> Optional[Dict[str, Any]]:
+        """Return the point loads of the observed forward job, or the job default."""
+        from frequensolve.simulation.jobs.forward import (
+            _gaussian_load,
+            _supports_gaussian_loads,
+        )
+
+        if isinstance(choice, Mapping):
+            return dict(choice)
+        if choice not in (None, "auto", "dirac"):
+            raise ValueError("point_source must be 'auto' or 'dirac'")
+        observed = self.observed_data.forward_job
+        if choice is None and hasattr(observed, "_point_source_spec"):
+            return observed._point_source_spec()
+        if choice == "dirac" or not _supports_gaussian_loads(self.simulation, {}):
+            return None
+        return _gaussian_load()
 
     def external_sources(self) -> Dict[str, Optional[str]]:
         """Use the same file versions and hashing policy as forward jobs."""
@@ -724,6 +747,8 @@ class _Shared:
                 self._identity["sensitivity_quadrature"] = self.sensitivity_quadrature
             if self.gram_derivative is not None:
                 self._identity["gram_derivative"] = self.gram_derivative
+            if self.incident_load is not None:
+                self._identity["point_source"] = self.incident_load
         return self._identity
 
     def pin_reference(
@@ -923,6 +948,10 @@ class ImagingProblem(Composable):
             with ``order=0..4``, or ``residual="window"`` with polynomial coefficients
             in physical seconds. Applies to all waveform terms and all derivative
             actions. Combine with complex frequencies for Laplace time windowing.
+        point_source: Point loads of the solves: ``"auto"`` for Gaussian widths,
+            ``"dirac"`` for singular loads. By default the loads follow the
+            forward job in ``observed``, or ``"auto"`` for other data. Source
+            derivatives treat a Gaussian source as a point at its center.
 
     Time-domain (transient) FWI: observed time traces of a
     :class:`~frequensolve.TransientJob` (``im.ObservedData(job)`` or the job
@@ -1005,6 +1034,8 @@ class ImagingProblem(Composable):
             )
         if "frequencies" in options:
             raise TypeError("the forward template supplies the solved frequencies")
+        if options.get("point_source") is None:
+            options["point_source"] = forward._point_source_spec() or "dirac"
         reference = None
         if forward.reference_model is not None:
             from frequensolve.simulation.jobs._reference import shifted_observations
@@ -1040,6 +1071,7 @@ class ImagingProblem(Composable):
         gram_derivative: Optional[str] = None,
         kernel_derivative: Optional[Mapping[str, Any]] = None,
         patches: Any = None,
+        point_source: Optional[str] = None,
     ) -> None:
         from frequensolve.mesh.patches import PatchSet
 
@@ -1065,6 +1097,7 @@ class ImagingProblem(Composable):
             sensitivity_quadrature=sensitivity_quadrature,
             gram_derivative=gram_derivative,
             kernel_derivative=kernel_derivative,
+            point_source=point_source,
         )
         self._init_view()
 
@@ -1753,6 +1786,7 @@ class ImagingProblem(Composable):
             sensitivity_quadrature=shared.sensitivity_quadrature,
             gram_derivative=shared.gram_derivative,
             kernel_derivative=shared.kernel_derivative,
+            point_source=shared.incident_load or "dirac",
             parent=shared,
             working_name=f"{source.name}__{shared.name}__{layout.split(':')[-1][:10]}",
         )
@@ -2632,12 +2666,14 @@ class ImagingProblem(Composable):
             return DataVector(self.data_space.pack(data), self.data_space)
         from frequensolve.simulation.jobs.forward import FrequencyDomainJob
 
+        load = self._shared.incident_load
         job = FrequencyDomainJob(
             self.backend.job_name("forward"),
             self.simulation_at(state),
             list(self._frequencies),
             # Match the point loads used by the imaging linearization.
-            point_source="dirac",
+            point_source="dirac" if load is None else "auto",
+            gaussian_amplitude_ratio=(load or {}).get("amplitude_ratio", 0.99),
         )
         result = self.backend.run(job)
         values = DataVector(self.data_space.pack(result.traces()), self.data_space)

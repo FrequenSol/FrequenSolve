@@ -22,7 +22,9 @@ the units of bare numbers, the source strength and the integration rule.
   and standard `TimeDomainJob` reconstruction. Widths adapt at each solve
   frequency. Explicit supports keep their dimensions. For a singular load,
   pass `point_source="dirac"`. Saved sweeps without a point-source policy
-  retain their original singular loads.
+  retain their original singular loads. Imaging problems use the point loads
+  of the observed forward job, or Gaussian loads for other data. Pass
+  `point_source="dirac"` to `ImagingProblem` to keep singular loads.
 - **Meshed materials.** Frequency-domain seismic solves with Gauss
   quadrature and automatic or CPU assembly now split integration at material
   cell boundaries, including meshed extensions. For the previous rule use

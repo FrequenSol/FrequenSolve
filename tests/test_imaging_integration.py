@@ -45,6 +45,8 @@ DEFAULT_EXECUTABLE = Path("/tmp/FS_stage-imaging-merge/agent/install/fs2d_s")
 FREQUENCY = 6.0
 TRUTH_VP = 2.5
 START_VP = 2.2
+# The shared fixtures state their models in these units, not the SI defaults.
+FIXTURE_UNITS = {"length": "km", "velocity": "km/s", "density": "g/cm^3"}
 
 
 def _executable() -> Path:
@@ -75,7 +77,7 @@ def _project(tmp_path: Path, name: str) -> Project:
         name=name,
         path=tmp_path / "project",
         load_if_exists=False,
-        units={"length": "km", "velocity": "km/s", "density": "g/cm^3"},
+        units=FIXTURE_UNITS,
     )
 
 
@@ -90,6 +92,7 @@ def _simulation(
     schur_precision=None,
 ):
     simulation = project.new_simulation(name=name, physics="acoustic", dimension=2)
+    simulation.units.defaults.update(FIXTURE_UNITS)
     if robust:
         # Robust runtime scaling derives its unit scales from the task
         # frequency (at least Mesh/adapt/f_low), so nondimensional mechanism

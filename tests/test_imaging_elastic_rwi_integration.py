@@ -15,7 +15,7 @@ from frequensolve.project import Project
 from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
 from tests.native_solver_fixture import native_candidate_solver
-from tests.test_imaging_reflectivity_integration import _executable
+from tests.test_imaging_reflectivity_integration import FIXTURE_UNITS, _executable
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("rwi_enabled")]
 
@@ -48,6 +48,7 @@ def _case(
 
     def build(name, truth):
         sim = project.new_simulation(name=name, physics="elastic", dimension=2)
+        sim.units.defaults.update(FIXTURE_UNITS)
         model = LayeredModel(dimension=2, x_limits=[0.0, 1.0])
         model.add_surface(name="top", depth=0.0)
         extra = (
@@ -291,8 +292,11 @@ def test_tti_all_fields_reduced_curvature_at_zero_residual(tmp_path, identified_
             wave_tolerance=1e-8,
         )
         # An absolute floor is needed for fitting numerical noise at the exact
-        # zero-residual solution; keep the normal production relative tolerance.
-        rwi = problem.rwi(damping=1e-4, absolute_tolerance=1e-7)
+        # zero-residual solution. The 1e-3 default relative tolerance scales with
+        # the step, so it would leave a fixed error in the differenced gradient.
+        rwi = problem.rwi(
+            damping=1e-4, absolute_tolerance=1e-7, relative_tolerance=1e-4
+        )
         fit = rwi.linearize()
         assert fit.value < 1e-12
         p = fit.space.random(817) * 0.01

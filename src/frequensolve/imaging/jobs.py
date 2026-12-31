@@ -735,6 +735,20 @@ def _check_material_controls(
 class _ImagingJobBase(BaseJob):
     """Shared serialization behavior for the imaging job family."""
 
+    # Point-load policy of the forward job that produced the observations.
+    # ``None`` keeps singular loads.
+    _incident_load: Optional[Dict[str, Any]] = None
+
+    def to_fs(
+        self, ctx: Optional[ExportContext] = None, *, project_relative: bool = False
+    ) -> Dict[str, Any]:
+        """Serialize the job with the point loads of its forward modelling."""
+
+        payload = super().to_fs(ctx, project_relative=project_relative)
+        if self._incident_load is not None:
+            payload["point_source"] = dict(self._incident_load)
+        return payload
+
     def _unit_children(self) -> Iterator[Tuple[str, Any]]:
         """Yield the job's inputs, then the authored inputs it was built from.
 
@@ -854,6 +868,11 @@ class _ImagingJobBase(BaseJob):
             raise TypeError("preserve_task_outputs must be a boolean")
         job._restore_simulation_overrides(data)
         job._job_id = data.get("job_id")
+        if "point_source" in data:
+            from frequensolve.simulation.jobs.forward import _SpectralForwardJob
+
+            _SpectralForwardJob._read_point_source(dict(data))
+            job.__dict__["_incident_load"] = dict(data["point_source"])
 
 
 # ---------------------------------------------------------------------------
@@ -4240,7 +4259,6 @@ class ImageKernelJob(_ImagingJobBase):
             _kernel_derivative(kernel_derivative, residuals=_KERNEL_RESIDUALS_IMAGE),
             lambda path: _input_path(path, simulation),
         )
-        self._incident_load: Optional[dict[str, Any]] = None
         self.extra = dict(extra)
         self._validate()
 
@@ -4486,8 +4504,6 @@ class ImageKernelJob(_ImagingJobBase):
             imaging["born_traces_only"] = self.born_traces_only
         imaging.update(copy.deepcopy(self.extra))
         payload["Imaging"] = imaging
-        if self._incident_load is not None:
-            payload["point_source"] = dict(self._incident_load)
         if self.kernel_derivative is not None:
             payload["kernel_derivative"] = _map_kernel_window(
                 self.kernel_derivative,
@@ -4581,13 +4597,6 @@ class ImageKernelJob(_ImagingJobBase):
             k_units=data.get("k_units"),
             **imaging,
         )
-        if "point_source" in data:
-            if job.workflow != "rtm" or "extended_image" not in job.extra:
-                raise ValueError("Imaging point_source requires extended RTM")
-            from frequensolve.simulation.jobs.forward import _SpectralForwardJob
-
-            _SpectralForwardJob._read_point_source(dict(data))
-            job._incident_load = dict(data["point_source"])
         cls._finish_load(job, data)
         return job
 
@@ -4847,6 +4856,8 @@ class SmoothJob(_ImagingJobBase):
             source_payload.pop(key, None)
         base = super().to_fs(ctx, project_relative=project_relative)
         payload = {**copy.deepcopy(source_payload), **base}
+        # Smoothing solves no waves; the source payload keeps its point loads.
+        payload.pop("point_source", None)
         payload["smooth_source"] = source_payload
         if self.mode == "image":
             imaging = payload.setdefault("Imaging", {})
