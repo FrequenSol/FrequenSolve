@@ -53,6 +53,7 @@ def zoep(
     return amp, w, amp[:2] * w
 
 
+@pytest.mark.long
 def test_signed_response(tmp_path):
     from tests.fixtures.arrivals.elastic_modes import model
 
@@ -127,6 +128,7 @@ def test_signed_response(tmp_path):
             assert np.sign(responses[label][1, mid + 20]) == np.sign(c)
 
 
+@pytest.mark.long
 def test_shear_receiver_reciprocity(tmp_path):
     """Check the sign and relative scale of a shear-lens directional derivative.
 

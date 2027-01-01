@@ -1,12 +1,48 @@
 """Shared test environment and deterministic Hypothesis profiles."""
 
 import os
+import re
 import sys
+from pathlib import Path
 
 import pytest
 
 # Dask's local dashboard imports Jupyter in both the scheduler and worker processes.
 os.environ.setdefault("JUPYTER_PLATFORM_DIRS", "1")
+
+
+def _use_installed_solver():
+    """Give every solver-backed test the installation the release image names.
+
+    The image sets only FS_SOLVER_PATH and LOCAL_SOLVER_EXECUTABLE. Without the
+    per-dimension variables, tests that need one of them would silently skip.
+    """
+    root = os.environ.get("FS_SOLVER_PATH")
+    if not root:
+        return
+    for name, binary in {
+        "FS_SAUCE_EXECUTABLE": "fs2d",
+        "FS_SAUCE_EXECUTABLE_3D": "fs3d",
+        "FS_TEST_TRANSIENT_EXECUTABLE": "fs2d",
+        "FS_CURVATURE_SOLVER": "fs2d",
+    }.items():
+        path = Path(root).expanduser() / binary
+        if path.is_file() and os.access(path, os.X_OK):
+            os.environ.setdefault(name, str(path))
+
+
+_use_installed_solver()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    """Run ``long`` tests only when the marker expression names them."""
+    if re.search(r"\blong\b", config.option.markexpr or ""):
+        return
+    long = [item for item in items if item.get_closest_marker("long")]
+    if long:
+        config.hook.pytest_deselected(items=long)
+        items[:] = [item for item in items if not item.get_closest_marker("long")]
 
 
 @pytest.fixture

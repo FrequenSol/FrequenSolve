@@ -14,8 +14,17 @@ from tests.test_imaging_integration import _executable, _simulation
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("mode", ["array", "reliable", "tukey"])
-@pytest.mark.parametrize("probes", [1, 4])
+@pytest.mark.parametrize(
+    "probes,mode",
+    [
+        (1, "reliable"),
+        (4, "array"),
+        (4, "tukey"),
+        pytest.param(1, "array", marks=pytest.mark.long),
+        pytest.param(1, "tukey", marks=pytest.mark.long),
+        pytest.param(4, "reliable", marks=pytest.mark.long),
+    ],
+)
 def test_receiver_blocks_match_selected_columns(tmp_path, mode, probes):
     """One receiver per shot removes probe variance, including cross products."""
     project = fs.Project(name="receiver_blocks", path=tmp_path / "project")

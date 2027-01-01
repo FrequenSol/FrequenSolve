@@ -187,6 +187,7 @@ def _velocity_error_ratios(final: im.ControlVector) -> tuple[float, float]:
 
 
 @pytest.mark.integration
+@pytest.mark.long
 @pytest.mark.timeout(1800)
 def test_two_stage_profile_recovery(tmp_path, request):
     bands = BANDS

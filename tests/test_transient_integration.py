@@ -335,7 +335,7 @@ def assert_backend_paraview_validation(job, root):
             vtk = pytest.importorskip("vtk")
             reader = vtk.vtkXMLUnstructuredGridReader()
             reader.SetFileName(
-                str(root / f"invalid_results_{index}/ParaView/invalid_000000000000.vtu")
+                str(root / f"invalid_results_{index}/paraview/invalid_000000000000.vtu")
             )
             reader.Update()
             assert reader.GetOutput().GetPointData().GetArray("vp") is not None

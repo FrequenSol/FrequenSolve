@@ -25,7 +25,11 @@ from frequensolve import imaging as im
 from frequensolve.orchestrator.sites.local import LocalSite
 from tests.test_imaging_elastic_rwi_integration import _case, _executable
 
-pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("rwi_enabled")]
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.long,
+    pytest.mark.usefixtures("rwi_enabled"),
+]
 
 
 def _native_profile(jobs):

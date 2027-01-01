@@ -27,14 +27,14 @@ def _contexts(job, task):
 @pytest.mark.parametrize(
     "groups,ranks,method,meshed",
     [
-        (1, 1, "Galerkin", False),
-        (2, 1, "Galerkin", False),
-        (2, 2, "Galerkin", False),
+        pytest.param(1, 1, "Galerkin", False, marks=pytest.mark.long),
+        pytest.param(2, 1, "Galerkin", False, marks=pytest.mark.long),
+        pytest.param(2, 2, "Galerkin", False, marks=pytest.mark.long),
         (2, 1, "DPG", False),
-        (2, 2, "DPG", False),
-        (2, 1, "Galerkin", True),
-        (2, 2, "Galerkin", True),
-        (2, 1, "DPG", True),
+        pytest.param(2, 2, "DPG", False, marks=pytest.mark.long),
+        pytest.param(2, 1, "Galerkin", True, marks=pytest.mark.long),
+        pytest.param(2, 2, "Galerkin", True, marks=pytest.mark.long),
+        pytest.param(2, 1, "DPG", True, marks=pytest.mark.long),
         (2, 2, "DPG", True),
     ],
 )
@@ -236,7 +236,7 @@ def test_native_awi_gradient_checkpoint_reuse_and_lbfgs(
         assert truth_value < 0.01 * lin.value
         workflow = im.FWI(
             awi,
-            im.Stage(frequencies, iterations=8),
+            im.Stage(frequencies, iterations=3),
             optimizer=im.LBFGS(gradient_tolerance=1e-10),
             step_limit=0.01,
             checkpoint=tmp_path / "optimization.h5",

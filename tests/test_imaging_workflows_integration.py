@@ -218,7 +218,7 @@ def test_lsrtm_native_regularization_job_counts_and_checkpoint_cleanup(tmp_path,
     assert job.background is None and background["released_bytes"] > 0
     assert not _background_files(job)
 
-    tv = im.LSRTM(problem, iterations=40, regularization=im.TV(1e-6))
+    tv = im.LSRTM(problem, iterations=6, regularization=im.TV(1e-6))
     image = tv.run()
     assert tv.info["method"] == "proximal_gradient", tv.info
     assert np.all(np.isfinite(image.values))

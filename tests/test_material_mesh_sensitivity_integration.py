@@ -99,6 +99,8 @@ def test_independent_material_mesh_gradient(
             control_state=lin.job.control_state,
             sensitivity_quadrature="material_intersections",
         )
+        # Compare the same source load, not the hand-built job's singular default.
+        comparison._incident_load = lin.job._incident_load
         started = time.perf_counter()
         result = site.run(comparison, check=True)
         assert result.successful

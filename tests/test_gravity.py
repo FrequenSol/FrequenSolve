@@ -483,6 +483,7 @@ def electrical(tmp_path, sigma, name):
     return sim
 
 
+@pytest.mark.long
 @pytest.mark.integration
 def test_native_joint_saturation_with_differential_em(tmp_path):
     executable = os.environ.get("FS_SAUCE_EXECUTABLE_3D")

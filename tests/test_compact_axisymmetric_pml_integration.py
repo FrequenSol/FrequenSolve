@@ -10,6 +10,7 @@ from frequensolve.orchestrator.sites.local import LocalSite
 
 pytestmark = [
     pytest.mark.integration,
+    pytest.mark.long,
     pytest.mark.timeout(600),
     pytest.mark.skipif(
         not os.environ.get("FS_TEST_TRANSIENT_EXECUTABLE"),
