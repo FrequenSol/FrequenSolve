@@ -59,8 +59,7 @@ def test_native_point_focus_reuses_l2_baseline(tmp_path, monkeypatch):
         assert actions == ["vjp", "vjp"]
 
 
-@pytest.mark.parametrize("method", ["DPG", "Galerkin"])
-def test_native_aperture_gradients_with_physical_shot_observations(tmp_path, method):
+def test_native_aperture_gradients_with_physical_shot_observations(tmp_path):
     project = Project(name="focus", path=tmp_path / "project", load_if_exists=False)
     truth = _simulation(project, "truth", 2.5)
     initial = _simulation(project, "initial", 2.2)
@@ -88,9 +87,7 @@ def test_native_aperture_gradients_with_physical_shot_observations(tmp_path, met
             ]
         )
         simulation.mesh.set_adapt(elems_per_wave=0.05, order=3, adapt_order=False)
-        simulation += Discretization._from_native(
-            {"method": method, "form_execution": "compiled"}
-        )
+        simulation += Discretization(form_execution="compiled")
         simulation += SolverConfig(
             grids=1,
             tolerance=1e-10,
@@ -153,13 +150,3 @@ def test_native_aperture_gradients_with_physical_shot_observations(tmp_path, met
             np.testing.assert_allclose(
                 lin.gradient.values @ direction, expected, rtol=5e-5, atol=1e-8
             )
-            # DPG freezes its Gram/test maps by contract; rebuilding the
-            # forward operator in a finite difference also changes those maps.
-            if method == "Galerkin":
-                h = 1e-3
-                fd = (
-                    focus.value(x + h * direction) - focus.value(x - h * direction)
-                ) / (2 * h)
-                np.testing.assert_allclose(
-                    lin.gradient.values @ direction, fd, rtol=2e-3, atol=1e-7
-                )

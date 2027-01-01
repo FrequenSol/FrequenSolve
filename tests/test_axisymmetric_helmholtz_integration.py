@@ -18,23 +18,13 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize(
-    "physics,method",
-    [
-        ("elastic", "Galerkin"),
-        ("elastic", "DPG"),
-        ("acoustic", "Galerkin"),
-        ("acoustic", "DPG"),
-        ("coupled", "Galerkin"),
-        ("coupled", "DPG"),
-    ],
-)
-def test_axisymmetric_physical_velocity_projection(tmp_path, physics, method):
+@pytest.mark.parametrize("physics", ["elastic", "acoustic", "coupled"])
+def test_axisymmetric_physical_velocity_projection(tmp_path, physics):
     vtk = pytest.importorskip("pyvista")
     sim = simulation(tmp_path / "project", physics)
     sim.physics = physics + "_axisym"
     sim.axisymmetric = True
-    sim.discretization = fs.Discretization._from_native({"method": method})
+    sim.discretization = fs.Discretization()
     sim.mesh.set_adapt(order=3, elems_per_wave=1, f_adapt=8, adapt_sources=0)
     sim.BCs = fs.BoundaryConditions(
         [
@@ -96,7 +86,7 @@ def test_axisymmetric_physical_velocity_projection(tmp_path, physics, method):
         outputs[projected] = vtk.read(files[0])
     native, split = outputs[False], outputs[True]
     np.testing.assert_allclose(split.points, native.points)
-    # Compare the L2 copy with H1-derived velocity away from point-source and
+    # Compare the projected and native velocities away from point-source and
     # material-interface singularities. VTK geometry defaults to metres.
     x = native.points[:, :2] / 1000
     smooth = (
@@ -113,7 +103,6 @@ def test_axisymmetric_physical_velocity_projection(tmp_path, physics, method):
         if scale < 1e-15:
             continue
         assert np.linalg.norm(p + s - v) / scale < 2e-5
-        # Derived Galerkin velocity is copied into lower-degree element-local L2.
         reference = native[f"velocity_1_{phase}"]
         assert (
             np.linalg.norm((v - reference)[smooth]) / np.linalg.norm(reference[smooth])

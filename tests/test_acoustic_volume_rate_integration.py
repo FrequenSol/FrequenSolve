@@ -19,21 +19,21 @@ from frequensolve.seismic import (
     SourceGeometry,
     SourceSignature,
 )
-from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
+from frequensolve.simulation import FrequencyDomainJob, SolverConfig
 from frequensolve.units import ureg as u
 from tests.native_solver_fixture import native_candidate_solver
 
 pytestmark = pytest.mark.integration
 
 
-def _run(tmp_path, method, density, source_units, airgun=None, line_length=None):
+def _run(tmp_path, case, density, source_units, airgun=None, line_length=None):
     executable = os.environ.get("FS_SAUCE_EXECUTABLE")
     if not executable:
         pytest.skip("set FS_SAUCE_EXECUTABLE to a local solver")
     solver = Path(executable)
     project = Project(
         name="volume-rate",
-        path=tmp_path / method,
+        path=tmp_path / case,
         units={"length": "km", "velocity": "km/s", "density": "g/cm^3"},
     )
     options = {} if line_length is None else {"line_length": line_length}
@@ -87,7 +87,6 @@ def _run(tmp_path, method, density, source_units, airgun=None, line_length=None)
     )
     acq.add_receiver_group(name="line", device=node, coords=[[0.45, 0.5], [0.65, 0.5]])
     sim += acq
-    sim += Discretization._from_native({"method": method})
     sim += SolverConfig(
         precision="single" if str(solver).endswith("_s") else "double",
         tolerance=1e-6 if str(solver).endswith("_s") else 1e-8,
@@ -133,14 +132,16 @@ def test_airgun_signature_against_planar_green_function(tmp_path):
         water_density=1025 * u.kg / u.m**3,
     )
     # The total airgun rate spread over 400 m gives the line rate 0.0025 m^2/s.
-    _run(tmp_path, "DPG", 1.025, None, airgun=airgun, line_length=400 * u.m)
+    _run(tmp_path, "airgun", 1.025, None, airgun=airgun, line_length=400 * u.m)
 
 
 @pytest.mark.parametrize("density", [1.0, 2.2])
-def test_absolute_amplitude_phase_and_formulation_agreement(tmp_path, density):
+def test_absolute_amplitude_and_phase(tmp_path, density):
     # The default line length and an explicit 1 m must agree.
-    first = _run(tmp_path, "Galerkin", density, 0.0025 * u.m**3 / u.s)
-    second = _run(tmp_path, "DPG", density, 2500 * u.cm**3 / u.s, line_length=1 * u.m)
+    first = _run(tmp_path, "default", density, 0.0025 * u.m**3 / u.s)
+    second = _run(
+        tmp_path, "explicit", density, 2500 * u.cm**3 / u.s, line_length=1 * u.m
+    )
     np.testing.assert_allclose(
         first, second, rtol=0.003, atol=5e-6 * np.abs(first).max()
     )
@@ -149,10 +150,8 @@ def test_absolute_amplitude_phase_and_formulation_agreement(tmp_path, density):
 def test_explicit_kilometre_gives_the_same_line_rate_as_one_thousandth_the_load(
     tmp_path,
 ):
-    default = _run(tmp_path / "default", "DPG", 1.0, 0.001 * u.m**3 / u.s)
-    extended = _run(
-        tmp_path / "extended", "DPG", 1.0, 1 * u.m**3 / u.s, line_length=1 * u.km
-    )
+    default = _run(tmp_path, "default", 1.0, 0.001 * u.m**3 / u.s)
+    extended = _run(tmp_path, "extended", 1.0, 1 * u.m**3 / u.s, line_length=1 * u.km)
     np.testing.assert_allclose(
         default, extended, rtol=0.003, atol=5e-6 * np.abs(default).max()
     )

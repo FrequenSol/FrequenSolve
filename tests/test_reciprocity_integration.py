@@ -5,8 +5,8 @@ Run with::
     FS_SAUCE_EXECUTABLE=/path/to/fs2d python -m pytest -m integration \
         tests/test_reciprocity_integration.py
 
-Supports single- or double-precision local solvers. Both density cases use
-Galerkin and DPG, including amplitude-preserving time reconstruction.
+Supports single- or double-precision local solvers. Both density cases include
+amplitude-preserving time reconstruction.
 """
 
 import os
@@ -21,16 +21,15 @@ from frequensolve.orchestrator.sites.local import LocalSite
 from frequensolve.project import Project
 from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.seismic.wavelet import RickerWavelet
-from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverConfig
+from frequensolve.simulation import FrequencyDomainJob, SolverConfig
 from frequensolve.units import ureg as u
 from tests.test_imaging_reflectivity_integration import FIXTURE_UNITS
 
 pytestmark = pytest.mark.integration
 
 
-@pytest.mark.parametrize("method", ["Galerkin", "DPG"])
 @pytest.mark.parametrize("lower_density", [1.0, 2.2])
-def test_pressure_hydrophone_reciprocity(tmp_path, lower_density, method):
+def test_pressure_hydrophone_reciprocity(tmp_path, lower_density):
     executable = os.environ.get("FS_SAUCE_EXECUTABLE") or os.environ.get(
         "LOCAL_SOLVER_EXECUTABLE"
     )
@@ -74,7 +73,6 @@ def test_pressure_hydrophone_reciprocity(tmp_path, lower_density, method):
     )
     acq.add_receiver_group(name="pair", device=hydrophone, coords=points)
     sim += acq
-    sim += Discretization._from_native({"method": method})
     sim += SolverConfig(
         precision="single" if str(solver).endswith("_s") else "double",
         tolerance=1e-6 if str(solver).endswith("_s") else 1e-8,
