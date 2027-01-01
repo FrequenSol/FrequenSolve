@@ -752,8 +752,8 @@ def _with_units(value: Any, dimension: str, units: Any = None) -> Any:
 # ``{"value", "units"}``; older solvers read only the bare number, so the tag is
 # written only while :func:`writing_tagged_quantities` is active.
 
-_TAGGED_QUANTITIES: ContextVar[bool] = ContextVar(
-    "frequensolve_tagged_quantities", default=False
+_TAGGED_QUANTITIES: ContextVar[Optional[bool]] = ContextVar(
+    "frequensolve_tagged_quantities", default=None
 )
 
 
@@ -772,10 +772,34 @@ def writing_tagged_quantities(enabled: bool = True) -> Iterator[bool]:
         _TAGGED_QUANTITIES.reset(token)
 
 
+@contextmanager
+def _keeping_tagged_quantities(saved: bool) -> Iterator[bool]:
+    """Write the form a file was last saved in, unless a caller chose one.
+
+    Results are tied to the bytes of the inputs that produced them, so saving
+    an unchanged document again must not switch its form.
+    """
+
+    chosen = _TAGGED_QUANTITIES.get()
+    with writing_tagged_quantities(saved if chosen is None else chosen) as enabled:
+        yield enabled
+
+
+@contextmanager
+def _each_in_saved_form() -> Iterator[None]:
+    """Let every saved file keep its own form, whatever a running save chose."""
+
+    token = _TAGGED_QUANTITIES.set(None)
+    try:
+        yield
+    finally:
+        _TAGGED_QUANTITIES.reset(token)
+
+
 def tagged_quantities_enabled() -> bool:
     """Whether contract-unit values are written with their units right now."""
 
-    return _TAGGED_QUANTITIES.get()
+    return bool(_TAGGED_QUANTITIES.get())
 
 
 def contract_quantity(value: Any, units: str) -> Any:

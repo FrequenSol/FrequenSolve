@@ -9,7 +9,16 @@ import types
 from dataclasses import dataclass, field
 from numbers import Number
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ContextManager,
+    Dict,
+    Mapping,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import numpy as np
 
@@ -30,6 +39,7 @@ from frequensolve.simulation._legacy_units import (
     legacy_unit_defaults,
     migrate_legacy_simulation,
     reading_legacy_input,
+    saved_with_tagged_quantities,
     write_metadata,
 )
 from frequensolve.simulation.config import SimulationConfig
@@ -39,6 +49,7 @@ from frequensolve.units import (
     UnitConfig,
     UnitDefaults,
     UnitReport,
+    _keeping_tagged_quantities,
     check_units,
     reading_solver_input,
     using_unit_defaults,
@@ -841,6 +852,9 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         is unchanged since, nothing is written again: inline control
         coefficients make the JSON grow with the number of controls.
 
+        A simulation that ran keeps the quantity form its solver was given, so
+        saving it again unchanged leaves its results current.
+
         Args:
             **json_kwargs: Keyword arguments forwarded to ``json.dump``.
 
@@ -849,8 +863,19 @@ class SeismicSimulation(ExtraFieldsMixin, BaseSimulation):
         """
 
         self.relocate(self.project_path)
+        with self._keeping_saved_form():
+            return self._write(self._save_path(), **json_kwargs)
 
-        file = self._save_path()
+    def _keeping_saved_form(self) -> ContextManager[bool]:
+        """Write contract-unit values in the form of the saved simulation file."""
+
+        return _keeping_tagged_quantities(
+            saved_with_tagged_quantities(self._save_path())
+        )
+
+    def _write(self, file: Path, **json_kwargs) -> Path:
+        """Write the simulation JSON to ``file`` unless it is already current."""
+
         if not file.parent.exists():
             file.parent.mkdir(parents=True, exist_ok=True)
 

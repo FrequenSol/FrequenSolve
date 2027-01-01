@@ -10,7 +10,6 @@ import xarray as xr
 from frequensolve import imaging as im
 from frequensolve.mesh import BoundaryCondition, BoundaryConditions
 from frequensolve.model.layered import LayeredModel
-from frequensolve.orchestrator.sites.base import RunFailedError
 from frequensolve.orchestrator.sites.local import LocalSite
 from frequensolve.project import Project
 from frequensolve.seismic import SourceSignature, TabulatedSpectrum
@@ -149,8 +148,8 @@ def _exercise_hv(tmp_path, curved, meshed, solver, *, expect_rejection=False):
         x = hv.vector().values.copy()
         if expect_rejection:
             with pytest.raises(
-                RunFailedError,
-                match="HV objective requires a build with FS_ENABLE_HV=1",
+                RuntimeError,
+                match="Misfit objective kind not recognized: hv",
             ):
                 hv.linearize(x)
             return

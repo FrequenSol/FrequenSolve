@@ -134,8 +134,6 @@ def test_native_aperture_gradients_with_physical_shot_observations(tmp_path, met
             lin = focus.linearize(x)
             assert 0 <= lin.value <= 1
             assert np.isfinite(lin.gradient.values).all()
-            from frequensolve.imaging.focusing import _rows, coherent_focus
-
             aux = (
                 focus._extended(lin.state)
                 if strategy == "linear"
@@ -149,9 +147,7 @@ def test_native_aperture_gradients_with_physical_shot_observations(tmp_path, met
                 else (focus._geometry()["w"] / focus._geometry()["w"].sum())
                 @ focus._geometry()["interp"]
             )
-            _, G, _ = coherent_focus(
-                aux.simulated().values, o, _rows(aux), focus._kernel(), weights
-            )
+            _, G, _ = focus._evaluate_focus(aux, o, weights)
             jd = -aux.jvp(direction).values
             expected = np.real(np.vdot(G, jd))
             np.testing.assert_allclose(

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from contextlib import nullcontext
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -288,9 +289,18 @@ class JobRemoteMixin:
         from frequensolve.simulation.jobs.base import JobLayout
 
         JobLayout._layout_name(getattr(self, "name"), field="name")
-        if not isinstance(self.simulation, _SaveableSimulation):
+        simulation = self.simulation
+        if not isinstance(simulation, _SaveableSimulation):
             raise TypeError("Job simulation must support saving before staging")
-        self.simulation.save()
+        # The job and its simulation keep one quantity form between runs.
+        keeping = getattr(simulation, "_keeping_saved_form", nullcontext)
+        with keeping():
+            return self._write_job(simulation)
+
+    def _write_job(self, simulation: _SaveableSimulation) -> Path:
+        """Write the simulation, job and project JSON files."""
+
+        simulation.save()
         self._refresh_external_input_fingerprint_for_save()
         file = self._local_path / f"{self.name}.json"
         self._file = file

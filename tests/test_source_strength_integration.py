@@ -20,6 +20,7 @@ from frequensolve.seismic import Acquisition, ReceiverNode
 from frequensolve.simulation import FrequencyDomainJob
 from frequensolve.units import ureg as u
 from tests.native_solver_fixture import native_candidate_solver
+from tests.test_imaging_reflectivity_integration import FIXTURE_UNITS
 
 pytestmark = pytest.mark.integration
 
@@ -45,6 +46,7 @@ def test_default_and_specified_strengths_are_recorded(
 
     project = Project(name="strength", path=tmp_path / "project")
     sim = project.new_simulation(name="acoustic", physics="acoustic", dimension=2)
+    sim.units.defaults.update(FIXTURE_UNITS)
     model = LayeredModel(dimension=2, x_limits=[0.0, 1.0])
     model.add_surface(name="top", depth=0.0)
     model.add_layer(name="water", properties={"vp": 1.5, "rho": 1.0})
