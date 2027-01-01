@@ -17,6 +17,31 @@ use explicit pytest markers.
 
 Test files can contain both unit tests and opt-in marked tests.
 
+### Solver-backed groups
+
+Solver-backed (`integration`) tests form two groups:
+
+- **Release group**: every `integration` test without the `long` marker. The
+  release image runs all of these, so each should finish in a few seconds and
+  must stay under about 20 seconds. Use the smallest mesh, fewest frequencies
+  and fewest iterations that still fail when the behavior is wrong.
+- **Long group**: recovery studies, wide parameter matrices and tests of
+  features that are disabled in the product. Mark these `long` as well as
+  `integration`. They are deselected unless the marker expression names `long`,
+  and no CI or release workflow requests them.
+
+Point `FS_SOLVER_PATH` and `LOCAL_SOLVER_EXECUTABLE` at a solver installation,
+as the release image does; `conftest.py` derives the 2D and 3D executables. The
+patch and stage-mesh tests stay opt-in through `FS_PATCH_SOLVER_2D` and
+`FS_PATCH_SOLVER_3D`:
+
+```bash
+export FS_SOLVER_PATH=/path/to/install
+export LOCAL_SOLVER_EXECUTABLE=$FS_SOLVER_PATH/FS_seismic
+python -m pytest -o addopts= -m "integration and not cloud and not hpc"
+python -m pytest -o addopts= -m "integration and long"
+```
+
 ## Quality Bar
 
 Tests must exercise behavior or a real contract boundary. Good tests call the

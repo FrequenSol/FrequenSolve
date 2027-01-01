@@ -56,7 +56,11 @@ def _parent(
 ):
     if project is None:
         project = Project(
-            name="patches", path=tmp_path / "project", load_if_exists=False
+            name="patches",
+            path=tmp_path / "project",
+            load_if_exists=False,
+            # The model below is authored in km, km/s and g/cm³.
+            units={"length": "km", "velocity": "km/s", "density": "g/cm^3"},
         )
     simulation = project.new_simulation(
         name="parent", dimension=dimension, physics=physics

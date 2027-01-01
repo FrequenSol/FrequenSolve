@@ -17,7 +17,11 @@ from frequensolve.simulation import Discretization, FrequencyDomainJob, SolverCo
 from tests.native_solver_fixture import native_candidate_solver
 from tests.test_imaging_reflectivity_integration import FIXTURE_UNITS, _executable
 
-pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("rwi_enabled")]
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.long,
+    pytest.mark.usefixtures("rwi_enabled"),
+]
 
 
 @pytest.fixture

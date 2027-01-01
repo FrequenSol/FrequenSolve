@@ -51,7 +51,14 @@ def _spy(problem):
     return jobs
 
 
-@pytest.mark.parametrize("layout", [None, "rank", "shared"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        pytest.param(None, marks=pytest.mark.long),
+        "rank",
+        pytest.param("shared", marks=pytest.mark.long),
+    ],
+)
 def test_batched_normal_matches_single_direction_jobs(tmp_path, layout):
     from frequensolve.orchestrator.sites.local import LocalSite
 
@@ -84,13 +91,13 @@ def test_batched_normal_matches_single_direction_jobs(tmp_path, layout):
     single = copy.copy(lin)  # an independent memo: one job per direction
     single._ops, single._normal = {}, None
     jobs = _spy(problem)
-    directions = [lin.space.random(seed) for seed in (1, 2, 3)]
+    directions = [lin.space.random(seed) for seed in (1, 2)]
 
     batch = lin.normal @ np.column_stack([d.values for d in directions])
 
     (job,) = jobs
     assert job.action == "normal"
-    assert _direction_count(job) == 3
+    assert _direction_count(job) == 2
     assert job.n_tasks == 2
     assert (job.background is not None) == background
     if background:

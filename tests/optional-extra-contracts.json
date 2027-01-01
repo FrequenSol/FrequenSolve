@@ -254,6 +254,11 @@
       "minimum_cases": 1,
       "role": "solver binary or external service approval"
     },
+    "long": {
+      "minimum_cases": 1,
+      "required_companion": "integration",
+      "role": "solver-backed test over about 20 seconds; runs only when the marker expression names it"
+    },
     "property_contract": {
       "minimum_cases": 1,
       "required_companion": "unit",

@@ -135,10 +135,15 @@ def test_axisymmetric_physical_velocity_projection(tmp_path, physics, method):
         sum(np.linalg.norm(split[f"p_velocity_1_{phase}"]) for phase in ("re", "im"))
         > 0
     )
-    assert (
-        sum(np.linalg.norm(split[f"s_velocity_1_{phase}"]) for phase in ("re", "im"))
-        > 0
+    shear = sum(
+        np.linalg.norm(split[f"s_velocity_1_{phase}"]) for phase in ("re", "im")
     )
+    if physics == "acoustic":
+        # A fluid carries no shear motion.
+        total = sum(np.linalg.norm(split[f"velocity_1_{p}"]) for p in ("re", "im"))
+        assert shear <= 1e-4 * total
+    else:
+        assert shear > 0
 
 
 def test_transient_coupled_velocity_cadence_and_restart(tmp_path):
