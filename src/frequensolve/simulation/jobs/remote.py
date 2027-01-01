@@ -289,17 +289,18 @@ class JobRemoteMixin:
         from frequensolve.simulation.jobs.base import JobLayout
 
         JobLayout._layout_name(getattr(self, "name"), field="name")
-        if not isinstance(self.simulation, _SaveableSimulation):
+        simulation = self.simulation
+        if not isinstance(simulation, _SaveableSimulation):
             raise TypeError("Job simulation must support saving before staging")
         # The job and its simulation keep one quantity form between runs.
-        keeping = getattr(self.simulation, "_keeping_saved_form", nullcontext)
+        keeping = getattr(simulation, "_keeping_saved_form", nullcontext)
         with keeping():
-            return self._write_job()
+            return self._write_job(simulation)
 
-    def _write_job(self) -> Path:
+    def _write_job(self, simulation: _SaveableSimulation) -> Path:
         """Write the simulation, job and project JSON files."""
 
-        self.simulation.save()
+        simulation.save()
         self._refresh_external_input_fingerprint_for_save()
         file = self._local_path / f"{self.name}.json"
         self._file = file
