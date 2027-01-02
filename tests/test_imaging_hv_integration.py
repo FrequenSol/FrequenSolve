@@ -84,8 +84,10 @@ def _exercise_hv(tmp_path, curved, meshed, solver, *, expect_rejection=False):
             ]
         )
         sim.mesh.set_adapt(elems_per_wave=0.05, order=3, adapt_order=False)
+        # Only the H/V prototype build accepts a frequency-domain Galerkin run.
         sim += Discretization._from_native(
-            {"method": "Galerkin", "form_execution": "compiled"}
+            {"form_execution": "compiled"}
+            | ({} if expect_rejection else {"method": "Galerkin"})
         )
         sim += SolverConfig(
             grids=1,
